@@ -29,7 +29,7 @@ use self::scan::{
 };
 
 /// Wire schema version of [`ThinSummary`].
-pub const THIN_SUMMARY_FORMAT: u16 = 8;
+pub const THIN_SUMMARY_FORMAT: u16 = 9;
 
 /// Conservative bitset of whole-program facts for one JIR-S item.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

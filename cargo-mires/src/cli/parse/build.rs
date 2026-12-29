@@ -8,7 +8,8 @@ use crate::error::{MiresError, Result};
 
 use super::super::types::{
     BuildCliOptions, CheckCliOptions, CompileCliOptions, DiffMode, ExternArg, LinkCliOptions,
-    PackageScope, SysrootCliOptions, TestCliOptions, TestJsRuntime,
+    PackCliOptions, PackageScope, ProfileSelection, SysrootCliOptions, TestCliOptions,
+    TestJsRuntime,
 };
 use super::{
     reject_value, split_flag, try_parse_cargo_compile_flag, ArgParser, CommonBuildFlags, EmitFlag,
@@ -71,11 +72,12 @@ pub(super) fn parse_build_or_watch(
             continue;
         }
         if let Some(emit_flag) = EmitFlag::from_flag(flag) {
-            if !allow_message_format && emit_flag == EmitFlag::MessageFormat {
-                return Err(MiresError::Cli(
-                    "option `--message-format` is not supported by `watch` (use `cargo mires build`)"
-                        .to_owned(),
-                ));
+            if !allow_message_format
+                && matches!(emit_flag, EmitFlag::MessageFormat | EmitFlag::Verify)
+            {
+                return Err(MiresError::Cli(format!(
+                    "option `{flag}` is not supported by `watch` (use `cargo mires build`)"
+                )));
             }
             emit_flag.apply(&mut opts.emit, &mut parser, flag, inline_value)?;
             continue;
@@ -86,6 +88,48 @@ pub(super) fn parse_build_or_watch(
     }
 
     Ok(ParsedSubcommand::Opts(opts))
+}
+
+pub(super) fn parse_pack(args: &[String]) -> Result<ParsedSubcommand<PackCliOptions>> {
+    let mut build = BuildCliOptions::default();
+    let mut parser = ArgParser::new(args);
+
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+
+        let (flag, inline_value) = split_flag(arg);
+        if try_parse_cargo_compile_flag(
+            &mut build.cargo,
+            &mut build.compile,
+            &mut parser,
+            flag,
+            inline_value,
+        )? {
+            continue;
+        }
+        if let Some(emit_flag) = EmitFlag::from_flag(flag) {
+            if emit_flag == EmitFlag::Npm(false) {
+                return Err(MiresError::Cli(
+                    "option `--no-npm` is not supported by `pack` (always emits an npm package)"
+                        .to_owned(),
+                ));
+            }
+            emit_flag.apply(&mut build.emit, &mut parser, flag, inline_value)?;
+            continue;
+        }
+        return Err(MiresError::Cli(format!(
+            "unknown option `{flag}` for `pack`"
+        )));
+    }
+
+    if build.compile.profile.is_none() {
+        build.compile.profile = Some(ProfileSelection::Release);
+    }
+    build.emit.npm = Some(true);
+
+    Ok(ParsedSubcommand::Opts(PackCliOptions { build }))
 }
 
 pub(super) fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>> {

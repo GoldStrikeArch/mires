@@ -48,6 +48,7 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescri
                 Some(i) => mires_object::jir::types::JsShape::Int(i),
                 None => mires_object::jir::types::JsShape::Plain,
             },
+            is_freeze: false,
         },
     }
 }
@@ -2570,6 +2571,7 @@ fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() 
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     };
 
     let mut interns = Interns::new();
@@ -2792,6 +2794,7 @@ fn vtable_eq_lowers_to_meta_strict_eq_and_records_vtable_ref() {
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     };
     interns.types.insert(TypeDescriptor {
         id: t_bool,
@@ -2964,6 +2967,7 @@ fn virtual_call_vtable_pic_filters_by_arity_arg_and_return_signature() {
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     };
     interns.types.insert(TypeDescriptor {
         id: t_u32,
@@ -3680,4 +3684,2696 @@ fn known_none_option_drop_elision_and_fail_closed() {
         run(Case::TransparentGuardNone).contains("drop_opt"),
         "transparent wrapper Guard(Option::None) MUST NOT have drop elided"
     );
+}
+
+mod native_rc_tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, Root, ValueDef, ValueId,
+    };
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::{Interns, StrId};
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, DirectItemRef, DropGlue,
+        FnBody, ItemId, Signature, StandardOperation, VtableBody,
+    };
+    use mires_object::jir::types::{
+        AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx,
+        FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta,
+        TransparentField, TypeDescriptor, TypeId, TypeKind, VariantDescriptor, VariantIdx,
+        WireEnumRepr,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::analysis::heap::HeapPlan;
+    use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+    use crate::lower::js::unsize::VtableIndex;
+    use crate::lower::{
+        CommittedReprBundle, LowerInput, LoweringPhase, StrWireRepr, WholeProgramPlans,
+    };
+    use crate::opts::{OptimizerConfig, Opts, Profile};
+    use crate::plan::rc_cell::{RcCellInlineOp, RcPayloadKind};
+
+    struct RcTestWorld {
+        interns: Interns,
+        next_tid: u128,
+        s_ptr: StrId,
+        s_alloc: StrId,
+        s_strong: StrId,
+        s_weak: StrId,
+        s_value: StrId,
+        s_hook: StrId,
+        s_none: StrId,
+        s_some: StrId,
+        s_ok: StrId,
+        s_err: StrId,
+        unit: TypeId,
+        bool_ty: TypeId,
+        u8_ty: TypeId,
+        u32_ty: TypeId,
+        str_ty: TypeId,
+        global_ty: TypeId,
+        string_ty: TypeId,
+        drop_obj: TypeId,
+        copy_pt: TypeId,
+        slice_u8: TypeId,
+        slice_copy_pt: TypeId,
+        slice_drop_obj: TypeId,
+        dyn_trait: TypeId,
+        dyn_principal: DefinitionId,
+    }
+
+    struct LowerTestEnv<'a> {
+        heap: &'a HeapPlan,
+        drop_glue: &'a DropGlueIndex,
+        items: &'a ItemIndex,
+        repr: CommittedReprBundle<'a>,
+        track_unwind: bool,
+        str_repr: StrWireRepr,
+    }
+
+    impl RcTestWorld {
+        fn new() -> Self {
+            let mut interns = Interns::new();
+            let s_ptr = interns.intern_str("ptr");
+            let s_alloc = interns.intern_str("alloc");
+            let s_strong = interns.intern_str("strong");
+            let s_weak = interns.intern_str("weak");
+            let s_value = interns.intern_str("value");
+            let s_hook = interns.intern_str("native_rc_hook");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let s_ok = interns.intern_str("Ok");
+            let s_err = interns.intern_str("Err");
+
+            let mut w = Self {
+                interns,
+                next_tid: 1,
+                s_ptr,
+                s_alloc,
+                s_strong,
+                s_weak,
+                s_value,
+                s_hook,
+                s_none,
+                s_some,
+                s_ok,
+                s_err,
+                unit: TypeId(0),
+                bool_ty: TypeId(0),
+                u8_ty: TypeId(0),
+                u32_ty: TypeId(0),
+                str_ty: TypeId(0),
+                global_ty: TypeId(0),
+                string_ty: TypeId(0),
+                drop_obj: TypeId(0),
+                copy_pt: TypeId(0),
+                slice_u8: TypeId(0),
+                slice_copy_pt: TypeId(0),
+                slice_drop_obj: TypeId(0),
+                dyn_trait: TypeId(0),
+                dyn_principal: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 777,
+                },
+            };
+
+            w.unit = w.insert_plain(TypeKind::Tuple(Vec::new()), LayoutFacts::zst(), false, None);
+            w.bool_ty = w.insert_plain(
+                TypeKind::Bool,
+                LayoutFacts::sized(1, NonZeroU64::MIN),
+                false,
+                None,
+            );
+            w.u8_ty = w.insert_int(IntWidth::W8, false, 1, true);
+            w.u32_ty = w.insert_int(IntWidth::W32, false, 4, false);
+            w.str_ty = w.insert_plain(
+                TypeKind::Str,
+                LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+                false,
+                None,
+            );
+            let s_global = w.interns.intern_str("Global");
+            let s_global_path = w.interns.intern_str("alloc::alloc::Global");
+            w.global_ty = w.insert_struct(
+                DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                s_global,
+                Some(s_global_path),
+                Vec::new(),
+                Vec::new(),
+                LayoutFacts::zst(),
+                false,
+                StructMeta::default(),
+            );
+            let s_string = w.interns.intern_str("String");
+            let str_meta = StructMeta {
+                candidate: StructCandidate::String,
+                ..StructMeta::default()
+            };
+            w.string_ty = w.insert_struct(
+                DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                s_string,
+                None,
+                Vec::new(),
+                Vec::new(),
+                LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()).with_drop(DropKind::Structural),
+                true,
+                str_meta,
+            );
+            let s_drop_obj = w.interns.intern_str("DropObj");
+            let s_id = w.interns.intern_str("id");
+            w.drop_obj = w.insert_struct(
+                DefinitionId {
+                    crate_id: 5,
+                    local_hash: 10,
+                },
+                s_drop_obj,
+                None,
+                Vec::new(),
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_id),
+                    ty: w.u32_ty,
+                    offset: 0,
+                }],
+                LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()).with_drop(DropKind::Own),
+                true,
+                StructMeta::default(),
+            );
+            let s_copy_pt = w.interns.intern_str("CopyPt");
+            let s_x = w.interns.intern_str("x");
+            let s_y = w.interns.intern_str("y");
+            w.copy_pt = w.insert_struct(
+                DefinitionId {
+                    crate_id: 5,
+                    local_hash: 11,
+                },
+                s_copy_pt,
+                None,
+                Vec::new(),
+                vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_x),
+                        ty: w.u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_y),
+                        ty: w.u32_ty,
+                        offset: 4,
+                    },
+                ],
+                LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                true,
+                StructMeta::default(),
+            );
+            w.slice_u8 = w.insert_plain(
+                TypeKind::Slice(w.u8_ty),
+                LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+                false,
+                None,
+            );
+            w.slice_copy_pt = w.insert_plain(
+                TypeKind::Slice(w.copy_pt),
+                LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+                false,
+                None,
+            );
+            w.slice_drop_obj = w.insert_plain(
+                TypeKind::Slice(w.drop_obj),
+                LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap())
+                    .with_drop(DropKind::Structural),
+                false,
+                None,
+            );
+            w.dyn_trait = w.insert_plain(
+                TypeKind::Dynamic {
+                    principal: Some(w.dyn_principal),
+                    auto: Vec::new(),
+                },
+                LayoutFacts::unsized_layout(0, NonZeroU64::MIN).with_drop(DropKind::Own),
+                false,
+                None,
+            );
+            w
+        }
+
+        fn alloc_tid(&mut self) -> TypeId {
+            let tid = TypeId(self.next_tid);
+            self.next_tid += 1;
+            tid
+        }
+
+        fn insert_plain(
+            &mut self,
+            kind: TypeKind,
+            layout: LayoutFacts,
+            is_indirect: bool,
+            name: Option<StrId>,
+        ) -> TypeId {
+            let id = self.alloc_tid();
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = is_indirect;
+            js.needs_clone = is_indirect;
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name,
+                kind,
+                layout,
+                js,
+            });
+            id
+        }
+
+        fn insert_int(
+            &mut self,
+            width: IntWidth,
+            signed: bool,
+            size: u64,
+            byte_element: bool,
+        ) -> TypeId {
+            let id = self.alloc_tid();
+            let mut js = JsFacts::plain(id);
+            js.byte_element = byte_element;
+            js.shape = JsShape::Int(IntFacts { signed, width });
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size).unwrap()),
+                js,
+            });
+            id
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "test fixture builder for nominal struct TypeDescriptor"
+        )]
+        fn insert_struct(
+            &mut self,
+            def: DefinitionId,
+            name: StrId,
+            path: Option<StrId>,
+            args: Vec<TypeId>,
+            fields: Vec<FieldDescriptor>,
+            layout: LayoutFacts,
+            is_indirect: bool,
+            meta: StructMeta,
+        ) -> TypeId {
+            let id = self.alloc_tid();
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = is_indirect;
+            js.needs_clone = is_indirect;
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: path,
+                kind: TypeKind::Adt {
+                    def,
+                    args,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(fields),
+                        meta,
+                    },
+                },
+                layout,
+                js,
+            });
+            id
+        }
+
+        fn mk_ref(&mut self, pointee: TypeId, mutable: bool) -> TypeId {
+            let id = self.alloc_tid();
+            let p_desc = self.interns.types.get(pointee).expect("pointee exists");
+            let (form, size) = if !p_desc.layout.is_sized() {
+                match p_desc.kind {
+                    TypeKind::Str if !mutable => (PointerForm::Str, 8),
+                    TypeKind::Str | TypeKind::Slice(_) => (PointerForm::FatSlice, 8),
+                    TypeKind::Dynamic { .. } => (PointerForm::FatDyn, 8),
+                    _ => (PointerForm::FatDyn, 8),
+                }
+            } else if self.interns.types.is_indirect(pointee) {
+                (PointerForm::Thin, 4)
+            } else {
+                (PointerForm::Slot, 4)
+            };
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Pointer(form);
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(4).unwrap()),
+                js,
+            });
+            id
+        }
+
+        fn mk_raw_ptr(&mut self, pointee: TypeId, mutable: bool) -> TypeId {
+            let id = self.alloc_tid();
+            let p_desc = self.interns.types.get(pointee).expect("pointee exists");
+            let (form, size) = if !p_desc.layout.is_sized() {
+                match p_desc.kind {
+                    TypeKind::Str | TypeKind::Slice(_) => (PointerForm::FatSlice, 8),
+                    _ => (PointerForm::FatDyn, 8),
+                }
+            } else if self.interns.types.is_indirect(pointee) {
+                (PointerForm::Thin, 4)
+            } else {
+                (PointerForm::Slot, 4)
+            };
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Pointer(form);
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer { pointee, mutable },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(4).unwrap()),
+                js,
+            });
+            id
+        }
+
+        fn mk_rc_inner(&mut self, pointee: TypeId) -> TypeId {
+            let s_inner = self.interns.intern_str("RcInner");
+            let s_path = self.interns.intern_str("alloc::rc::RcInner");
+            let sized = self
+                .interns
+                .types
+                .get(pointee)
+                .is_some_and(|d| d.layout.is_sized());
+            let layout = if sized {
+                LayoutFacts::sized(12, NonZeroU64::new(4).unwrap())
+            } else {
+                LayoutFacts::unsized_layout(8, NonZeroU64::new(4).unwrap())
+            };
+            let fields = vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(self.s_strong),
+                    ty: self.u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(self.s_weak),
+                    ty: self.u32_ty,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(self.s_value),
+                    ty: pointee,
+                    offset: 8,
+                },
+            ];
+            let id = self.alloc_tid();
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: Some(s_path),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 50,
+                    },
+                    args: vec![pointee],
+                    abi: NominalAbi::C,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_inner,
+                        fields: IndexVec::from(fields),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout,
+                js,
+            });
+            id
+        }
+
+        fn mk_rc_pair(&mut self, pointee: TypeId, is_arc: bool) -> (TypeId, TypeId) {
+            let inner = self.mk_rc_inner(pointee);
+            let inner_ptr = self.mk_raw_ptr(inner, false);
+            let sized = self
+                .interns
+                .types
+                .get(pointee)
+                .is_some_and(|d| d.layout.is_sized());
+            let size = if sized { 4 } else { 8 };
+
+            let s_rc = self.interns.intern_str(if is_arc { "Arc" } else { "Rc" });
+            let s_rc_path = self.interns.intern_str(if is_arc {
+                "alloc::sync::Arc"
+            } else {
+                "alloc::rc::Rc"
+            });
+            let rc_meta = StructMeta {
+                candidate: if is_arc {
+                    StructCandidate::Arc(HeapAllocator::Global)
+                } else {
+                    StructCandidate::Rc(HeapAllocator::Global)
+                },
+                ..StructMeta::default()
+            };
+            let rc_ty = self.alloc_tid();
+            let mut rc_js = JsFacts::plain(rc_ty);
+            rc_js.peeled = inner_ptr;
+            rc_js.transparent = Some(TransparentField {
+                field: FieldIdx(0),
+                ty: inner_ptr,
+            });
+            self.interns.types.insert(TypeDescriptor {
+                id: rc_ty,
+                name: Some(s_rc_path),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: if is_arc { 61 } else { 60 },
+                    },
+                    args: vec![pointee, self.global_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(self.s_ptr),
+                                ty: inner_ptr,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(self.s_alloc),
+                                ty: self.global_ty,
+                                offset: size,
+                            },
+                        ]),
+                        meta: rc_meta,
+                    },
+                },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(4).unwrap())
+                    .with_drop(DropKind::Own),
+                js: rc_js,
+            });
+
+            let s_weak_name = self.interns.intern_str("Weak");
+            let s_weak_path = self.interns.intern_str(if is_arc {
+                "alloc::sync::Weak"
+            } else {
+                "alloc::rc::Weak"
+            });
+            let weak_ty = self.alloc_tid();
+            let mut weak_js = JsFacts::plain(weak_ty);
+            weak_js.peeled = inner_ptr;
+            weak_js.transparent = Some(TransparentField {
+                field: FieldIdx(0),
+                ty: inner_ptr,
+            });
+            self.interns.types.insert(TypeDescriptor {
+                id: weak_ty,
+                name: Some(s_weak_path),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: if is_arc { 71 } else { 70 },
+                    },
+                    args: vec![pointee, self.global_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_weak_name,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(self.s_ptr),
+                                ty: inner_ptr,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(self.s_alloc),
+                                ty: self.global_ty,
+                                offset: size,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(size, NonZeroU64::new(4).unwrap())
+                    .with_drop(DropKind::Own),
+                js: weak_js,
+            });
+            (rc_ty, weak_ty)
+        }
+
+        fn mk_vec(&mut self, elem: TypeId) -> TypeId {
+            let s_vec = self.interns.intern_str("Vec");
+            let meta = StructMeta {
+                candidate: StructCandidate::Vec(HeapAllocator::Global),
+                ..StructMeta::default()
+            };
+            let needs_drop = self
+                .interns
+                .types
+                .get(elem)
+                .is_some_and(|d| d.layout.needs_drop());
+            let mut layout = LayoutFacts::sized(12, NonZeroU64::new(4).unwrap());
+            if needs_drop {
+                layout = layout.with_drop(DropKind::Own);
+            }
+            self.insert_struct(
+                DefinitionId {
+                    crate_id: 2,
+                    local_hash: 80,
+                },
+                s_vec,
+                None,
+                vec![elem, self.global_ty],
+                Vec::new(),
+                layout,
+                true,
+                meta,
+            )
+        }
+
+        fn mk_option_null_niche(&mut self, inner: TypeId) -> TypeId {
+            let id = self.alloc_tid();
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            let inner_needs_drop = self
+                .interns
+                .types
+                .get(inner)
+                .is_some_and(|d| d.layout.needs_drop());
+            let mut layout = LayoutFacts::sized(4, NonZeroU64::new(4).unwrap());
+            if inner_needs_drop {
+                layout = layout.with_drop(DropKind::Structural);
+            }
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 90,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: self.s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: self.s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: inner,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Option,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout,
+                js,
+            });
+            self.interns.types.set_specialized_enum_repr(
+                id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+            id
+        }
+
+        fn mk_result_int_tag(&mut self, ok_ty: TypeId, err_ty: TypeId) -> TypeId {
+            let id = self.alloc_tid();
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            self.interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 91,
+                    },
+                    args: vec![ok_ty, err_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: self.s_ok,
+                                logical_discr: 0,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: ok_ty,
+                                    offset: 4,
+                                }]),
+                            },
+                            VariantDescriptor {
+                                name: self.s_err,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: err_ty,
+                                    offset: 4,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: Some(VariantIdx(0)),
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Result,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                js,
+            });
+            self.interns
+                .types
+                .set_specialized_enum_repr(id, SpecializedEnumRepr::IntTag { fieldless: false });
+            id
+        }
+
+        fn lower_std_op(
+            &self,
+            fn_name: &str,
+            op_sem: StandardOperation,
+            arg_tys: Vec<TypeId>,
+            ret_ty: TypeId,
+            env: &LowerTestEnv<'_>,
+        ) -> String {
+            let mut values = Vec::new();
+            let mut params = Vec::new();
+            for &ty in &arg_tys {
+                let vid = ValueId(values.len() as u32);
+                values.push(ValueDef {
+                    ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                params.push(vid);
+            }
+            let is_unit = self.interns.types.is_zst(ret_ty);
+            let res_v = if is_unit {
+                None
+            } else {
+                let vid = ValueId(values.len() as u32);
+                values.push(ValueDef {
+                    ty: ret_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                Some(vid)
+            };
+            let call_op = Op {
+                result: res_v,
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 999,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: self.s_hook,
+                    },
+                    args: params.clone(),
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Standard(op_sem),
+                },
+            };
+            let sig = Signature {
+                arguments: arg_tys.clone(),
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: arg_tys.len() as u16,
+                    ..AbiSignature::default()
+                },
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                sig: sig.clone(),
+                values: IndexVec::from(values),
+                cells: IndexVec::new(),
+                blocks: IndexVec::from(vec![RBlock {
+                    params,
+                    plain_ops: vec![call_op],
+                    term: RTerm::Return(res_v),
+                }]),
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            self.lower_body_with_plans(fn_name, &body, &func, env)
+        }
+
+        fn lower_body_with_plans(
+            &self,
+            fn_name: &str,
+            body: &Body,
+            func: &Func,
+            env: &LowerTestEnv<'_>,
+        ) -> String {
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = VtableIndex::new();
+            let plans = WholeProgramPlans {
+                items: env.items,
+                drop_glue: env.drop_glue,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: env.heap,
+                repr: env.repr,
+                track_panic_unwind: env.track_unwind,
+                ..WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(body),
+                origins: None,
+                interns: &self.interns,
+                table: &self.interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: env.str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        }
+    }
+
+    fn assert_es2018_clean(js: &str) {
+        assert!(!js.contains("??="), "forbidden ES2021 ??= in:\n{js}");
+        assert!(!js.contains("?."), "forbidden ES2020 ?. in:\n{js}");
+        assert!(!js.contains("1n"), "forbidden BigInt literal in:\n{js}");
+    }
+
+    #[test]
+    fn native_rc_sized_weak_cyclic_raw_and_ptr_eq_execute_in_node() {
+        use StandardOperation as SO;
+        let mut w = RcTestWorld::new();
+        let (rc_u32, wk_u32) = w.mk_rc_pair(w.u32_ty, false);
+        let (rc_obj, wk_obj) = w.mk_rc_pair(w.drop_obj, true);
+        let (rc_zst, _wk_zst) = w.mk_rc_pair(w.unit, false);
+
+        let ref_rc_u32 = w.mk_ref(rc_u32, false);
+        let mut_rc_u32 = w.mk_ref(rc_u32, true);
+        let ref_wk_u32 = w.mk_ref(wk_u32, false);
+        let mut_wk_u32 = w.mk_ref(wk_u32, true);
+        let ref_u32 = w.mk_ref(w.u32_ty, false);
+        let mut_u32 = w.mk_ref(w.u32_ty, true);
+        let ptr_u32 = w.mk_raw_ptr(w.u32_ty, false);
+        let opt_rc_u32 = w.mk_option_null_niche(rc_u32);
+        let res_u32 = w.mk_result_int_tag(w.u32_ty, rc_u32);
+
+        let ref_rc_obj = w.mk_ref(rc_obj, false);
+        let mut_rc_obj = w.mk_ref(rc_obj, true);
+        let ref_wk_obj = w.mk_ref(wk_obj, false);
+        let mut_wk_obj = w.mk_ref(wk_obj, true);
+        let ref_obj = w.mk_ref(w.drop_obj, false);
+        let ptr_obj = w.mk_raw_ptr(w.drop_obj, false);
+        let opt_rc_obj = w.mk_option_null_niche(rc_obj);
+        let res_obj = w.mk_result_int_tag(w.drop_obj, rc_obj);
+
+        let ref_rc_zst = w.mk_ref(rc_zst, false);
+        let ref_zst = w.mk_ref(w.unit, false);
+
+        let heap = HeapPlan::test_unregistered().with_native_rc(true);
+        let mut dg = DropGlueIndex::new();
+        dg.insert(w.drop_obj, "drop_obj_glue".to_owned());
+
+        let mut js = String::new();
+        let ops: Vec<(&str, SO, Vec<TypeId>, TypeId, bool)> = vec![
+            ("rc_u32_new", SO::NativeRcNew, vec![w.u32_ty], rc_u32, false),
+            (
+                "rc_u32_clone",
+                SO::NativeRcClone,
+                vec![ref_rc_u32],
+                rc_u32,
+                false,
+            ),
+            (
+                "rc_u32_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_u32],
+                ref_u32,
+                false,
+            ),
+            (
+                "rc_u32_get_mut_unchk",
+                SO::NativeRcGetMutUnchecked,
+                vec![mut_rc_u32],
+                mut_u32,
+                false,
+            ),
+            (
+                "rc_u32_drop",
+                SO::NativeRcDrop,
+                vec![mut_rc_u32],
+                w.unit,
+                false,
+            ),
+            (
+                "rc_u32_strong",
+                SO::NativeRcStrongCount,
+                vec![ref_rc_u32],
+                w.u32_ty,
+                false,
+            ),
+            (
+                "rc_u32_weak",
+                SO::NativeRcWeakCount,
+                vec![ref_rc_u32],
+                w.u32_ty,
+                false,
+            ),
+            (
+                "rc_u32_is_unique",
+                SO::NativeRcIsUnique,
+                vec![ref_rc_u32],
+                w.bool_ty,
+                false,
+            ),
+            (
+                "rc_u32_downgrade",
+                SO::NativeRcDowngrade,
+                vec![ref_rc_u32],
+                wk_u32,
+                false,
+            ),
+            (
+                "rc_u32_detach_weak",
+                SO::NativeRcDetachWeak,
+                vec![mut_rc_u32],
+                w.unit,
+                false,
+            ),
+            (
+                "rc_u32_try_take",
+                SO::NativeRcTryTake,
+                vec![rc_u32],
+                res_u32,
+                false,
+            ),
+            (
+                "rc_u32_ptr_eq",
+                SO::RcPtrEq,
+                vec![ref_rc_u32, ref_rc_u32],
+                w.bool_ty,
+                false,
+            ),
+            (
+                "rc_u32_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_rc_u32],
+                ptr_u32,
+                false,
+            ),
+            (
+                "rc_u32_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_u32],
+                ptr_u32,
+                false,
+            ),
+            (
+                "rc_u32_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_u32],
+                rc_u32,
+                false,
+            ),
+            (
+                "rc_u32_inc_strong",
+                SO::NativeRcIncStrong,
+                vec![ptr_u32],
+                w.unit,
+                false,
+            ),
+            (
+                "rc_u32_dec_strong",
+                SO::NativeRcDecStrong,
+                vec![ptr_u32],
+                w.unit,
+                false,
+            ),
+            (
+                "rc_u32_cyclic_alloc",
+                SO::NativeRcNewCyclicAlloc,
+                vec![],
+                wk_u32,
+                false,
+            ),
+            (
+                "rc_u32_cyclic_init",
+                SO::NativeRcNewCyclicInit,
+                vec![wk_u32, w.u32_ty],
+                rc_u32,
+                false,
+            ),
+            ("wk_u32_new", SO::NativeWeakNew, vec![], wk_u32, false),
+            (
+                "wk_u32_clone",
+                SO::NativeWeakClone,
+                vec![ref_wk_u32],
+                wk_u32,
+                false,
+            ),
+            (
+                "wk_u32_drop",
+                SO::NativeWeakDrop,
+                vec![mut_wk_u32],
+                w.unit,
+                false,
+            ),
+            (
+                "wk_u32_upgrade",
+                SO::NativeWeakUpgrade,
+                vec![ref_wk_u32],
+                opt_rc_u32,
+                false,
+            ),
+            (
+                "wk_u32_strong",
+                SO::NativeWeakStrongCount,
+                vec![ref_wk_u32],
+                w.u32_ty,
+                false,
+            ),
+            (
+                "wk_u32_weak",
+                SO::NativeWeakWeakCount,
+                vec![ref_wk_u32],
+                w.u32_ty,
+                false,
+            ),
+            (
+                "wk_u32_ptr_eq",
+                SO::NativeWeakPtrEq,
+                vec![ref_wk_u32, ref_wk_u32],
+                w.bool_ty,
+                false,
+            ),
+            (
+                "wk_u32_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_u32],
+                ptr_u32,
+                false,
+            ),
+            (
+                "wk_u32_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_u32],
+                ptr_u32,
+                false,
+            ),
+            (
+                "wk_u32_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_u32],
+                wk_u32,
+                false,
+            ),
+            // Indirect droppable `Arc<DropObj>` with unwind tracking:
+            (
+                "arc_obj_new",
+                SO::NativeRcNew,
+                vec![w.drop_obj],
+                rc_obj,
+                true,
+            ),
+            (
+                "arc_obj_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_obj],
+                ref_obj,
+                true,
+            ),
+            (
+                "arc_obj_drop",
+                SO::NativeRcDrop,
+                vec![mut_rc_obj],
+                w.unit,
+                true,
+            ),
+            (
+                "arc_obj_downgrade",
+                SO::NativeRcDowngrade,
+                vec![ref_rc_obj],
+                wk_obj,
+                true,
+            ),
+            (
+                "arc_obj_try_take",
+                SO::NativeRcTryTake,
+                vec![rc_obj],
+                res_obj,
+                true,
+            ),
+            (
+                "arc_obj_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_rc_obj],
+                ptr_obj,
+                true,
+            ),
+            (
+                "arc_obj_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_obj],
+                ptr_obj,
+                true,
+            ),
+            (
+                "arc_obj_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_obj],
+                rc_obj,
+                true,
+            ),
+            (
+                "arc_obj_inc_strong",
+                SO::NativeRcIncStrong,
+                vec![ptr_obj],
+                w.unit,
+                true,
+            ),
+            (
+                "arc_obj_dec_strong",
+                SO::NativeRcDecStrong,
+                vec![ptr_obj],
+                w.unit,
+                true,
+            ),
+            (
+                "wk_obj_upgrade",
+                SO::NativeWeakUpgrade,
+                vec![ref_wk_obj],
+                opt_rc_obj,
+                true,
+            ),
+            (
+                "wk_obj_drop",
+                SO::NativeWeakDrop,
+                vec![mut_wk_obj],
+                w.unit,
+                true,
+            ),
+            (
+                "wk_obj_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_obj],
+                ptr_obj,
+                true,
+            ),
+            (
+                "wk_obj_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_obj],
+                ptr_obj,
+                true,
+            ),
+            (
+                "wk_obj_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_obj],
+                wk_obj,
+                true,
+            ),
+            // Sized ZST `Rc<()>`:
+            ("rc_zst_new", SO::NativeRcNew, vec![w.unit], rc_zst, false),
+            (
+                "rc_zst_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_zst],
+                ref_zst,
+                false,
+            ),
+        ];
+
+        let empty_items = ItemIndex::new();
+        for (name, op_sem, arg_tys, ret_ty, unwind) in ops {
+            let env = LowerTestEnv {
+                heap: &heap,
+                drop_glue: &dg,
+                items: &empty_items,
+                repr: CommittedReprBundle::EMPTY,
+                track_unwind: unwind,
+                str_repr: StrWireRepr::Bytes,
+            };
+            let emitted = w.lower_std_op(name, op_sem, arg_tys, ret_ty, &env);
+            assert!(
+                !emitted.contains("native_rc_hook"),
+                "{name} must intercept instead of calling fallback:\n{emitted}"
+            );
+            assert_es2018_clean(&emitted);
+            js.push_str(&emitted);
+        }
+
+        let script = format!(
+            "{js}\n\
+const assert = require('node:assert/strict');\n\
+let _rcRawMap = null;\n\
+let _rcDeadCell = null;\n\
+const __rt = {{\n\
+  js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
+  rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_raw_get(p, mode) {{\n\
+    if (p === null || typeof p !== 'object') return undefined;\n\
+    const H = Object.prototype.hasOwnProperty;\n\
+    if (mode === 0) return H.call(p, '$b') && p.$o === '$v' && p.$b !== null && typeof p.$b === 'object' ? p.$b : undefined;\n\
+    if (mode === 1) {{\n\
+      if (H.call(p, '$rc') && H.call(p, '$wc')) return p;\n\
+      if (H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+        const v = p.$b[p.$o];\n\
+        if (v !== null && typeof v === 'object' && H.call(v, '$rc') && H.call(v, '$wc')) return v;\n\
+      }}\n\
+      return undefined;\n\
+    }}\n\
+    const m = __rt.rc_raw_map();\n\
+    let c = m.get(p);\n\
+    if (c !== undefined) return c;\n\
+    if (mode === 2 && H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+      const v = p.$b[p.$o];\n\
+      if (v !== null && typeof v === 'object') return m.get(v);\n\
+    }}\n\
+    return undefined;\n\
+  }},\n\
+  rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+}};\n\
+const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
+const dropped = [];\n\
+let activeWeakDuringDrop = null;\n\
+function drop_obj_glue(obj) {{\n\
+  dropped.push(obj.id);\n\
+  if (activeWeakDuringDrop) {{\n\
+    assert.strictEqual(wk_obj_upgrade(slot(activeWeakDuringDrop)), null, 'upgrade during drop must return None');\n\
+  }}\n\
+  if (obj.id === 999) throw new Error('PANIC_IN_DROP');\n\
+}}\n\
+\n\
+// 1. Sized direct Rc<u32> lifecycle, counts, is_unique, ptr_eq, get_mut_unchecked\n\
+const r1 = rc_u32_new(42);\n\
+assert.strictEqual(rc_u32_strong(slot(r1)), 1);\n\
+assert.strictEqual(rc_u32_weak(slot(r1)), 0);\n\
+assert.strictEqual(rc_u32_is_unique(slot(r1)), true);\n\
+const d1 = rc_u32_deref(slot(r1));\n\
+assert.strictEqual(d1.$b[d1.$o], 42);\n\
+const m1 = rc_u32_get_mut_unchk(slot(r1));\n\
+m1.$b[m1.$o] = 77;\n\
+assert.strictEqual(d1.$b[d1.$o], 77);\n\
+const r2 = rc_u32_clone(slot(r1));\n\
+assert.strictEqual(rc_u32_strong(slot(r1)), 2);\n\
+assert.strictEqual(rc_u32_is_unique(slot(r1)), false);\n\
+assert.strictEqual(rc_u32_ptr_eq(slot(r1), slot(r2)), true);\n\
+const rOther = rc_u32_new(77);\n\
+assert.strictEqual(rc_u32_ptr_eq(slot(r1), slot(rOther)), false);\n\
+\n\
+// 2. TryTake: Err when strong == 2, Ok when strong == 1\n\
+const ttErr = rc_u32_try_take(r2);\n\
+assert.strictEqual(ttErr.TAG, 1);\n\
+assert.strictEqual(rc_u32_strong(slot(r1)), 2);\n\
+rc_u32_drop(slot(ttErr['0']));\n\
+assert.strictEqual(rc_u32_strong(slot(r1)), 1);\n\
+const w1 = rc_u32_downgrade(slot(r1));\n\
+assert.strictEqual(rc_u32_weak(slot(r1)), 1);\n\
+assert.strictEqual(rc_u32_is_unique(slot(r1)), false, 'is_unique must be false when weak exists');\n\
+assert.strictEqual(wk_u32_strong(slot(w1)), 1);\n\
+assert.strictEqual(wk_u32_weak(slot(w1)), 1);\n\
+const ttOk = rc_u32_try_take(r1);\n\
+assert.strictEqual(ttOk.TAG, 0);\n\
+assert.strictEqual(ttOk['0'], 77);\n\
+assert.strictEqual(wk_u32_strong(slot(w1)), 0);\n\
+assert.strictEqual(wk_u32_weak(slot(w1)), 0, 'Weak::weak_count must return 0 when strong == 0');\n\
+assert.strictEqual(wk_u32_upgrade(slot(w1)), null);\n\
+wk_u32_drop(slot(w1));\n\
+\n\
+// 3. DetachWeak (make_mut when strong == 1 && weak > 0)\n\
+const rd = rc_u32_new(100);\n\
+const wd = rc_u32_downgrade(slot(rd));\n\
+const rdSlot = slot(rd);\n\
+rc_u32_detach_weak(rdSlot);\n\
+const rdNew = rdSlot.$b[0];\n\
+assert.strictEqual(rc_u32_strong(slot(rdNew)), 1);\n\
+assert.strictEqual(rc_u32_weak(slot(rdNew)), 0);\n\
+assert.strictEqual(rc_u32_is_unique(slot(rdNew)), true);\n\
+assert.strictEqual(rc_u32_deref(slot(rdNew)).$b[rc_u32_deref(slot(rdNew)).$o], 100);\n\
+assert.strictEqual(wk_u32_strong(slot(wd)), 0);\n\
+assert.strictEqual(wk_u32_upgrade(slot(wd)), null);\n\
+wk_u32_drop(slot(wd));\n\
+\n\
+// 4. Weak::new() dangling singleton semantics + raw round-trip\n\
+const wn1 = wk_u32_new();\n\
+const wn2 = wk_u32_new();\n\
+assert.strictEqual(wk_u32_strong(slot(wn1)), 0);\n\
+assert.strictEqual(wk_u32_weak(slot(wn1)), 0);\n\
+assert.strictEqual(wk_u32_upgrade(slot(wn1)), null);\n\
+assert.strictEqual(wk_u32_ptr_eq(slot(wn1), slot(wn2)), true);\n\
+const wnClone = wk_u32_clone(slot(wn1));\n\
+assert.strictEqual(wk_u32_ptr_eq(slot(wn1), slot(wnClone)), true);\n\
+wk_u32_drop(slot(wnClone));\n\
+const wnPtr = wk_u32_as_ptr(slot(wn1));\n\
+assert.strictEqual(wnPtr, 4294967295);\n\
+const wnRec = wk_u32_from_raw(wk_u32_into_raw(wn1));\n\
+assert.strictEqual(wk_u32_ptr_eq(slot(wnRec), slot(wn2)), true);\n\
+\n\
+// 5. new_cyclic: strong=0 during init, exact weak count after init & on panic\n\
+const cycW = rc_u32_cyclic_alloc();\n\
+assert.strictEqual(wk_u32_strong(slot(cycW)), 0);\n\
+assert.strictEqual(wk_u32_weak(slot(cycW)), 0);\n\
+assert.strictEqual(wk_u32_upgrade(slot(cycW)), null);\n\
+const cycSaved = wk_u32_clone(slot(cycW));\n\
+const cycRc = rc_u32_cyclic_init(cycW, 555);\n\
+assert.strictEqual(rc_u32_strong(slot(cycRc)), 1);\n\
+assert.strictEqual(rc_u32_weak(slot(cycRc)), 1);\n\
+const cycUp = wk_u32_upgrade(slot(cycSaved));\n\
+assert.notStrictEqual(cycUp, null);\n\
+assert.strictEqual(rc_u32_strong(slot(cycRc)), 2);\n\
+assert.strictEqual(rc_u32_deref(slot(cycUp)).$b[rc_u32_deref(slot(cycUp)).$o], 555);\n\
+rc_u32_drop(slot(cycUp));\n\
+rc_u32_drop(slot(cycRc));\n\
+assert.strictEqual(wk_u32_upgrade(slot(cycSaved)), null);\n\
+wk_u32_drop(slot(cycSaved));\n\
+// Panic before init drops alloc'd weak from $wc=1 to 0:\n\
+const cycAbort = rc_u32_cyclic_alloc();\n\
+wk_u32_drop(slot(cycAbort));\n\
+assert.strictEqual(cycAbort.$wc, 0);\n\
+\n\
+// 6. Raw pointer round-trip on direct u32 & indirect DropObj (inc/dec strong, live & dead Weak)\n\
+const rawP = rc_u32_into_raw(rdNew);\n\
+rc_u32_inc_strong(rawP);\n\
+const rawRec = rc_u32_from_raw(rawP);\n\
+assert.strictEqual(rc_u32_strong(slot(rawRec)), 2);\n\
+rc_u32_dec_strong(rawP);\n\
+assert.strictEqual(rc_u32_strong(slot(rawRec)), 1);\n\
+rc_u32_drop(slot(rawRec));\n\
+\n\
+const a1 = arc_obj_new({{ id: 10 }});\n\
+const aw1 = arc_obj_downgrade(slot(a1));\n\
+assert.strictEqual(arc_obj_deref(slot(a1)).id, 10);\n\
+const ap1 = arc_obj_as_ptr(slot(a1));\n\
+const awp1 = wk_obj_as_ptr(slot(aw1));\n\
+assert.strictEqual(ap1, awp1, 'Weak::as_ptr must equal Arc::as_ptr while live');\n\
+arc_obj_inc_strong(ap1);\n\
+const aFromRaw = arc_obj_from_raw(arc_obj_into_raw(a1));\n\
+arc_obj_dec_strong(ap1);\n\
+activeWeakDuringDrop = aw1;\n\
+arc_obj_drop(slot(aFromRaw));\n\
+activeWeakDuringDrop = null;\n\
+assert.deepStrictEqual(dropped, [10]);\n\
+assert.strictEqual(aw1.$v, undefined);\n\
+assert.strictEqual(aw1.$wc, 1);\n\
+// Dead indirect Weak into_raw / from_raw round-trip!\n\
+const deadWeakPtr = wk_obj_into_raw(aw1);\n\
+const awRec = wk_obj_from_raw(deadWeakPtr);\n\
+assert.strictEqual(awRec, aw1);\n\
+assert.strictEqual(wk_obj_upgrade(slot(awRec)), null);\n\
+wk_obj_drop(slot(awRec));\n\
+assert.strictEqual(aw1.$wc, 0);\n\
+\n\
+// 7. Unwind safety in drop: $v cleared & $wc decremented even when drop_obj_glue throws!\n\
+const aPanic = arc_obj_new({{ id: 999 }});\n\
+const awPanic = arc_obj_downgrade(slot(aPanic));\n\
+assert.throws(() => arc_obj_drop(slot(aPanic)), /PANIC_IN_DROP/);\n\
+assert.strictEqual(awPanic.$rc, 0);\n\
+assert.strictEqual(awPanic.$v, undefined);\n\
+assert.strictEqual(awPanic.$wc, 1);\n\
+wk_obj_drop(slot(awPanic));\n\
+\n\
+// 8. Sized ZST Rc<()>: distinct allocations have distinct deref slots\n\
+const z1 = rc_zst_new(undefined);\n\
+const z2 = rc_zst_new(undefined);\n\
+assert.notStrictEqual(rc_zst_deref(slot(z1)).$b, rc_zst_deref(slot(z2)).$b);\n\
+console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn native_rc_unsized_slice_str_dyn_and_drop_glue_execute_in_node() {
+        use StandardOperation as SO;
+        let mut w = RcTestWorld::new();
+        let (rc_u8s, _wk_u8s) = w.mk_rc_pair(w.slice_u8, false);
+        let (rc_pts, _wk_pts) = w.mk_rc_pair(w.slice_copy_pt, false);
+        let (rc_objs, _wk_objs) = w.mk_rc_pair(w.slice_drop_obj, false);
+        let (rc_str, _wk_str) = w.mk_rc_pair(w.str_ty, false);
+        let (rc_dyn, _wk_dyn) = w.mk_rc_pair(w.dyn_trait, false);
+
+        let vec_u8 = w.mk_vec(w.u8_ty);
+        let ref_slice_u8 = w.mk_ref(w.slice_u8, false);
+        let ref_slice_pts = w.mk_ref(w.slice_copy_pt, false);
+        let ptr_slice_u8 = w.mk_raw_ptr(w.slice_u8, false);
+
+        let ref_rc_u8s = w.mk_ref(rc_u8s, false);
+        let mut_rc_u8s = w.mk_ref(rc_u8s, true);
+        let ref_rc_pts = w.mk_ref(rc_pts, false);
+        let mut_rc_objs = w.mk_ref(rc_objs, true);
+
+        let ref_str = w.mk_ref(w.str_ty, false);
+        let mut_str = w.mk_ref(w.str_ty, true);
+        let ptr_str = w.mk_raw_ptr(w.str_ty, false);
+        let ref_rc_str = w.mk_ref(rc_str, false);
+        let mut_rc_str = w.mk_ref(rc_str, true);
+
+        let ref_dyn = w.mk_ref(w.dyn_trait, false);
+        let mut_dyn = w.mk_ref(w.dyn_trait, true);
+        let ptr_dyn = w.mk_raw_ptr(w.dyn_trait, false);
+        let ref_rc_dyn = w.mk_ref(rc_dyn, false);
+        let mut_rc_dyn = w.mk_ref(rc_dyn, true);
+
+        let heap = HeapPlan::test_unregistered().with_native_rc(true);
+        let mut dg = DropGlueIndex::new();
+        dg.insert(w.drop_obj, "drop_obj_glue".to_owned());
+
+        let mut js = String::new();
+        let ops: Vec<(&str, SO, Vec<TypeId>, TypeId, bool)> = vec![
+            (
+                "rc_u8s_from_vec",
+                SO::NativeRcFromVec,
+                vec![vec_u8],
+                rc_u8s,
+                false,
+            ),
+            (
+                "rc_u8s_from_slice",
+                SO::NativeRcFromSliceCopy,
+                vec![ref_slice_u8],
+                rc_u8s,
+                false,
+            ),
+            (
+                "rc_u8s_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_u8s],
+                ref_slice_u8,
+                false,
+            ),
+            (
+                "rc_u8s_clone",
+                SO::NativeRcClone,
+                vec![ref_rc_u8s],
+                rc_u8s,
+                false,
+            ),
+            (
+                "rc_u8s_drop",
+                SO::NativeRcDrop,
+                vec![mut_rc_u8s],
+                w.unit,
+                false,
+            ),
+            (
+                "rc_u8s_ptr_eq",
+                SO::RcPtrEq,
+                vec![ref_rc_u8s, ref_rc_u8s],
+                w.bool_ty,
+                false,
+            ),
+            (
+                "rc_u8s_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_u8s],
+                ptr_slice_u8,
+                false,
+            ),
+            (
+                "rc_u8s_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_slice_u8],
+                rc_u8s,
+                false,
+            ),
+            (
+                "rc_pts_from_slice",
+                SO::NativeRcFromSliceCopy,
+                vec![ref_slice_pts],
+                rc_pts,
+                false,
+            ),
+            (
+                "rc_pts_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_pts],
+                ref_slice_pts,
+                false,
+            ),
+            (
+                "rc_objs_drop_unwind",
+                SO::NativeRcDrop,
+                vec![mut_rc_objs],
+                w.unit,
+                true,
+            ),
+            (
+                "rc_str_from_str",
+                SO::NativeRcFromStr,
+                vec![ref_str],
+                rc_str,
+                false,
+            ),
+            (
+                "rc_str_from_string",
+                SO::NativeRcFromString,
+                vec![w.string_ty],
+                rc_str,
+                false,
+            ),
+            (
+                "rc_str_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_str],
+                ref_str,
+                false,
+            ),
+            (
+                "rc_str_get_mut",
+                SO::NativeRcGetMutUnchecked,
+                vec![mut_rc_str],
+                mut_str,
+                false,
+            ),
+            (
+                "rc_str_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_str],
+                ptr_str,
+                false,
+            ),
+            (
+                "rc_str_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_str],
+                rc_str,
+                false,
+            ),
+            (
+                "rc_str_drop",
+                SO::NativeRcDrop,
+                vec![mut_rc_str],
+                w.unit,
+                false,
+            ),
+            (
+                "rc_dyn_deref",
+                SO::NativeRcDeref,
+                vec![ref_rc_dyn],
+                ref_dyn,
+                false,
+            ),
+            (
+                "rc_dyn_get_mut",
+                SO::NativeRcGetMutUnchecked,
+                vec![mut_rc_dyn],
+                mut_dyn,
+                false,
+            ),
+            (
+                "rc_dyn_clone",
+                SO::NativeRcClone,
+                vec![ref_rc_dyn],
+                rc_dyn,
+                false,
+            ),
+            (
+                "rc_dyn_drop",
+                SO::NativeRcDrop,
+                vec![mut_rc_dyn],
+                w.unit,
+                true,
+            ),
+            (
+                "rc_dyn_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "rc_dyn_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_dyn],
+                rc_dyn,
+                false,
+            ),
+            (
+                "rc_dyn_ptr_eq",
+                SO::RcPtrEq,
+                vec![ref_rc_dyn, ref_rc_dyn],
+                w.bool_ty,
+                false,
+            ),
+        ];
+
+        let empty_items = ItemIndex::new();
+        for (name, op_sem, arg_tys, ret_ty, unwind) in ops {
+            let env = LowerTestEnv {
+                heap: &heap,
+                drop_glue: &dg,
+                items: &empty_items,
+                repr: CommittedReprBundle::EMPTY,
+                track_unwind: unwind,
+                str_repr: StrWireRepr::Bytes,
+            };
+            let emitted = w.lower_std_op(name, op_sem, arg_tys, ret_ty, &env);
+            assert!(
+                !emitted.contains("native_rc_hook"),
+                "{name} must intercept instead of calling fallback:\n{emitted}"
+            );
+            assert_es2018_clean(&emitted);
+            js.push_str(&emitted);
+        }
+
+        // Emit vtables for direct `u32` (must carry `$r: 1`) and indirect `DropObj` (no `$r`).
+        let s_drop_u32 = w.interns.intern_str("drop_u32_vt");
+        let s_drop_obj = w.interns.intern_str("drop_obj_glue");
+        let lower_vt = |name: &str, concrete: TypeId, drop_sym: StrId| -> String {
+            let body = Body::Vtable(VtableBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 50,
+                    },
+                    instantiation: 0,
+                },
+                concrete,
+                trait_ref: Some(w.dyn_principal),
+                drop_in_place: Some(DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 51,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: drop_sym,
+                }),
+                size: 4,
+                align: NonZeroU64::new(4).unwrap(),
+                methods: Vec::new(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = VtableIndex::new();
+            let plans = WholeProgramPlans {
+                vtables: &vtables,
+                heap: &heap,
+                ..WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &w.interns,
+                table: &w.interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let lowered =
+                crate::lower::lower_item(&input, LoweringPhase::SizeProbe).expect("vtable lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+        let vt_direct = lower_vt("VT_U32", w.u32_ty, s_drop_u32);
+        let vt_indirect = lower_vt("VT_OBJ", w.drop_obj, s_drop_obj);
+        assert!(
+            vt_direct.contains("$r: 1"),
+            "direct concrete vtable must set $r: 1:\n{vt_direct}"
+        );
+        assert!(
+            !vt_indirect.contains("$r"),
+            "indirect concrete vtable must omit $r:\n{vt_indirect}"
+        );
+        js.push_str(&vt_direct);
+        js.push_str(&vt_indirect);
+
+        let script = format!(
+            "{js}\n\
+const assert = require('node:assert/strict');\n\
+let unwindDepth = 0;\n\
+let _rcRawMap = null;\n\
+let _rcDeadCell = null;\n\
+const __rt = {{\n\
+  js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
+  is_abort(e) {{ return e instanceof Error && String(e.message).startsWith('ABORT:'); }},\n\
+  rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_raw_get(p, mode) {{\n\
+    if (p === null || typeof p !== 'object') return undefined;\n\
+    const H = Object.prototype.hasOwnProperty;\n\
+    if (mode === 0) return H.call(p, '$b') && p.$o === '$v' && p.$b !== null && typeof p.$b === 'object' ? p.$b : undefined;\n\
+    if (mode === 1) {{\n\
+      if (H.call(p, '$rc') && H.call(p, '$wc')) return p;\n\
+      if (H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+        const v = p.$b[p.$o];\n\
+        if (v !== null && typeof v === 'object' && H.call(v, '$rc') && H.call(v, '$wc')) return v;\n\
+      }}\n\
+      return undefined;\n\
+    }}\n\
+    const m = __rt.rc_raw_map();\n\
+    let c = m.get(p);\n\
+    if (c !== undefined) return c;\n\
+    if (mode === 2 && H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+      const v = p.$b[p.$o];\n\
+      if (v !== null && typeof v === 'object') return m.get(v);\n\
+    }}\n\
+    return undefined;\n\
+  }},\n\
+  rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+  unwind_enter() {{ unwindDepth++; }},\n\
+  unwind_exit() {{ unwindDepth--; }},\n\
+  bstr_bytes_mut(s) {{\n\
+    const b = new Uint8Array(s.length);\n\
+    for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);\n\
+    return {{ $b: b, $o: 0, $l: b.length }};\n\
+  }},\n\
+  bstr_of(b, o, l) {{\n\
+    let s = '';\n\
+    for (let i = 0; i < l; i++) s += String.fromCharCode(b[o + i]);\n\
+    return s;\n\
+  }},\n\
+}};\n\
+const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
+const drops = [];\n\
+function drop_obj_glue(obj) {{\n\
+  drops.push(obj.id);\n\
+  if (obj.id === 2) throw new Error('ELEM2_PANIC');\n\
+}}\n\
+function drop_u32_vt(slotArg) {{\n\
+  drops.push('u32:' + slotArg.$b[slotArg.$o]);\n\
+}}\n\
+\n\
+// 1. Rc<[u8]> from_vec (non-empty & empty unique buffers), from_slice, deref, ptr_eq, raw round-trip\n\
+const v1 = {{ buf: new Uint8Array([10, 20, 30, 40]), len: 3 }};\n\
+const rs1 = rc_u8s_from_vec(v1);\n\
+const sl1 = rc_u8s_deref(slot(rs1));\n\
+assert.strictEqual(sl1.$l, 3);\n\
+assert.strictEqual(sl1.$b[0], 10);\n\
+assert.strictEqual(sl1.$b[2], 30);\n\
+const rsClone = rc_u8s_clone(slot(rs1));\n\
+assert.strictEqual(rc_u8s_ptr_eq(slot(rs1), slot(rsClone)), true);\n\
+const sharedEmpty = new Uint8Array(0);\n\
+const re1 = rc_u8s_from_vec({{ buf: sharedEmpty, len: 0 }});\n\
+const re2 = rc_u8s_from_vec({{ buf: sharedEmpty, len: 0 }});\n\
+assert.notStrictEqual(re1.$p.$v, re2.$p.$v, 'empty Rc<[u8]> must own unique buffer');\n\
+const rawSl = rc_u8s_into_raw(rs1);\n\
+const recSl = rc_u8s_from_raw(rawSl);\n\
+assert.strictEqual(rc_u8s_ptr_eq(slot(recSl), slot(rsClone)), true);\n\
+rc_u8s_drop(slot(rsClone));\n\
+rc_u8s_drop(slot(recSl));\n\
+assert.strictEqual(rsClone.$p.$v, undefined);\n\
+const copied = rc_u8s_from_slice({{ $b: new Uint8Array([1, 2, 3, 4]), $o: 1, $l: 2 }});\n\
+const csl = rc_u8s_deref(slot(copied));\n\
+assert.deepStrictEqual(Array.from(csl.$b), [2, 3]);\n\
+\n\
+// 2. Rc<[CopyPt]> from_slice must clone elements so source mutations never alias!\n\
+const ptsSrc = [{{ x: 1, y: 2 }}, {{ x: 3, y: 4 }}];\n\
+const rcPts = rc_pts_from_slice({{ $b: ptsSrc, $o: 0, $l: 2 }});\n\
+ptsSrc[0].x = 999;\n\
+assert.strictEqual(rc_pts_deref(slot(rcPts)).$b[0].x, 1, 'Rc<[CopyPt]> must not alias source');\n\
+\n\
+// 3. Rc<[DropObj]> drop with unwind: elem 2 panics, elem 3 still drops, $v cleared & $wc dec'd!\n\
+const rcObjs = {{ $p: {{ $rc: 1, $wc: 2, $v: [{{ id: 1 }}, {{ id: 2 }}, {{ id: 3 }}] }}, $m: 3 }};\n\
+assert.throws(() => rc_objs_drop_unwind(slot(rcObjs)), /ELEM2_PANIC/);\n\
+assert.deepStrictEqual(drops, [1, 2, 3]);\n\
+assert.strictEqual(unwindDepth, 0);\n\
+assert.strictEqual(rcObjs.$p.$v, undefined);\n\
+assert.strictEqual(rcObjs.$p.$wc, 1);\n\
+drops.length = 0;\n\
+\n\
+// 4. Rc<str>: from_str, from_string, deref (0-alloc), get_mut mutation + re-deref, raw round-trip\n\
+const rStr1 = rc_str_from_str('abc');\n\
+assert.strictEqual(rc_str_deref(slot(rStr1)), 'abc');\n\
+const rStr2 = rc_str_from_string({{ s: 'xyz', cap: 8 }});\n\
+assert.strictEqual(rc_str_deref(slot(rStr2)), 'xyz');\n\
+const mutSl = rc_str_get_mut(slot(rStr1));\n\
+mutSl.$b[0] = 65; // 'A'\n\
+assert.strictEqual(rc_str_deref(slot(rStr1)), 'Abc', 'Rc<str> deref must observe get_mut writes');\n\
+const recStr = rc_str_from_raw(rc_str_into_raw(rStr2));\n\
+assert.strictEqual(rc_str_deref(slot(recStr)), 'xyz');\n\
+rc_str_drop(slot(rStr1));\n\
+rc_str_drop(slot(recStr));\n\
+\n\
+// 5. Rc<dyn Trait>: both direct concrete (VT_U32.$r === 1) and indirect concrete (VT_OBJ)\n\
+const dynDirect = {{ $p: {{ $rc: 1, $wc: 1, $v: 42 }}, $m: VT_U32 }};\n\
+const ddRef = rc_dyn_deref(slot(dynDirect));\n\
+assert.strictEqual(ddRef.$m, VT_U32);\n\
+assert.strictEqual(ddRef.$p.$b[ddRef.$p.$o], 42);\n\
+const ddMut = rc_dyn_get_mut(slot(dynDirect));\n\
+ddMut.$p.$b[ddMut.$p.$o] = 88;\n\
+const ddRaw = rc_dyn_into_raw(dynDirect);\n\
+const ddRec = rc_dyn_from_raw(ddRaw);\n\
+assert.strictEqual(rc_dyn_ptr_eq(slot(dynDirect), slot(ddRec)), true);\n\
+rc_dyn_drop(slot(ddRec));\n\
+assert.deepStrictEqual(drops, ['u32:88']);\n\
+drops.length = 0;\n\
+\n\
+const dynInd = {{ $p: {{ $rc: 1, $wc: 1, $v: {{ id: 7 }} }}, $m: VT_OBJ }};\n\
+const diRef = rc_dyn_deref(slot(dynInd));\n\
+assert.strictEqual(diRef.$p.id, 7);\n\
+const diClone = rc_dyn_clone(slot(dynInd));\n\
+const diRec = rc_dyn_from_raw(rc_dyn_into_raw(diClone));\n\
+rc_dyn_drop(slot(dynInd));\n\
+assert.deepStrictEqual(drops, []);\n\
+rc_dyn_drop(slot(diRec));\n\
+assert.deepStrictEqual(drops, [7]);\n\
+console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn native_rc_inline_op_drop_canonical_drop_glue_and_native_vec_loops_execute_in_node() {
+        use StandardOperation as SO;
+        let mut w = RcTestWorld::new();
+        let (rc_u32, wk_u32) = w.mk_rc_pair(w.u32_ty, false);
+        let (rc_obj, wk_obj) = w.mk_rc_pair(w.drop_obj, false);
+        let opt_rc_u32 = w.mk_option_null_niche(rc_u32);
+        let mut_rc_u32 = w.mk_ref(rc_u32, true);
+        let mut_rc_obj = w.mk_ref(rc_obj, true);
+        let mut_wk_obj = w.mk_ref(wk_obj, true);
+
+        let vec_rc_u32 = w.mk_vec(rc_u32);
+        let ref_vec_rc_u32 = w.mk_ref(vec_rc_u32, false);
+        let mut_vec_rc_u32 = w.mk_ref(vec_rc_u32, true);
+
+        let vec_rc_obj = w.mk_vec(rc_obj);
+        let ref_vec_rc_obj = w.mk_ref(vec_rc_obj, false);
+        let mut_vec_rc_obj = w.mk_ref(vec_rc_obj, true);
+
+        let heap = HeapPlan::test_unregistered().with_native_rc(true);
+        let mut dg = DropGlueIndex::new();
+        dg.insert(w.drop_obj, "drop_obj_glue".to_owned());
+
+        let empty_items = ItemIndex::new();
+        let base_env = LowerTestEnv {
+            heap: &heap,
+            drop_glue: &dg,
+            items: &empty_items,
+            repr: CommittedReprBundle::default(),
+            track_unwind: false,
+            str_repr: StrWireRepr::Bytes,
+        };
+
+        // 1. Canonical DropGlue in function.rs for Rc<u32>, Rc<DropObj>, Weak<DropObj>.
+        let lower_canonical_dg = |name: &str, ty: TypeId, param_ty: TypeId| -> String {
+            let sig = Signature {
+                arguments: vec![param_ty],
+                result: w.unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 20,
+                    },
+                    instantiation: 0,
+                },
+                sig: sig.clone(),
+                values: IndexVec::from(vec![ValueDef {
+                    ty: param_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                }]),
+                cells: IndexVec::new(),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: Vec::new(),
+                    term: RTerm::Return(None),
+                }]),
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::drop_glue(ty),
+                signature: sig,
+            });
+            w.lower_body_with_plans(name, &body, &func, &base_env)
+        };
+        let dg_rc_u32_js = lower_canonical_dg("dg_rc_u32", rc_u32, mut_rc_u32);
+        let dg_rc_obj_js = lower_canonical_dg("dg_rc_obj", rc_obj, mut_rc_obj);
+        let dg_wk_obj_js = lower_canonical_dg("dg_wk_obj", wk_obj, mut_wk_obj);
+        assert!(
+            dg_rc_u32_js.contains("$rc -= 1"),
+            "expected $rc -= 1:\n{dg_rc_u32_js}"
+        );
+        assert!(
+            dg_rc_obj_js.contains("drop_obj_glue"),
+            "expected drop_obj_glue:\n{dg_rc_obj_js}"
+        );
+        assert!(
+            dg_wk_obj_js.contains("$wc -= 1"),
+            "expected $wc -= 1:\n{dg_wk_obj_js}"
+        );
+
+        // 2. Direct OpKind::Drop inlining in call/mod.rs (zero slot boxing, zero wrapper call).
+        let s_should_not_call = w.interns.intern_str("should_not_call_drop_glue");
+        let lower_inline_drop = |name: &str, val_ty: TypeId| -> String {
+            let sig = Signature {
+                arguments: vec![val_ty],
+                result: w.unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 21,
+                    },
+                    instantiation: 0,
+                },
+                sig: sig.clone(),
+                values: IndexVec::from(vec![ValueDef {
+                    ty: val_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                }]),
+                cells: IndexVec::from(vec![mires_jir_ssa::repr::CellDef {
+                    ty: val_ty,
+                    boxed: true,
+                    origin: OriginId(0),
+                }]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        Op {
+                            result: None,
+                            origin: OriginId(0),
+                            kind: OpKind::CellAlloc(mires_jir_ssa::repr::CellId(0)),
+                        },
+                        Op {
+                            result: None,
+                            origin: OriginId(0),
+                            kind: OpKind::CellStore {
+                                cell: mires_jir_ssa::repr::CellId(0),
+                                v: ValueId(0),
+                            },
+                        },
+                        Op {
+                            result: None,
+                            origin: OriginId(0),
+                            kind: OpKind::Drop {
+                                root: Root::Cell(mires_jir_ssa::repr::CellId(0)),
+                                path: Vec::new(),
+                                glue: DropGlue::Direct(DirectItemRef {
+                                    item: ItemId {
+                                        definition: DefinitionId {
+                                            crate_id: 9,
+                                            local_hash: 22,
+                                        },
+                                        instantiation: 0,
+                                    },
+                                    link_name: s_should_not_call,
+                                }),
+                            },
+                        },
+                    ],
+                    term: RTerm::Return(None),
+                }]),
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            w.lower_body_with_plans(name, &body, &func, &base_env)
+        };
+        let inline_rc_js = lower_inline_drop("inline_drop_rc_u32", rc_u32);
+        let inline_opt_js = lower_inline_drop("inline_drop_opt_rc_u32", opt_rc_u32);
+        let inline_wk_js = lower_inline_drop("inline_drop_wk_u32", wk_u32);
+        for (label, code) in [
+            ("inline_drop_rc_u32", &inline_rc_js),
+            ("inline_drop_opt_rc_u32", &inline_opt_js),
+            ("inline_drop_wk_u32", &inline_wk_js),
+        ] {
+            assert!(
+                !code.contains("should_not_call_drop_glue") && !code.contains("$b:"),
+                "{label} must inline directly without slot boxing or glue call:\n{code}"
+            );
+        }
+
+        // 3. NativeVec<Rc<u32>> and NativeVec<Rc<DropObj>> clone/clear/truncate loops.
+        let vec_u32_clone = w.lower_std_op(
+            "vec_rc_u32_clone",
+            SO::VecClone,
+            vec![ref_vec_rc_u32],
+            vec_rc_u32,
+            &base_env,
+        );
+        let vec_u32_clear = w.lower_std_op(
+            "vec_rc_u32_clear",
+            SO::VecClear,
+            vec![mut_vec_rc_u32],
+            w.unit,
+            &base_env,
+        );
+        let vec_obj_clone = w.lower_std_op(
+            "vec_rc_obj_clone",
+            SO::VecClone,
+            vec![ref_vec_rc_obj],
+            vec_rc_obj,
+            &base_env,
+        );
+        let vec_obj_trunc = w.lower_std_op(
+            "vec_rc_obj_trunc",
+            SO::VecTruncate,
+            vec![mut_vec_rc_obj, w.u32_ty],
+            w.unit,
+            &base_env,
+        );
+        for (label, code) in [
+            ("vec_rc_u32_clone", &vec_u32_clone),
+            ("vec_rc_u32_clear", &vec_u32_clear),
+            ("vec_rc_obj_clone", &vec_obj_clone),
+            ("vec_rc_obj_trunc", &vec_obj_trunc),
+        ] {
+            assert!(
+                !code.contains("native_rc_hook") && !code.contains(".strong"),
+                "{label} must inline NativeRc $rc updates instead of RcInner/fallback:\n{code}"
+            );
+        }
+
+        // 4. Coexistence check: when `rc_u32` IS committed in `rc_cell_ops`, NativeRc declines!
+        let mut rc_cell_ops = BTreeMap::new();
+        rc_cell_ops.insert(
+            JsName::new("rc_u32_committed_new".to_owned()),
+            RcCellInlineOp {
+                op: SO::RcNew,
+                payload_indirect: false,
+                payload_zst: false,
+                rc_payload: Some(RcPayloadKind::Sized {
+                    indirect: false,
+                    zst: false,
+                }),
+                rc_direct: true,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 500,
+                },
+                instantiation: 0,
+            },
+            ItemEntry {
+                name: "rc_u32_committed_new".to_owned(),
+                params: Some(1),
+                result: Some(rc_u32),
+                arguments: vec![w.u32_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(SO::RcNew),
+            },
+        );
+        let committed_sig = Signature {
+            arguments: vec![w.u32_ty],
+            result: rc_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let committed_func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 25,
+                },
+                instantiation: 0,
+            },
+            sig: committed_sig.clone(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: w.u32_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: rc_u32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 501,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: w.s_hook,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Standard(SO::NativeRcNew),
+                    },
+                }],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let committed_body = Body::Function(FnBody {
+            item: committed_func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: committed_sig,
+        });
+        let committed_env = LowerTestEnv {
+            heap: &heap,
+            drop_glue: &dg,
+            items: &items,
+            repr: CommittedReprBundle {
+                rc_cell_ops: Some(&rc_cell_ops),
+                has_rc_cell: true,
+                ..CommittedReprBundle::EMPTY
+            },
+            track_unwind: false,
+            str_repr: StrWireRepr::Bytes,
+        };
+        let committed_js = w.lower_body_with_plans(
+            "committed_must_not_hijack",
+            &committed_body,
+            &committed_func,
+            &committed_env,
+        );
+        assert!(
+            committed_js.contains("native_rc_hook"),
+            "rc_cell-committed Rc<u32> must not be hijacked by NativeRc:\n{committed_js}"
+        );
+
+        // Execute all lowered canonical DropGlue, inline OpKind::Drop, and NativeVec loops in Node.js!
+        let script = format!(
+            "{dg_rc_u32_js}{dg_rc_obj_js}{dg_wk_obj_js}\
+             {inline_rc_js}{inline_opt_js}{inline_wk_js}\
+             {vec_u32_clone}{vec_u32_clear}{vec_obj_clone}{vec_obj_trunc}\n\
+const assert = require('node:assert/strict');\n\
+const __rt = {{ _nv_ea: Object.freeze([]) }};\n\
+const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
+const dropped = [];\n\
+function drop_obj_glue(obj) {{ dropped.push(obj.id); }}\n\
+\n\
+// Canonical DropGlue tests:\n\
+const c1 = {{ $rc: 2, $wc: 1, $v: 5 }};\n\
+dg_rc_u32(slot(c1));\n\
+assert.strictEqual(c1.$rc, 1);\n\
+assert.strictEqual(c1.$v, 5);\n\
+dg_rc_u32(slot(c1));\n\
+assert.strictEqual(c1.$rc, 0);\n\
+assert.strictEqual(c1.$wc, 0);\n\
+assert.strictEqual(c1.$v, undefined);\n\
+\n\
+const co = {{ $rc: 1, $wc: 2, $v: {{ id: 42 }} }};\n\
+dg_rc_obj(slot(co));\n\
+assert.deepStrictEqual(dropped, [42]);\n\
+assert.strictEqual(co.$wc, 1);\n\
+dg_wk_obj(slot(co));\n\
+assert.strictEqual(co.$wc, 0);\n\
+dropped.length = 0;\n\
+\n\
+// Direct OpKind::Drop inline tests:\n\
+const c2 = {{ $rc: 1, $wc: 1, $v: 99 }};\n\
+inline_drop_rc_u32(c2);\n\
+assert.strictEqual(c2.$rc, 0);\n\
+assert.strictEqual(c2.$v, undefined);\n\
+inline_drop_opt_rc_u32(null);\n\
+const c3 = {{ $rc: 2, $wc: 1, $v: 11 }};\n\
+inline_drop_opt_rc_u32(c3);\n\
+assert.strictEqual(c3.$rc, 1);\n\
+const cw = {{ $rc: 0, $wc: 1, $v: 7 }};\n\
+inline_drop_wk_u32(cw);\n\
+assert.strictEqual(cw.$wc, 0);\n\
+assert.strictEqual(cw.$v, undefined);\n\
+\n\
+// NativeVec<Rc<u32>> clone & clear:\n\
+const a = {{ $rc: 1, $wc: 1, $v: 1 }};\n\
+const b = {{ $rc: 1, $wc: 1, $v: 2 }};\n\
+const vu = {{ buf: [a, b], len: 2 }};\n\
+const vu2 = vec_rc_u32_clone(vu);\n\
+assert.strictEqual(vu2.len, 2);\n\
+assert.strictEqual(a.$rc, 2);\n\
+assert.strictEqual(b.$rc, 2);\n\
+vec_rc_u32_clear(vu);\n\
+assert.strictEqual(vu.len, 0);\n\
+assert.strictEqual(a.$rc, 1);\n\
+assert.strictEqual(b.$rc, 1);\n\
+vec_rc_u32_clear(vu2);\n\
+assert.strictEqual(a.$rc, 0);\n\
+assert.strictEqual(a.$v, undefined);\n\
+assert.strictEqual(b.$rc, 0);\n\
+assert.strictEqual(b.$v, undefined);\n\
+\n\
+// NativeVec<Rc<DropObj>> clone & truncate:\n\
+const o1 = {{ $rc: 1, $wc: 1, $v: {{ id: 101 }} }};\n\
+const o2 = {{ $rc: 1, $wc: 1, $v: {{ id: 102 }} }};\n\
+const o3 = {{ $rc: 1, $wc: 1, $v: {{ id: 103 }} }};\n\
+const vo = {{ buf: [o1, o2, o3], len: 3 }};\n\
+const vo2 = vec_rc_obj_clone(vo);\n\
+assert.strictEqual(o2.$rc, 2);\n\
+vec_rc_obj_trunc(vo, 1);\n\
+assert.strictEqual(vo.len, 1);\n\
+assert.deepStrictEqual(dropped, [], 'clones in vo2 keep o2/o3 alive');\n\
+vec_rc_obj_trunc(vo2, 1);\n\
+assert.deepStrictEqual(dropped, [102, 103]);\n\
+assert.strictEqual(o2.$v, undefined);\n\
+assert.strictEqual(o3.$v, undefined);\n\
+console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Node execution tests for NativeRc ZST (indirect & direct), Dyn-over-ZST, coerced ZST Slice, and frozen dead Weak<dyn Trait> raw-pointer round-trips"
+    )]
+    fn native_rc_zst_dyn_and_slice_raw_ptr_round_trip_execute_in_node() {
+        use StandardOperation as SO;
+        let mut w = RcTestWorld::new();
+
+        // 1. Real rustc-shaped indirect ZST struct (`struct NoopWake;` -> `is_indirect = true, is_zst = true`).
+        let s_noop_wake = w.interns.intern_str("NoopWake");
+        let noop_wake = w.insert_struct(
+            DefinitionId {
+                crate_id: 5,
+                local_hash: 20,
+            },
+            s_noop_wake,
+            None,
+            Vec::new(),
+            Vec::new(),
+            LayoutFacts::zst(),
+            true,
+            StructMeta::default(),
+        );
+        let (arc_nw, wk_nw) = w.mk_rc_pair(noop_wake, true);
+        let ref_arc_nw = w.mk_ref(arc_nw, false);
+        let mut_arc_nw = w.mk_ref(arc_nw, true);
+        let ref_wk_nw = w.mk_ref(wk_nw, false);
+        let mut_wk_nw = w.mk_ref(wk_nw, true);
+        let ptr_nw = w.mk_raw_ptr(noop_wake, false);
+
+        // 2. Direct ZST (e.g. `MaybeUninit<()>` crossing transparent union -> `is_indirect = false, is_zst = true`).
+        let zst_dir = w.insert_plain(TypeKind::Tuple(Vec::new()), LayoutFacts::zst(), false, None);
+        let (arc_zd, wk_zd) = w.mk_rc_pair(zst_dir, true);
+        let ref_arc_zd = w.mk_ref(arc_zd, false);
+        let ref_wk_zd = w.mk_ref(wk_zd, false);
+        let ptr_zd = w.mk_raw_ptr(zst_dir, false);
+
+        // 3. `Arc<dyn Trait>` / `Weak<dyn Trait>` (exercised with ZST vtable omitting `$r` and frozen dead cell).
+        let (arc_dyn, wk_dyn) = w.mk_rc_pair(w.dyn_trait, true);
+        let ref_arc_dyn = w.mk_ref(arc_dyn, false);
+        let ref_wk_dyn = w.mk_ref(wk_dyn, false);
+        let ptr_dyn = w.mk_raw_ptr(w.dyn_trait, false);
+
+        // 4. `Rc<[NoopWake]>` / `Weak<[NoopWake]>` (exercised with `$v: undefined` from coerced `Rc<[NoopWake; N]>`).
+        let slice_nw = w.insert_plain(
+            TypeKind::Slice(noop_wake),
+            LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            false,
+            None,
+        );
+        let (rc_sl_nw, wk_sl_nw) = w.mk_rc_pair(slice_nw, false);
+        let ref_rc_sl_nw = w.mk_ref(rc_sl_nw, false);
+        let ref_wk_sl_nw = w.mk_ref(wk_sl_nw, false);
+        let ptr_sl_nw = w.mk_raw_ptr(slice_nw, false);
+
+        let heap = HeapPlan::test_unregistered().with_native_rc(true);
+        let dg = DropGlueIndex::new();
+        let empty_items = ItemIndex::new();
+
+        let ops: Vec<(&str, SO, Vec<TypeId>, TypeId, bool)> = vec![
+            // Indirect ZST `Arc<NoopWake>` + `Weak<NoopWake>` (exact `Waker::from(Arc::new(NoopWake))` flow)
+            (
+                "arc_nw_new",
+                SO::NativeRcNew,
+                vec![noop_wake],
+                arc_nw,
+                false,
+            ),
+            (
+                "arc_nw_drop",
+                SO::NativeRcDrop,
+                vec![mut_arc_nw],
+                w.unit,
+                false,
+            ),
+            (
+                "arc_nw_strong",
+                SO::NativeRcStrongCount,
+                vec![ref_arc_nw],
+                w.u32_ty,
+                false,
+            ),
+            (
+                "arc_nw_downgrade",
+                SO::NativeRcDowngrade,
+                vec![ref_arc_nw],
+                wk_nw,
+                false,
+            ),
+            (
+                "arc_nw_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_arc_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "arc_nw_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![arc_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "arc_nw_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_nw],
+                arc_nw,
+                false,
+            ),
+            (
+                "arc_nw_inc_strong",
+                SO::NativeRcIncStrong,
+                vec![ptr_nw],
+                w.unit,
+                false,
+            ),
+            (
+                "arc_nw_dec_strong",
+                SO::NativeRcDecStrong,
+                vec![ptr_nw],
+                w.unit,
+                false,
+            ),
+            ("wk_nw_new", SO::NativeWeakNew, Vec::new(), wk_nw, false),
+            (
+                "wk_nw_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "wk_nw_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_nw],
+                ptr_nw,
+                false,
+            ),
+            (
+                "wk_nw_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_nw],
+                wk_nw,
+                false,
+            ),
+            (
+                "wk_nw_drop",
+                SO::NativeWeakDrop,
+                vec![mut_wk_nw],
+                w.unit,
+                false,
+            ),
+            // Direct ZST `Arc<MaybeUninit<()>>` + `Weak<MaybeUninit<()>>`
+            ("arc_zd_new", SO::NativeRcNew, vec![zst_dir], arc_zd, false),
+            (
+                "arc_zd_downgrade",
+                SO::NativeRcDowngrade,
+                vec![ref_arc_zd],
+                wk_zd,
+                false,
+            ),
+            (
+                "arc_zd_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_arc_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "arc_zd_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![arc_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "arc_zd_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_zd],
+                arc_zd,
+                false,
+            ),
+            (
+                "wk_zd_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "wk_zd_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_zd],
+                ptr_zd,
+                false,
+            ),
+            (
+                "wk_zd_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_zd],
+                wk_zd,
+                false,
+            ),
+            // `Arc<dyn Trait>` / `Weak<dyn Trait>`
+            (
+                "arc_dyn_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_arc_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "arc_dyn_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![arc_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "arc_dyn_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_dyn],
+                arc_dyn,
+                false,
+            ),
+            (
+                "wk_dyn_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "wk_dyn_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_dyn],
+                ptr_dyn,
+                false,
+            ),
+            (
+                "wk_dyn_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_dyn],
+                wk_dyn,
+                false,
+            ),
+            // `Rc<[NoopWake]>` / `Weak<[NoopWake]>`
+            (
+                "rc_sl_nw_as_ptr",
+                SO::NativeRcAsPtr,
+                vec![ref_rc_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "rc_sl_nw_into_raw",
+                SO::NativeRcIntoRaw,
+                vec![rc_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "rc_sl_nw_from_raw",
+                SO::NativeRcFromRaw,
+                vec![ptr_sl_nw],
+                rc_sl_nw,
+                false,
+            ),
+            (
+                "wk_sl_nw_as_ptr",
+                SO::NativeWeakAsPtr,
+                vec![ref_wk_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "wk_sl_nw_into_raw",
+                SO::NativeWeakIntoRaw,
+                vec![wk_sl_nw],
+                ptr_sl_nw,
+                false,
+            ),
+            (
+                "wk_sl_nw_from_raw",
+                SO::NativeWeakFromRaw,
+                vec![ptr_sl_nw],
+                wk_sl_nw,
+                false,
+            ),
+        ];
+
+        let mut js = String::new();
+        for (name, op_sem, arg_tys, ret_ty, unwind) in ops {
+            let env = LowerTestEnv {
+                heap: &heap,
+                drop_glue: &dg,
+                items: &empty_items,
+                repr: CommittedReprBundle::EMPTY,
+                track_unwind: unwind,
+                str_repr: StrWireRepr::Bytes,
+            };
+            let emitted = w.lower_std_op(name, op_sem, arg_tys, ret_ty, &env);
+            assert!(
+                !emitted.contains("native_rc_hook"),
+                "{name} must intercept instead of calling fallback:\n{emitted}"
+            );
+            assert_es2018_clean(&emitted);
+            js.push_str(&emitted);
+        }
+
+        let script = format!(
+            "'use strict';\n\
+{js}\n\
+const assert = require('node:assert/strict');\n\
+let _rcRawMap = null;\n\
+let _rcDeadCell = null;\n\
+const __rt = {{\n\
+  js_abort(msg) {{ throw new Error('ABORT:' + msg); }},\n\
+  rc_raw_map() {{ return _rcRawMap || (_rcRawMap = new WeakMap()); }},\n\
+  rc_raw_get(p, mode) {{\n\
+    if (p === null || typeof p !== 'object') return undefined;\n\
+    const H = Object.prototype.hasOwnProperty;\n\
+    if (mode === 0) return H.call(p, '$b') && p.$o === '$v' && p.$b !== null && typeof p.$b === 'object' ? p.$b : undefined;\n\
+    const m = __rt.rc_raw_map();\n\
+    let c = m.get(p);\n\
+    if (c !== undefined) return c;\n\
+    if (mode === 2 && H.call(p, '$b') && H.call(p, '$o') && p.$b !== null && typeof p.$b === 'object') {{\n\
+      const v = p.$b[p.$o];\n\
+      if (v !== null && typeof v === 'object') return m.get(v);\n\
+    }}\n\
+    return undefined;\n\
+  }},\n\
+  rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = Object.freeze({{ $rc: 0, $wc: 0, $v: undefined }})); }},\n\
+}};\n\
+const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
+\n\
+// 1. Indirect ZST `Arc<NoopWake>`: Waker::from(Arc::new(NoopWake)) full lifecycle\n\
+const a1 = arc_nw_new(undefined);\n\
+const a2 = arc_nw_new(undefined);\n\
+assert.strictEqual(a1.$v, undefined);\n\
+const p1 = arc_nw_as_ptr(slot(a1));\n\
+const p2 = arc_nw_as_ptr(slot(a2));\n\
+assert.strictEqual(typeof p1, 'object');\n\
+assert.notStrictEqual(p1, null);\n\
+assert.strictEqual(p1, arc_nw_as_ptr(slot(a1)));\n\
+assert.notStrictEqual(p1, p2, 'distinct Arc<NoopWake> allocations must have distinct raw pointers');\n\
+const w1 = arc_nw_downgrade(slot(a1));\n\
+assert.strictEqual(wk_nw_as_ptr(slot(w1)), p1, 'Weak::as_ptr must equal Arc::as_ptr');\n\
+const raw1 = arc_nw_into_raw(a1);\n\
+assert.strictEqual(raw1, p1);\n\
+arc_nw_inc_strong(raw1);\n\
+assert.strictEqual(arc_nw_strong(slot(a1)), 2);\n\
+const rec1 = arc_nw_from_raw(raw1);\n\
+assert.strictEqual(rec1, a1);\n\
+arc_nw_dec_strong(raw1);\n\
+assert.strictEqual(arc_nw_strong(slot(rec1)), 1);\n\
+arc_nw_drop(slot(rec1));\n\
+assert.strictEqual(a1.$rc, 0);\n\
+assert.strictEqual(a1.$wc, 1);\n\
+assert.strictEqual(wk_nw_as_ptr(slot(w1)), p1, 'Weak::as_ptr must keep same sentinel after strong drop');\n\
+const rawW1 = wk_nw_into_raw(w1);\n\
+assert.strictEqual(rawW1, p1);\n\
+const recW1 = wk_nw_from_raw(rawW1);\n\
+assert.strictEqual(recW1, w1);\n\
+wk_nw_drop(slot(recW1));\n\
+assert.strictEqual(a1.$wc, 0);\n\
+const deadNw = wk_nw_new();\n\
+assert.strictEqual(wk_nw_as_ptr(slot(deadNw)), 4294967295);\n\
+assert.strictEqual(wk_nw_from_raw(wk_nw_into_raw(deadNw)), __rt.rc_dead_cell());\n\
+assert.throws(() => arc_nw_from_raw({{}}), /ABORT:Rc::from_raw/);\n\
+assert.throws(() => wk_nw_from_raw({{}}), /ABORT:Weak::from_raw/);\n\
+\n\
+// 2. Direct ZST `Arc<MaybeUninit<()>>` (`indirect: false, zst: true`)\n\
+const zd = arc_zd_new(undefined);\n\
+const wzd = arc_zd_downgrade(slot(zd));\n\
+const pzd = arc_zd_as_ptr(slot(zd));\n\
+assert.strictEqual(typeof pzd, 'object');\n\
+assert.strictEqual(wk_zd_as_ptr(slot(wzd)), pzd);\n\
+assert.strictEqual(arc_zd_from_raw(arc_zd_into_raw(zd)), zd);\n\
+assert.strictEqual(wk_zd_from_raw(wk_zd_into_raw(wzd)), wzd);\n\
+\n\
+// 3. `Arc<NoopWake> as Arc<dyn Trait>` & frozen `Weak::<NoopWake>::new() as Weak<dyn Trait>`\n\
+const vtZst = [null, 0, 1]; // ZST concrete vtable omits `$r`\n\
+const ad = {{ $p: a2, $m: vtZst }};\n\
+const dynPtr = arc_dyn_as_ptr(slot(ad));\n\
+assert.strictEqual(dynPtr.$p, p2, 'Arc<dyn Trait>::as_ptr must share concrete ZST $rp sentinel');\n\
+const rawDyn = arc_dyn_into_raw(ad);\n\
+assert.strictEqual(rawDyn.$p, p2);\n\
+const recDyn = arc_dyn_from_raw(rawDyn);\n\
+assert.strictEqual(recDyn.$p, a2);\n\
+assert.strictEqual(recDyn.$m, vtZst);\n\
+const wdLive = {{ $p: a2, $m: vtZst }};\n\
+const rawWd = wk_dyn_into_raw(wdLive);\n\
+assert.strictEqual(rawWd.$p, p2);\n\
+const recWd = wk_dyn_from_raw(rawWd);\n\
+assert.strictEqual(recWd.$p, a2);\n\
+const wdFrozen = {{ $p: __rt.rc_dead_cell(), $m: vtZst }};\n\
+const rawWdFrozen = wk_dyn_into_raw(wdFrozen);\n\
+assert.strictEqual(rawWdFrozen.$p, 4294967295);\n\
+const recWdFrozen = wk_dyn_from_raw(rawWdFrozen);\n\
+assert.strictEqual(recWdFrozen.$p, __rt.rc_dead_cell());\n\
+assert.strictEqual(recWdFrozen.$m, vtZst);\n\
+assert.throws(() => wk_dyn_from_raw({{ $p: {{}}, $m: vtZst }}), /ABORT:Weak::from_raw/);\n\
+\n\
+// 4. Coerced `Rc<[NoopWake; 3]> -> Rc<[NoopWake]>` (`$v: undefined` on slice cell)\n\
+const slCell = {{ $rc: 1, $wc: 1, $v: undefined }};\n\
+const rcSl = {{ $p: slCell, $m: 3 }};\n\
+const slPtr = rc_sl_nw_as_ptr(slot(rcSl));\n\
+assert.ok(Array.isArray(slPtr.$b));\n\
+assert.strictEqual(slPtr.$l, 3);\n\
+assert.strictEqual(wk_sl_nw_as_ptr(slot(rcSl)).$b, slPtr.$b);\n\
+const recSl = rc_sl_nw_from_raw(rc_sl_nw_into_raw(rcSl));\n\
+assert.strictEqual(recSl.$p, slCell);\n\
+assert.strictEqual(recSl.$m, 3);\n\
+const recWkSl = wk_sl_nw_from_raw(wk_sl_nw_into_raw(rcSl));\n\
+assert.strictEqual(recWkSl.$p, slCell);\n\
+assert.strictEqual(recWkSl.$m, 3);\n\
+console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
 }

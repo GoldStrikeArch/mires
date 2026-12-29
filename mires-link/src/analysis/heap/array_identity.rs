@@ -12,11 +12,12 @@ use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, ItemId, UnaryOp,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, ItemId, StandardOperation, UnaryOp,
 };
-use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use mires_object::object::ItemKind;
 
+use super::boxes::{canonicalize_field_ref_deps, FieldRefCallDep, FieldRefParamSummary};
 use super::chunk_shape::{
     is_chunk_elem_deref_index_path, is_pure_value_ty, is_same_chunk_slice, same_scalar_ptr_family,
     step_chunk_agg_common_op, step_chunk_agg_ref_use, step_chunk_field_ref_use, ChunkFieldPath,
@@ -52,16 +53,111 @@ struct IdFreeFnUses<'a> {
     cell_uses: Vec<Vec<&'a mires_jir_ssa::repr::Op>>,
 }
 
-fn check_identity_free_param(
+impl<'a> IdFreeFnUses<'a> {
+    fn build(func: &'a Func, interns: &'a Interns, pod_flat: Option<&'a PodFlatPlan>) -> Self {
+        let mut val_uses: Vec<Vec<IdFreeUse<'a>>> = vec![Vec::new(); func.values.len()];
+        let mut cell_uses: Vec<Vec<&'a mires_jir_ssa::repr::Op>> =
+            vec![Vec::new(); func.cells.len()];
+        let push_edge =
+            |val_uses: &mut [Vec<IdFreeUse<'a>>], target_id: RBlockId, args: &[ValueId]| {
+                let target = &func.blocks[target_id];
+                for (arg, param) in args.iter().zip(target.params.iter()) {
+                    val_uses[arg.0 as usize].push(IdFreeUse::EdgeArg(*param));
+                }
+            };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|v| {
+                    val_uses[v.0 as usize].push(IdFreeUse::Op(op));
+                });
+                match &op.kind {
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        cell_uses[c.0 as usize].push(op);
+                    }
+                    _ => {}
+                }
+            }
+            match &block.term {
+                RTerm::Goto(target) => push_edge(&mut val_uses, target.block, &target.args),
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    val_uses[scrut.0 as usize].push(IdFreeUse::Escape);
+                    for case in cases {
+                        push_edge(&mut val_uses, case.target.block, &case.target.args);
+                    }
+                    push_edge(&mut val_uses, default.block, &default.args);
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    // `op` is already visited via `block.all_ops()` above.
+                    push_edge(&mut val_uses, normal.block, &normal.args);
+                    push_edge(&mut val_uses, unwind.block, &unwind.args);
+                }
+                RTerm::Return(Some(v)) => {
+                    val_uses[v.0 as usize].push(IdFreeUse::Return);
+                }
+                RTerm::Throw(Some(v)) => {
+                    val_uses[v.0 as usize].push(IdFreeUse::Escape);
+                }
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+            }
+        }
+        Self {
+            func,
+            interns,
+            pod_flat,
+            val_uses,
+            cell_uses,
+        }
+    }
+}
+
+/// Non-pointer scalar types whose `BinaryOp::Eq` / `BinaryOp::Ne` compare only values and never
+/// observe JS object or raw-pointer identity (strictly rejecting references, raw pointers, and
+/// function pointers).
+fn is_non_pointer_scalar_eq_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_))
+    )
+}
+
+/// True iff `ty` is `&Rc<T>` / `&Arc<T>` (or `Rc<T>` / `Arc<T>` by value) eligible for read-only
+/// `NativeRcDeref` / `RcDeref` into the `Rc`'s own heap allocation.
+fn is_rc_deref_arg_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let candidate_ty = value::pointee_of(table, table.peeled(ty)).unwrap_or(ty);
+    table.get(candidate_ty).is_some_and(|d| {
+        matches!(
+            d.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        )
+    })
+}
+
+const MAX_SPEC_ID_FREE_DEPTH: u8 = 4;
+
+fn collect_identity_free_param_deps_inner(
     f: &IdFreeFnUses<'_>,
     seed: ValueId,
-    id_free_map: &BTreeMap<JsName, u64>,
-    ret_ok_map: &BTreeMap<JsName, u64>,
     allow_return: bool,
+    deps_out: Option<&mut BTreeSet<FieldRefCallDep>>,
+    spec_depth: u8,
 ) -> bool {
     if f.val_uses[seed.0 as usize].is_empty() {
         return true;
     }
+    let mut deps_out = deps_out;
     let ty_table = &f.interns.types;
     let mut seen_vals: HashSet<ValueId> = HashSet::new();
     let mut seen_cells: HashSet<CellId> = HashSet::new();
@@ -112,7 +208,7 @@ fn check_identity_free_param(
                         let Some(r) = op.result else { return false };
                         queue.push(r);
                     }
-                    OpKind::SliceView { ptr, .. } if *ptr == v => {
+                    OpKind::SliceView { ptr, len } if *ptr == v && *len != v => {
                         let Some(r) = op.result else { return false };
                         queue.push(r);
                     }
@@ -136,7 +232,10 @@ fn check_identity_free_param(
                                     | Proj::Field { .. }
                                     | Proj::Downcast { .. }
                             )
-                        }) =>
+                        })
+                        && !path
+                            .iter()
+                            .any(|pr| matches!(pr, Proj::Index(iv) if *iv == v)) =>
                     {
                         let Some(r) = op.result else { return false };
                         queue.push(r);
@@ -150,13 +249,28 @@ fn check_identity_free_param(
                         let Some(res) = op.result else { return false };
                         queue.push(res);
                     }
+                    OpKind::Binary {
+                        op: BinaryOp::Eq | BinaryOp::Ne,
+                        l,
+                        r,
+                        ty,
+                    } if is_non_pointer_scalar_eq_ty(ty_table, *ty)
+                        && f.func
+                            .ty(*l)
+                            .is_some_and(|t| is_non_pointer_scalar_eq_ty(ty_table, t))
+                        && f.func
+                            .ty(*r)
+                            .is_some_and(|t| is_non_pointer_scalar_eq_ty(ty_table, t)) => {}
                     OpKind::Unary {
-                        op: mires_object::jir::semantic::UnaryOp::PtrMetadata,
+                        op: UnaryOp::PtrMetadata,
                         v: u,
                         ..
                     } if *u == v => {}
                     OpKind::Intrinsic { name, .. }
-                        if f.interns.str(*name) == Some("ptr_metadata") => {}
+                        if matches!(
+                            f.interns.str(*name),
+                            Some("ptr_metadata" | "discriminant_value")
+                        ) => {}
                     OpKind::Cast {
                         kind:
                             CastKind::PointerCoercion
@@ -183,17 +297,68 @@ fn check_identity_free_param(
                     }
                     | OpKind::Discriminant(_) => {}
                     OpKind::Call {
+                        semantic:
+                            CallSemantic::Standard(
+                                StandardOperation::NativeRcDeref | StandardOperation::RcDeref,
+                            ),
+                        args,
+                        ..
+                    } if args.len() == 1
+                        && args[0] == v
+                        && f.func
+                            .ty(v)
+                            .is_some_and(|t| is_rc_deref_arg_ty(ty_table, t)) =>
+                    {
+                        // `Rc::deref(&Rc<T>) -> &T` follows the `Rc` handle to its own heap
+                        // allocation, never observing or returning a pointer into the outer
+                        // array's backing buffer.
+                    }
+                    OpKind::Call {
                         callee: RCallee::Direct { link_name, .. },
                         semantic,
                         args,
                         ..
                     } if !semantic.is_host() => {
+                        let Some(deps) = deps_out.as_deref_mut() else {
+                            return false;
+                        };
                         let Some(callee_str) = f.interns.str(*link_name) else {
                             return false;
                         };
-                        let id_mask = id_free_map.get(callee_str).copied().unwrap_or(0);
-                        let ret_mask = ret_ok_map.get(callee_str).copied().unwrap_or(0);
-                        let mut flows_to_ret = false;
+                        let mut needs_no_ret = false;
+                        if let Some(r) = op.result {
+                            if !f.val_uses[r.0 as usize].is_empty() {
+                                if collect_identity_free_param_deps_inner(
+                                    f,
+                                    r,
+                                    allow_return,
+                                    None,
+                                    spec_depth,
+                                ) {
+                                    // Result stays identity-free locally with zero call deps.
+                                } else if !is_pure_value_ty(
+                                    ty_table,
+                                    f.pod_flat,
+                                    f.func.values[r].ty,
+                                ) && spec_depth < MAX_SPEC_ID_FREE_DEPTH
+                                {
+                                    let mut sub_deps = BTreeSet::new();
+                                    if collect_identity_free_param_deps_inner(
+                                        f,
+                                        r,
+                                        allow_return,
+                                        Some(&mut sub_deps),
+                                        spec_depth + 1,
+                                    ) {
+                                        deps.extend(sub_deps);
+                                    } else {
+                                        needs_no_ret = true;
+                                    }
+                                } else {
+                                    needs_no_ret = true;
+                                }
+                            }
+                        }
                         for (arg_idx, arg) in args.iter().enumerate() {
                             if *arg != v {
                                 continue;
@@ -201,19 +366,11 @@ fn check_identity_free_param(
                             if arg_idx >= 64 {
                                 return false;
                             }
-                            let bit = 1u64 << arg_idx;
-                            if (id_mask & bit) != 0 {
-                                // Callee neither observes identity nor returns the param.
-                            } else if (ret_mask & bit) != 0 {
-                                flows_to_ret = true;
-                            } else {
-                                return false;
-                            }
-                        }
-                        if flows_to_ret {
-                            if let Some(r) = op.result {
-                                queue.push(r);
-                            }
+                            deps.insert(FieldRefCallDep {
+                                callee: JsName::new(callee_str.to_owned()),
+                                arg_idx: arg_idx as u8,
+                                needs_no_ret,
+                            });
                         }
                     }
                     _ => return false,
@@ -222,6 +379,39 @@ fn check_identity_free_param(
         }
     }
     true
+}
+
+/// Extracts partition-serializable per-parameter identity-free dependency summaries for one JIR
+/// function, shared by monolithic [`compute_identity_free_array_params`] and ThinLTO
+/// `partition_facts` scanning for bit-for-bit parity.
+pub(in crate::analysis::heap) fn extract_func_identity_free_param_summaries(
+    func: &Func,
+    interns: &Interns,
+    pod_flat: Option<&PodFlatPlan>,
+) -> Vec<FieldRefParamSummary> {
+    let n_params = func.params().len().min(64);
+    if n_params == 0 {
+        return Vec::new();
+    }
+    let uses = IdFreeFnUses::build(func, interns, pod_flat);
+    let mut out = Vec::new();
+    for i in 0..n_params {
+        let param = func.params()[i];
+        let mut may_ret_deps = BTreeSet::new();
+        if !collect_identity_free_param_deps_inner(&uses, param, true, Some(&mut may_ret_deps), 0) {
+            continue;
+        }
+        let mut no_ret_deps = BTreeSet::new();
+        let deps_no_ret =
+            collect_identity_free_param_deps_inner(&uses, param, false, Some(&mut no_ret_deps), 0)
+                .then(|| canonicalize_field_ref_deps(no_ret_deps));
+        out.push(FieldRefParamSummary {
+            param_idx: i as u8,
+            deps_may_ret: canonicalize_field_ref_deps(may_ret_deps),
+            deps_no_ret,
+        });
+    }
+    out
 }
 
 pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func>>(
@@ -246,159 +436,94 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func>>(
         return BTreeMap::new();
     }
 
-    let built: Vec<(JsName, u64, IdFreeFnUses<'_>)> =
+    let extracted: Vec<(JsName, Vec<FieldRefParamSummary>)> =
         crate::par::map(&candidates, |&(name, func, interns)| {
-            let n_params = func.params().len().min(64);
-            let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
-            let mut cell_uses: Vec<Vec<&mires_jir_ssa::repr::Op>> =
-                vec![Vec::new(); func.cells.len()];
-            let push_edge =
-                |val_uses: &mut [Vec<IdFreeUse<'_>>], target_id: RBlockId, args: &[ValueId]| {
-                    let target = &func.blocks[target_id];
-                    for (arg, param) in args.iter().zip(target.params.iter()) {
-                        val_uses[arg.0 as usize].push(IdFreeUse::EdgeArg(*param));
-                    }
-                };
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    op.kind.for_each_use(|v| {
-                        val_uses[v.0 as usize].push(IdFreeUse::Op(op));
-                    });
-                    match &op.kind {
-                        OpKind::CellLoad(c)
-                        | OpKind::BorrowView {
-                            root: Root::Cell(c),
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: Root::Cell(c),
-                            ..
-                        } => {
-                            cell_uses[c.0 as usize].push(op);
-                        }
-                        _ => {}
-                    }
-                }
-                match &block.term {
-                    RTerm::Goto(target) => push_edge(&mut val_uses, target.block, &target.args),
-                    RTerm::Switch {
-                        scrut,
-                        cases,
-                        default,
-                        ..
-                    } => {
-                        val_uses[scrut.0 as usize].push(IdFreeUse::Escape);
-                        for case in cases {
-                            push_edge(&mut val_uses, case.target.block, &case.target.args);
-                        }
-                        push_edge(&mut val_uses, default.block, &default.args);
-                    }
-                    RTerm::Invoke { normal, unwind, .. } => {
-                        // `op` is already visited via `block.all_ops()` above.
-                        push_edge(&mut val_uses, normal.block, &normal.args);
-                        push_edge(&mut val_uses, unwind.block, &unwind.args);
-                    }
-                    RTerm::Return(Some(v)) => {
-                        val_uses[v.0 as usize].push(IdFreeUse::Return);
-                    }
-                    RTerm::Throw(Some(v)) => {
-                        val_uses[v.0 as usize].push(IdFreeUse::Escape);
-                    }
-                    RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
-                }
-            }
-            let init_mask = if n_params == 64 {
-                u64::MAX
-            } else {
-                (1u64 << n_params) - 1
-            };
             (
                 name.clone(),
-                init_mask,
-                IdFreeFnUses {
-                    func,
-                    interns,
-                    pod_flat,
-                    val_uses,
-                    cell_uses,
-                },
+                extract_func_identity_free_param_summaries(func, interns, pod_flat),
             )
         });
 
     let mut id_free: BTreeMap<JsName, u64> = BTreeMap::new();
     let mut ret_ok: BTreeMap<JsName, u64> = BTreeMap::new();
-    let mut fns: Vec<(JsName, IdFreeFnUses<'_>)> = Vec::with_capacity(built.len());
-    for (name, init_mask, uses) in built {
-        id_free.insert(name.clone(), init_mask);
-        ret_ok.insert(name.clone(), init_mask);
-        fns.push((name, uses));
+    let mut fns: Vec<(JsName, Vec<FieldRefParamSummary>)> = Vec::with_capacity(extracted.len());
+    for (name, params) in extracted {
+        if params.is_empty() {
+            continue;
+        }
+        let mut init_may = 0u64;
+        let mut init_no = 0u64;
+        for p in &params {
+            if p.param_idx >= 64 {
+                continue;
+            }
+            let bit = 1u64 << p.param_idx;
+            init_may |= bit;
+            if p.deps_no_ret.is_some() {
+                init_no |= bit;
+            }
+        }
+        if init_may != 0 || init_no != 0 {
+            ret_ok.insert(name.clone(), init_may);
+            id_free.insert(name.clone(), init_no);
+            fns.push((name, params));
+        }
+    }
+    if fns.is_empty() {
+        return BTreeMap::new();
     }
 
-    loop {
-        let updates: Vec<(usize, u64, u64)> = {
-            let id_ref = &id_free;
-            let ret_ref = &ret_ok;
-            let n_chunks = (crate::par::num_threads() * 4).clamp(1, fns.len().max(1));
-            let chunk_size = fns.len().div_ceil(n_chunks);
-            let chunks: Vec<std::ops::Range<usize>> = (0..fns.len())
-                .step_by(chunk_size)
-                .map(|start| start..(start + chunk_size).min(fns.len()))
-                .collect();
-            let fns_ref = &fns;
-            crate::par::map(&chunks, |range| {
-                let mut local = Vec::new();
-                for idx in range.clone() {
-                    let (name, f) = &fns_ref[idx];
-                    let cur_id = id_ref.get(name).copied().unwrap_or(0);
-                    let cur_ret = ret_ref.get(name).copied().unwrap_or(0);
-                    if cur_id == 0 && cur_ret == 0 {
-                        continue;
-                    }
-                    let mut next_id = cur_id;
-                    let mut next_ret = cur_ret;
-                    let n_params = f.func.params().len().min(64);
-                    for i in 0..n_params {
-                        let bit = 1u64 << i;
-                        if (cur_ret & bit) != 0
-                            && !check_identity_free_param(
-                                f,
-                                f.func.params()[i],
-                                id_ref,
-                                ret_ref,
-                                true,
-                            )
-                        {
-                            next_ret &= !bit;
-                            next_id &= !bit;
-                        } else if (cur_id & bit) != 0
-                            && !check_identity_free_param(
-                                f,
-                                f.func.params()[i],
-                                id_ref,
-                                ret_ref,
-                                false,
-                            )
-                        {
-                            next_id &= !bit;
-                        }
-                    }
-                    if next_id != cur_id || next_ret != cur_ret {
-                        local.push((idx, next_id, next_ret));
-                    }
-                }
-                local
-            })
-            .into_iter()
-            .flatten()
-            .collect()
+    let dep_ok =
+        |d: &FieldRefCallDep, id_map: &BTreeMap<JsName, u64>, ret_map: &BTreeMap<JsName, u64>| {
+            if d.arg_idx >= 64 {
+                return false;
+            }
+            let bit = 1u64 << d.arg_idx;
+            let mask = if d.needs_no_ret {
+                id_map.get(&d.callee).copied().unwrap_or(0)
+            } else {
+                ret_map.get(&d.callee).copied().unwrap_or(0)
+            };
+            (mask & bit) != 0
         };
-        if updates.is_empty() {
-            break;
+
+    loop {
+        let mut changed = false;
+        for (name, params) in &fns {
+            let cur_id = id_free.get(name).copied().unwrap_or(0);
+            let cur_ret = ret_ok.get(name).copied().unwrap_or(0);
+            if cur_id == 0 && cur_ret == 0 {
+                continue;
+            }
+            let mut next_id = cur_id;
+            let mut next_ret = cur_ret;
+            for p in params {
+                if p.param_idx >= 64 {
+                    continue;
+                }
+                let bit = 1u64 << p.param_idx;
+                if (cur_ret & bit) != 0
+                    && !p.deps_may_ret.iter().all(|d| dep_ok(d, &id_free, &ret_ok))
+                {
+                    next_ret &= !bit;
+                    next_id &= !bit;
+                } else if (cur_id & bit) != 0
+                    && !p
+                        .deps_no_ret
+                        .as_ref()
+                        .is_some_and(|deps| deps.iter().all(|d| dep_ok(d, &id_free, &ret_ok)))
+                {
+                    next_id &= !bit;
+                }
+            }
+            if next_id != cur_id || next_ret != cur_ret {
+                id_free.insert(name.clone(), next_id);
+                ret_ok.insert(name.clone(), next_ret);
+                changed = true;
+            }
         }
-        for (idx, next_id, next_ret) in updates {
-            let name = &fns[idx].0;
-            id_free.insert(name.clone(), next_id);
-            ret_ok.insert(name.clone(), next_ret);
+        if !changed {
+            break;
         }
     }
 
@@ -1938,6 +2063,522 @@ mod tests {
         assert!(
             !win.contains_key(&n2),
             "partition 2 split-slice param must fail closed while partition 1 stays eligible: {win:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers discriminant_value, non-pointer scalar Eq/Ne, NativeRcDeref/RcDeref positive cases plus pointer Eq/Ne, expose-provenance, and unknown-call fail-closed negatives"
+    )]
+    fn identity_free_array_params_allows_non_ptr_eq_discriminant_rc_deref_and_rejects_ptr_eq() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::AllocatorProvider;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, CallSemantic, CastKind, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+            NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+            TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let o0 = OriginId(0);
+        let s_discr = interns.intern_str("discriminant_value");
+        let s_rc_deref = interns.intern_str("mires_rc_deref");
+        let s_unknown = interns.intern_str("opaque_fn");
+        let s_rc = interns.intern_str("Rc");
+        let s_dep = interns.intern_str("Dep");
+        let s_f0 = interns.intern_str("tag");
+        let s_f1 = interns.intern_str("rc");
+
+        let bool_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let usize_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let rc_str_ty = TypeId(6);
+        let ref_rc_str_ty = TypeId(7);
+        let dep_ty = TypeId(8);
+        let ref_dep_ty = TypeId(9);
+        let raw_dep_ty = TypeId(10);
+
+        for (tid, kind, sz) in [
+            (bool_ty, TypeKind::Bool, 1),
+            (
+                u32_ty,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+            ),
+            (
+                usize_ty,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+            ),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(sz, std::num::NonZeroU64::new(sz).unwrap()),
+                js: JsFacts::plain(tid),
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_str_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(ref_str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rc_str_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 1,
+                },
+                args: vec![str_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(rc_str_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_rc_str_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: rc_str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ref_rc_str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dep_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_dep,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: rc_str_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(dep_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_dep_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: dep_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ref_dep_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: raw_dep_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: dep_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(raw_dep_ty),
+        });
+
+        let mk_fn_item = |name: &str, hash: u64, interns: &Interns| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let linkage = Linkage::internal();
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![ref_dep_ty, ref_dep_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            });
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir: crate::item::LinkJir::from_decoded(
+                    summary,
+                    body,
+                    mires_object::jir::origin::OriginTable::empty(mires_object::jir::StrId(0)),
+                    std::sync::Arc::new(interns.clone()),
+                ),
+            }
+        };
+
+        // 1. Positive: `dep_eq_clean(&Dep, &Dep) -> bool` uses `discriminant_value`, non-ptr
+        //    scalar `BinaryOp::Eq`, `NativeRcDeref`, and `RcDeref`.
+        let fn_clean = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 101,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_dep_ty, ref_dep_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p0 = b.param(ref_dep_ty, o0);
+            let p1 = b.param(ref_dep_ty, o0);
+            let e = FuncBuilder::ENTRY;
+            let d0 = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_discr,
+                    types: vec![dep_ty],
+                    args: vec![p0],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                u32_ty,
+                o0,
+            );
+            let d1 = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_discr,
+                    types: vec![dep_ty],
+                    args: vec![p1],
+                    fallback: None,
+                    track_caller: CallerLocation::None,
+                },
+                u32_ty,
+                o0,
+            );
+            let eq = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: d0,
+                    r: d1,
+                    ty: u32_ty,
+                },
+                bool_ty,
+                o0,
+            );
+            let r0 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p0),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: rc_str_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_rc_str_ty,
+                o0,
+            );
+            let r1 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p1),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: rc_str_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_rc_str_ty,
+                o0,
+            );
+            let _s0 = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_rc_deref,
+                    },
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                    args: vec![r0],
+                    track_caller: CallerLocation::None,
+                },
+                ref_str_ty,
+                o0,
+            );
+            let _s1 = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 201,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_rc_deref,
+                    },
+                    semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                    args: vec![r1],
+                    track_caller: CallerLocation::None,
+                },
+                ref_str_ty,
+                o0,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            b.finish()
+        };
+
+        // 2. Fail-closed negative: `dep_ptr_eq(&Dep, &Dep)` compares `*const Dep == *const Dep`.
+        let fn_ptr_eq = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 102,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![raw_dep_ty, raw_dep_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p0 = b.param(raw_dep_ty, o0);
+            let p1 = b.param(raw_dep_ty, o0);
+            let e = FuncBuilder::ENTRY;
+            let eq = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: p0,
+                    r: p1,
+                    ty: raw_dep_ty,
+                },
+                bool_ty,
+                o0,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            b.finish()
+        };
+
+        // 3. Fail-closed negative: `dep_expose(&Dep)` calls `PointerExposeProvenance`.
+        let fn_expose = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 103,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![raw_dep_ty],
+                    result: usize_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p0 = b.param(raw_dep_ty, o0);
+            let e = FuncBuilder::ENTRY;
+            let addr = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: p0,
+                    from: raw_dep_ty,
+                    to: usize_ty,
+                },
+                usize_ty,
+                o0,
+            );
+            b.terminate(e, RTerm::Return(Some(addr)));
+            b.finish()
+        };
+
+        // 4. Fail-closed negative: `dep_unknown_call(&Dep)` calls an unanalyzed external function.
+        let fn_unknown = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 104,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_dep_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p0 = b.param(ref_dep_ty, o0);
+            let e = FuncBuilder::ENTRY;
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 999,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_unknown,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![p0],
+                    track_caller: CallerLocation::None,
+                },
+                bool_ty,
+                o0,
+            );
+            b.terminate(e, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        for (name, hash, func) in [
+            ("dep_eq_clean", 101, fn_clean),
+            ("dep_ptr_eq", 102, fn_ptr_eq),
+            ("dep_expose", 103, fn_expose),
+            ("dep_unknown_call", 104, fn_unknown),
+        ] {
+            let jn = JsName::from(name);
+            table.insert(jn.clone(), mk_fn_item(name, hash, &interns));
+            funcs.insert(jn, Ok(func));
+        }
+        let reachable: BTreeSet<JsName> = funcs.keys().cloned().collect();
+        let solved = compute_identity_free_array_params(&table, &funcs, &reachable, None);
+
+        assert_eq!(
+            solved.get(&JsName::from("dep_eq_clean")).copied(),
+            Some(0b11),
+            "discriminant_value + non-ptr scalar Eq + NativeRcDeref/RcDeref must prove both params identity-free"
+        );
+        assert!(
+            !solved.contains_key(&JsName::from("dep_ptr_eq")),
+            "SOUNDNESS: BinaryOp::Eq on raw pointers MUST fail closed"
+        );
+        assert!(
+            !solved.contains_key(&JsName::from("dep_expose")),
+            "SOUNDNESS: PointerExposeProvenance MUST fail closed"
+        );
+        assert!(
+            !solved.contains_key(&JsName::from("dep_unknown_call")),
+            "SOUNDNESS: unknown direct callee MUST fail closed"
         );
     }
 }

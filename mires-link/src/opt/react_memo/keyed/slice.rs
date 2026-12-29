@@ -29,7 +29,7 @@ use super::super::analysis::{
 use super::super::callbacks::static_str_of;
 use super::super::common::{
     build_defs_and_uses, const_u32_val, is_direct_react_hook_call, is_jsx_element_creation_call,
-    is_mut_ref_or_mut_ptr, single_non_zst_field, DefsAndUses,
+    is_mut_ref_or_mut_ptr, single_non_zst_field, type_may_contain_host_handle, DefsAndUses,
 };
 use super::super::mutable_box::BoxReadCheckCtx;
 use super::super::read_only::is_effectively_noop_drop_with_rcfree;
@@ -674,42 +674,44 @@ pub(super) fn is_dep_leaf_projection(
         return true;
     }
 
-    let is_comparable_call_on_slice =
-        eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, v_ty)
-            .is_comparable()
-            && matches!(
-                &def_op.kind,
-                OpKind::Call {
-                    semantic: CallSemantic::Ordinary,
-                    args,
-                    ..
-                } if args.iter().any(|&a| matches!(
-                    types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
-                    Some(TypeKind::Reference { pointee, .. })
-                        if matches!(
-                            types.get(types.peeled(*pointee)).map(|d| &d.kind),
-                            Some(TypeKind::Slice(_))
-                        )
-                ))
-            );
+    let eq_class = eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, v_ty);
+    // Only stop at a slice-taking helper call when its return type is value-comparable (never an
+    // opaque JS handle/array/element or fresh `Rc` compared by reference identity, which would
+    // allocate on every render and miss `===` on every cache lookup).
+    let is_comparable_call_on_slice = eq_class.is_comparable()
+        && !matches!(eq_class, EqClass::HandleStrictEq | EqClass::RcFreeStrictEq)
+        && !type_may_contain_host_handle(types, v_ty, 6)
+        && matches!(
+            &def_op.kind,
+            OpKind::Call {
+                semantic: CallSemantic::Ordinary,
+                args,
+                ..
+            } if args.iter().any(|&a| matches!(
+                types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference { pointee, .. })
+                    if matches!(
+                        types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                        Some(TypeKind::Slice(_))
+                    )
+            ))
+        );
     if is_comparable_call_on_slice {
         return true;
     }
 
-    let is_dep_leaf_ty =
-        eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, v_ty)
-            .is_comparable()
-            || matches!(
-                types.get(types.peeled(v_ty)).map(|d| &d.kind),
-                Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
-                    if eq_class_of_with_rcfree(
-                        interns,
-                        ctx.heap,
-                        &ctx.facts.committed_rcfree,
-                        *pointee,
-                    )
-                    .is_comparable()
-            );
+    let is_dep_leaf_ty = eq_class.is_comparable()
+        || matches!(
+            types.get(types.peeled(v_ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                if eq_class_of_with_rcfree(
+                    interns,
+                    ctx.heap,
+                    &ctx.facts.committed_rcfree,
+                    *pointee,
+                )
+                .is_comparable()
+        );
     if !is_dep_leaf_ty {
         return false;
     }
@@ -2024,12 +2026,12 @@ pub(super) fn op_is_keyed_absorbable(op: &Op, ctx: &SliceFuncCtx<'_>) -> bool {
                     | HostIntrinsic::OpaqueToJs
                     | HostIntrinsic::OpaqueFromJs
                     | HostIntrinsic::Init
-                    | HostIntrinsic::Once
-                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Once => true,
+                    HostIntrinsic::Callback0
                     | HostIntrinsic::Callback1
                     | HostIntrinsic::Callback2
                     | HostIntrinsic::Callback3
-                    | HostIntrinsic::Callback4 => true,
+                    | HostIntrinsic::Callback4 => args.len() == 1,
                     _ => false,
                 };
             }

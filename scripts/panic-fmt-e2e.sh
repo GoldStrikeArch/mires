@@ -7,7 +7,7 @@
 #      the static panic message on null/undefined.
 #   2. Single-export `Result::unwrap()` in release-size & release-speed (default minimal)
 #      contains zero `core::fmt::write` / `fmt::Debug`, shrinks dramatically vs `--panic-fmt full`,
-#      and throws `/Result unwrap/` in minimal vs `/boom/` in full.
+#      and preserves the caller's message (`Result::unwrap()`) in minimal vs formatted `/boom/` in full.
 #   3. Full 5-export crate (`add`, `opt_unwrap`, `res_unwrap`, `slice_get`, `dyn_panic`)
 #      across `release-speed` (default minimal), `release-speed --panic-fmt full`, and
 #      `dev` (default full).
@@ -185,7 +185,7 @@ import { pathToFileURL } from "node:url";
 const [minFile, fullFile] = process.argv.slice(1);
 const minMod = await import(pathToFileURL(minFile).href);
 assert.equal(minMod.resUnwrap(true), 42);
-assert.throws(() => minMod.resUnwrap(false), /Result unwrap/);
+assert.throws(() => minMod.resUnwrap(false), /called `Result::unwrap\(\)` on an `Err` value/);
 
 const fullMod = await import(pathToFileURL(fullFile).href);
 assert.equal(fullMod.resUnwrap(true), 42);
@@ -266,7 +266,7 @@ assert.equal(minMod.add(3, 4), 7);
 assert.equal(minMod.optUnwrap(9), 9);
 assert.throws(() => minMod.optUnwrap(null), /called .*Option::unwrap.*None/);
 assert.equal(minMod.resUnwrap(true), 42);
-assert.throws(() => minMod.resUnwrap(false), /Result unwrap/);
+assert.throws(() => minMod.resUnwrap(false), /called `Result::unwrap\(\)` on an `Err` value/);
 assert.equal(minMod.sliceGet([10, 20], 1), 20);
 assert.throws(() => minMod.sliceGet([1, 2], 5), /index out of bounds/);
 assert.equal(minMod.dynPanic(5), 5);

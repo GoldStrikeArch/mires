@@ -34,8 +34,30 @@ export function miresRollupPlugin(options = {}) {
       }
     },
 
-    async resolveId(source, importer) {
-      return session.resolveId(source, importer);
+    async resolveId(source, importer, resolveOptions) {
+      const resolved = await session.resolveId(source, importer);
+      if (resolved) {
+        return resolved;
+      }
+      if (typeof this?.resolve === "function" && session.shouldReanchorBareImport(source, importer)) {
+        if (session.canResolveBareInCrate(source, importer)) {
+          const nativeResolved = await this.resolve(source, importer, {
+            ...(resolveOptions ?? {}),
+            skipSelf: true,
+          });
+          if (nativeResolved) {
+            return nativeResolved;
+          }
+        }
+        const anchor = session.getResolveAnchorPath();
+        if (anchor) {
+          return this.resolve(source, anchor, {
+            ...(resolveOptions ?? {}),
+            skipSelf: true,
+          });
+        }
+      }
+      return null;
     },
 
     async load(id) {

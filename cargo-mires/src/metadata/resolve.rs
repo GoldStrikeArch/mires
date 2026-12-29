@@ -1,6 +1,6 @@
 //! Cargo metadata invocation, package/target selection, and CLI/metadata config merging.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,13 +15,14 @@ use crate::error::{command_failed, io_err, MiresError, Result};
 
 use super::cache::{load_or_run_cargo_metadata, MetadataCacheRequest};
 use super::config::{
-    parse_mires_metadata, resolve_relative_dir, BindgenEntryMetadata, BuildMode, CheckContext,
-    ChunkPlan, MiresMetadata, NpmMetadata, PackageContext, PackageInfo, ResolvedBuildConfig,
-    ResolvedCheckConfig, ResolvedNpmConfig, SelectedTarget,
+    parse_mires_metadata, BindgenMetadata, BuildMode, CheckContext, ChunkPlan, MiresMetadata,
+    NpmMetadata, PackageContext, PackageInfo, ResolvedBuildConfig, ResolvedCheckConfig,
+    ResolvedNpmConfig, SelectedTarget,
 };
 use super::deps::{
     collect_dep_files_from_metadata_json, collect_local_package_paths, collect_workspace_root_files,
 };
+use super::js_root::resolve_metadata_js_dir;
 
 #[derive(Debug, Deserialize)]
 struct CargoMetadata {
@@ -153,12 +154,12 @@ pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
     parse_metadata_json(&stdout, opts, cwd.as_deref(), need_dep_graph)
 }
 
-/// Load `[package.metadata.mires.bindgen]` entries and the package's `manifest_dir` for
-/// `cargo mires bindgen --sync`.
+/// Load `[package.metadata.mires.bindgen]` entries, the package's `manifest_dir`, and its
+/// resolved `[package.metadata.mires].js-dir` for `cargo mires bindgen`.
 pub fn load_bindgen_metadata(
     manifest_path: Option<&Path>,
     package: Option<&str>,
-) -> Result<(PathBuf, BTreeMap<String, BindgenEntryMetadata>)> {
+) -> Result<BindgenMetadata> {
     let stdout = run_cached_no_deps_metadata(manifest_path, None, false)?;
     let meta: CargoMetadata = serde_json::from_slice(&stdout).map_err(|err| {
         MiresError::Config(format!("failed to parse `cargo metadata` JSON: {err}"))
@@ -171,7 +172,67 @@ pub fn load_bindgen_metadata(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    Ok((manifest_dir, mires_meta.bindgen))
+    let js_dir = mires_meta
+        .js_dir
+        .as_deref()
+        .map(|raw| resolve_metadata_js_dir(&manifest_dir, raw));
+    Ok(BindgenMetadata {
+        manifest_dir,
+        js_dir,
+        entries: mires_meta.bindgen,
+    })
+}
+
+/// Optional bindgen metadata lookup used by single-shot `cargo mires bindgen` and `doctor` when
+/// invoked inside or near a Rust crate.
+///
+/// Returns `Ok(None)` when no Cargo package is selectable, while propagating `Err(...)` if the
+/// selected package contains invalid `[package.metadata.mires]` fields.
+pub fn try_load_bindgen_metadata(
+    manifest_path: Option<&Path>,
+    package: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Option<BindgenMetadata>> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
+    if let Some(path) = manifest_path {
+        cmd.arg("--manifest-path").arg(path);
+    }
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+    let Ok(output) = cmd.output() else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&output.stdout) else {
+        return Ok(None);
+    };
+    let effective_cwd = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    let Ok(pkg) = select_package(&meta, package, manifest_path, effective_cwd.as_deref()) else {
+        return Ok(None);
+    };
+    let mires_meta = MiresMetadata::parse_validated(&pkg.metadata)?;
+    let manifest_dir = pkg
+        .manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let js_dir = mires_meta
+        .js_dir
+        .as_deref()
+        .map(|raw| resolve_metadata_js_dir(&manifest_dir, raw));
+    Ok(Some(BindgenMetadata {
+        manifest_dir,
+        js_dir,
+        entries: mires_meta.bindgen,
+    }))
 }
 
 fn workspace_metadata(manifest_path: Option<&Path>) -> Option<CargoMetadata> {
@@ -372,7 +433,7 @@ pub(super) fn parse_metadata_json(
         .mires_meta
         .js_dir
         .as_deref()
-        .map(|raw| resolve_relative_dir(&selected.package.manifest_dir, Path::new(raw)));
+        .map(|raw| resolve_metadata_js_dir(&selected.package.manifest_dir, raw));
 
     Ok(PackageContext {
         workspace_root: selected.workspace_root,
@@ -597,7 +658,11 @@ pub fn merge_build_config(
         .boundary_checks
         .or(meta.boundary_checks)
         .unwrap_or(true);
-    let use_client = emit.use_client.or(meta.use_client).unwrap_or(false);
+    let use_client = emit
+        .use_client
+        .or(meta.use_client)
+        .or(emit.use_client_default)
+        .unwrap_or(crate::cli::UseClientMode::Off);
     let discover_chunks = emit
         .discover_chunks
         .or(meta.discover_chunks)

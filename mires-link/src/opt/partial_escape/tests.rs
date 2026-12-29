@@ -7794,6 +7794,1064 @@ mod unit {
     }
 
     #[test]
+    fn wave7_transparent_cell_store_through_promotes_and_fails_closed() {
+        use crate::jir::semantic::ConstTree;
+        use crate::jir::types::{EnumTagLayout, PointerForm, SpecializedEnumRepr};
+        use std::num::NonZeroU64;
+
+        // Task 1 (`fuse::try_fold`): 2-layer transparent wrapper cell
+        // `IntoIter(ItemIter(Option<u32>))` (`!is_indirect && !needs_clone`) with
+        // `v27 = BorrowView(Cell(c0), [], mut: true)`, `Deref(v27) -> Field(0) -> Field(0)`,
+        // and `StoreThrough(BorrowView(v27, [Deref, Field(0), Field(0)], mut: true), Const(None))`.
+        const OPT_U32: TypeId = TypeId(701);
+        const ITEM_ITER: TypeId = TypeId(702);
+        const INTO_ITER: TypeId = TypeId(703);
+        const REF_INTO: TypeId = TypeId(704);
+        const REF_OPT: TypeId = TypeId(705);
+        const PAIR_BAD: TypeId = TypeId(706);
+        const REF_PAIR_BAD: TypeId = TypeId(707);
+        const UNIT_TY: TypeId = TypeId(708);
+
+        let desc = |id: TypeId, kind: TypeKind, layout: LayoutFacts, js: JsFacts| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout,
+            js,
+        };
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        let mut tbl = table();
+        let mut opt_js = js(OPT_U32, Vec::new(), false);
+        opt_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        tbl.insert(desc(
+            OPT_U32,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 701,
+                },
+                args: vec![I32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(1),
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: I32,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            opt_js,
+        ));
+        tbl.set_specialized_enum_repr(
+            OPT_U32,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        let mk_transparent_struct = |id: TypeId, hash: u64, inner: TypeId| {
+            let fields = vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: inner,
+                offset: 0,
+            }];
+            let mut f = js(id, fields.clone(), false);
+            f.peeled = OPT_U32;
+            f.transparent = Some(mires_object::jir::types::TransparentField {
+                field: FieldIdx(0),
+                ty: inner,
+            });
+            desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: StrId(0),
+                        fields: IndexVec::from(fields),
+                        meta: StructMeta::default(),
+                    },
+                },
+                LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                f,
+            )
+        };
+        tbl.insert(mk_transparent_struct(ITEM_ITER, 702, OPT_U32));
+        tbl.insert(mk_transparent_struct(INTO_ITER, 703, ITEM_ITER));
+        tbl.insert(desc(
+            REF_INTO,
+            TypeKind::Reference {
+                pointee: INTO_ITER,
+                mutable: true,
+            },
+            LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_INTO)
+            },
+        ));
+        tbl.insert(desc(
+            REF_OPT,
+            TypeKind::Reference {
+                pointee: OPT_U32,
+                mutable: true,
+            },
+            LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_OPT)
+            },
+        ));
+        // Non-transparent 2-field struct wrapping Option<u32> + i32 (for fail-closed negative).
+        let pair_bad_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: OPT_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: I32,
+                offset: 8,
+            },
+        ];
+        tbl.insert(desc(
+            PAIR_BAD,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 706,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(pair_bad_fields.clone()),
+                    meta: StructMeta::default(),
+                },
+            },
+            LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js(PAIR_BAD, pair_bad_fields, false),
+        ));
+        tbl.insert(desc(
+            REF_PAIR_BAD,
+            TypeKind::Reference {
+                pointee: PAIR_BAD,
+                mutable: true,
+            },
+            LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_PAIR_BAD)
+            },
+        ));
+        tbl.insert(desc(
+            UNIT_TY,
+            TypeKind::Tuple(Vec::new()),
+            LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            JsFacts::plain(UNIT_TY),
+        ));
+
+        // 1. Positive: 2-layer transparent `IntoIter(ItemIter(Option<u32>))` promotes `Deref` +
+        //    transparent `StoreThrough`, then `dce` + `partial_escape::run` eliminates `c0` wholly.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(7701),
+                Signature {
+                    arguments: vec![OPT_U32],
+                    result: OPT_U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let opt_in = b.param(OPT_U32, NO_ORIGIN);
+            let item = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ITEM_ITER,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![opt_in],
+                },
+                ITEM_ITER,
+                NO_ORIGIN,
+            );
+            let into = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: INTO_ITER,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![item],
+                },
+                INTO_ITER,
+                NO_ORIGIN,
+            );
+            let c0 = b.cell(INTO_ITER, true, NO_ORIGIN);
+            b.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+            b.effect(e, OpKind::CellStore { cell: c0, v: into }, NO_ORIGIN);
+            let bv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c0),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                REF_INTO,
+                NO_ORIGIN,
+            );
+            let loaded = b.op(e, OpKind::Deref(bv), INTO_ITER, NO_ORIGIN);
+            let f1 = b.op(
+                e,
+                OpKind::Field {
+                    base: loaded,
+                    variant: None,
+                    field: 0,
+                },
+                ITEM_ITER,
+                NO_ORIGIN,
+            );
+            let f2 = b.op(
+                e,
+                OpKind::Field {
+                    base: f1,
+                    variant: None,
+                    field: 0,
+                },
+                OPT_U32,
+                NO_ORIGIN,
+            );
+            let none_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_U32,
+                NO_ORIGIN,
+            );
+            let bv_inner = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bv),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: ITEM_ITER,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: OPT_U32,
+                        },
+                    ],
+                    mutable: true,
+                },
+                REF_OPT,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: bv_inner,
+                    v: none_v,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(f2)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre transparent cell verify");
+            assert!(
+                super::super::promote_cell_borrows(&mut func, &tbl),
+                "transparent-chain StoreThrough on direct cell must promote"
+            );
+            func.verify(&tbl).expect("post promote verify");
+            let mut witnesses = Vec::new();
+            crate::opt::dce::run_with(
+                &mut func,
+                &tbl,
+                &crate::opt::dce::Options::default(),
+                &mut witnesses,
+            );
+            let _ = run(&mut func, &tbl);
+            crate::opt::dce::run_with(
+                &mut func,
+                &tbl,
+                &crate::opt::dce::Options::default(),
+                &mut witnesses,
+            );
+            func.verify(&tbl).expect("post pea+dce verify");
+            assert!(
+                !func.blocks.iter().any(|blk| {
+                    blk.plain_ops.iter().any(|op| {
+                        matches!(
+                            op.kind,
+                            OpKind::CellAlloc(_)
+                                | OpKind::CellStore { .. }
+                                | OpKind::CellLoad(_)
+                                | OpKind::StoreThrough { .. }
+                        )
+                    })
+                }),
+                "dead transparent cell and dead overwrite must be completely eliminated:\n{func:#?}"
+            );
+        }
+
+        // 2. Negative (fail-closed): StoreThrough into a non-transparent 2-field struct cell
+        //    MUST NOT promote (would overwrite the sibling field!).
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(7702),
+                Signature {
+                    arguments: vec![OPT_U32, I32],
+                    result: OPT_U32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let opt_in = b.param(OPT_U32, NO_ORIGIN);
+            let sib = b.param(I32, NO_ORIGIN);
+            let pair = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: PAIR_BAD,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![opt_in, sib],
+                },
+                PAIR_BAD,
+                NO_ORIGIN,
+            );
+            let c0 = b.cell(PAIR_BAD, true, NO_ORIGIN);
+            b.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+            b.effect(e, OpKind::CellStore { cell: c0, v: pair }, NO_ORIGIN);
+            let bv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c0),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                REF_PAIR_BAD,
+                NO_ORIGIN,
+            );
+            let none_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                OPT_U32,
+                NO_ORIGIN,
+            );
+            let bv_f0 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bv),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: OPT_U32,
+                        },
+                    ],
+                    mutable: true,
+                },
+                REF_OPT,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: bv_f0,
+                    v: none_v,
+                },
+                NO_ORIGIN,
+            );
+            let loaded = b.op(e, OpKind::Deref(bv), PAIR_BAD, NO_ORIGIN);
+            let out = b.op(
+                e,
+                OpKind::Field {
+                    base: loaded,
+                    variant: None,
+                    field: 0,
+                },
+                OPT_U32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(out)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre non-transparent verify");
+            assert!(
+                !super::super::promote_cell_borrows(&mut func, &tbl),
+                "SOUNDNESS: StoreThrough into non-transparent 2-field struct MUST fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn wave7_pea_tracks_single_owner_view_through_loop_param_and_fails_closed() {
+        use crate::jir::semantic::{BinaryOp, ConstTree};
+
+        // Task 2a (`rgl` `filter_map::fold`): single-owner `slice::Iter`-like struct `{ a, pos }`
+        // whose `&mut` `BorrowView` passes through a loop header `BlockParam`.
+        const BOOL: TypeId = TypeId(710);
+        const MUT_I32: TypeId = TypeId(711);
+        const MUT_PAIR: TypeId = REF;
+
+        let mut tbl = table();
+        tbl.insert(descriptor(BOOL, TypeKind::Bool, JsFacts::plain(BOOL)));
+        tbl.insert(descriptor(
+            MUT_I32,
+            TypeKind::Reference {
+                pointee: I32,
+                mutable: true,
+            },
+            JsFacts::plain(MUT_I32),
+        ));
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        // 1. Positive: single local `PAIR` whose `BorrowView` passes into loop header `BlockParam`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(7711),
+                Signature {
+                    arguments: vec![I32, I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let end = b.param(I32, NO_ORIGIN);
+            let init = b.param(I32, NO_ORIGIN);
+            let lp = b.block();
+            let body = b.block();
+            let done = b.block();
+
+            let iter_agg = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![init, end],
+                },
+                PAIR,
+                NO_ORIGIN,
+            );
+            let view = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(iter_agg),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_PAIR,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Goto(BlockTarget::new(lp, vec![view])));
+
+            let p_view = b.block_param(lp, MUT_PAIR, NO_ORIGIN);
+            let snap = b.op(lp, OpKind::Deref(p_view), PAIR, NO_ORIGIN);
+            let cur_pos = b.op(
+                lp,
+                OpKind::Field {
+                    base: snap,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            let cur_end = b.op(
+                lp,
+                OpKind::Field {
+                    base: snap,
+                    variant: None,
+                    field: 1,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            let eq = b.op(
+                lp,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: cur_pos,
+                    r: cur_end,
+                    ty: I32,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                lp,
+                RTerm::Switch {
+                    scrut: eq,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, body)],
+                    default: BlockTarget::bare(done),
+                },
+            );
+
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                NO_ORIGIN,
+            );
+            let next_pos = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur_pos,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            let pos_ptr = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Value(p_view),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: I32 }],
+                    mutable: true,
+                },
+                MUT_I32,
+                NO_ORIGIN,
+            );
+            b.effect(
+                body,
+                OpKind::StoreThrough {
+                    ptr: pos_ptr,
+                    v: next_pos,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(lp, vec![p_view])));
+            b.terminate(done, RTerm::Return(Some(cur_pos)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre loop view param verify");
+            let stats = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post loop view param verify");
+            assert!(
+                stats.scalarized >= 1 && stats.escaped == 0,
+                "single-owner BorrowView through loop BlockParam must scalarize cleanly: {stats:?}"
+            );
+            assert!(
+                !func.blocks.iter().any(|blk| {
+                    blk.plain_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == PAIR))
+                }),
+                "PAIR aggregate must be completely eliminated:\n{func:#?}"
+            );
+        }
+
+        // 2. Negative (fail-closed): merge `BlockParam` combining `BorrowView`s of TWO distinct
+        //    local `PAIR` nodes MUST fail closed and escape both nodes!
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(7712),
+                Signature {
+                    arguments: vec![BOOL, I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let x = b.param(I32, NO_ORIGIN);
+            let left = b.block();
+            let right = b.block();
+            let merge = b.block();
+
+            let p1 = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x, x],
+                },
+                PAIR,
+                NO_ORIGIN,
+            );
+            let p2 = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x, x],
+                },
+                PAIR,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, left)],
+                    default: BlockTarget::bare(right),
+                },
+            );
+            let v1 = b.op(
+                left,
+                OpKind::BorrowView {
+                    root: Root::Value(p1),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_PAIR,
+                NO_ORIGIN,
+            );
+            b.terminate(left, RTerm::Goto(BlockTarget::new(merge, vec![v1])));
+            let v2 = b.op(
+                right,
+                OpKind::BorrowView {
+                    root: Root::Value(p2),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_PAIR,
+                NO_ORIGIN,
+            );
+            b.terminate(right, RTerm::Goto(BlockTarget::new(merge, vec![v2])));
+
+            let pm = b.block_param(merge, MUT_PAIR, NO_ORIGIN);
+            let d = b.op(merge, OpKind::Deref(pm), PAIR, NO_ORIGIN);
+            let out = b.op(
+                merge,
+                OpKind::Field {
+                    base: d,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(merge, RTerm::Return(Some(out)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre two-node merge verify");
+            let stats = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post two-node merge verify");
+            assert_eq!(
+                stats.scalarized, 0,
+                "SOUNDNESS: BlockParam merging views of two distinct nodes MUST fail closed: {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave7_nested_multi_enum_and_scalar_only_deref_enum_soundness() {
+        use crate::jir::semantic::ConstTree;
+        use crate::jir::types::{EnumTagLayout, PointerForm, SpecializedEnumRepr};
+        use std::num::NonZeroU64;
+
+        // Task 2b (`set_styles` `FlatMap`): nested `MultiEnum` `Fuse<Option<u32>>` inside an
+        // outer struct `Flat { iter: Fuse, extra: i32 }`.
+        // - Positive: `d = Deref(BorrowView(flat, [Field(0)]))` only reads `Discriminant(d)` while
+        //   inner `Option<u32>` is mutated via `StoreThrough(None)` -> scalarizes cleanly!
+        // - Negative (snapshot soundness): if `d` reads `Field(d, Some, 0)` (the nested child) and
+        //   inner `Option<u32>` is mutated before reading `d`'s child -> MUST fail closed!
+        const U8: TypeId = TypeId(720);
+        const INNER_OPT: TypeId = TypeId(721);
+        const OUTER_FUSE: TypeId = TypeId(722);
+        const FLAT_WRAP: TypeId = TypeId(723);
+        const REF_FLAT: TypeId = TypeId(724);
+        const REF_FUSE: TypeId = TypeId(725);
+        const REF_INNER: TypeId = TypeId(726);
+
+        let desc = |id: TypeId, kind: TypeKind, layout: LayoutFacts, js: JsFacts| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout,
+            js,
+        };
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        let mut tbl = table();
+        tbl.insert(desc(
+            U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            LayoutFacts::sized(1, NonZeroU64::MIN),
+            JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                ..JsFacts::plain(U8)
+            },
+        ));
+        let mut inner_js = js(INNER_OPT, Vec::new(), false);
+        inner_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        tbl.insert(desc(
+            INNER_OPT,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 721,
+                },
+                args: vec![I32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(1),
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: I32,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            inner_js,
+        ));
+        tbl.set_specialized_enum_repr(
+            INNER_OPT,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        let mut fuse_js = js(OUTER_FUSE, Vec::new(), false);
+        fuse_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        tbl.insert(desc(
+            OUTER_FUSE,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 722,
+                },
+                args: vec![INNER_OPT],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(1),
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: INNER_OPT,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            fuse_js,
+        ));
+        tbl.set_specialized_enum_repr(
+            OUTER_FUSE,
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            },
+        );
+        let flat_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: OUTER_FUSE,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: I32,
+                offset: 12,
+            },
+        ];
+        tbl.insert(desc(
+            FLAT_WRAP,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 723,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(flat_fields.clone()),
+                    meta: StructMeta::default(),
+                },
+            },
+            LayoutFacts::sized(16, NonZeroU64::new(4).unwrap()),
+            js(FLAT_WRAP, flat_fields, true),
+        ));
+        for (id, pt) in [
+            (REF_FLAT, FLAT_WRAP),
+            (REF_FUSE, OUTER_FUSE),
+            (REF_INNER, INNER_OPT),
+        ] {
+            tbl.insert(desc(
+                id,
+                TypeKind::Reference {
+                    pointee: pt,
+                    mutable: true,
+                },
+                LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(id)
+                },
+            ));
+        }
+
+        let build_flat = |hash: u64, read_nested_payload_after_mutate: bool| {
+            let mut b = FuncBuilder::new(
+                mk_item(hash),
+                Signature {
+                    arguments: vec![I32],
+                    result: U8,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let inner = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: INNER_OPT,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                INNER_OPT,
+                NO_ORIGIN,
+            );
+            let fuse = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: OUTER_FUSE,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![inner],
+                },
+                OUTER_FUSE,
+                NO_ORIGIN,
+            );
+            let flat = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: FLAT_WRAP,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![fuse, x],
+                },
+                FLAT_WRAP,
+                NO_ORIGIN,
+            );
+            let bv_flat = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(flat),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                REF_FLAT,
+                NO_ORIGIN,
+            );
+            let bv_fuse = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bv_flat),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: OUTER_FUSE,
+                        },
+                    ],
+                    mutable: true,
+                },
+                REF_FUSE,
+                NO_ORIGIN,
+            );
+            // `d = Deref(bv_fuse)` (`DerefEnum(fuse)`).
+            let d = b.op(e, OpKind::Deref(bv_fuse), OUTER_FUSE, NO_ORIGIN);
+            let d_tag = b.op(e, OpKind::Discriminant(d), U8, NO_ORIGIN);
+            // Mutate nested `INNER_OPT` inside `fuse` to `None`.
+            let bv_inner = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bv_fuse),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field {
+                            field: 0,
+                            ty: INNER_OPT,
+                        },
+                    ],
+                    mutable: true,
+                },
+                REF_INNER,
+                NO_ORIGIN,
+            );
+            let inner_none = b.op(
+                e,
+                OpKind::Const(ConstTree::Variant {
+                    variant: VariantIdx(0),
+                    fields: Vec::new(),
+                }),
+                INNER_OPT,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: bv_inner,
+                    v: inner_none,
+                },
+                NO_ORIGIN,
+            );
+            let out = if read_nested_payload_after_mutate {
+                let d_inner = b.op(
+                    e,
+                    OpKind::Field {
+                        base: d,
+                        variant: Some(1),
+                        field: 0,
+                    },
+                    INNER_OPT,
+                    NO_ORIGIN,
+                );
+                b.op(e, OpKind::Discriminant(d_inner), U8, NO_ORIGIN)
+            } else {
+                d_tag
+            };
+            b.terminate(e, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        // Positive: `d` only reads `Discriminant(d)` -> whole `Flat` + `Fuse` + `Inner` scalarizes!
+        let mut f_ok = build_flat(7721, false);
+        f_ok.verify(&tbl).expect("pre nested multi-enum ok");
+        let stats_ok = run(&mut f_ok, &tbl);
+        f_ok.verify(&tbl).expect("post nested multi-enum ok");
+        assert!(
+            stats_ok.scalarized >= 3 && stats_ok.escaped == 0,
+            "scalar-only DerefEnum over nested MultiEnum must scalarize completely: {stats_ok:?}"
+        );
+
+        // Negative (snapshot soundness): reading `Field(d, Some, 0)` after mutating `inner` MUST
+        // fail closed so `d` cannot observe the post-`Deref` mutation!
+        let mut f_bad = build_flat(7722, true);
+        f_bad.verify(&tbl).expect("pre nested multi-enum bad");
+        let stats_bad = run(&mut f_bad, &tbl);
+        f_bad.verify(&tbl).expect("post nested multi-enum bad");
+        assert!(
+            f_bad.blocks.iter().any(|blk| {
+                blk.plain_ops.iter().any(|op| {
+                    matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == OUTER_FUSE)
+                })
+            }),
+            "SOUNDNESS: DerefEnum reading nested mutated MultiEnum child MUST fail closed: {stats_bad:?}"
+        );
+    }
+
+    #[test]
     fn shared_def_use_cache_reuses_on_noop_and_invalidates_on_mutation() {
         use super::super::copy_elide::{
             elide_cross_block_copies, elide_non_scalarizable_copies, CopyElideCache, CopyElideOpts,

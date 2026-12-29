@@ -54,6 +54,10 @@ pub enum PtrProp {
     BoxVal,
     /// `"$d"`: drop-callback slot on a `HostBox` cell (`box_new` / `box_take` / `box_drop`).
     BoxDrop,
+    /// `"$rc"`: strong reference count on a GC-native `Rc`/`Arc`/`Weak` cell.
+    RcStrong,
+    /// `"$wc"`: weak reference count on a GC-native `Rc`/`Arc`/`Weak` cell.
+    RcWeak,
 }
 
 impl PtrProp {
@@ -79,6 +83,8 @@ impl PtrProp {
         Self::SplitElem,
         Self::BoxVal,
         Self::BoxDrop,
+        Self::RcStrong,
+        Self::RcWeak,
     ];
 
     /// Returns the JavaScript property name for this tag (e.g. `"$b"`).
@@ -105,6 +111,8 @@ impl PtrProp {
             Self::SplitElem => "$se",
             Self::BoxVal => "$v",
             Self::BoxDrop => "$d",
+            Self::RcStrong => "$rc",
+            Self::RcWeak => "$wc",
         }
     }
 
@@ -132,6 +140,8 @@ impl PtrProp {
             "$se" => Self::SplitElem,
             "$v" => Self::BoxVal,
             "$d" => Self::BoxDrop,
+            "$rc" => Self::RcStrong,
+            "$wc" => Self::RcWeak,
             _ => return None,
         })
     }

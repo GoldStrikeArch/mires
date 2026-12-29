@@ -211,6 +211,7 @@ pub(super) struct DevEsmEmitInput<'a> {
     pub(super) layout: &'a [FinalizedStep],
     pub(super) out_path: &'a Path,
     pub(super) test_main: Option<&'a str>,
+    pub(super) use_client: bool,
     pub(super) caches: Option<&'a crate::daemon::LinkCaches>,
 }
 
@@ -225,6 +226,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
         layout,
         out_path,
         test_main,
+        use_client,
         caches,
     } = input;
     let dev_esm_written = caches.map(|c| &c.dev_esm_written);
@@ -280,6 +282,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
             partition_list: &partition_list,
             has_globals,
             test_main,
+            use_client,
         },
         &mut graph,
     );
@@ -1503,6 +1506,7 @@ struct EntryBarrelSpec<'a, 'b> {
     partition_list: &'b [(String, Vec<usize>)],
     has_globals: bool,
     test_main: Option<&'b str>,
+    use_client: bool,
 }
 
 fn build_entry_barrel<'a>(
@@ -1519,6 +1523,7 @@ fn build_entry_barrel<'a>(
         partition_list,
         has_globals,
         test_main,
+        use_client,
     } = spec;
     let globals_exports = &mut graph.globals_exports;
     let part_exports = &mut graph.part_exports;
@@ -1623,7 +1628,11 @@ fn build_entry_barrel<'a>(
     let classes_js = synthesize_classes(opts, &class_unit, &no_renames);
     let uses_rt = opts.runtime_mode() != RuntimeMode::None && classes_js.contains(SHIM_NAMESPACE);
 
-    let mut js = prologue(stem);
+    let mut js = if use_client {
+        format!("\"use client\";\n{}", prologue(stem))
+    } else {
+        prologue(stem)
+    };
     if uses_rt {
         let spec = format!("./{parts_dir_name}/runtime.mjs");
         js.push_str("import * as __rt from ");
@@ -2443,6 +2452,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx.errors(), 0);
@@ -2506,6 +2516,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx.errors(), 0);
@@ -2653,6 +2664,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx.errors(), 0);
@@ -2747,6 +2759,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx1.errors(), 0);
@@ -2784,6 +2797,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx2.errors(), 0);
@@ -2929,6 +2943,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx1.errors(), 0);
@@ -2988,6 +3003,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx2.errors(), 0);
@@ -3018,6 +3034,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx3.errors(), 0);
@@ -3168,6 +3185,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: Some("my_test_main$h0000000000000005"),
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx.errors(), 0);
@@ -3240,6 +3258,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx.errors(), 0);
@@ -3317,6 +3336,7 @@ mod tests {
             layout: &layout_a,
             out_path: &bin_a,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx_a.errors(), 0);
@@ -3348,6 +3368,7 @@ mod tests {
             layout: &layout_b,
             out_path: &bin_b,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx_b.errors(), 0);
@@ -3437,6 +3458,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert!(dcx.errors() >= 1);
@@ -3517,6 +3539,7 @@ mod tests {
             layout: &layout_live,
             out_path: &out_live,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx_live.errors(), 0);
@@ -3533,6 +3556,7 @@ mod tests {
             layout: &layout_cached,
             out_path: &out_cached,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx_cached.errors(), 0);
@@ -3569,6 +3593,7 @@ mod tests {
             layout: &layout_cached,
             out_path: &out_cached,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx_warm.errors(), 0);
@@ -3592,6 +3617,7 @@ mod tests {
             layout: &layout_cached,
             out_path: &out_cached,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx_corrupt.errors(), 0);
@@ -3613,6 +3639,7 @@ mod tests {
             layout: &layout_cached,
             out_path: &out_cached,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx_nomap.errors(), 0);
@@ -3683,6 +3710,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: None,
         });
         assert_eq!(dcx.errors(), 0);
@@ -3735,6 +3763,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx1.errors(), 0);
@@ -3754,6 +3783,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx2.errors(), 0);
@@ -3790,6 +3820,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            use_client: false,
             caches: Some(&caches),
         });
         assert_eq!(dcx4.errors(), 0);
@@ -3826,6 +3857,7 @@ mod tests {
                 layout: &layout,
                 out_path: &out_path,
                 test_main: None,
+                use_client: false,
                 caches: None,
             });
             assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");

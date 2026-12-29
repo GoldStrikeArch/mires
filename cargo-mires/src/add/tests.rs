@@ -237,7 +237,8 @@ export default defineConfig({
         .expect("real plugins array should match");
     assert!(patched.contains("// plugins: [fakeComment()]"));
     assert!(patched.contains("const note = \"plugins: [fakeString()]\";"));
-    assert!(patched.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()],"));
+    assert!(patched
+        .contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),\n    react()\n  ],"));
 }
 
 #[test]
@@ -527,7 +528,7 @@ fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
         "nested rollupOptions.plugins must stay untouched:\n{patched}"
     );
     assert!(
-        patched.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]"),
+        patched.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),\n    react()\n]"),
         "top-level plugins must receive miresVitePlugin:\n{patched}"
     );
 
@@ -579,7 +580,7 @@ fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
     );
     assert!(
         patched_preceding.contains(
-            "defineConfig({ plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()] })"
+            "defineConfig({ plugins: [\n    miresVitePlugin({ crateDir: \".\" }),\n    react()\n] })"
         ),
         "exported defineConfig plugins should be patched:\n{patched_preceding}"
     );
@@ -593,7 +594,8 @@ fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
         "nested rollupOptions.plugins in arrow config must stay untouched:\n{patched_arrow}"
     );
     assert!(
-        patched_arrow.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]"),
+        patched_arrow
+            .contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),\n    react()\n]"),
         "top-level plugins in arrow config should be patched:\n{patched_arrow}"
     );
 
@@ -602,14 +604,16 @@ fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
         .expect("arrow block return Vite config should match");
     assert!(patched_block.contains("const helper = { plugins: [] };"));
     assert!(patched_block.contains("rollupOptions: { plugins: [] }"));
-    assert!(patched_block.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]"));
+    assert!(patched_block
+        .contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),\n    react()\n  ]"));
 
     // 5. Unambiguous `const config = ...; export default config;` resolves; reassigned fails closed.
     let via_ident = "const other = { plugins: [] };\nconst config: UserConfig = { plugins: [react()] };\nexport default config;\n";
     let patched_ident = patch_vite_config(via_ident, "miresVitePlugin({ crateDir: \".\" })")
         .expect("unambiguous exported binding should match");
     assert!(patched_ident.contains("const other = { plugins: [] };"));
-    assert!(patched_ident.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]"));
+    assert!(patched_ident
+        .contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),\n    react()\n]"));
 
     let reassigned =
         "let config = { plugins: [react()] };\nconfig = { plugins: [] };\nexport default config;\n";
@@ -659,7 +663,7 @@ fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
     .expect("esbuild top-level plugins should match");
     assert!(esb_patched.contains("const helper = { plugins: [] };"));
     assert!(esb_patched.contains("nested: { plugins: [] }"));
-    assert!(esb_patched.contains("plugins: [\n    miresEsbuildPlugin({ crateDir: \".\" }),]"));
+    assert!(esb_patched.contains("plugins: [\n    miresEsbuildPlugin({ crateDir: \".\" }),\n]"));
 }
 
 #[test]
@@ -1086,7 +1090,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
 
 #[test]
 fn add_nextjs_persists_use_client_in_cargo_metadata() {
-    // 1. Fresh Cargo.toml gets `[package.metadata.mires]` with `use-client = true`.
+    // 1. Fresh Cargo.toml gets `[package.metadata.mires]` with `use-client = "auto"`.
     let root = temp_dir("nextjs-use-client");
     fs::write(
         root.join("Cargo.toml"),
@@ -1105,9 +1109,9 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
     let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         cargo.contains(
-            "[package.metadata.mires]\nformat = \"esm\"\ndts = true\nuse-client = true\n"
+            "[package.metadata.mires]\nformat = \"esm\"\ndts = true\nuse-client = \"auto\"\n"
         ),
-        "expected use-client = true in [package.metadata.mires]:\n{cargo}"
+        "expected use-client = \"auto\" in [package.metadata.mires]:\n{cargo}"
     );
     // Idempotent on second run.
     let second = add_to_project(&opts).unwrap();
@@ -1116,7 +1120,7 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
         .iter()
         .all(|a| a.status == ActionStatus::Unchanged));
 
-    // 2. Existing `[package.metadata.mires]` without `use-client` gets `use-client = true` inserted.
+    // 2. Existing `[package.metadata.mires]` without `use-client` gets `use-client = "auto"` inserted.
     let deps = DependencySpecs::resolve(None).unwrap();
     let existing_meta = "[package]\nname = \"next-app\"\nversion = \"0.1.0\"\n\n[package.metadata.mires]\nformat = \"esm\"\ndts = true\n";
     let (patched, notes) = patch_cargo_toml(
@@ -1130,9 +1134,9 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
         },
     )
     .unwrap();
-    assert!(patched.contains("use-client = true"), "{patched}");
+    assert!(patched.contains("use-client = \"auto\""), "{patched}");
     assert!(
-        notes.iter().any(|n| n.contains("use-client = true")),
+        notes.iter().any(|n| n.contains("use-client = \"auto\"")),
         "{notes:?}"
     );
 
@@ -1150,7 +1154,7 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
     )
     .unwrap();
     assert!(kept.contains("use-client = false"), "{kept}");
-    assert!(!kept.contains("use-client = true"), "{kept}");
+    assert!(!kept.contains("use-client = \"auto\""), "{kept}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2254,7 +2258,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     )
     .unwrap();
     assert!(
-        patched.contains("mires = { 'js-dir' = \"../web\", use-client = true } # inline note"),
+        patched.contains("mires = { 'js-dir' = \"../web\", use-client = \"auto\" } # inline note"),
         "{patched}"
     );
     assert!(!patched.contains("[package.metadata.mires]"), "{patched}");
@@ -2276,7 +2280,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     )
     .unwrap();
     assert!(
-        patched_empty.contains("mires = { use-client = true, js-dir = \"web\" }"),
+        patched_empty.contains("mires = { use-client = \"auto\", js-dir = \"web\" }"),
         "{patched_empty}"
     );
     assert!(TomlDoc::parse(&patched_empty).is_ok(), "{patched_empty}");
@@ -2359,7 +2363,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     )
     .unwrap();
     assert!(
-        patched_dotted.contains("mires.use-client = true\n"),
+        patched_dotted.contains("mires.use-client = \"auto\"\n"),
         "{patched_dotted}"
     );
     assert!(
@@ -2700,4 +2704,771 @@ fn discovers_unambiguous_monorepo_sibling_js_app_and_rejects_ambiguity_atomicall
     assert!(!ws_crate.join("vite.config.ts").exists());
     assert!(ws_web.join("vite.config.ts").is_file());
     fs::remove_dir_all(&ws_only).unwrap();
+}
+
+#[test]
+fn add_init_rust_onboards_js_only_vite_react_app_atomically_and_idempotently() {
+    use crate::cli::AddInitRustOptions;
+
+    let app = temp_dir("init-rust-vite-app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    let orig_pkg = concat!(
+        "{\n",
+        "  \"name\": \"@acme/shop.web\",\n",
+        "  \"private\": true,\n",
+        "  \"scripts\": {\n",
+        "    \"dev\": \"vite\",\n",
+        "    \"build\": \"tsc -b && vite build\"\n",
+        "  },\n",
+        "  \"dependencies\": {\n",
+        "    \"react\": \"^19.0.0\",\n",
+        "    \"react-dom\": \"^19.0.0\"\n",
+        "  },\n",
+        "  \"devDependencies\": {\n",
+        "    \"@vitejs/plugin-react\": \"^6.0.0\",\n",
+        "    \"vite\": \"^8.0.0\"\n",
+        "  }\n",
+        "}\n",
+    );
+    let orig_vite = concat!(
+        "import { defineConfig } from \"vite\";\n",
+        "import react from \"@vitejs/plugin-react\";\n",
+        "\n",
+        "export default defineConfig({\n",
+        "  plugins: [react()],\n",
+        "});\n",
+    );
+    fs::write(app.join("package.json"), orig_pkg).unwrap();
+    fs::write(app.join("vite.config.ts"), orig_vite).unwrap();
+    fs::write(
+        app.join("src").join("App.tsx"),
+        "export function App() { return null; }\n",
+    )
+    .unwrap();
+
+    // 1. Without `--init-rust`, missing `Cargo.toml` fails closed with an `--init-rust` hint.
+    let err = add_to_project_with_cwd(
+        &AddCliOptions {
+            react: true,
+            vite: true,
+            ..AddCliOptions::default()
+        },
+        &app,
+    )
+    .expect_err("missing Cargo.toml without --init-rust must fail closed")
+    .to_string();
+    assert!(
+        err.contains("cargo mires add --init-rust --react --vite"),
+        "unexpected error hint: {err}"
+    );
+    assert!(!app.join("rust").exists());
+    assert_eq!(
+        fs::read_to_string(app.join("package.json")).unwrap(),
+        orig_pkg
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("vite.config.ts")).unwrap(),
+        orig_vite
+    );
+
+    // 2. `--init-rust --dry-run` plans all Rust + JS edits without touching the filesystem.
+    let opts = AddCliOptions {
+        init_rust: Some(AddInitRustOptions::default()),
+        react: true,
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let dry = add_to_project_with_cwd(
+        &AddCliOptions {
+            dry_run: true,
+            ..opts.clone()
+        },
+        &app,
+    )
+    .unwrap();
+    assert_eq!(dry.root, PathBuf::from("rust"));
+    assert_eq!(dry.package_name.as_deref(), Some("shop-web"));
+    assert!(dry.has_existing_exports);
+    assert!(dry
+        .actions
+        .iter()
+        .any(|a| a.path == PathBuf::from("rust").join("Cargo.toml")
+            && a.status == ActionStatus::Created));
+    assert!(dry.actions.iter().any(
+        |a| a.path == PathBuf::from("rust").join("src").join("lib.rs")
+            && a.status == ActionStatus::Created
+    ));
+    assert!(!app.join("rust").exists());
+    assert_eq!(
+        fs::read_to_string(app.join("package.json")).unwrap(),
+        orig_pkg
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("vite.config.ts")).unwrap(),
+        orig_vite
+    );
+    assert!(!app.join(".gitignore").exists());
+
+    // 3. Apply `--init-rust --react --vite` creates `./rust`, sets `js-dir = ".."`, patches Vite cleanly.
+    let applied = add_to_project_with_cwd(&opts, &app).unwrap();
+    assert_eq!(applied.root, PathBuf::from("rust"));
+    assert_eq!(applied.js_root, Some(PathBuf::from(".")));
+    assert_eq!(applied.package_name.as_deref(), Some("shop-web"));
+    assert!(applied.has_existing_exports);
+
+    let cargo = fs::read_to_string(app.join("rust").join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("name = \"shop-web\""), "{cargo}");
+    assert!(
+        cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"),
+        "{cargo}"
+    );
+    assert!(cargo.contains("mires = \"0.2\""), "{cargo}");
+    assert!(cargo.contains("mires-react = \"0.2\""), "{cargo}");
+    assert!(cargo.contains("mires-web = \"0.2\""), "{cargo}");
+    assert!(cargo.contains("js-dir = \"..\""), "{cargo}");
+
+    let lib_rs = fs::read_to_string(app.join("rust").join("src").join("lib.rs")).unwrap();
+    assert!(lib_rs.contains("use mires_react::prelude::*;"), "{lib_rs}");
+    assert!(
+        !lib_rs.contains("use mires::prelude::*;"),
+        "starter React component must not emit unused `mires::prelude::*` import:\n{lib_rs}"
+    );
+    assert!(lib_rs.contains("#[component(export)]"), "{lib_rs}");
+    assert!(lib_rs.contains("pub fn Counter("), "{lib_rs}");
+    assert!(lib_rs.contains("on_change: Callback<i32>"), "{lib_rs}");
+    assert!(
+        !app.join("src").join("lib.rs").exists(),
+        "JS app src/ must stay clean when defaulting to ./rust"
+    );
+
+    let pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(app.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(
+        pkg["scripts"]["build"],
+        "cargo mires types --manifest-path \"./rust/Cargo.toml\" --js-dir . && tsc -b && vite build"
+    );
+
+    let vite_cfg = fs::read_to_string(app.join("vite.config.ts")).unwrap();
+    assert!(
+        vite_cfg.contains(concat!(
+            "  plugins: [\n",
+            "    miresVitePlugin({\n",
+            "      crateDir: \"./rust\",\n",
+            "      reactRefresh: \"auto\",\n",
+            "    }),\n",
+            "    react()\n",
+            "  ],\n",
+        )),
+        "expected cleanly formatted plugins array:\n{vite_cfg}"
+    );
+    assert!(
+        !vite_cfg.contains("}),react()"),
+        "must never glue plugins without separator:\n{vite_cfg}"
+    );
+
+    assert_eq!(
+        next_steps_lines(&applied, &opts),
+        vec![
+            "npm install".to_owned(),
+            format!(
+                "cargo mires types --manifest-path {}",
+                PathBuf::from("rust").join("Cargo.toml").display()
+            ),
+            "npm run dev".to_owned(),
+            "Import in JS/TS: import { Counter } from \"virtual:mires\";".to_owned(),
+        ]
+    );
+
+    // 4. Re-running `--init-rust` is idempotent and preserves custom edits in `rust/src/lib.rs`.
+    let custom_lib = "pub fn custom_user_code() -> i32 { 42 }\n";
+    fs::write(app.join("rust").join("src").join("lib.rs"), custom_lib).unwrap();
+    let rerun = add_to_project_with_cwd(&opts, &app).unwrap();
+    assert!(
+        rerun
+            .actions
+            .iter()
+            .all(|a| a.status == ActionStatus::Unchanged),
+        "expected idempotent rerun: {:?}",
+        rerun.actions
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("rust").join("src").join("lib.rs")).unwrap(),
+        custom_lib
+    );
+
+    // 5. Conflicting `--name` on already-initialized crate fails closed.
+    let conflict = add_to_project_with_cwd(
+        &AddCliOptions {
+            init_rust: Some(AddInitRustOptions {
+                name: Some("other-name".to_owned()),
+                example: false,
+            }),
+            ..opts
+        },
+        &app,
+    )
+    .expect_err("conflicting --name must fail closed")
+    .to_string();
+    assert!(
+        conflict.contains("conflicts with `--name other-name`"),
+        "{conflict}"
+    );
+
+    fs::remove_dir_all(&app).unwrap();
+}
+
+#[test]
+fn add_init_rust_explicit_dot_and_explicit_subdir_and_examples() {
+    use crate::cli::AddInitRustOptions;
+
+    // 1. Explicit `.` initializes colocated crate in the JS app root without overwriting `src/App.tsx`.
+    let app = temp_dir("init-rust-dot");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("package.json"),
+        "{\n  \"name\": \"colocated-app\",\n  \"devDependencies\": {\n    \"vite\": \"^8.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({\n  plugins: [],\n});\n",
+    )
+    .unwrap();
+    let app_tsx = "export const App = () => <div />;\n";
+    fs::write(app.join("src").join("App.tsx"), app_tsx).unwrap();
+
+    let dot_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        init_rust: Some(AddInitRustOptions::default()),
+        react: true,
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let report = add_to_project_with_cwd(&dot_opts, &app).unwrap();
+    assert_eq!(report.root, PathBuf::from("."));
+    assert_eq!(report.package_name.as_deref(), Some("colocated-app"));
+    assert!(app.join("Cargo.toml").is_file());
+    assert!(app.join("src").join("lib.rs").is_file());
+    assert_eq!(
+        fs::read_to_string(app.join("src").join("App.tsx")).unwrap(),
+        app_tsx
+    );
+    assert!(!app.join("rust").exists());
+
+    let cargo = fs::read_to_string(app.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("name = \"colocated-app\""), "{cargo}");
+    assert!(
+        !cargo.contains("js-dir"),
+        "colocated crate should omit js-dir:\n{cargo}"
+    );
+    let vite_cfg = fs::read_to_string(app.join("vite.config.ts")).unwrap();
+    assert!(vite_cfg.contains("crateDir: \".\""), "{vite_cfg}");
+    assert!(vite_cfg.contains("react(),"), "{vite_cfg}");
+    assert!(
+        vite_cfg.contains("\n  ],\n"),
+        "empty plugins array should close cleanly on its own indented line:\n{vite_cfg}"
+    );
+
+    fs::remove_dir_all(&app).unwrap();
+
+    // 2. Explicit subdirectory `crates/ui --init-rust --example --react --vite`.
+    let mono = temp_dir("init-rust-subdir");
+    fs::write(
+        mono.join("package.json"),
+        "{\"name\": \"host-app\", \"devDependencies\": {\"vite\": \"^8.0.0\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        mono.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nimport react from \"@vitejs/plugin-react\";\nexport default defineConfig({\n  plugins: [react()],\n});\n",
+    )
+    .unwrap();
+    let subdir_opts = AddCliOptions {
+        path: PathBuf::from("crates").join("ui"),
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: true,
+        }),
+        react: true,
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    add_to_project_with_cwd(&subdir_opts, &mono).unwrap();
+
+    let ui_cargo = fs::read_to_string(mono.join("crates").join("ui").join("Cargo.toml")).unwrap();
+    assert!(ui_cargo.contains("name = \"ui\""), "{ui_cargo}");
+    assert!(ui_cargo.contains("js-dir = \"../..\""), "{ui_cargo}");
+    let ui_lib =
+        fs::read_to_string(mono.join("crates").join("ui").join("src").join("lib.rs")).unwrap();
+    assert!(ui_lib.contains("pub fn CounterCard("), "{ui_lib}");
+    assert!(ui_lib.contains("children: ReactNode"), "{ui_lib}");
+    assert!(ui_lib.contains("on_change: Callback<i32>"), "{ui_lib}");
+    assert!(!ui_lib.contains("use mires::prelude::*;"), "{ui_lib}");
+    let mono_vite = fs::read_to_string(mono.join("vite.config.ts")).unwrap();
+    assert!(
+        mono_vite.contains("crateDir: \"./crates/ui\""),
+        "{mono_vite}"
+    );
+
+    fs::remove_dir_all(&mono).unwrap();
+
+    // 3. Non-React `--init-rust` generates clean `greet` (and with `--example`, `mapNames`),
+    //    while invalid `package.json` names fail closed without writing anything.
+    let lib_dir = temp_dir("init-rust-non-react");
+    fs::write(lib_dir.join("package.json"), "{\"name\": \"123-bad\"}\n").unwrap();
+    let bad_err = add_to_project_with_cwd(
+        &AddCliOptions {
+            init_rust: Some(AddInitRustOptions::default()),
+            ..AddCliOptions::default()
+        },
+        &lib_dir,
+    )
+    .expect_err("invalid npm name must fail closed")
+    .to_string();
+    assert!(bad_err.contains("123-bad"), "{bad_err}");
+    assert!(!lib_dir.join("rust").exists());
+
+    // Explicit `--name` overrides the invalid `package.json` name.
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            init_rust: Some(AddInitRustOptions {
+                name: Some("good_lib".to_owned()),
+                example: false,
+            }),
+            ..AddCliOptions::default()
+        },
+        &lib_dir,
+    )
+    .unwrap();
+    let lib_cargo = fs::read_to_string(lib_dir.join("rust").join("Cargo.toml")).unwrap();
+    assert!(lib_cargo.contains("name = \"good_lib\""), "{lib_cargo}");
+    assert!(lib_cargo.contains("js-dir = \"..\""), "{lib_cargo}");
+    let lib_src = fs::read_to_string(lib_dir.join("rust").join("src").join("lib.rs")).unwrap();
+    assert!(lib_src.contains("use mires::prelude::*;"), "{lib_src}");
+    assert!(lib_src.contains("pub fn greet("), "{lib_src}");
+
+    // Atomic failure: unpatchable Vite config leaves newly-planned crate completely uncreated.
+    let atomic_dir = temp_dir("init-rust-atomic-fail");
+    fs::write(
+        atomic_dir.join("package.json"),
+        "{\"name\": \"atomic-app\", \"devDependencies\": {\"vite\": \"^8.0.0\"}}\n",
+    )
+    .unwrap();
+    let unpatchable = "export default { plugins: makePlugins() };\n";
+    fs::write(atomic_dir.join("vite.config.ts"), unpatchable).unwrap();
+    let atomic_err = add_to_project_with_cwd(
+        &AddCliOptions {
+            init_rust: Some(AddInitRustOptions::default()),
+            react: true,
+            vite: true,
+            ..AddCliOptions::default()
+        },
+        &atomic_dir,
+    )
+    .expect_err("unpatchable Vite config must fail atomically")
+    .to_string();
+    assert!(
+        atomic_err.contains("no files were modified"),
+        "{atomic_err}"
+    );
+    assert!(
+        !atomic_dir.join("rust").exists(),
+        "failed --init-rust must not leave partial ./rust directory"
+    );
+
+    fs::remove_dir_all(&lib_dir).unwrap();
+    fs::remove_dir_all(&atomic_dir).unwrap();
+}
+
+#[test]
+fn vite_config_plugins_formatting_handles_inline_empty_multiline_and_4space_indent() {
+    // 1. Inline `plugins: [react()]` -> clean multiline separation with matching 2-space closing indent.
+    let inline = concat!(
+        "import { defineConfig } from \"vite\";\n",
+        "import react from \"@vitejs/plugin-react\";\n",
+        "\n",
+        "export default defineConfig({\n",
+        "  plugins: [react()],\n",
+        "});\n",
+    );
+    let patched_inline = patch_vite_config(
+        inline,
+        "miresVitePlugin({\n      crateDir: \".\",\n      reactRefresh: \"auto\",\n    })",
+    )
+    .unwrap();
+    assert_eq!(
+        patched_inline,
+        concat!(
+            "import { miresVitePlugin } from \"unplugin-mires/vite\";\n",
+            "import { defineConfig } from \"vite\";\n",
+            "import react from \"@vitejs/plugin-react\";\n",
+            "\n",
+            "export default defineConfig({\n",
+            "  plugins: [\n",
+            "    miresVitePlugin({\n",
+            "      crateDir: \".\",\n",
+            "      reactRefresh: \"auto\",\n",
+            "    }),\n",
+            "    react()\n",
+            "  ],\n",
+            "});\n",
+        )
+    );
+
+    // 2. Empty `plugins: []` -> clean multiline block.
+    let empty = "export default defineConfig({\n  plugins: [],\n});\n";
+    let patched_empty =
+        patch_vite_config(empty, "miresVitePlugin({\n      crateDir: \".\",\n    })").unwrap();
+    assert_eq!(
+        patched_empty,
+        concat!(
+            "import { miresVitePlugin } from \"unplugin-mires/vite\";\n",
+            "export default defineConfig({\n",
+            "  plugins: [\n",
+            "    miresVitePlugin({\n",
+            "      crateDir: \".\",\n",
+            "    }),\n",
+            "  ],\n",
+            "});\n",
+        )
+    );
+
+    // 3. Already-multiline `plugins: [\n    react(),\n  ]` preserves existing lines verbatim.
+    let multiline = "export default defineConfig({\n  plugins: [\n    react(),\n  ],\n});\n";
+    let patched_multi = patch_vite_config(
+        multiline,
+        "miresVitePlugin({\n      crateDir: \".\",\n    })",
+    )
+    .unwrap();
+    assert_eq!(
+        patched_multi,
+        concat!(
+            "import { miresVitePlugin } from \"unplugin-mires/vite\";\n",
+            "export default defineConfig({\n",
+            "  plugins: [\n",
+            "    miresVitePlugin({\n",
+            "      crateDir: \".\",\n",
+            "    }),\n",
+            "    react(),\n",
+            "  ],\n",
+            "});\n",
+        )
+    );
+
+    // 4. 4-space indented config aligns inserted multi-line plugin call cleanly.
+    let four_space = "export default defineConfig({\n    plugins: [react()],\n});\n";
+    let patched_4sp = patch_vite_config(
+        four_space,
+        "miresVitePlugin({\n      crateDir: \".\",\n    })",
+    )
+    .unwrap();
+    assert_eq!(
+        patched_4sp,
+        concat!(
+            "import { miresVitePlugin } from \"unplugin-mires/vite\";\n",
+            "export default defineConfig({\n",
+            "    plugins: [\n",
+            "      miresVitePlugin({\n",
+            "        crateDir: \".\",\n",
+            "      }),\n",
+            "      react()\n",
+            "    ],\n",
+            "});\n",
+        )
+    );
+}
+
+#[test]
+fn workspace_member_glob_matching_and_exclude_precedence() {
+    use super::cargo_toml::{workspace_relation_for_rel_path, WorkspaceRelation};
+
+    let ws = concat!(
+        "[workspace]\n",
+        "resolver = \"2\"\n",
+        "members = [\"crates/*\", \"packages/**\", \"apps/app-?\", \"tools/[ab]*\"]\n",
+        "exclude = [\"crates/excluded\", \"packages/legacy/*\"]\n",
+    );
+
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/ui"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/ui/nested"),
+        WorkspaceRelation::NotInMembers
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "apps/web/rust"),
+        WorkspaceRelation::NotInMembers
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "packages/deep/sub/crate"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "apps/app-1"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "apps/app-10"),
+        WorkspaceRelation::NotInMembers
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "tools/alpha"),
+        WorkspaceRelation::Member
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "tools/gamma"),
+        WorkspaceRelation::NotInMembers
+    );
+    // `exclude` takes precedence over `members` and applies to descendants.
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/excluded"),
+        WorkspaceRelation::Excluded
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "crates/excluded/sub"),
+        WorkspaceRelation::Excluded
+    );
+    assert_eq!(
+        workspace_relation_for_rel_path(ws, "packages/legacy/old/rust"),
+        WorkspaceRelation::Excluded
+    );
+}
+
+#[test]
+fn add_init_rust_inside_unmatching_ancestor_workspace_emits_standalone_workspace_table() {
+    use crate::cli::AddInitRustOptions;
+    use std::process::Command;
+
+    let repo = temp_dir("init-rust-unmatching-workspace");
+    let crates_core = repo.join("crates").join("core");
+    let web_dir = repo.join("apps").join("web");
+    fs::create_dir_all(crates_core.join("src")).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"ignored/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        crates_core.join("Cargo.toml"),
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crates_core.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        web_dir.join("package.json"),
+        "{\n  \"name\": \"web\",\n  \"devDependencies\": { \"vite\": \"^8.0.0\" }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        web_dir.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({ plugins: [] });\n",
+    )
+    .unwrap();
+
+    // 1. Running `cargo mires add --init-rust --vite` inside `monorepo/apps/web/` (NOT matched by
+    //    `members = ["crates/*"]`) creates `apps/web/rust/Cargo.toml` WITH `[workspace]` so Cargo
+    //    accepts it as a valid standalone root and Next steps uses `--manifest-path`.
+    let web_opts = AddCliOptions {
+        vite: true,
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let report = add_to_project_with_cwd(&web_opts, &web_dir).unwrap();
+    let rust_manifest = web_dir.join("rust").join("Cargo.toml");
+    let cargo_text = fs::read_to_string(&rust_manifest).unwrap();
+    assert!(
+        cargo_text.contains("[workspace]\n"),
+        "generated Cargo.toml outside ancestor workspace members must declare [workspace]:\n{cargo_text}"
+    );
+    assert_eq!(report.workspace_membership, WorkspaceMembership::Standalone);
+
+    let steps = next_steps_lines(&report, &web_opts);
+    let expected_manifest = PathBuf::from("rust")
+        .join("Cargo.toml")
+        .display()
+        .to_string();
+    assert!(
+        steps.iter().any(|line| {
+            line == &format!("cargo mires types --manifest-path {expected_manifest}")
+        }),
+        "Next steps must use --manifest-path, got: {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|line| !line.contains(" -p ")),
+        "Next steps must NOT emit bogus `-p` flag, got: {steps:?}"
+    );
+
+    let meta_out = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&rust_manifest)
+        .output()
+        .expect("spawn cargo metadata");
+    assert!(
+        meta_out.status.success(),
+        "cargo metadata must succeed for generated standalone crate:\nstderr: {}",
+        String::from_utf8_lossy(&meta_out.stderr)
+    );
+
+    // Re-running is idempotent and preserves Standalone membership.
+    let rerun = add_to_project_with_cwd(&web_opts, &web_dir).unwrap();
+    assert_eq!(rerun.workspace_membership, WorkspaceMembership::Standalone);
+    assert!(rerun
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    // 2. Excluded path (`ignored/demo`) also emits `[workspace]` and validates with Cargo.
+    let excluded_opts = AddCliOptions {
+        path: PathBuf::from("ignored").join("demo"),
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let excluded_report = add_to_project_with_cwd(&excluded_opts, &repo).unwrap();
+    let excluded_manifest = repo.join("ignored").join("demo").join("Cargo.toml");
+    assert!(fs::read_to_string(&excluded_manifest)
+        .unwrap()
+        .contains("[workspace]\n"));
+    assert_eq!(
+        excluded_report.workspace_membership,
+        WorkspaceMembership::Standalone
+    );
+    let excluded_meta = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&excluded_manifest)
+        .output()
+        .expect("spawn cargo metadata");
+    assert!(
+        excluded_meta.status.success(),
+        "cargo metadata failed for excluded crate:\n{}",
+        String::from_utf8_lossy(&excluded_meta.stderr)
+    );
+
+    // 3. Path matching `members = ["crates/*"]` (`crates/web-ui`) joins the workspace cleanly
+    //    WITHOUT emitting `[workspace]`, and Next steps uses `-p web-ui`.
+    let member_opts = AddCliOptions {
+        path: PathBuf::from("crates").join("web-ui"),
+        init_rust: Some(AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let member_report = add_to_project_with_cwd(&member_opts, &repo).unwrap();
+    let member_manifest = repo.join("crates").join("web-ui").join("Cargo.toml");
+    let member_cargo = fs::read_to_string(&member_manifest).unwrap();
+    assert!(
+        !member_cargo.contains("[workspace]"),
+        "crate matching ancestor workspace members should join workspace:\n{member_cargo}"
+    );
+    assert_eq!(
+        member_report.workspace_membership,
+        WorkspaceMembership::SameWorkspace
+    );
+    assert!(
+        next_steps_lines(&member_report, &member_opts)
+            .iter()
+            .any(|line| line.contains(" -p web-ui")),
+        "workspace member Next steps should use -p web-ui"
+    );
+    let member_meta = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&member_manifest)
+        .output()
+        .expect("spawn cargo metadata");
+    assert!(
+        member_meta.status.success(),
+        "cargo metadata failed for new workspace member:\n{}",
+        String::from_utf8_lossy(&member_meta.stderr)
+    );
+
+    fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn init_rust_next_steps_includes_matching_import_snippet_and_skips_when_lib_existed() {
+    let dir = temp_dir("init-rust-import-hint");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+
+    // 1. `--init-rust --react --example --vite` -> `CounterCard` from `"virtual:mires"`.
+    let vite_app = dir.join("vite-app");
+    fs::create_dir_all(&vite_app).unwrap();
+    fs::write(
+        vite_app.join("package.json"),
+        r#"{"name": "vite-app", "type": "module", "dependencies": {"react": "^19.0.0"}}"#,
+    )
+    .unwrap();
+    let vite_opts = AddCliOptions {
+        init_rust: Some(crate::cli::AddInitRustOptions {
+            name: None,
+            example: true,
+        }),
+        react: true,
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let vite_report = add_to_project_with_cwd(&vite_opts, &vite_app).unwrap();
+    let vite_steps = next_steps_lines(&vite_report, &vite_opts);
+    assert!(
+        vite_steps
+            .iter()
+            .any(|l| l.contains(r#"import { CounterCard } from "virtual:mires";"#)),
+        "expected CounterCard virtual:mires import hint, got: {vite_steps:?}"
+    );
+
+    // Re-running when `src/lib.rs` already exists must NOT emit the starter import hint.
+    let rerun_report = add_to_project_with_cwd(&vite_opts, &vite_app).unwrap();
+    let rerun_steps = next_steps_lines(&rerun_report, &vite_opts);
+    assert!(
+        rerun_steps.iter().all(|l| !l.contains("import {")),
+        "existing src/lib.rs must not emit starter import hint: {rerun_steps:?}"
+    );
+
+    // 2. `--init-rust` without bundler -> `greet` from `./target/mires/<crate>.mjs`.
+    let plain_app = dir.join("my-calc");
+    fs::create_dir_all(&plain_app).unwrap();
+    let plain_opts = AddCliOptions {
+        init_rust: Some(crate::cli::AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let plain_report = add_to_project_with_cwd(&plain_opts, &plain_app).unwrap();
+    let plain_steps = next_steps_lines(&plain_report, &plain_opts);
+    assert!(
+        plain_steps
+            .iter()
+            .any(|l| l.contains(r#"import { greet } from "./target/mires/my_calc.mjs";"#)),
+        "expected greet target/mires import hint, got: {plain_steps:?}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
 }

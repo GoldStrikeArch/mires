@@ -115,6 +115,7 @@ pub(crate) struct ThinLtoRunResult {
 /// Read-only lowering parameters shared across `build_funcs` and Phase C in [`ThinLtoLowerer`].
 pub(crate) struct ThinLtoLowerEnv<'a> {
     pub(crate) opts: &'a Opts,
+    pub(crate) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(crate) items: &'a ItemIndex,
     pub(crate) drop_glue: &'a DropGlueIndex,
     pub(crate) vec_oob_asserts: &'a VecOobAssertIndex,
@@ -449,6 +450,7 @@ pub(crate) struct ThinLtoRunInput<'a> {
     pub(crate) dcx: &'a Sink,
     pub(crate) reachable: &'a [JsName],
     pub(crate) opts: &'a Opts,
+    pub(crate) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(crate) cache_dir: Option<&'a std::path::Path>,
     pub(crate) cgu_map: &'a partition::CguPartitionMap,
     pub(crate) caches: Option<&'a crate::daemon::LinkCaches>,
@@ -464,6 +466,7 @@ pub(crate) fn run_thin_lto_with_cgu(
         dcx,
         reachable,
         opts,
+        devirt_policy,
         cache_dir,
         cgu_map,
         caches,
@@ -492,6 +495,7 @@ pub(crate) fn run_thin_lto_with_cgu(
                 dcx,
                 reachable,
                 opts,
+                devirt_policy,
                 bigint_prefix: bigint_prefix.as_deref(),
                 cgu_map,
                 cache: cache.as_ref(),
@@ -618,6 +622,7 @@ pub(crate) fn run_thin_lto_with_cgu(
             partitions: &partitions,
             plan: &mut plan,
             opts,
+            devirt_policy,
             runner,
             cache: cache.as_ref(),
             ram_caches,
@@ -1708,6 +1713,7 @@ fn js_facts_semantically_equal(
         peeled,
         byte_element,
         shape,
+        is_freeze,
     } = a;
     *is_indirect == b.is_indirect
         && *needs_clone == b.needs_clone
@@ -1715,6 +1721,7 @@ fn js_facts_semantically_equal(
         && *transparent == b.transparent
         && *peeled == b.peeled
         && *byte_element == b.byte_element
+        && *is_freeze == b.is_freeze
         && match (shape, &b.shape) {
             (JsShape::Plain, JsShape::Plain) => true,
             (JsShape::Int(ia), JsShape::Int(ib)) => ia == ib,
@@ -3367,17 +3374,28 @@ pub(super) fn hash_type_closure(
         let layout_bytes =
             postcard::to_allocvec(&desc.layout).expect("LayoutFacts serialization is infallible");
         hash_bytes_lp(hasher, &layout_bytes);
+        let mires_object::jir::types::JsFacts {
+            is_indirect,
+            needs_clone,
+            crosses_transparent_union,
+            transparent,
+            peeled,
+            byte_element,
+            shape,
+            is_freeze,
+        } = &desc.js;
         hasher.write(&[
-            u8::from(desc.js.is_indirect),
-            u8::from(desc.js.needs_clone),
-            u8::from(desc.js.crosses_transparent_union),
-            u8::from(desc.js.byte_element),
+            u8::from(*is_indirect),
+            u8::from(*needs_clone),
+            u8::from(*crosses_transparent_union),
+            u8::from(*byte_element),
+            u8::from(*is_freeze),
         ]);
-        hasher.write(&desc.js.peeled.0.to_le_bytes());
-        if visited.insert(desc.js.peeled) {
-            queue.push_back(desc.js.peeled);
+        hasher.write(&peeled.0.to_le_bytes());
+        if visited.insert(*peeled) {
+            queue.push_back(*peeled);
         }
-        if let Some(tf) = desc.js.transparent {
+        if let Some(tf) = transparent {
             hasher.write(&[1]);
             hasher.write(&tf.field.as_u32().to_le_bytes());
             hasher.write(&tf.ty.0.to_le_bytes());
@@ -3387,7 +3405,7 @@ pub(super) fn hash_type_closure(
         } else {
             hasher.write(&[0]);
         }
-        hash_js_shape(hasher, &desc.js.shape, interns, &mut queue, &mut visited);
+        hash_js_shape(hasher, shape, interns, &mut queue, &mut visited);
         hash_type_kind(hasher, &desc.kind, interns, &mut queue, &mut visited);
     }
 }

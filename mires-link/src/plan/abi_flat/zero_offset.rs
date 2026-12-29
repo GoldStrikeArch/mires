@@ -1206,10 +1206,10 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     }
 }
 
-const MIXED_ZERO_CLONE_MAX_OPS: usize = 320;
-const MIXED_ZERO_CLONE_MAX_BLOCKS: usize = 64;
+const MIXED_ZERO_CLONE_MAX_OPS: usize = 512;
+const MIXED_ZERO_CLONE_MAX_BLOCKS: usize = 96;
 const MIXED_ZERO_CLONE_MAX_COUNT: usize = 16;
-const MIXED_ZERO_CLONE_TOTAL_OP_CAP: usize = 4_096;
+const MIXED_ZERO_CLONE_TOTAL_OP_CAP: usize = 8_192;
 
 fn remaining_non_zero_slice_slots(sig: &FlatSig) -> Vec<SliceSlot> {
     let mut slots = Vec::new();
@@ -2321,7 +2321,10 @@ fn value_is_zero_offset_slice(
                 | StandardOperation::NativeVecAsMutSlice
                 | StandardOperation::VecAsSlice
                 | StandardOperation::VecAsMutSlice,
-            ) => receiver_is_native_global_vec(body, args),
+            ) => {
+                receiver_is_native_global_vec(body, args)
+                    || matches!(callee, RCallee::Direct { item, .. } if ret_zero.contains(item))
+            }
             CallSemantic::Ordinary => match callee {
                 RCallee::Direct { item, .. } => ret_zero.contains(item),
                 _ => false,

@@ -494,12 +494,17 @@ enum HoistKey {
     PodDag(String),
     BstrBytesConst(String),
     BstrConstSlot(String),
+    EmptySlice(u32),
 }
 
 impl HoistKey {
     fn qualifies(&self, expr: &Expr, usage: ConstUsage) -> bool {
         match self {
-            Self::U8Lut(_) | Self::Loc(_) | Self::PureFactory(_) | Self::PodDag(_) => true,
+            Self::U8Lut(_)
+            | Self::Loc(_)
+            | Self::PureFactory(_)
+            | Self::PodDag(_)
+            | Self::EmptySlice(_) => true,
             Self::Bstr(_) | Self::BstrBytesConst(_) | Self::BstrConstSlot(_) => {
                 usage.in_loop || usage.count >= 2
             }
@@ -517,7 +522,10 @@ impl HoistKey {
         bstr_strings
             && !matches!(
                 self,
-                Self::PodDag(_) | Self::BstrBytesConst(_) | Self::BstrConstSlot(_)
+                Self::PodDag(_)
+                    | Self::BstrBytesConst(_)
+                    | Self::BstrConstSlot(_)
+                    | Self::EmptySlice(_)
             )
     }
 }
@@ -633,6 +641,82 @@ fn bstr_bytes_const_lit(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// Matches a 2-arg constant empty dangling slice constructor `__rt.slice_from_parts(align, 0)` or
+/// `__rt.sfp(align, 0)` where `align` is a finite positive integer alignment in `1..4096` and
+/// `len === 0`. Returns `Some(align)`.
+fn empty_dangling_slice_call_align(callee: &Expr, args: &[ArgOrElem]) -> Option<u32> {
+    let Expr::Member(obj, member) = callee else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt")
+        || !matches!(
+            ShimHelper::from_name(member),
+            Some(ShimHelper::SliceFromParts | ShimHelper::Sfp)
+        )
+    {
+        return None;
+    }
+    match args {
+        [ArgOrElem::Value(Expr::Num(align)), ArgOrElem::Value(Expr::Num(len))]
+            if align.is_finite()
+                && align.fract() == 0.0
+                && !align.is_sign_negative()
+                && *align >= 1.0
+                && *align < 4096.0
+                && *len == 0.0
+                && !len.is_sign_negative() =>
+        {
+            Some(*align as u32)
+        }
+        _ => None,
+    }
+}
+
+fn empty_dangling_slice_align(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Call(callee, args) => empty_dangling_slice_call_align(callee, args),
+        _ => None,
+    }
+}
+
+fn canonical_empty_slice_init(align: u32) -> Expr {
+    jsast::rt_call(
+        ShimHelper::SliceFromParts.js_name(),
+        vec![jsast::num(align as f64), jsast::num(0.0)],
+    )
+}
+
+/// Collects local identifiers whose object properties or elements are assigned in place inside
+/// `stmts` (`x.$b = ...`, `x.$o = ...`, `x.$l = ...`, `x[k] = ...`, or compound assignments).
+/// Fail-closed guard: never hoist a constant empty slice bound directly to a local whose fields
+/// are mutated in place.
+fn collect_prop_mutated_locals(stmts: &[Stmt]) -> BTreeSet<String> {
+    struct Scan {
+        out: BTreeSet<String>,
+    }
+    impl Visit for Scan {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+                    AssignTarget::Member { object, .. } | AssignTarget::Index(object, _) => {
+                        if let Expr::Ident(id) = object.as_ref() {
+                            self.out.insert(id.clone());
+                        }
+                    }
+                    AssignTarget::Ident(_) => {}
+                },
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        out: BTreeSet::new(),
+    };
+    scan.visit_stmts(stmts);
+    scan.out
+}
+
 fn bstr_const_slot_lit(expr: &Expr) -> Option<&str> {
     let Expr::Object(entries) = expr else {
         return None;
@@ -709,6 +793,7 @@ enum FastHoistTag {
     PodDag,
     BstrBytesConst,
     BstrConstSlot,
+    EmptySlice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -737,12 +822,23 @@ fn fast_str_hoist_key(tag: FastHoistTag, s: &str) -> FastHoistKey {
     }
 }
 
+#[inline]
+fn fast_u32_hoist_key(tag: FastHoistTag, value: u32) -> FastHoistKey {
+    let mut hasher = Hasher128::new();
+    hasher.write(&value.to_le_bytes());
+    FastHoistKey {
+        tag,
+        hash: hasher.finish(),
+    }
+}
+
 fn fast_tag_qualifies(tag: FastHoistTag, expr: &Expr, usage: ConstUsage) -> bool {
     match tag {
         FastHoistTag::U8Lut
         | FastHoistTag::Loc
         | FastHoistTag::PureFactory
-        | FastHoistTag::PodDag => true,
+        | FastHoistTag::PodDag
+        | FastHoistTag::EmptySlice => true,
         FastHoistTag::Bstr | FastHoistTag::BstrBytesConst | FastHoistTag::BstrConstSlot => {
             usage.in_loop || usage.count >= 2
         }
@@ -776,6 +872,9 @@ fn to_canonical_hoist_key(tag: FastHoistTag, expr: &Expr) -> HoistKey {
             bstr_const_slot_lit(expr)
                 .expect("invariant: BstrConstSlot expr")
                 .to_owned(),
+        ),
+        FastHoistTag::EmptySlice => HoistKey::EmptySlice(
+            empty_dangling_slice_align(expr).expect("invariant: EmptySlice expr"),
         ),
     }
 }
@@ -1086,9 +1185,15 @@ struct HoistPolicy {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-item AST scan flags cached across Pass 1 collection"
+)]
 struct CollectorItemState<'a> {
     current_decl: Option<&'a Stmt>,
     allow_u8_lut_cache: Option<bool>,
+    mutated_slice_locals_cache: Option<BTreeSet<String>>,
+    in_fn_body: bool,
     unreachable: bool,
     u8_lut: bool,
     scalar_arr_bstr: bool,
@@ -1108,10 +1213,26 @@ impl<'a> HoistCollector<'a> {
     fn reset_item(&mut self, decl: &'a Stmt) {
         self.item.current_decl = Some(decl);
         self.item.allow_u8_lut_cache = None;
+        self.item.mutated_slice_locals_cache = None;
+        self.item.in_fn_body = false;
         self.item.unreachable = false;
         self.item.u8_lut = false;
         self.item.scalar_arr_bstr = false;
         self.item.keys.clear();
+    }
+
+    fn is_mutated_slice_local(&mut self, ident: &str) -> bool {
+        if self.item.mutated_slice_locals_cache.is_none() {
+            let set = match self.item.current_decl {
+                Some(Stmt::FunctionDecl { body, .. }) => collect_prop_mutated_locals(body),
+                _ => BTreeSet::new(),
+            };
+            self.item.mutated_slice_locals_cache = Some(set);
+        }
+        self.item
+            .mutated_slice_locals_cache
+            .as_ref()
+            .is_some_and(|s| s.contains(ident))
     }
 
     fn take_item_hit(&mut self, idx: usize) -> Option<Pass2ItemHit> {
@@ -1169,6 +1290,28 @@ impl<'a> HoistCollector<'a> {
 impl Visit for HoistCollector<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::FunctionDecl { body, .. } => {
+                let prev = self.item.in_fn_body;
+                self.item.in_fn_body = true;
+                self.visit_stmts(body);
+                self.item.in_fn_body = prev;
+            }
+            Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs)
+                if self.item.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) => {}
+            Stmt::Lets(decls) if self.item.in_fn_body => {
+                for (name, init) in decls {
+                    if let Some(rhs) = init {
+                        if empty_dangling_slice_align(rhs).is_some()
+                            && self.is_mutated_slice_local(name)
+                        {
+                            continue;
+                        }
+                        self.visit_expr(rhs);
+                    }
+                }
+            }
             Stmt::Throw(e) => {
                 if is_unreachable_abort_expr(e) {
                     self.unreachable_throws += 1;
@@ -1196,6 +1339,22 @@ impl Visit for HoistCollector<'_> {
 
     fn visit_expr(&mut self, expr: &Expr) {
         match expr {
+            Expr::Assign(AssignTarget::Ident(name), rhs)
+                if self.item.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) =>
+            {
+                return;
+            }
+            Expr::Assign(AssignTarget::Member { object, .. }, rhs)
+            | Expr::Assign(AssignTarget::Index(object, _), rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Member { object, .. }, rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Index(object, _), rhs)
+                if self.item.in_fn_body && empty_dangling_slice_align(object).is_some() =>
+            {
+                self.visit_expr(rhs);
+                return;
+            }
             Expr::Object(_) if is_location_object(expr) => {
                 self.record(fast_expr_hoist_key(FastHoistTag::Loc, expr), expr);
                 return;
@@ -1232,6 +1391,15 @@ impl Visit for HoistCollector<'_> {
                 if let Some(lit) = bstr_bytes_const_lit(expr) {
                     self.record(fast_str_hoist_key(FastHoistTag::BstrBytesConst, lit), expr);
                     return;
+                }
+                if self.item.in_fn_body {
+                    if let Some(align) = empty_dangling_slice_align(expr) {
+                        self.record(
+                            fast_u32_hoist_key(FastHoistTag::EmptySlice, align),
+                            &canonical_empty_slice_init(align),
+                        );
+                        return;
+                    }
                 }
                 if let Some((helper, args)) = ast_util::rt_call(expr) {
                     if let Some(dag_idx) = pod_dag_arg_index(helper) {
@@ -1287,9 +1455,22 @@ fn expr_may_reference_ident(expr: &Expr) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EmptySliceHoistMode {
+    None,
+    TrackMutatedLocals,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-item AST rewrite mode and mutation-tracking flags"
+)]
 struct HoistRewriter<'a> {
     policy: HoistPolicy,
     allow_u8_lut: bool,
+    in_fn_body: bool,
+    empty_slice_mode: EmptySliceHoistMode,
+    mutated_slice_locals: Option<BTreeSet<String>>,
     current_item: &'a str,
     shadowed: BTreeSet<String>,
     const_map: &'a LookupMap<FastHoistKey, Vec<(Expr, JsName)>>,
@@ -1314,6 +1495,12 @@ impl HoistRewriter<'_> {
         })
     }
 
+    fn is_mutated_slice_local(&self, ident: &str) -> bool {
+        self.mutated_slice_locals
+            .as_ref()
+            .is_some_and(|s| s.contains(ident))
+    }
+
     #[inline]
     fn record_rewrite(&mut self, hoisted: &JsName, may_remove_ident: bool) {
         self.changed = true;
@@ -1326,17 +1513,54 @@ impl HoistRewriter<'_> {
 
 impl jsast::VisitMut for HoistRewriter<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-        if let Stmt::Throw(e) = stmt {
-            if let Some(ur_name) = self.unreachable_fn {
-                if is_unreachable_abort_expr(e) {
-                    *e = Expr::Call(
-                        Box::new(Expr::Ident(ur_name.as_str().to_owned())),
-                        Vec::new(),
-                    );
-                    self.record_rewrite(ur_name, true);
-                    return;
+        match stmt {
+            Stmt::FunctionDecl { body, .. } => {
+                let prev_in_fn = self.in_fn_body;
+                let prev_mut = self.mutated_slice_locals.take();
+                self.in_fn_body = true;
+                if self.empty_slice_mode == EmptySliceHoistMode::TrackMutatedLocals {
+                    self.mutated_slice_locals = Some(collect_prop_mutated_locals(body));
+                }
+                for s in body.iter_mut() {
+                    self.visit_stmt_mut(s);
+                }
+                self.mutated_slice_locals = prev_mut;
+                self.in_fn_body = prev_in_fn;
+                return;
+            }
+            Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs)
+                if self.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) =>
+            {
+                return;
+            }
+            Stmt::Lets(decls) if self.in_fn_body => {
+                for (name, init) in decls.iter_mut() {
+                    if let Some(rhs) = init {
+                        if empty_dangling_slice_align(rhs).is_some()
+                            && self.is_mutated_slice_local(name)
+                        {
+                            continue;
+                        }
+                        self.visit_expr_mut(rhs);
+                    }
+                }
+                return;
+            }
+            Stmt::Throw(e) => {
+                if let Some(ur_name) = self.unreachable_fn {
+                    if is_unreachable_abort_expr(e) {
+                        *e = Expr::Call(
+                            Box::new(Expr::Ident(ur_name.as_str().to_owned())),
+                            Vec::new(),
+                        );
+                        self.record_rewrite(ur_name, true);
+                        return;
+                    }
                 }
             }
+            _ => {}
         }
         jsast::walk_stmt_mut(self, stmt);
     }
@@ -1346,6 +1570,22 @@ impl jsast::VisitMut for HoistRewriter<'_> {
             return;
         }
         match expr {
+            Expr::Assign(AssignTarget::Ident(name), rhs)
+                if self.in_fn_body
+                    && empty_dangling_slice_align(rhs).is_some()
+                    && self.is_mutated_slice_local(name) =>
+            {
+                return;
+            }
+            Expr::Assign(AssignTarget::Member { object, .. }, rhs)
+            | Expr::Assign(AssignTarget::Index(object, _), rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Member { object, .. }, rhs)
+            | Expr::CompoundAssign(_, AssignTarget::Index(object, _), rhs)
+                if self.in_fn_body && empty_dangling_slice_align(object).is_some() =>
+            {
+                self.visit_expr_mut(rhs);
+                return;
+            }
             Expr::Object(_) => {
                 if is_location_object(expr) {
                     let key = fast_expr_hoist_key(FastHoistTag::Loc, expr);
@@ -1404,6 +1644,17 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                         self.record_rewrite(&hoisted, true);
                     }
                     return;
+                }
+                if self.in_fn_body {
+                    if let Some(align) = empty_dangling_slice_call_align(callee, args) {
+                        let key = fast_u32_hoist_key(FastHoistTag::EmptySlice, align);
+                        let canonical = canonical_empty_slice_init(align);
+                        if let Some(hoisted) = self.resolve(key, &canonical).cloned() {
+                            *expr = Expr::Ident(hoisted.as_str().to_owned());
+                            self.record_rewrite(&hoisted, true);
+                        }
+                        return;
+                    }
                 }
                 let dag_idx = match callee.as_ref() {
                     Expr::Member(obj, member) if matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt") => {
@@ -2501,6 +2752,9 @@ fn seed_table_dedup<R: HoistRow>(
                 name,
             ));
         }
+        if let Some(align) = empty_dangling_slice_align(init_expr) {
+            return Some(SeedEntry::Eager(HoistKey::EmptySlice(align), name));
+        }
         if matches!(init_expr, Expr::Array(_) | Expr::Object(_) | Expr::New(..))
             && !is_location_object(init_expr)
         {
@@ -3206,6 +3460,7 @@ struct Pass2RewriteCfg<'a> {
     const_map: &'a LookupMap<FastHoistKey, Vec<(Expr, JsName)>>,
     seeded_targets: BTreeSet<String>,
     bstr_consts: BstrConstPresence,
+    empty_slice_mode: EmptySliceHoistMode,
     unreachable_fn: Option<&'a JsName>,
 }
 
@@ -3455,6 +3710,9 @@ fn rewrite_pass2_items<R: HoistRow>(
                         bstr_strings: cfg.bstr_strings,
                     },
                     allow_u8_lut,
+                    in_fn_body: false,
+                    empty_slice_mode: cfg.empty_slice_mode,
+                    mutated_slice_locals: None,
                     current_item: item_name.as_str(),
                     shadowed,
                     const_map: cfg.const_map,
@@ -3966,7 +4224,9 @@ impl Visit for HoistPreScanner {
                 self.facts.bound_idents.extend(params.iter().cloned());
             }
             Expr::Call(callee, args) => {
-                if bstr_bytes_const_call_lit(callee, args).is_some() {
+                if bstr_bytes_const_call_lit(callee, args).is_some()
+                    || empty_dangling_slice_call_align(callee, args).is_some()
+                {
                     self.retain = true;
                     return;
                 }
@@ -4316,195 +4576,207 @@ fn run_inner<R: HoistRow>(
     let counts = pass2.counts;
     let unreachable_throws = pass2.unreachable_throws;
 
-    let (const_map, seeded_targets, has_any_bstr_const, has_seeded_bstr_const, unreachable_fn) =
-        crate::profile::time("hoist.pass2_synth", || {
-            let mut const_map: LookupMap<FastHoistKey, Vec<(Expr, JsName)>> = LookupMap::new();
-            let mut seeded_targets: BTreeSet<String> = BTreeSet::new();
-            let mut has_any_bstr_const = false;
-            let mut has_seeded_bstr_const = false;
-            let mut pending_const_synth: Vec<PendingSynthConst> = Vec::new();
+    let (
+        const_map,
+        seeded_targets,
+        has_any_bstr_const,
+        has_seeded_bstr_const,
+        empty_slice_mode,
+        unreachable_fn,
+    ) = crate::profile::time("hoist.pass2_synth", || {
+        let mut const_map: LookupMap<FastHoistKey, Vec<(Expr, JsName)>> = LookupMap::new();
+        let mut seeded_targets: BTreeSet<String> = BTreeSet::new();
+        let mut has_any_bstr_const = false;
+        let mut has_seeded_bstr_const = false;
+        let mut empty_slice_mode = EmptySliceHoistMode::None;
+        let mut pending_const_synth: Vec<PendingSynthConst> = Vec::new();
 
-            // Count normalized `Location.filename` expressions across distinct qualifying `Location`
-            // records so any filename shared by `>= 2` hoisted locations is emitted once as
-            // `const $fn_N = ...;`.
-            let mut norm_loc_files: HashMap<(Option<&str>, &str), (Expr, String)> = HashMap::new();
-            let loc_file_counts = count_shareable_location_filenames(
-                &counts,
-                &table_dedup,
-                bstr_strings,
-                opts,
-                &mut norm_loc_files,
-            );
-            let mut loc_file_consts: BTreeMap<String, JsName> = BTreeMap::new();
-            for (norm_key, (norm_expr, count)) in loc_file_counts {
-                if count < 2 {
-                    continue;
-                }
-                let fn_name = fresh_item_name("$fn", &mut fn_counter, table, defined);
-                defined.insert(fn_name.clone());
-                live.insert(fn_name.clone());
-                pending_const_synth.push(PendingSynthConst {
-                    name: fn_name.clone(),
-                    decl: jsast::const_(fn_name.as_str(), norm_expr),
-                    needs_bstr_rewrite: false,
-                });
-                loc_file_consts.insert(norm_key, fn_name);
-                added_any = true;
+        // Count normalized `Location.filename` expressions across distinct qualifying `Location`
+        // records so any filename shared by `>= 2` hoisted locations is emitted once as
+        // `const $fn_N = ...;`.
+        let mut norm_loc_files: HashMap<(Option<&str>, &str), (Expr, String)> = HashMap::new();
+        let loc_file_counts = count_shareable_location_filenames(
+            &counts,
+            &table_dedup,
+            bstr_strings,
+            opts,
+            &mut norm_loc_files,
+        );
+        let mut loc_file_consts: BTreeMap<String, JsName> = BTreeMap::new();
+        for (norm_key, (norm_expr, count)) in loc_file_counts {
+            if count < 2 {
+                continue;
             }
+            let fn_name = fresh_item_name("$fn", &mut fn_counter, table, defined);
+            defined.insert(fn_name.clone());
+            live.insert(fn_name.clone());
+            pending_const_synth.push(PendingSynthConst {
+                name: fn_name.clone(),
+                decl: jsast::const_(fn_name.as_str(), norm_expr),
+                needs_bstr_rewrite: false,
+            });
+            loc_file_consts.insert(norm_key, fn_name);
+            added_any = true;
+        }
 
-            for (key, (fast_key, expr, usage)) in &counts {
-                if !key.qualifies(expr, *usage) {
-                    continue;
-                }
-                let hc_name = if matches!(key, HoistKey::Loc(_)) {
-                    let mut loc_expr = expr.clone();
-                    if let (Expr::Object(orig_entries), Expr::Object(entries)) =
-                        (expr, &mut loc_expr)
+        for (key, (fast_key, expr, usage)) in &counts {
+            if !key.qualifies(expr, *usage) {
+                continue;
+            }
+            let hc_name = if matches!(key, HoistKey::Loc(_)) {
+                let mut loc_expr = expr.clone();
+                if let (Expr::Object(orig_entries), Expr::Object(entries)) = (expr, &mut loc_expr) {
+                    if let (Some((_, orig_file_expr)), Some((_, file_expr))) =
+                        (orig_entries.first(), entries.first_mut())
                     {
-                        if let (Some((_, orig_file_expr)), Some((_, file_expr))) =
-                            (orig_entries.first(), entries.first_mut())
-                        {
-                            let (norm, norm_key) = normalize_location_filename_cached(
-                                orig_file_expr,
-                                bstr_strings,
-                                opts,
-                                &mut norm_loc_files,
-                            );
-                            *file_expr = if let Some(fn_name) = loc_file_consts.get(&norm_key) {
-                                Expr::Ident(fn_name.as_str().to_owned())
-                            } else {
-                                norm
-                            };
-                        }
+                        let (norm, norm_key) = normalize_location_filename_cached(
+                            orig_file_expr,
+                            bstr_strings,
+                            opts,
+                            &mut norm_loc_files,
+                        );
+                        *file_expr = if let Some(fn_name) = loc_file_consts.get(&norm_key) {
+                            Expr::Ident(fn_name.as_str().to_owned())
+                        } else {
+                            norm
+                        };
                     }
-                    let dedup_key = HoistKey::Loc(loc_expr.to_string());
-                    if let Some(existing) = table_dedup.get(&dedup_key) {
-                        existing.clone()
-                    } else {
-                        let new_name = fresh_item_name("$hc", &mut counter, table, defined);
-                        defined.insert(new_name.clone());
-                        live.insert(new_name.clone());
-                        let decl = jsast::const_(new_name.as_str(), loc_expr);
-                        pending_const_synth.push(PendingSynthConst {
-                            name: new_name.clone(),
-                            decl,
-                            needs_bstr_rewrite: false,
-                        });
-                        table_dedup.insert(dedup_key, new_name.clone());
-                        added_any = true;
-                        new_name
-                    }
+                }
+                let dedup_key = HoistKey::Loc(loc_expr.to_string());
+                if let Some(existing) = table_dedup.get(&dedup_key) {
+                    existing.clone()
                 } else {
-                    let init_expr = match key {
-                        HoistKey::ScalarArr(_) => wrap_typed_num_array(expr.clone(), 2),
-                        _ => expr.clone(),
-                    };
-                    let dedup_key = match key {
-                        HoistKey::ScalarArr(_) | HoistKey::U8Lut(_) => {
-                            HoistKey::ScalarArr(init_expr.to_string())
-                        }
-                        other => other.clone(),
-                    };
-                    let raw_dedup_key = matches!(key, HoistKey::ScalarArr(_))
-                        .then(|| (init_expr != *expr).then(|| key.clone()))
-                        .flatten();
-                    let existing = match &dedup_key {
-                        HoistKey::PureFactory(_) => seeded_consts.resolve(
-                            LazySeedKind::PureFactory,
+                    let new_name = fresh_item_name("$hc", &mut counter, table, defined);
+                    defined.insert(new_name.clone());
+                    live.insert(new_name.clone());
+                    let decl = jsast::const_(new_name.as_str(), loc_expr);
+                    pending_const_synth.push(PendingSynthConst {
+                        name: new_name.clone(),
+                        decl,
+                        needs_bstr_rewrite: false,
+                    });
+                    table_dedup.insert(dedup_key, new_name.clone());
+                    added_any = true;
+                    new_name
+                }
+            } else {
+                let init_expr = match key {
+                    HoistKey::ScalarArr(_) => wrap_typed_num_array(expr.clone(), 2),
+                    _ => expr.clone(),
+                };
+                let dedup_key = match key {
+                    HoistKey::ScalarArr(_) | HoistKey::U8Lut(_) => {
+                        HoistKey::ScalarArr(init_expr.to_string())
+                    }
+                    other => other.clone(),
+                };
+                let raw_dedup_key = matches!(key, HoistKey::ScalarArr(_))
+                    .then(|| (init_expr != *expr).then(|| key.clone()))
+                    .flatten();
+                let existing = match &dedup_key {
+                    HoistKey::PureFactory(_) => seeded_consts.resolve(
+                        LazySeedKind::PureFactory,
+                        &init_expr,
+                        &dedup_key,
+                        lowered,
+                        &mut table_dedup,
+                    ),
+                    HoistKey::ScalarArr(_) => seeded_consts
+                        .resolve(
+                            LazySeedKind::ScalarArr,
                             &init_expr,
                             &dedup_key,
                             lowered,
                             &mut table_dedup,
-                        ),
-                        HoistKey::ScalarArr(_) => seeded_consts
-                            .resolve(
-                                LazySeedKind::ScalarArr,
-                                &init_expr,
-                                &dedup_key,
-                                lowered,
-                                &mut table_dedup,
-                            )
-                            .or_else(|| {
-                                raw_dedup_key.as_ref().and_then(|rk| {
-                                    seeded_consts.resolve(
-                                        LazySeedKind::ScalarArr,
-                                        expr,
-                                        rk,
-                                        lowered,
-                                        &mut table_dedup,
-                                    )
-                                })
-                            }),
-                        _ => table_dedup.get(&dedup_key).cloned(),
-                    };
-                    if let Some(existing) = existing {
-                        existing
-                    } else {
-                        let new_name = fresh_item_name("$hc", &mut counter, table, defined);
-                        defined.insert(new_name.clone());
-                        live.insert(new_name.clone());
-                        pending_const_synth.push(PendingSynthConst {
-                            name: new_name.clone(),
-                            decl: jsast::const_(new_name.as_str(), init_expr),
-                            needs_bstr_rewrite: key.needs_bstr_rewrite(bstr_strings),
-                        });
-                        table_dedup.insert(dedup_key, new_name.clone());
-                        added_any = true;
-                        new_name
-                    }
+                        )
+                        .or_else(|| {
+                            raw_dedup_key.as_ref().and_then(|rk| {
+                                seeded_consts.resolve(
+                                    LazySeedKind::ScalarArr,
+                                    expr,
+                                    rk,
+                                    lowered,
+                                    &mut table_dedup,
+                                )
+                            })
+                        }),
+                    _ => table_dedup.get(&dedup_key).cloned(),
                 };
-                let is_seeded = !hc_name.as_str().starts_with("$hc_");
-                if is_seeded {
-                    seeded_targets.insert(hc_name.as_str().to_owned());
-                }
-                if bstr_strings && matches!(key, HoistKey::Bstr(_)) {
-                    has_any_bstr_const = true;
-                    if is_seeded {
-                        has_seeded_bstr_const = true;
+                if let Some(existing) = existing {
+                    existing
+                } else {
+                    let new_name = fresh_item_name("$hc", &mut counter, table, defined);
+                    defined.insert(new_name.clone());
+                    live.insert(new_name.clone());
+                    if matches!(key, HoistKey::EmptySlice(_)) {
+                        used_rt_helper = true;
                     }
+                    pending_const_synth.push(PendingSynthConst {
+                        name: new_name.clone(),
+                        decl: jsast::const_(new_name.as_str(), init_expr),
+                        needs_bstr_rewrite: key.needs_bstr_rewrite(bstr_strings),
+                    });
+                    table_dedup.insert(dedup_key, new_name.clone());
+                    added_any = true;
+                    new_name
                 }
-                const_map
-                    .entry(*fast_key)
-                    .or_default()
-                    .push((expr.clone(), hc_name));
+            };
+            let is_seeded = !hc_name.as_str().starts_with("$hc_");
+            if is_seeded {
+                seeded_targets.insert(hc_name.as_str().to_owned());
             }
+            if bstr_strings && matches!(key, HoistKey::Bstr(_)) {
+                has_any_bstr_const = true;
+                if is_seeded {
+                    has_seeded_bstr_const = true;
+                }
+            }
+            if fast_key.tag == FastHoistTag::EmptySlice {
+                empty_slice_mode = EmptySliceHoistMode::TrackMutatedLocals;
+            }
+            const_map
+                .entry(*fast_key)
+                .or_default()
+                .push((expr.clone(), hc_name));
+        }
 
-            let allow_hex_u8 = !defined.contains("Uint8Array");
-            let (built_consts, const_used_rt) = compact_and_build_synthesized_consts(
-                pending_const_synth,
-                "hoisted constant",
-                allow_hex_u8,
+        let allow_hex_u8 = !defined.contains("Uint8Array");
+        let (built_consts, const_used_rt) = compact_and_build_synthesized_consts(
+            pending_const_synth,
+            "hoisted constant",
+            allow_hex_u8,
+            opts,
+        );
+        used_rt_helper |= const_used_rt;
+        synthesized.extend(built_consts);
+
+        let unreachable_fn = if unreachable_throws >= 2 {
+            let ur_name = fresh_item_name("$ur", &mut counter, table, defined);
+            defined.insert(ur_name.clone());
+            live.insert(ur_name.clone());
+            let decl = unreachable_abort_helper_decl(ur_name.as_str());
+            let item = build_synthesized_link_item_for(
+                ur_name.clone(),
+                ItemKind::Fn,
+                decl,
+                "shared unreachable error helper",
                 opts,
             );
-            used_rt_helper |= const_used_rt;
-            synthesized.extend(built_consts);
-
-            let unreachable_fn = if unreachable_throws >= 2 {
-                let ur_name = fresh_item_name("$ur", &mut counter, table, defined);
-                defined.insert(ur_name.clone());
-                live.insert(ur_name.clone());
-                let decl = unreachable_abort_helper_decl(ur_name.as_str());
-                let item = build_synthesized_link_item_for(
-                    ur_name.clone(),
-                    ItemKind::Fn,
-                    decl,
-                    "shared unreachable error helper",
-                    opts,
-                );
-                synthesized.push(item);
-                added_any = true;
-                Some(ur_name)
-            } else {
-                None
-            };
-            (
-                const_map,
-                seeded_targets,
-                has_any_bstr_const,
-                has_seeded_bstr_const,
-                unreachable_fn,
-            )
-        });
+            synthesized.push(item);
+            added_any = true;
+            Some(ur_name)
+        } else {
+            None
+        };
+        (
+            const_map,
+            seeded_targets,
+            has_any_bstr_const,
+            has_seeded_bstr_const,
+            empty_slice_mode,
+            unreachable_fn,
+        )
+    });
 
     let binding_hints = BindingScanHints {
         initial_asts: &initial_asts,
@@ -4524,6 +4796,7 @@ fn run_inner<R: HoistRow>(
                     has_any_bstr_const,
                     has_seeded_bstr_const,
                 ),
+                empty_slice_mode,
                 unreachable_fn: unreachable_fn.as_ref(),
             },
             Some(&binding_hints),
@@ -4961,6 +5234,7 @@ pub(crate) fn run_partition_scoped(
     let mut seeded_targets: BTreeSet<String> = BTreeSet::new();
     let mut has_any_bstr_const = false;
     let mut has_seeded_bstr_const = false;
+    let mut empty_slice_mode = EmptySliceHoistMode::None;
     for (key, (fast_key, expr, usage)) in &counts {
         if !key.qualifies(expr, *usage) {
             continue;
@@ -5041,6 +5315,9 @@ pub(crate) fn run_partition_scoped(
                 has_seeded_bstr_const = true;
             }
         }
+        if fast_key.tag == FastHoistTag::EmptySlice {
+            empty_slice_mode = EmptySliceHoistMode::TrackMutatedLocals;
+        }
         const_map
             .entry(*fast_key)
             .or_default()
@@ -5058,6 +5335,7 @@ pub(crate) fn run_partition_scoped(
             const_map: &const_map,
             seeded_targets,
             bstr_consts: BstrConstPresence::from_flags(has_any_bstr_const, has_seeded_bstr_const),
+            empty_slice_mode,
             unreachable_fn: unreachable_fn.as_ref(),
         },
         None,

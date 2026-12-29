@@ -32,7 +32,7 @@ use mires_object::jir::semantic::{
 use mires_object::jir::summary::{SemanticKey, ThinFlags, ThinSummary};
 use mires_object::jir::types::{
     AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey,
-    HeapAllocator, IntWidth, IteratorIdentity, JsShape, LayoutFacts, LayoutShape, Niche,
+    HeapAllocator, IntWidth, IteratorIdentity, JsFacts, JsShape, LayoutFacts, LayoutShape, Niche,
     NominalAbi, PinnedBoundary, PointerForm, SigAbi, SpecializedEnumRepr, StructBoundaryKind,
     StructCandidate, StructMeta, TypeId, TypeKind, TypeTable, WellKnownAdt, WireEnumRepr,
 };
@@ -46,6 +46,7 @@ use crate::analysis::ascii::FuncAsciiFacts;
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
 use crate::analysis::field_effects::{FieldEffects, FnEffectSummary, VecResizeEffect};
+use crate::analysis::heap::native_rc::NativeRcPlan;
 use crate::analysis::heap::{
     HeapFacadeKey, HeapPlan, HeapPlanExt, NonAdtBoxKey, NonAdtElemKey, TrackedSet, TypedHeapMode,
     ZstKey,
@@ -67,14 +68,15 @@ use crate::lower::js::unsize::{VtableIndex, VtablePicIndex};
 use crate::lower::js::verify_ast::VerifyConfig;
 use crate::lower::semantic_ops::map::{
     EntryKeyEncoding, EntryValLayout, HashAuxOp, MapEntryMeta, MapInlineOp, PackedTupleSpec,
+    Tier1IterNextMeta,
 };
 use crate::lower::{CallRetargets, StrWireRepr};
 use crate::opt::pass_config::PassConfig;
 use crate::opts::Opts;
 use crate::plan::abi_flat::{
     AbiPlan, ByteStrParam, ClosureNode, FlatParam, FlatParamKind, FlatResult, FlatResultKind,
-    FlatSig, LaneComponent, NichePayloadShape, ParamAccess, ProductNode, RecursiveShape,
-    ScalarRefAccess, SentinelOkPayload, TaggedLane, TaggedShape,
+    FlatSig, LaneComponent, NichePayloadShape, OptDirectRefShape, ParamAccess, ProductNode,
+    RecursiveShape, ScalarRefAccess, SentinelOkPayload, TaggedLane, TaggedShape,
 };
 use crate::plan::flat_fields::{
     FlatArrayLayout, FlatFieldsEntry, FlatFieldsPlan, FlatLeaf, FlatLeafKind, FlatStep,
@@ -1706,15 +1708,26 @@ fn compute_type_node(
         None => hasher.write(&[0]),
     }
     hash_layout_facts(&mut hasher, desc.layout);
+    let JsFacts {
+        is_indirect,
+        needs_clone,
+        crosses_transparent_union,
+        transparent,
+        peeled: js_peeled,
+        byte_element,
+        shape,
+        is_freeze,
+    } = &desc.js;
     hasher.write(&[
-        u8::from(desc.js.is_indirect),
-        u8::from(desc.js.needs_clone),
-        u8::from(desc.js.crosses_transparent_union),
-        u8::from(desc.js.byte_element),
+        u8::from(*is_indirect),
+        u8::from(*needs_clone),
+        u8::from(*crosses_transparent_union),
+        u8::from(*byte_element),
+        u8::from(*is_freeze),
     ]);
-    hasher.write(&desc.js.peeled.0.to_le_bytes());
-    children.push(desc.js.peeled);
-    if let Some(tf) = desc.js.transparent {
+    hasher.write(&js_peeled.0.to_le_bytes());
+    children.push(*js_peeled);
+    if let Some(tf) = transparent {
         hasher.write(&[1]);
         hasher.write(&tf.field.as_u32().to_le_bytes());
         hasher.write(&tf.ty.0.to_le_bytes());
@@ -1722,7 +1735,7 @@ fn compute_type_node(
     } else {
         hasher.write(&[0]);
     }
-    hash_js_shape_children(&mut hasher, &desc.js.shape, interns, &mut children);
+    hash_js_shape_children(&mut hasher, shape, interns, &mut children);
     hash_type_kind_children(
         &mut hasher,
         &mut raw_ids,
@@ -4979,6 +4992,34 @@ fn hash_flat_param(hasher: &mut Hasher128, p: &FlatParam) {
         FlatParamKind::DirectRef { mutable } => {
             hasher.write(&[3, u8::from(*mutable)]);
         }
+        FlatParamKind::OptDirectRef(OptDirectRefShape {
+            opt_owned_ty,
+            pointee_ty,
+            ref_ty,
+            discr_ty,
+            discr_width,
+            none_variant,
+            some_variant,
+            none_discr,
+            some_field,
+            owned_none_variant,
+            owned_some_variant,
+            owned_some_field,
+        }) => {
+            hasher.write(&[10]);
+            hasher.write(&opt_owned_ty.0.to_le_bytes());
+            hasher.write(&pointee_ty.0.to_le_bytes());
+            hasher.write(&ref_ty.0.to_le_bytes());
+            hasher.write(&discr_ty.0.to_le_bytes());
+            hash_int_width(hasher, *discr_width);
+            hasher.write(&none_variant.to_le_bytes());
+            hasher.write(&some_variant.to_le_bytes());
+            hasher.write(&none_discr.to_le_bytes());
+            hasher.write(&some_field.to_le_bytes());
+            hasher.write(&owned_none_variant.to_le_bytes());
+            hasher.write(&owned_some_variant.to_le_bytes());
+            hasher.write(&owned_some_field.to_le_bytes());
+        }
         FlatParamKind::MutEnum {
             field_tys,
             passed,
@@ -5362,8 +5403,14 @@ fn hash_map_inline_op(hasher: &mut Hasher128, op: &MapInlineOp) {
             preserve_key,
             key_encoding,
             tier1,
+            adaptive_str,
         }) => {
-            hasher.write(&[0, u8::from(*key_is_indirect), u8::from(*preserve_key)]);
+            hasher.write(&[
+                0,
+                u8::from(*key_is_indirect),
+                u8::from(*preserve_key),
+                u8::from(*adaptive_str),
+            ]);
             hasher.write(&map_ty.0.to_le_bytes());
             hasher.write(&occ_variant.to_le_bytes());
             hasher.write(&vac_variant.to_le_bytes());
@@ -5374,6 +5421,7 @@ fn hash_map_inline_op(hasher: &mut Hasher128, op: &MapInlineOp) {
                 }
                 EntryValLayout::Direct => hasher.write(&[1]),
                 EntryValLayout::Indirect => hasher.write(&[2]),
+                EntryValLayout::UnboxedDirect => hasher.write(&[3]),
             }
             match *key_encoding {
                 EntryKeyEncoding::Direct { is_bool } => hasher.write(&[0, u8::from(is_bool)]),
@@ -5387,6 +5435,7 @@ fn hash_map_inline_op(hasher: &mut Hasher128, op: &MapInlineOp) {
                 EntryKeyEncoding::NativeVecU8 => hasher.write(&[5]),
                 EntryKeyEncoding::U16SliceRef => hasher.write(&[6]),
                 EntryKeyEncoding::U8SliceRef => hasher.write(&[7]),
+                EntryKeyEncoding::ObjIdUnwrapSlot => hasher.write(&[8]),
             }
             match tier1 {
                 Some(t1) => {
@@ -5419,6 +5468,20 @@ fn hash_map_inline_op(hasher: &mut Hasher128, op: &MapInlineOp) {
                 HashAuxOp::IterDefault(f) => hasher.write(&[16, *f as u8]),
                 HashAuxOp::IterDrop(f) => hasher.write(&[17, *f as u8]),
             }
+        }
+        MapInlineOp::Tier1IterNext(Tier1IterNextMeta {
+            map_ty,
+            family,
+            layout,
+        }) => {
+            hasher.write(&[2, *family as u8]);
+            hasher.write(&map_ty.0.to_le_bytes());
+            hash_std(hasher, layout);
+        }
+        MapInlineOp::PureTransparentClone { outer_ty, inner_ty } => {
+            hasher.write(&[3]);
+            hasher.write(&outer_ty.0.to_le_bytes());
+            hasher.write(&inner_ty.0.to_le_bytes());
         }
     }
 }
@@ -5672,23 +5735,26 @@ fn hash_ptr_world_slice(
     let resolved_hash =
         if let (Some(pc), Some(pw_d)) = (phase_c_cache, env_hash.ptr_world_digest(pw)) {
             let mut k = Hasher128::new();
-            k.write(b"mires.phase_c.pw_resolve.v1\0");
+            k.write(b"mires.phase_c.pw_resolve.v2\0");
             k.write(&exe_fingerprint().to_bytes());
             k.write(&func_canon_hash.to_bytes());
             k.write(&closure_canon_hash.to_bytes());
             k.write(&pw_d.to_bytes());
             let ext_present = heap.cache_observable().ext.is_some();
             let native_vec_on = heap.native_vec_enabled();
+            let native_rc_on = heap.native_rc_enabled();
             k.write(&[
                 u8::from(heap.typed_heap_enabled()),
                 u8::from(heap.rc_alloc_slice_enabled()),
                 u8::from(heap.native_string_enabled()),
                 u8::from(native_vec_on),
+                u8::from(native_rc_on),
+                u8::from(heap.utf16_str_enabled()),
                 u8::from(heap.fat_str()),
                 u8::from(ext_present),
             ]);
             if ext_present {
-                let any_vec_or_rc = native_vec_on || heap.rc_alloc_slice_enabled();
+                let any_vec_or_rc = native_vec_on || heap.rc_alloc_slice_enabled() || native_rc_on;
                 k.write(&[u8::from(any_vec_or_rc)]);
                 if any_vec_or_rc {
                     if is_base_heap {
@@ -5700,6 +5766,12 @@ fn hash_ptr_world_slice(
                             ];
                             for _ in closure.peeled_tys() {
                                 k.write(&pair);
+                            }
+                            if native_rc_on {
+                                let rc_bit = [u8::from((all_mask & 0b100) != 0)];
+                                for _ in closure.visited_tys() {
+                                    k.write(&rc_bit);
+                                }
                             }
                         } else {
                             for &pty in closure.peeled_tys() {
@@ -5714,6 +5786,17 @@ fn hash_ptr_world_slice(
                                     u8::from((bits & 0b100) != 0),
                                 ]);
                             }
+                            if native_rc_on {
+                                for &ty in closure.visited_tys() {
+                                    let bits = all_mask
+                                        | env_hash
+                                            .base_heap_ext_ty_flags
+                                            .get(&ty)
+                                            .copied()
+                                            .unwrap_or(0);
+                                    k.write(&[u8::from((bits & 0b100) != 0)]);
+                                }
+                            }
                         }
                     } else {
                         for &pty in closure.peeled_tys() {
@@ -5721,6 +5804,11 @@ fn hash_ptr_world_slice(
                                 u8::from(heap.is_native_vec_ty(&interns.types, pty)),
                                 u8::from(heap.is_rc_retyped(pty)),
                             ]);
+                        }
+                        if native_rc_on {
+                            for &ty in closure.visited_tys() {
+                                k.write(&[u8::from(heap.is_rc_retyped(ty))]);
+                            }
                         }
                     }
                 }
@@ -6130,10 +6218,24 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
             boxed_array_elems,
             isolated_raw_alloc_needs_byte_slice_ref,
             ptr_world,
+            native_rc:
+                NativeRcPlan {
+                    raw_map_handles,
+                    count_observed_handles,
+                },
+            intrusive_native_rc_types,
+            intrusive_native_rc_pointees,
+            noop_drop_dyn_principals,
+            noop_drop_dyn_tys,
         }) => {
-            let any_ext_ty_sets = !matches!(vec_internally_accessed, TrackedSet::Exact(s) if s.is_empty())
-                || !matches!(vec_from_raw_disqualified, TrackedSet::Exact(s) if s.is_empty())
-                || !matches!(rc_retyped, TrackedSet::Exact(s) if s.is_empty());
+            let any_exact_ext_ty_sets = matches!(vec_internally_accessed, TrackedSet::Exact(s) if !s.is_empty())
+                || matches!(vec_from_raw_disqualified, TrackedSet::Exact(s) if !s.is_empty())
+                || matches!(rc_retyped, TrackedSet::Exact(s) if !s.is_empty())
+                || matches!(raw_map_handles, TrackedSet::Exact(s) if !s.is_empty())
+                || matches!(count_observed_handles, TrackedSet::Exact(s) if !s.is_empty())
+                || !intrusive_native_rc_types.is_empty()
+                || !intrusive_native_rc_pointees.is_empty()
+                || !noop_drop_dyn_tys.is_empty();
             hasher.write(&[
                 1,
                 u8::from(vec_internally_accessed.is_all()),
@@ -6141,9 +6243,15 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                 u8::from(rc_retyped.is_all()),
                 u8::from(boxed_array_elems.is_all()),
                 u8::from(*isolated_raw_alloc_needs_byte_slice_ref),
-                u8::from(any_ext_ty_sets),
+                u8::from(raw_map_handles.is_all()),
+                u8::from(count_observed_handles.is_all()),
+                u8::from(!intrusive_native_rc_types.is_empty()),
+                u8::from(!intrusive_native_rc_pointees.is_empty()),
+                u8::from(!noop_drop_dyn_principals.is_empty()),
+                u8::from(!noop_drop_dyn_tys.is_empty()),
+                u8::from(any_exact_ext_ty_sets),
             ]);
-            if any_ext_ty_sets {
+            if any_exact_ext_ty_sets {
                 if use_base_heap {
                     let all_mask = env.base_heap_ext_all_mask;
                     for &ty in input
@@ -6154,7 +6262,7 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                     {
                         let bits =
                             all_mask | env.base_heap_ext_ty_flags.get(&ty).copied().unwrap_or(0);
-                        hasher.write(&[bits & 1, (bits >> 1) & 1, (bits >> 2) & 1]);
+                        hasher.write(&[bits]);
                     }
                 } else {
                     for &ty in input
@@ -6163,11 +6271,28 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                         .iter()
                         .chain(input.closure.peeled_tys().iter())
                     {
-                        hasher.write(&[
-                            u8::from(vec_internally_accessed.contains(&ty)),
-                            u8::from(vec_from_raw_disqualified.contains(&ty)),
-                            u8::from(rc_retyped.contains(&ty)),
-                        ]);
+                        let bits = u8::from(vec_internally_accessed.contains(&ty))
+                            | (u8::from(vec_from_raw_disqualified.contains(&ty)) << 1)
+                            | (u8::from(rc_retyped.contains(&ty)) << 2)
+                            | (u8::from(raw_map_handles.contains(&ty)) << 3)
+                            | (u8::from(count_observed_handles.contains(&ty)) << 4)
+                            | (u8::from(intrusive_native_rc_types.contains(&ty)) << 5)
+                            | (u8::from(intrusive_native_rc_pointees.contains(&ty)) << 6)
+                            | (u8::from(noop_drop_dyn_tys.contains(&ty)) << 7);
+                        hasher.write(&[bits]);
+                    }
+                }
+            }
+            if !noop_drop_dyn_principals.is_empty() {
+                if use_base_heap {
+                    for principal in input.closure.dyn_principals().iter().flatten() {
+                        hasher.write(&[u8::from(
+                            env.base_heap_noop_drop_dyn_principals.contains(principal),
+                        )]);
+                    }
+                } else {
+                    for principal in input.closure.dyn_principals().iter().flatten() {
+                        hasher.write(&[u8::from(noop_drop_dyn_principals.contains(principal))]);
                     }
                 }
             }
@@ -6951,6 +7076,7 @@ pub(crate) struct LinkPhaseEnvHash<'a> {
     base_heap_unsize_vtables_by_ty: LookupMap<TypeId, Vec<(Option<DefinitionId>, u8)>>,
     base_heap_ext_all_mask: u8,
     base_heap_ext_ty_flags: LookupMap<TypeId, u8>,
+    base_heap_noop_drop_dyn_principals: LookupSet<DefinitionId>,
     base_pw_escaped_raw_byte_structs: LookupSet<DefinitionId>,
     base_ptr_world: Option<(&'a PtrWorldPlan, Hash128)>,
     base_erased_cast: Option<(&'a ErasedCastFacts, ErasedCastFastLookup)>,
@@ -7221,6 +7347,7 @@ impl<'a> LinkPhaseEnvHash<'a> {
         }
         let mut base_heap_ext_all_mask = 0u8;
         let mut base_heap_ext_ty_flags: LookupMap<TypeId, u8> = LookupMap::new();
+        let mut base_heap_noop_drop_dyn_principals = LookupSet::new();
         let mut base_pw_escaped_raw_byte_structs = LookupSet::new();
         if let Some(ext) = obs.ext {
             match &ext.vec_internally_accessed {
@@ -7245,6 +7372,38 @@ impl<'a> LinkPhaseEnvHash<'a> {
                     for &ty in set {
                         *base_heap_ext_ty_flags.entry(ty).or_insert(0) |= 1 << 2;
                     }
+                }
+            }
+            match &ext.native_rc.raw_map_handles {
+                TrackedSet::All => base_heap_ext_all_mask |= 1 << 3,
+                TrackedSet::Exact(set) => {
+                    for &ty in set {
+                        *base_heap_ext_ty_flags.entry(ty).or_insert(0) |= 1 << 3;
+                    }
+                }
+            }
+            match &ext.native_rc.count_observed_handles {
+                TrackedSet::All => base_heap_ext_all_mask |= 1 << 4,
+                TrackedSet::Exact(set) => {
+                    for &ty in set {
+                        *base_heap_ext_ty_flags.entry(ty).or_insert(0) |= 1 << 4;
+                    }
+                }
+            }
+            for &ty in &ext.intrusive_native_rc_types {
+                *base_heap_ext_ty_flags.entry(ty).or_insert(0) |= 1 << 5;
+            }
+            for &ty in &ext.intrusive_native_rc_pointees {
+                *base_heap_ext_ty_flags.entry(ty).or_insert(0) |= 1 << 6;
+            }
+            for &ty in &ext.noop_drop_dyn_tys {
+                *base_heap_ext_ty_flags.entry(ty).or_insert(0) |= 1 << 7;
+            }
+            if !ext.noop_drop_dyn_principals.is_empty() {
+                base_heap_noop_drop_dyn_principals =
+                    LookupSet::with_capacity(ext.noop_drop_dyn_principals.len());
+                for &def in &ext.noop_drop_dyn_principals {
+                    base_heap_noop_drop_dyn_principals.insert(def);
                 }
             }
             if let Some(pw) = ext.ptr_world.as_ref() {
@@ -7343,6 +7502,7 @@ impl<'a> LinkPhaseEnvHash<'a> {
             base_heap_unsize_vtables_by_ty,
             base_heap_ext_all_mask,
             base_heap_ext_ty_flags,
+            base_heap_noop_drop_dyn_principals,
             base_pw_escaped_raw_byte_structs,
             base_ptr_world,
             base_erased_cast,
@@ -9313,7 +9473,7 @@ pub(super) fn compute_fn_lower_key_with_scratch(
     let retargets = merged_retargets.as_ref().unwrap_or(plan_retargets);
 
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.daemon.fn_lower.v5\0");
+    hasher.write(b"mires.daemon.fn_lower.v6\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&input.opts_digest.to_bytes());
     let str_repr_tag = match str_repr {
@@ -9332,6 +9492,7 @@ pub(super) fn compute_fn_lower_key_with_scratch(
         u8::from(input.is_streaming),
         str_repr_tag,
         bv_tag,
+        lcx.ctx.devirt_policy.cache_tag(),
         u8::from(lcx.ctx.fat_str),
         u8::from(lcx.ctx.track_panic_unwind),
         u8::from(lcx.has_int_to_ptr),
@@ -10134,12 +10295,23 @@ fn hash_heap_plan_full(
             boxed_array_elems,
             isolated_raw_alloc_needs_byte_slice_ref,
             ptr_world,
+            native_rc:
+                NativeRcPlan {
+                    raw_map_handles,
+                    count_observed_handles,
+                },
+            intrusive_native_rc_types,
+            intrusive_native_rc_pointees,
+            noop_drop_dyn_principals,
+            noop_drop_dyn_tys,
         }) => {
             hasher.write(&[1, u8::from(*isolated_raw_alloc_needs_byte_slice_ref)]);
             for ts in [
                 vec_internally_accessed,
                 vec_from_raw_disqualified,
                 rc_retyped,
+                raw_map_handles,
+                count_observed_handles,
             ] {
                 match ts {
                     TrackedSet::All => hasher.write(&[1]),
@@ -10152,6 +10324,17 @@ fn hash_heap_plan_full(
                     }
                 }
             }
+            for set in [
+                intrusive_native_rc_types,
+                intrusive_native_rc_pointees,
+                noop_drop_dyn_tys,
+            ] {
+                hasher.write(&(set.len() as u64).to_le_bytes());
+                for &ty in set {
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+            hasher_write_def_set(hasher, noop_drop_dyn_principals);
             match boxed_array_elems {
                 TrackedSet::All => hasher.write(&[1]),
                 TrackedSet::Exact(set) => {
@@ -10382,7 +10565,7 @@ pub(super) fn compute_fn_lower_batch_env_digest(
         };
 
     let mut common = Hasher128::new();
-    common.write(b"mires.daemon.fn_lower.memo_batch.v2\0");
+    common.write(b"mires.daemon.fn_lower.memo_batch.v3\0");
     common.write(&exe_fingerprint().to_bytes());
     common.write(&opts_digest.to_bytes());
     let bv_tag = match lcx.ctx.byte_views {
@@ -10395,6 +10578,7 @@ pub(super) fn compute_fn_lower_batch_env_digest(
         u8::from(crate::opt::witness::enabled()),
         u8::from(is_streaming),
         bv_tag,
+        lcx.ctx.devirt_policy.cache_tag(),
         u8::from(lcx.ctx.fat_str),
         u8::from(lcx.ctx.track_panic_unwind),
         u8::from(lcx.has_int_to_ptr),
@@ -11675,6 +11859,7 @@ mod tests {
 
         let ctx_speed = super::super::phase_c::Ctx {
             opts: &opts_speed,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items_idx,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -12376,6 +12561,7 @@ mod tests {
         let env_hash = LinkPhaseEnvHash::build(&items_idx, &repr, &str_region, &vtables, &heap);
         let ctx = super::super::phase_c::Ctx {
             opts: &opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items_idx,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -12658,6 +12844,7 @@ mod tests {
         );
         let ctx = super::super::phase_c::Ctx {
             opts: &opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items_idx,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -13463,6 +13650,7 @@ mod tests {
         let tc = TypeTableHashCache::from_interns([interns_arc.as_ref()]);
         let ctx = super::super::phase_c::Ctx {
             opts: &opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items_idx,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,

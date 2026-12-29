@@ -204,7 +204,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 			;;
 		esac
 		;;
-	packages/unplugin-mires/* | packages/vite-plugin-mires/* | scripts/bundler-e2e.sh)
+	packages/unplugin-mires/* | packages/vite-plugin-mires/* | packages/mires-cli/* | scripts/bundler-e2e.sh)
 		touch_plugins=1
 		;;
 	mires-build/*)
@@ -367,7 +367,7 @@ if [ "$touch_compiler" -eq 1 ]; then
 	MIRES_HEAP_DEBUG=1 SKIP_BUILD=1 MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on \
 		JS_EXTRA_ARGS='js-profile=release-speed' \
 		bash scripts/test.sh --require-core 524_box_str_clone_and_map_tier_a >/dev/null
-	if ! grep -Fq "typed=true typed_mode=Unregistered nvec=true nstr=true raw_alloc=false" \
+	if ! grep -Fq "typed=true typed_mode=Unregistered nvec=true nstr=true nrc=true raw_alloc=false" \
 		"$root/build/logs/524_box_str_clone_and_map_tier_a.compile.log"; then
 		echo "fast-gate: Tier-A regression in 524_box_str_clone_and_map_tier_a:" >&2
 		grep -E '\[heap' "$root/build/logs/524_box_str_clone_and_map_tier_a.compile.log" >&2 || true
@@ -394,8 +394,8 @@ if [ "$touch_runtime" -eq 1 ]; then
 fi
 
 if [ "$touch_plugins" -eq 1 ]; then
-	step "JS bundler plugin unit & integration tests (unplugin-mires + vite-plugin-mires)"
-	node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+	step "JS bundler plugin & CLI wrapper unit tests (unplugin-mires + vite-plugin-mires + mires-cli)"
+	node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs packages/mires-cli/test.mjs
 	if [ -x "$root/node_modules/.bin/tsc" ]; then
 		step "Strict TypeScript check on plugin .d.mts declarations"
 		"$root/node_modules/.bin/tsc" --noEmit --strict --target es2022 --module esnext \

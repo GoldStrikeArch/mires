@@ -1,0 +1,13 @@
+{
+  "name": "mires-framework-browser-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Real-framework headless Chromium browser E2E suite for Mires (Vite 8, React 19, Next.js 16 Turbopack, React Router 7, Tailwind CSS v4, strict pnpm)",
+  "scripts": {
+    "e2e": "bash ../../scripts/framework-browser-e2e.sh"
+  },
+  "devDependencies": {
+    "playwright": "^1.50.0",
+    "unplugin-mires": "file:../../packages/unplugin-mires"
+  }
+}

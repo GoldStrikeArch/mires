@@ -59,6 +59,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Build(opts) => build_cmd::run_build(&opts),
+        Command::Pack(opts) => build_cmd::run_pack(&opts),
         Command::Check(opts) => build_cmd::run_check(&opts),
         Command::Compile(opts) => compile::run_compile(&opts),
         Command::Link(opts) => link::run_link(&opts),

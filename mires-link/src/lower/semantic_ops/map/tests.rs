@@ -4,8 +4,8 @@ use crate::jir::repr::Carrier;
 use crate::jir::semantic::{AbiSignature, DefinitionId, Signature};
 use crate::jir::semantic::{BodySemantic, StandardOperation};
 use crate::jir::types::{
-    EnumBoundaryKind, EnumMeta, EnumRepr, FieldDescriptor, FieldKey, HeapAllocator, IntFacts,
-    JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate,
+    AdtKind, EnumBoundaryKind, EnumMeta, EnumRepr, FieldDescriptor, FieldKey, HeapAllocator,
+    IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate,
     SpecializedEnumRepr, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor, TypeId,
     TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
 };
@@ -5325,4 +5325,5946 @@ fn unsafe_cell_drop_glue_peels_transparent_wrapper_and_fails_closed_on_custom_or
             "{label} DropGlue MUST decline rather than skipping/forging drop semantics"
         );
     }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Tier1I64 lowering checks for unsigned and signed 64-bit integer pairs"
+)]
+fn tier1_i64_lowers_64bit_u32_and_i32_pairs_without_bigint() {
+    use mires_object::jir::types::IntWidth;
+
+    let mut interns = Interns::new();
+    let s_hm = interns.intern_str("HashMap");
+    let s_rs = interns.intern_str("RandomState");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_iter = interns.intern_str("Iter");
+
+    let u32_ty = TypeId(1);
+    let i32_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let pair_u32_ty = TypeId(4);
+    let pair_i32_ty = TypeId(5);
+    let rs_ty = TypeId(6);
+    let hm_u32_ty = TypeId(7);
+    let hm_i32_ty = TypeId(8);
+    let ref_hm_u32 = TypeId(9);
+    let mut_hm_u32 = TypeId(10);
+    let ref_pair_u32 = TypeId(11);
+    let ref_u32 = TypeId(12);
+    let opt_u32 = TypeId(13);
+    let opt_ref_u32 = TypeId(14);
+    let pair_ref_i32_u32 = TypeId(15);
+    let ref_pair_i32 = TypeId(16);
+    let opt_iter_i32 = TypeId(17);
+    let iter_i32_ty = TypeId(18);
+    let mut_iter_i32 = TypeId(19);
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+    interns
+        .types
+        .insert(mk_desc(4, TypeKind::Tuple(vec![u32_ty, u32_ty]), 8, true));
+    interns
+        .types
+        .insert(mk_desc(5, TypeKind::Tuple(vec![i32_ty, i32_ty]), 8, true));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        8,
+        true,
+    ));
+    for (id, k_ty) in [(7u128, pair_u32_ty), (8, pair_i32_ty)] {
+        interns.types.insert(mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![k_ty, u32_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        ));
+    }
+    for (id, pointee, mutable) in [
+        (9u128, hm_u32_ty, false),
+        (10, hm_u32_ty, true),
+        (11, pair_u32_ty, false),
+        (12, u32_ty, false),
+        (16, pair_i32_ty, false),
+        (19, iter_i32_ty, true),
+    ] {
+        let mut r = mk_desc(id, TypeKind::Reference { pointee, mutable }, 4, false);
+        r.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(r);
+    }
+    interns.types.insert(mk_desc(
+        15,
+        TypeKind::Tuple(vec![ref_pair_i32, ref_u32]),
+        8,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        18,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 18,
+            },
+            args: vec![pair_i32_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_iter,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        12,
+        true,
+    ));
+    for (id, payload) in [(13u128, u32_ty), (14, ref_u32), (17, pair_ref_i32_u32)] {
+        let mut opt = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            8,
+            true,
+        );
+        opt.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(opt);
+    }
+
+    // Both `(u32, u32)` and `(i32, i32)` classify into the 2-column `Tier1I64` flat SoA layout.
+    let expected_layout = Some((Tier1ValKind::Typed(TypedArrayKind::U32), false));
+    assert_eq!(
+        classify_tier1_i64_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            hm_u32_ty,
+            false,
+            &MapProofs::default(),
+        ),
+        expected_layout,
+        "HashMap<(u32, u32), u32> must select 2-column Tier1I64 flat SoA"
+    );
+    assert_eq!(
+        classify_tier1_i64_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            hm_i32_ty,
+            false,
+            &MapProofs::default(),
+        ),
+        expected_layout,
+        "HashMap<(i32, i32), u32> must select 2-column Tier1I64 flat SoA"
+    );
+    assert_eq!(
+        classify_tier1_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            hm_u32_ty,
+            false,
+        ),
+        None,
+        "64-bit (u32, u32) MUST NOT pack into single-column f64 Tier1"
+    );
+
+    let storage = MapStorage::Tier1I64 {
+        val: Tier1ValKind::Typed(TypedArrayKind::U32),
+        signed: false,
+    };
+    let sig_insert = Signature {
+        arguments: vec![mut_hm_u32, pair_u32_ty, u32_ty],
+        result: opt_u32,
+        abi: AbiSignature {
+            parameters: 3,
+            ..AbiSignature::default()
+        },
+    };
+    let cx_insert = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        sig: &sig_insert,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: None,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        utf16_str_enabled: false,
+    };
+    let insert_rw = rewrite_collection_with_config(
+        &cx_insert,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Insert,
+        storage,
+        MapLowerConfig::default(),
+    )
+    .expect("HashMap<(u32, u32), u32>::insert must lower on Tier1I64");
+    let insert_js = crate::jsast::program_to_string(&insert_rw.statements);
+    assert!(
+        !insert_js.contains("BigInt"),
+        "IntPair64 insert must emit ZERO BigInt ops:\n{insert_js}"
+    );
+    assert!(
+        insert_js.contains(".kl") && insert_js.contains(".kh") && insert_js.contains("Math.imul"),
+        "IntPair64 insert must use Uint32Array kl/kh columns and Math.imul hash:\n{insert_js}"
+    );
+
+    let sig_get = Signature {
+        arguments: vec![ref_hm_u32, ref_pair_u32],
+        result: opt_ref_u32,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+    let cx_get = LowerCx {
+        sig: &sig_get,
+        ..cx_insert
+    };
+    let get_rw = rewrite_collection_with_config(
+        &cx_get,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Get,
+        storage,
+        MapLowerConfig::default(),
+    )
+    .expect("HashMap<(u32, u32), u32>::get must lower on Tier1I64");
+    let get_js = crate::jsast::program_to_string(&get_rw.statements);
+    assert!(
+        !get_js.contains("BigInt") && get_js.contains(".kl") && get_js.contains(".kh"),
+        "IntPair64 get must probe kl/kh without BigInt:\n{get_js}"
+    );
+
+    // `(i32, i32)` iterator reconstruction must restore signed 32-bit values via `| 0` with no BigInt.
+    let sig_iter_next = Signature {
+        arguments: vec![mut_iter_i32],
+        result: opt_iter_i32,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let cx_iter = LowerCx {
+        sig: &sig_iter_next,
+        ..cx_insert
+    };
+    let iter_rw = rewrite_hash_aux(
+        &cx_iter,
+        NativeCollectionKind::StdHashMap,
+        hm_i32_ty,
+        HashAuxOp::IterNext(HashIterFamily::MapIter),
+        storage,
+        MapLowerConfig::default(),
+    )
+    .expect("HashMap<(i32, i32), u32>::Iter::next must lower on Tier1I64");
+    let iter_js = crate::jsast::program_to_string(&iter_rw.statements);
+    assert!(
+        !iter_js.contains("BigInt") && iter_js.contains("| 0"),
+        "IntPair64 (i32, i32) Iter::next must reconstruct signed i32 elements without BigInt:\n{iter_js}"
+    );
+
+    // Ensure `bool_ty` stays used (for completeness in `ContainsKey` signature).
+    let sig_has = Signature {
+        arguments: vec![ref_hm_u32, ref_pair_u32],
+        result: bool_ty,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+    let cx_has = LowerCx {
+        sig: &sig_has,
+        ..cx_insert
+    };
+    assert!(rewrite_collection_with_config(
+        &cx_has,
+        NativeCollectionKind::StdHashMap,
+        MapOp::ContainsKey,
+        storage,
+        MapLowerConfig::default(),
+    )
+    .is_ok());
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end native map key lowering coverage for JsString, Rc<str>, Cow<str>, and raw pointers"
+)]
+fn native_map_supports_js_string_rc_str_cow_str_and_thin_raw_ptr_keys_and_rejects_fat_ptr() {
+    use mires_object::jir::types::{IntWidth, PointerForm};
+
+    let mut interns = Interns::new();
+    let s_hm = interns.intern_str("HashMap");
+    let s_rs = interns.intern_str("RandomState");
+    let s_js_str = interns.intern_str("JsString");
+    let s_rc = interns.intern_str("Rc");
+    let s_ptr = interns.intern_str("ptr");
+    let s_str_struct = interns.intern_str("String");
+    let s_borrowed = interns.intern_str("Borrowed");
+    let s_owned = interns.intern_str("Owned");
+    let s_f0 = interns.intern_str("_0");
+
+    let u32_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let str_ty = TypeId(3);
+    let ref_str = TypeId(4);
+    let string_ty = TypeId(5);
+    let js_str_ty = TypeId(6);
+    let rc_str_ty = TypeId(7);
+    let cow_str_ty = TypeId(8);
+    let thin_ptr_ty = TypeId(9);
+    let slice_u8_ty = TypeId(10);
+    let fat_ptr_ty = TypeId(11);
+    let rs_ty = TypeId(12);
+    let u8_ty = TypeId(13);
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        13,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    let mut str_desc = mk_desc(3, TypeKind::Str, 0, true);
+    str_desc.layout = LayoutFacts::unknown(false);
+    interns.types.insert(str_desc);
+    let mut ref_str_desc = mk_desc(
+        4,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_str_desc.js.shape = JsShape::Pointer(PointerForm::Str);
+    interns.types.insert(ref_str_desc);
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 5,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_str_struct,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_js_str,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::JsString,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 7,
+            },
+            args: vec![str_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: ref_str,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        8,
+        true,
+    ));
+    let mut cow_desc = mk_desc(
+        8,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 8,
+            },
+            args: vec![str_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_borrowed,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: ref_str,
+                            offset: 0,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_owned,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: string_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        16,
+        true,
+    );
+    cow_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(cow_desc);
+    let mut thin_desc = mk_desc(
+        9,
+        TypeKind::RawPointer {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    );
+    thin_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.types.insert(thin_desc);
+    let mut sl_u8 = mk_desc(10, TypeKind::Slice(u8_ty), 0, true);
+    sl_u8.layout = LayoutFacts::unknown(false);
+    interns.types.insert(sl_u8);
+    let mut fat_desc = mk_desc(
+        11,
+        TypeKind::RawPointer {
+            pointee: slice_u8_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    fat_desc.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+    interns.types.insert(fat_desc);
+    interns.types.insert(mk_desc(
+        12,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 12,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        8,
+        true,
+    ));
+
+    let mut mk_hm = |id: u128, k_ty: TypeId| -> (TypeId, TypeId, TypeId) {
+        let hm_id = TypeId(id);
+        let ref_hm_id = TypeId(id + 1);
+        let ref_k_id = TypeId(id + 2);
+        interns.types.insert(mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![k_ty, u32_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        ));
+        for (rid, pointee) in [(id + 1, hm_id), (id + 2, k_ty)] {
+            let mut r = mk_desc(
+                rid,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                },
+                4,
+                false,
+            );
+            r.js.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(r);
+        }
+        (hm_id, ref_hm_id, ref_k_id)
+    };
+
+    let (hm_js_str, ref_hm_js_str, ref_js_str) = mk_hm(20, js_str_ty);
+    let (hm_rc_str, ref_hm_rc_str, ref_rc_str) = mk_hm(30, rc_str_ty);
+    let (hm_cow_str, ref_hm_cow_str, ref_cow_str) = mk_hm(40, cow_str_ty);
+    let (hm_thin_ptr, ref_hm_thin_ptr, ref_thin_ptr) = mk_hm(50, thin_ptr_ty);
+    let (_hm_fat_ptr, ref_hm_fat_ptr, ref_fat_ptr) = mk_hm(60, fat_ptr_ty);
+
+    let run_contains = |ref_hm: TypeId, q_ref: TypeId, storage: MapStorage, preserve_key: bool| {
+        let sig = Signature {
+            arguments: vec![ref_hm, q_ref],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        rewrite_collection_with_config(
+            &cx,
+            NativeCollectionKind::StdHashMap,
+            MapOp::ContainsKey,
+            storage,
+            MapLowerConfig {
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                preserve_key,
+            },
+        )
+    };
+
+    let js_map_boxed = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+
+    // 1. `JsString`: bare JS string key + SSA builder works.
+    let js_str_rw = run_contains(ref_hm_js_str, ref_js_str, js_map_boxed, false)
+        .expect("HashMap<JsString, u32>::contains_key must lower");
+    let js_str_js = crate::jsast::program_to_string(&js_str_rw.statements);
+    assert!(
+        js_str_js.contains(".has("),
+        "JsString map must query JS Map directly:\n{js_str_js}"
+    );
+    let _ = hm_js_str;
+
+    // 2. `Rc<str>`: both `Borrow<str>` (`&str`) and `&Rc<str>` lookups lower cleanly.
+    let rc_borrow = run_contains(ref_hm_rc_str, ref_str, js_map_boxed, true)
+        .expect("HashMap<Rc<str>, u32>::contains_key(&str) must lower");
+    assert!(
+        crate::jsast::program_to_string(&rc_borrow.statements).contains(".has($native1)"),
+        "Rc<str> Borrow<str> lookup must pass &str directly"
+    );
+    let rc_ref = run_contains(ref_hm_rc_str, ref_rc_str, js_map_boxed, true)
+        .expect("HashMap<Rc<str>, u32>::contains_key(&Rc<str>) must lower");
+    let rc_ref_js = crate::jsast::program_to_string(&rc_ref.statements);
+    assert!(
+        rc_ref_js.contains("typeof") && rc_ref_js.contains(".$p.$v"),
+        "Rc<str> lookup must handle both rcfree string and native_rc .$p.$v:\n{rc_ref_js}"
+    );
+    let _ = hm_rc_str;
+
+    // 3. `Cow<'_, str>`: both `Borrow<str>` and `&Cow<'_, str>` lookups lower cleanly.
+    let cow_borrow = run_contains(ref_hm_cow_str, ref_str, js_map_boxed, true)
+        .expect("HashMap<Cow<str>, u32>::contains_key(&str) must lower");
+    assert!(
+        crate::jsast::program_to_string(&cow_borrow.statements).contains(".has($native1)"),
+        "Cow<str> Borrow<str> lookup must pass &str directly"
+    );
+    let cow_ref = run_contains(ref_hm_cow_str, ref_cow_str, js_map_boxed, true)
+        .expect("HashMap<Cow<str>, u32>::contains_key(&Cow<str>) must lower");
+    let cow_ref_js = crate::jsast::program_to_string(&cow_ref.statements);
+    assert!(
+        cow_ref_js.contains("\"Borrowed\"") && cow_ref_js.contains(".s"),
+        "Cow<str> lookup must branch on Borrowed vs Owned .s:\n{cow_ref_js}"
+    );
+    let _ = hm_cow_str;
+
+    // 4. Thin `*const u32`: qualifies for Tier-1 U32 and hashes via canonical `__rt.addr(p, 4, 0)`.
+    let thin_t1 = classify_tier1_layout(
+        &interns.types,
+        &interns,
+        NativeCollectionKind::StdHashMap,
+        hm_thin_ptr,
+        false,
+    )
+    .expect("HashMap<*const u32, u32> without preserve_key must qualify for Tier-1 U32");
+    assert_eq!(thin_t1.key, Tier1KeyKind::U32);
+    let thin_rw = run_contains(
+        ref_hm_thin_ptr,
+        ref_thin_ptr,
+        MapStorage::Tier1(thin_t1),
+        false,
+    )
+    .expect("HashMap<*const u32, u32>::contains_key must lower on Tier-1 U32");
+    let thin_js = crate::jsast::program_to_string(&thin_rw.statements);
+    assert!(
+        thin_js.contains("__rt.addr(") && thin_js.contains(", 4, 0)"),
+        "thin *const u32 key must lower via __rt.addr(ptr, 4, 0):\n{thin_js}"
+    );
+
+    // 5. Fat `*const [u8]` MUST fail closed!
+    assert!(
+        run_contains(ref_hm_fat_ptr, ref_fat_ptr, js_map_boxed, false).is_err(),
+        "fat *const [u8] pointer key MUST fail closed"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node.js test for AdaptiveStrMap promotion, FromIter, and Object.prototype pollution safety"
+)]
+fn adaptive_str_map_set_and_from_iter_execute_in_node() {
+    let mut interns = Interns::new();
+    let s_std_hm = interns.intern_str("HashMap");
+    let s_std_hs = interns.intern_str("HashSet");
+    let s_rs = interns.intern_str("RandomState");
+    let s_str_struct = interns.intern_str("String");
+    let s_vec = interns.intern_str("Vec");
+    let s_entry = interns.intern_str("Entry");
+    let s_occ = interns.intern_str("Occupied");
+    let s_vac = interns.intern_str("Vacant");
+    let s_occ_st = interns.intern_str("OccupiedEntry");
+    let s_vac_st = interns.intern_str("VacantEntry");
+    let s_iter_st = interns.intern_str("Iter");
+    let s_keys_st = interns.intern_str("Keys");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let std_crate = 10u64;
+
+    let unit = TypeId(1);
+    let bool_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let ref_str = TypeId(5);
+    let ref_ref_str = TypeId(6);
+    let string_ty = TypeId(7);
+    let ref_u32 = TypeId(8);
+    let mut_u32 = TypeId(9);
+    let rs_ty = TypeId(10);
+    let hm_ty = TypeId(11);
+    let ref_hm = TypeId(12);
+    let mut_hm = TypeId(13);
+    let hs_ty = TypeId(14);
+    let ref_hs = TypeId(15);
+    let mut_hs = TypeId(16);
+    let opt_u32 = TypeId(17);
+    let opt_ref_u32 = TypeId(18);
+    let opt_mut_u32 = TypeId(19);
+    let occ_ty = TypeId(20);
+    let vac_ty = TypeId(21);
+    let mut_occ = TypeId(22);
+    let entry_ty = TypeId(23);
+    let iter_ty = TypeId(24);
+    let mut_iter = TypeId(25);
+    let pair_str_u32 = TypeId(26);
+    let opt_pair = TypeId(27);
+    let keys_ty = TypeId(28);
+    let mut_keys = TypeId(29);
+    let opt_ref_str = TypeId(30);
+    let arr4_str = TypeId(31);
+    let arr70_str = TypeId(32);
+    let vec_str = TypeId(33);
+
+    let mk_opt = |interns: &mut Interns, id: u128, payload: TypeId| {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: crate::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            8,
+            true,
+        );
+        d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(d);
+    };
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: crate::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mut str_desc = mk_desc(4, TypeKind::Str, 0, false);
+    str_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN);
+    interns.types.insert(str_desc);
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: ref_str,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 7,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_str_struct,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 10,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        11,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 11,
+            },
+            args: vec![string_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_std_hm,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        12,
+        TypeKind::Reference {
+            pointee: hm_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        13,
+        TypeKind::Reference {
+            pointee: hm_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        14,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 14,
+            },
+            args: vec![ref_str, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_std_hs,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashSet,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        15,
+        TypeKind::Reference {
+            pointee: hs_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Reference {
+            pointee: hs_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    mk_opt(&mut interns, 17, u32_ty);
+    mk_opt(&mut interns, 18, ref_u32);
+    mk_opt(&mut interns, 19, mut_u32);
+    interns.types.insert(mk_desc(
+        20,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 20,
+            },
+            args: vec![string_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_occ_st,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        21,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 21,
+            },
+            args: vec![string_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vac_st,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        22,
+        TypeKind::Reference {
+            pointee: occ_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    let mut entry_d = mk_desc(
+        23,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 23,
+            },
+            args: vec![string_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_occ,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: occ_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_vac,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: vac_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: crate::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        20,
+        true,
+    );
+    entry_d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(entry_d);
+    let _ = s_entry;
+    interns.types.insert(mk_desc(
+        24,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 24,
+            },
+            args: vec![string_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_iter_st,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        25,
+        TypeKind::Reference {
+            pointee: iter_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        26,
+        TypeKind::Tuple(vec![ref_str, ref_u32]),
+        12,
+        true,
+    ));
+    mk_opt(&mut interns, 27, pair_str_u32);
+    interns.types.insert(mk_desc(
+        28,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 28,
+            },
+            args: vec![ref_str],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_keys_st,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        29,
+        TypeKind::Reference {
+            pointee: keys_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    mk_opt(&mut interns, 30, ref_ref_str);
+    interns.types.insert(mk_desc(
+        31,
+        TypeKind::Array {
+            element: ref_str,
+            length: 4,
+        },
+        32,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        32,
+        TypeKind::Array {
+            element: ref_str,
+            length: 70,
+        },
+        560,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        33,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 33,
+            },
+            args: vec![ref_str],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    ));
+
+    let adaptive_storage = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let cfg = MapLowerConfig {
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        preserve_key: false,
+    };
+    let proofs = MapProofs::default();
+    let lower_fn =
+        |name: &str, kind: NativeCollectionKind, op: MapOp, args: Vec<TypeId>, result: TypeId| {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..AbiSignature::default()
+                },
+                arguments: args,
+                result,
+            };
+            let cx = LowerCx {
+                semantic: BodySemantic::Ordinary,
+                sig: &sig,
+                table: &interns.types,
+                interns: &interns,
+                element_glue: None,
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                utf16_str_enabled: false,
+            };
+            let rw = rewrite_collection_with_proofs(
+                &cx,
+                kind,
+                op,
+                adaptive_storage,
+                cfg,
+                &BTreeSet::new(),
+                &proofs,
+            )
+            .unwrap_or_else(|e| panic!("{name} failed to lower: {e:?}"));
+            jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+        };
+    let lower_aux = |name: &str,
+                     kind: NativeCollectionKind,
+                     map_ty: TypeId,
+                     aux_op: HashAuxOp,
+                     args: Vec<TypeId>,
+                     result: TypeId| {
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result,
+        };
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        let rw = rewrite_hash_aux_with_proofs(
+            &cx,
+            kind,
+            map_ty,
+            aux_op,
+            adaptive_storage,
+            cfg,
+            &BTreeSet::new(),
+            &proofs,
+        )
+        .unwrap_or_else(|e| panic!("{name} failed to lower: {e:?}"));
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    let fns = [
+        lower_fn(
+            "hm_new",
+            NativeCollectionKind::StdHashMap,
+            MapOp::New,
+            vec![],
+            hm_ty,
+        ),
+        lower_fn(
+            "hm_cap",
+            NativeCollectionKind::StdHashMap,
+            MapOp::WithCapacity,
+            vec![u32_ty],
+            hm_ty,
+        ),
+        lower_fn(
+            "hm_ins",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            vec![mut_hm, string_ty, u32_ty],
+            opt_u32,
+        ),
+        lower_fn(
+            "hm_get",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            vec![ref_hm, ref_str],
+            opt_ref_u32,
+        ),
+        lower_fn(
+            "hm_get_mut",
+            NativeCollectionKind::StdHashMap,
+            MapOp::GetMut,
+            vec![mut_hm, ref_str],
+            opt_mut_u32,
+        ),
+        lower_fn(
+            "hm_has",
+            NativeCollectionKind::StdHashMap,
+            MapOp::ContainsKey,
+            vec![ref_hm, ref_str],
+            bool_ty,
+        ),
+        lower_fn(
+            "hm_rem",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Remove,
+            vec![mut_hm, ref_str],
+            opt_u32,
+        ),
+        lower_fn(
+            "hm_len",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Len,
+            vec![ref_hm],
+            u32_ty,
+        ),
+        lower_fn(
+            "hm_clear",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clear,
+            vec![mut_hm],
+            unit,
+        ),
+        lower_fn(
+            "hm_reserve",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Reserve,
+            vec![mut_hm, u32_ty],
+            unit,
+        ),
+        lower_fn(
+            "hm_clone",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clone,
+            vec![ref_hm],
+            hm_ty,
+        ),
+        lower_fn(
+            "hm_entry",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Entry,
+            vec![mut_hm, string_ty],
+            entry_ty,
+        ),
+        lower_aux(
+            "occ_ins",
+            NativeCollectionKind::StdHashMap,
+            hm_ty,
+            HashAuxOp::OccupiedInsert,
+            vec![mut_occ, u32_ty],
+            u32_ty,
+        ),
+        lower_aux(
+            "occ_rem",
+            NativeCollectionKind::StdHashMap,
+            hm_ty,
+            HashAuxOp::OccupiedRemove,
+            vec![occ_ty],
+            u32_ty,
+        ),
+        lower_aux(
+            "vac_ins",
+            NativeCollectionKind::StdHashMap,
+            hm_ty,
+            HashAuxOp::VacantInsert,
+            vec![vac_ty, u32_ty],
+            mut_u32,
+        ),
+        lower_fn(
+            "hs_new",
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            vec![],
+            hs_ty,
+        ),
+        lower_fn(
+            "hs_ins",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            vec![mut_hs, ref_str],
+            bool_ty,
+        ),
+        lower_fn(
+            "hs_has",
+            NativeCollectionKind::StdHashSet,
+            MapOp::ContainsKey,
+            vec![ref_hs, ref_ref_str],
+            bool_ty,
+        ),
+        lower_fn(
+            "hs_rem",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Remove,
+            vec![mut_hs, ref_ref_str],
+            bool_ty,
+        ),
+        lower_fn(
+            "hs_len",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Len,
+            vec![ref_hs],
+            u32_ty,
+        ),
+        lower_fn(
+            "hs_clone",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Clone,
+            vec![ref_hs],
+            hs_ty,
+        ),
+        lower_fn(
+            "hs_iter",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Iter,
+            vec![ref_hs],
+            keys_ty,
+        ),
+        lower_aux(
+            "hs_iter_next",
+            NativeCollectionKind::StdHashSet,
+            hs_ty,
+            HashAuxOp::IterNext(HashIterFamily::SetIter),
+            vec![mut_keys],
+            opt_ref_str,
+        ),
+        lower_fn(
+            "hs_from_arr4",
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            vec![arr4_str],
+            hs_ty,
+        ),
+        lower_fn(
+            "hs_from_arr70",
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            vec![arr70_str],
+            hs_ty,
+        ),
+        lower_fn(
+            "hs_from_vec",
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            vec![vec_str],
+            hs_ty,
+        ),
+    ];
+    let _ = (opt_pair, mut_iter);
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         const __rt = {{ trap(m) {{ throw new Error(m); }} }};\n\
+         Object.prototype.$d = 'polluted';\n\
+         Object.prototype.m = 'polluted';\n\
+         Object.prototype.d = 'polluted';\n\
+         Object.prototype.__mires_polluted = 123;\n\
+         {}\n\
+         const S = (s) => ({{ s, cap: s.length }});\n\
+         const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
+         // 1. Small map starts directly in null-prototype dictionary mode; special prototype keys work.\n\
+         const m = hm_new();\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
+         const specials = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'];\n\
+         for (let i = 0; i < specials.length; i++) {{\n\
+           assert.equal(hm_ins(m, S(specials[i]), i + 1).TAG, 'None');\n\
+         }}\n\
+         assert.equal(hm_len(m), 5);\n\
+         for (let i = 0; i < specials.length; i++) {{\n\
+           const g = hm_get(m, specials[i]);\n\
+           assert.equal(g.TAG, 'Some');\n\
+           assert.equal(g._0.$b[g._0.$o], i + 1);\n\
+         }}\n\
+         // 2. Promote at size >= 64 to Object.create(null).\n\
+         for (let i = 0; i < 65; i++) {{\n\
+           assert.equal(hm_ins(m, S('k' + i), 100 + i).TAG, 'None');\n\
+         }}\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
+         assert.equal(hm_len(m), 70);\n\
+         for (let i = 0; i < specials.length; i++) {{\n\
+           assert.equal(hm_has(m, specials[i]), true);\n\
+           const g = hm_get(m, specials[i]);\n\
+           assert.equal(g._0.$b[g._0.$o], i + 1);\n\
+         }}\n\
+         assert.equal(hm_has(m, '__mires_polluted'), false);\n\
+         // Overwrite, get_mut, remove, entry, clone, clear after promotion.\n\
+         assert.equal(hm_ins(m, S('k10'), 999)._0, 110);\n\
+         assert.equal(hm_len(m), 70);\n\
+         const gm = hm_get_mut(m, 'k10');\n\
+         gm._0.$b[gm._0.$o] = 777;\n\
+         assert.equal(hm_get(m, 'k10')._0.$b[0], 777);\n\
+         const e_occ = hm_entry(m, S('k10'));\n\
+         assert.equal(e_occ.TAG, 'Occupied');\n\
+         assert.equal(occ_ins(e_occ._0, 888), 777);\n\
+         assert.equal(occ_rem(e_occ._0), 888);\n\
+         assert.equal(hm_len(m), 69);\n\
+         const e_vac = hm_entry(m, S('brand_new'));\n\
+         assert.equal(e_vac.TAG, 'Vacant');\n\
+         const vr = vac_ins(e_vac._0, 42);\n\
+         assert.equal(vr.$b[vr.$o], 42);\n\
+         assert.equal(hm_len(m), 70);\n\
+         const mc = hm_clone(m);\n\
+         assert.equal(hm_len(mc), 70);\n\
+         assert.equal(hm_rem(mc, 'brand_new')._0, 42);\n\
+         assert.equal(hm_len(mc), 69);\n\
+         assert.equal(hm_len(m), 70);\n\
+         hm_clear(m);\n\
+         assert.equal(hm_len(m), 0);\n\
+         assert.equal(hm_has(m, 'k10'), false);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
+         const m_clear_small = hm_new();\n\
+         hm_ins(m_clear_small, S('a'), 1);\n\
+         hm_clear(m_clear_small);\n\
+         assert.equal(hm_len(m_clear_small), 0);\n\
+         assert.equal(m_clear_small.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m_clear_small.d), null);\n\
+         // 3. WithCapacity & Reserve direct null-proto dict mode.\n\
+         const m_small = hm_cap(10);\n\
+         assert.equal(m_small.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m_small.d), null);\n\
+         const m_big = hm_cap(100);\n\
+         assert.equal(m_big.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m_big.d), null);\n\
+         hm_reserve(m_small, 70);\n\
+         assert.equal(m_small.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m_small.d), null);\n\
+         // 4. Adaptive Set + FromIter (array < 64, array >= 64, over-capacity NativeVec).\n\
+         const s4 = hs_from_arr4(['a', 'b', 'a', '__proto__']);\n\
+         assert.equal(s4.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s4.d), null);\n\
+         assert.equal(hs_len(s4), 3);\n\
+         assert.equal(hs_has(s4, slot('__proto__')), true);\n\
+         assert.equal(hs_has(s4, slot('__mires_polluted')), false);\n\
+         const a70 = [];\n\
+         for (let i = 0; i < 70; i++) a70.push('s' + i);\n\
+         const s70 = hs_from_arr70(a70);\n\
+         assert.equal(s70.m, null);\n\
+         assert.equal(hs_len(s70), 70);\n\
+         assert.equal(hs_has(s70, slot('s69')), true);\n\
+         assert.equal(hs_rem(s70, slot('s69')), true);\n\
+         assert.equal(hs_rem(s70, slot('s69')), false);\n\
+         assert.equal(hs_len(s70), 69);\n\
+         const it = hs_iter(s70);\n\
+         let count = 0;\n\
+         while (true) {{\n\
+           const n = hs_iter_next(it);\n\
+           if (n.TAG === 'None') break;\n\
+           count++;\n\
+         }}\n\
+         assert.equal(count, 69);\n\
+         const s_vec = hs_from_vec({{ buf: ['x', 'y', 'z', 'GARBAGE_OVER_CAP'], len: 3 }});\n\
+         assert.equal(hs_len(s_vec), 3);\n\
+         assert.equal(hs_has(s_vec, slot('GARBAGE_OVER_CAP')), false);\n\
+         const s_clone = hs_clone(s70);\n\
+         assert.equal(hs_len(s_clone), 69);\n",
+        fns.join("\n")
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "AdaptiveStrMap Node execution failed:\n{}\nJS:\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        fns.join("\n")
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node.js test for ObjIdRawPtr DirectObj + UnwrapSlotToObj and HostHashMap::clone unwind guard"
+)]
+fn obj_id_raw_ptr_and_host_map_clone_plans_execute_in_node() {
+    let mut interns = Interns::new();
+    let s_std_hm = interns.intern_str("HashMap");
+    let s_std_hs = interns.intern_str("HashSet");
+    let s_host_hm = interns.intern_str("HashMap");
+    let s_rs = interns.intern_str("RandomState");
+    let s_item = interns.intern_str("LayoutItem");
+    let s_fx = interns.intern_str("x");
+    let s_rc = interns.intern_str("Rc");
+    let s_ptr = interns.intern_str("ptr");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let std_crate = 10u64;
+
+    let u32_ty = TypeId(1);
+    let bool_ty = TypeId(2);
+    let item_ty = TypeId(3);
+    let ptr_item = TypeId(4);
+    let ref_ptr_item = TypeId(5);
+    let rs_ty = TypeId(6);
+    let hm_ptr = TypeId(7);
+    let ref_hm_ptr = TypeId(8);
+    let mut_hm_ptr = TypeId(9);
+    let hs_ptr = TypeId(10);
+    let ref_hs_ptr = TypeId(11);
+    let mut_hs_ptr = TypeId(12);
+    let opt_u32 = TypeId(13);
+    let rc_item = TypeId(14);
+    let host_hm_rc = TypeId(15);
+    let ref_host_hm_rc = TypeId(16);
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: crate::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_item,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_fx),
+                    ty: u32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        4,
+        true,
+    ));
+    let mut ptr_item_d = mk_desc(
+        4,
+        TypeKind::RawPointer {
+            pointee: item_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    );
+    ptr_item_d.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
+    interns.types.insert(ptr_item_d);
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Reference {
+            pointee: ptr_item,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 7,
+            },
+            args: vec![ptr_item, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_std_hm,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Reference {
+            pointee: hm_ptr,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Reference {
+            pointee: hm_ptr,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 10,
+            },
+            args: vec![ptr_item, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_std_hs,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashSet,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        11,
+        TypeKind::Reference {
+            pointee: hs_ptr,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        12,
+        TypeKind::Reference {
+            pointee: hs_ptr,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    let mut opt_d = mk_desc(
+        13,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 13,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: u32_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: crate::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        8,
+        true,
+    );
+    opt_d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_d);
+    let mut rc_d = mk_desc(
+        14,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 14,
+            },
+            args: vec![item_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: ptr_item,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        4,
+        true,
+    );
+    rc_d.layout = rc_d.layout.with_drop(crate::jir::types::DropKind::Own);
+    interns.types.insert(rc_d);
+    interns.types.insert(mk_desc(
+        15,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 20,
+                local_hash: 15,
+            },
+            args: vec![u32_ty, rc_item],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_host_hm,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        8,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Reference {
+            pointee: host_hm_rc,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+
+    let js_map_storage = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let lower_with = |name: &str,
+                      kind: NativeCollectionKind,
+                      op: MapOp,
+                      args: Vec<TypeId>,
+                      result: TypeId,
+                      proofs: &MapProofs,
+                      elem_glue: Option<&JsName>| {
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result,
+        };
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: elem_glue,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        let rw = rewrite_collection_with_proofs(
+            &cx,
+            kind,
+            op,
+            js_map_storage,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            proofs,
+        )
+        .unwrap_or_else(|e| panic!("{name} failed: {e:?}"));
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    // 1. DirectObj & UnwrapSlotToObj must emit zero `__rt.addr`!
+    let direct_proofs = MapProofs {
+        obj_id_raw_ptr: Some(ObjIdRawPtrMode::DirectObj),
+        ..MapProofs::default()
+    };
+    let unwrap_proofs = MapProofs {
+        obj_id_raw_ptr: Some(ObjIdRawPtrMode::UnwrapSlotToObj),
+        ..MapProofs::default()
+    };
+    let dp_ins = lower_with(
+        "dp_ins",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Insert,
+        vec![mut_hm_ptr, ptr_item, u32_ty],
+        opt_u32,
+        &direct_proofs,
+        None,
+    );
+    let dp_has = lower_with(
+        "dp_has",
+        NativeCollectionKind::StdHashMap,
+        MapOp::ContainsKey,
+        vec![ref_hm_ptr, ref_ptr_item],
+        bool_ty,
+        &direct_proofs,
+        None,
+    );
+    let uw_ins = lower_with(
+        "uw_ins",
+        NativeCollectionKind::StdHashSet,
+        MapOp::Insert,
+        vec![mut_hs_ptr, ptr_item],
+        bool_ty,
+        &unwrap_proofs,
+        None,
+    );
+    let uw_has = lower_with(
+        "uw_has",
+        NativeCollectionKind::StdHashSet,
+        MapOp::ContainsKey,
+        vec![ref_hs_ptr, ref_ptr_item],
+        bool_ty,
+        &unwrap_proofs,
+        None,
+    );
+    for js in [&dp_ins, &dp_has, &uw_ins, &uw_has] {
+        assert!(
+            !js.contains("__rt.addr"),
+            "ObjIdRawPtr must not call __rt.addr:\n{js}"
+        );
+    }
+
+    // 2. HostHashMap::clone under CallFn (with unwind drop guard), NativeRc, RcFree, RcCounted!
+    let drop_glue = JsName::new("drop_val".to_owned());
+    let clone_call = lower_with(
+        "clone_call",
+        NativeCollectionKind::HostHashMap,
+        MapOp::Clone,
+        vec![ref_host_hm_rc],
+        host_hm_rc,
+        &MapProofs {
+            value_clone: Some(ValueClonePlan::CallFn {
+                fn_name: JsName::new("clone_val".to_owned()),
+                val_is_indirect: true,
+            }),
+            ..MapProofs::default()
+        },
+        Some(&drop_glue),
+    );
+    let clone_nrc = lower_with(
+        "clone_nrc",
+        NativeCollectionKind::HostHashMap,
+        MapOp::Clone,
+        vec![ref_host_hm_rc],
+        host_hm_rc,
+        &MapProofs {
+            value_clone: Some(ValueClonePlan::NativeRc {
+                val_is_indirect: true,
+                ptr_field: "ptr".to_owned(),
+                is_fat: false,
+            }),
+            ..MapProofs::default()
+        },
+        None,
+    );
+    let clone_rcfree = lower_with(
+        "clone_rcfree",
+        NativeCollectionKind::HostHashMap,
+        MapOp::Clone,
+        vec![ref_host_hm_rc],
+        host_hm_rc,
+        &MapProofs {
+            value_clone: Some(ValueClonePlan::RcFree { rc_direct: false }),
+            ..MapProofs::default()
+        },
+        None,
+    );
+    let clone_rccnt = lower_with(
+        "clone_rccnt",
+        NativeCollectionKind::HostHashMap,
+        MapOp::Clone,
+        vec![ref_host_hm_rc],
+        host_hm_rc,
+        &MapProofs {
+            value_clone: Some(ValueClonePlan::RcCounted { rc_direct: false }),
+            ..MapProofs::default()
+        },
+        None,
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         let aborted = false;\n\
+         const __rt = {{ js_abort() {{ aborted = true; throw new Error('ABORT'); }}, trap(m) {{ throw new Error(m); }} }};\n\
+         Object.prototype.$b = [{{ bogus: true }}];\n\
+         Object.prototype.$o = 0;\n\
+         {dp_ins}\n{dp_has}\n{uw_ins}\n{uw_has}\n{clone_call}\n{clone_nrc}\n{clone_rcfree}\n{clone_rccnt}\n\
+         // ObjIdRawPtr DirectObj & UnwrapSlotToObj with polluted Object.prototype.$b:\n\
+         const a = {{ x: 1 }}, b = {{ x: 1 }};\n\
+         const dm = new Map();\n\
+         assert.equal(dp_ins(dm, a, 10).TAG, 'None');\n\
+         assert.equal(dp_has(dm, {{ $b: [a], $o: 0 }}), true);\n\
+         assert.equal(dp_has(dm, {{ $b: [b], $o: 0 }}), false);\n\
+         const us = new Set();\n\
+         assert.equal(uw_ins(us, {{ $b: [a], $o: 0 }}), true);\n\
+         assert.equal(uw_has(us, {{ $b: [a], $o: 0 }}), true);\n\
+         assert.equal(uw_has(us, {{ $b: [{{ $b: {{ f: a }}, $o: 'f' }}], $o: 0 }}), true);\n\
+         assert.equal(uw_has(us, {{ $b: [b], $o: 0 }}), false);\n\
+         // HostHashMap::clone NativeRc / RcFree / RcCounted:\n\
+         const cell1 = {{ $rc: 1, $wc: 1, $v: a }};\n\
+         const m_nrc = new Map([[1, {{ ptr: cell1 }}]]);\n\
+         const m_nrc2 = clone_nrc(m_nrc);\n\
+         assert.equal(cell1.$rc, 2);\n\
+         assert.equal(m_nrc2.get(1).ptr, cell1);\n\
+         const m_rf = new Map([[1, {{ ptr: a }}]]);\n\
+         const m_rf2 = clone_rcfree(m_rf);\n\
+         assert.equal(m_rf2.get(1).ptr, a);\n\
+         const ccell = {{ $rc: 1, v: a }};\n\
+         const m_rc = new Map([[1, {{ ptr: ccell }}]]);\n\
+         const m_rc2 = clone_rccnt(m_rc);\n\
+         assert.equal(ccell.$rc, 2);\n\
+         assert.equal(m_rc2.get(1).ptr, ccell);\n\
+         // HostHashMap::clone CallFn unwind drop guard:\n\
+         let cloneCount = 0;\n\
+         const dropped = [];\n\
+         function clone_val(v) {{\n\
+           cloneCount++;\n\
+           if (cloneCount === 2) throw new Error('CLONE_BOOM');\n\
+           return {{ id: v.id * 10 }};\n\
+         }}\n\
+         function drop_val(v) {{ dropped.push(v.id); }}\n\
+         const m_boom = new Map([[1, {{ id: 7 }}], [2, {{ id: 8 }}]]);\n\
+         assert.throws(() => clone_call(m_boom), /CLONE_BOOM/);\n\
+         assert.deepEqual(dropped, [70]);\n\
+         assert.equal(aborted, false);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "ObjIdRawPtr / HostHashMap::clone Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node.js test for AdaptiveStrMap on Vec<u16> Map/Set/ZST-Map under Utf16StrPlan and polluted Object.prototype"
+)]
+fn adaptive_str_vec_u16_map_and_set_execute_under_polluted_object_prototype() {
+    use mires_object::jir::types::{
+        HeapAllocator, IntWidth, StructBoundaryKind, StructCandidate, StructMeta,
+    };
+
+    let mut interns = Interns::new();
+    let std_crate = 10u64;
+    let alloc_crate = 3u64;
+    let s_hm = interns.intern_str("HashMap");
+    let s_hs = interns.intern_str("HashSet");
+    let s_vec = interns.intern_str("Vec");
+    let s_rs = interns.intern_str("RandomState");
+
+    let unit = TypeId(1);
+    let bool_ty = TypeId(2);
+    let u16_ty = TypeId(3);
+    let u32_ty = TypeId(4);
+    let vec_u16 = TypeId(5);
+    let slice_u16 = TypeId(6);
+    let ref_slice_u16 = TypeId(7);
+    let rs_ty = TypeId(8);
+    let hm_u32 = TypeId(9);
+    let ref_hm_u32 = TypeId(10);
+    let mut_hm_u32 = TypeId(11);
+    let tag_repr = EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false });
+    let opt_u32 = mk_option(&mut interns, 12, u32_ty, tag_repr);
+    let ref_u32 = TypeId(13);
+    let opt_ref_u32 = mk_option(&mut interns, 14, ref_u32, tag_repr);
+    let hs_u16 = TypeId(15);
+    let ref_hs_u16 = TypeId(16);
+    let mut_hs_u16 = TypeId(17);
+    let hm_zst = TypeId(18);
+    let ref_hm_zst = TypeId(19);
+    let mut_hm_zst = TypeId(20);
+    let opt_unit = mk_option(&mut interns, 21, unit, tag_repr);
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        },
+        2,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mut vec_u16_d = mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: alloc_crate,
+                local_hash: 5,
+            },
+            args: vec![u16_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    );
+    vec_u16_d.layout = vec_u16_d
+        .layout
+        .with_drop(mires_object::jir::types::DropKind::Own);
+    interns.types.insert(vec_u16_d);
+    let mut slice_u16_d = mk_desc(6, TypeKind::Slice(u16_ty), 0, true);
+    slice_u16_d.layout = LayoutFacts::unknown(false);
+    interns.types.insert(slice_u16_d);
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::Reference {
+            pointee: slice_u16,
+            mutable: false,
+        },
+        8,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 8,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    let mk_map_ty = |id: u128, args: Vec<TypeId>, is_set: bool| {
+        mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: id as u64,
+                },
+                args,
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: if is_set { s_hs } else { s_hm },
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: if is_set {
+                            StructBoundaryKind::StdHashSet
+                        } else {
+                            StructBoundaryKind::StdHashMap
+                        },
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        )
+    };
+    interns
+        .types
+        .insert(mk_map_ty(9, vec![vec_u16, u32_ty, rs_ty], false));
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Reference {
+            pointee: hm_u32,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        11,
+        TypeKind::Reference {
+            pointee: hm_u32,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        13,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns
+        .types
+        .insert(mk_map_ty(15, vec![vec_u16, rs_ty], true));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Reference {
+            pointee: hs_u16,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        17,
+        TypeKind::Reference {
+            pointee: hs_u16,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns
+        .types
+        .insert(mk_map_ty(18, vec![vec_u16, unit, rs_ty], false));
+    interns.types.insert(mk_desc(
+        19,
+        TypeKind::Reference {
+            pointee: hm_zst,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        20,
+        TypeKind::Reference {
+            pointee: hm_zst,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    assert!(key_ty_is_adaptive_str(&interns.types, &interns, vec_u16));
+    assert!(key_ty_is_adaptive_str(
+        &interns.types,
+        &interns,
+        ref_slice_u16
+    ));
+
+    let adaptive_unboxed = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+    let adaptive_boxed = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let lower_fn = |name: &str,
+                    kind: NativeCollectionKind,
+                    op: MapOp,
+                    storage: MapStorage,
+                    args: Vec<TypeId>,
+                    res: TypeId| {
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result: res,
+        };
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            table: &interns.types,
+            interns: &interns,
+            sig: &sig,
+            element_glue: None,
+            str_repr: crate::lower::StrWireRepr::HostUtf16,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: true,
+        };
+        let rw = rewrite_collection_with_proofs(
+            &cx,
+            kind,
+            op,
+            storage,
+            MapLowerConfig {
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                preserve_key: false,
+            },
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .unwrap_or_else(|e| panic!("failed to lower {name}: {e:?}"));
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    let m_new = lower_fn(
+        "m_new",
+        NativeCollectionKind::StdHashMap,
+        MapOp::New,
+        adaptive_unboxed,
+        vec![],
+        hm_u32,
+    );
+    let m_ins = lower_fn(
+        "m_ins",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Insert,
+        adaptive_unboxed,
+        vec![mut_hm_u32, vec_u16, u32_ty],
+        opt_u32,
+    );
+    let m_get = lower_fn(
+        "m_get",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Get,
+        adaptive_unboxed,
+        vec![ref_hm_u32, ref_slice_u16],
+        opt_ref_u32,
+    );
+    let m_has = lower_fn(
+        "m_has",
+        NativeCollectionKind::StdHashMap,
+        MapOp::ContainsKey,
+        adaptive_unboxed,
+        vec![ref_hm_u32, ref_slice_u16],
+        bool_ty,
+    );
+    let m_rem = lower_fn(
+        "m_rem",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Remove,
+        adaptive_unboxed,
+        vec![mut_hm_u32, ref_slice_u16],
+        opt_u32,
+    );
+    let s_new = lower_fn(
+        "s_new",
+        NativeCollectionKind::StdHashSet,
+        MapOp::New,
+        adaptive_boxed,
+        vec![],
+        hs_u16,
+    );
+    let s_ins = lower_fn(
+        "s_ins",
+        NativeCollectionKind::StdHashSet,
+        MapOp::Insert,
+        adaptive_boxed,
+        vec![mut_hs_u16, vec_u16],
+        bool_ty,
+    );
+    let s_has = lower_fn(
+        "s_has",
+        NativeCollectionKind::StdHashSet,
+        MapOp::ContainsKey,
+        adaptive_boxed,
+        vec![ref_hs_u16, ref_slice_u16],
+        bool_ty,
+    );
+    let z_new = lower_fn(
+        "z_new",
+        NativeCollectionKind::StdHashMap,
+        MapOp::New,
+        adaptive_boxed,
+        vec![],
+        hm_zst,
+    );
+    let z_ins = lower_fn(
+        "z_ins",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Insert,
+        adaptive_boxed,
+        vec![mut_hm_zst, vec_u16, unit],
+        opt_unit,
+    );
+    let z_has = lower_fn(
+        "z_has",
+        NativeCollectionKind::StdHashMap,
+        MapOp::ContainsKey,
+        adaptive_boxed,
+        vec![ref_hm_zst, ref_slice_u16],
+        bool_ty,
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         Object.prototype.polluted = 999;\n\
+         Object.prototype.evil = 123;\n\
+         {m_new}\n{m_ins}\n{m_get}\n{m_has}\n{m_rem}\n\
+         {s_new}\n{s_ins}\n{s_has}\n\
+         {z_new}\n{z_ins}\n{z_has}\n\
+         const mk = (s) => ({{ buf: s, len: s.length }});\n\
+         const special = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'polluted', '', '0', '\\uD800'];\n\
+         // 1. Small (<64) HashMap<Vec<u16>, u32> starts directly on null-proto dict.\n\
+         const m = m_new();\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
+         for (const k of special) assert.equal(m_has(m, k), false);\n\
+         for (let i = 0; i < special.length; i++) assert.equal(m_ins(m, mk(special[i]), i + 1).TAG, 'None');\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
+         for (let i = 0; i < special.length; i++) {{\n\
+           assert.equal(m_has(m, special[i]), true);\n\
+           const g = m_get(m, special[i]);\n\
+           assert.equal(g.TAG, 'Some');\n\
+           assert.equal(g._0.$b[g._0.$o], i + 1);\n\
+         }}\n\
+         // 2. Promote at >= 64 to Object.create(null) and verify special keys + lone surrogate.\n\
+         for (let i = 0; i < 60; i++) m_ins(m, mk('k' + i), 100 + i);\n\
+         assert.equal(m.m, null);\n\
+         assert.equal(Object.getPrototypeOf(m.d), null);\n\
+         assert.equal(m.size, 60 + special.length);\n\
+         assert.equal(m_has(m, 'evil'), false);\n\
+         for (let i = 0; i < special.length; i++) {{\n\
+           assert.equal(m_has(m, special[i]), true);\n\
+           const g = m_get(m, special[i]);\n\
+           assert.equal(g._0.$b[g._0.$o], i + 1);\n\
+           assert.equal(m_rem(m, special[i])._0, i + 1);\n\
+           assert.equal(m_has(m, special[i]), false);\n\
+         }}\n\
+         assert.equal(m.size, 60);\n\
+         // 3. HashSet<Vec<u16>> starts directly on null-proto dict.\n\
+         const s = s_new();\n\
+         assert.equal(s.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s.d), null);\n\
+         for (const k of special) assert.equal(s_ins(s, mk(k)), true);\n\
+         assert.equal(s.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s.d), null);\n\
+         for (let i = 0; i < 60; i++) assert.equal(s_ins(s, mk('s' + i)), true);\n\
+         assert.equal(s.m, null);\n\
+         assert.equal(Object.getPrototypeOf(s.d), null);\n\
+         for (const k of special) assert.equal(s_has(s, k), true);\n\
+         assert.equal(s_has(s, 'evil'), false);\n\
+         // 4. ZST HashMap<Vec<u16>, ()> distinguishes present vs absent before and after promotion.\n\
+         const z = z_new();\n\
+         for (const k of special) assert.equal(z_ins(z, mk(k), undefined).TAG, 'None');\n\
+         for (let i = 0; i < 60; i++) assert.equal(z_ins(z, mk('z' + i), undefined).TAG, 'None');\n\
+         assert.equal(z.m, null);\n\
+         for (const k of special) assert.equal(z_has(z, k), true);\n\
+         assert.equal(z_has(z, 'evil'), false);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "AdaptiveStrMap Vec<u16> Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "lowers and executes Tier1 IterNext/IterDrop and Snapshot empty guards in Node"
+)]
+fn tier1_iter_empty_fast_path_and_snapshot_empty_guard_run_in_node() {
+    use mires_object::jir::types::{EnumTagLayout, IntWidth, PointerForm, StructBoundaryKind};
+
+    let mut interns = Interns::default();
+    let s_map = interns.intern_str("HashMap");
+    let s_hmap = interns.intern_str("HostHashMap");
+    let s_rs = interns.intern_str("RandomState");
+    let s_iter = interns.intern_str("Iter");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+
+    let u32_ty = TypeId(1);
+    let ref_u32 = TypeId(2);
+    let rs_ty = TypeId(3);
+    let t1_map = TypeId(4);
+    let iter_ty = TypeId(5);
+    let mut_iter = TypeId(6);
+    let opt_ref_u32 = TypeId(7);
+    let host_map = TypeId(8);
+    let ref_host_map = TypeId(9);
+    let str_ty = TypeId(10);
+    let ref_str = TypeId(11);
+
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(u32_ty),
+    });
+    let mut ref_u32_js = JsFacts::plain(ref_u32);
+    ref_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.types.insert(TypeDescriptor {
+        id: ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: ref_u32_js,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t1_map,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 4,
+            },
+            args: vec![u32_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_map,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t1_map)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: iter_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 5,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_iter,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(iter_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: mut_iter,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: iter_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(mut_iter)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: opt_ref_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 7,
+            },
+            args: vec![ref_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: ref_u32,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(opt_ref_u32)
+        },
+    });
+    interns.types.set_specialized_enum_repr(
+        opt_ref_u32,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(str_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(ref_str),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: host_map,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 8,
+            },
+            args: vec![ref_str, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hmap,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(host_map)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_host_map,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: host_map,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_host_map)
+        },
+    });
+
+    let sig_next = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_iter],
+        result: opt_ref_u32,
+    };
+    let cx_next = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        table: &interns.types,
+        interns: &interns,
+        sig: &sig_next,
+        element_glue: None,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        utf16_str_enabled: false,
+    };
+    let t1_storage = MapStorage::Tier1(Tier1Layout {
+        key: Tier1KeyKind::U32,
+        val: Tier1ValKind::Typed(TypedArrayKind::U32),
+        key_is_bool: false,
+    });
+    let rw_next = rewrite_hash_aux_with_proofs(
+        &cx_next,
+        NativeCollectionKind::StdHashMap,
+        t1_map,
+        HashAuxOp::IterNext(HashIterFamily::MapKeys),
+        t1_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("Tier-1 Keys::next must lower");
+    let js_next = jsast::stmt_to_string(&jsast::function(
+        "t1_keys_next",
+        rw_next.parameters,
+        rw_next.statements,
+    ));
+    assert!(
+        js_next.contains("$native0.n === 0"),
+        "Tier-1 Keys::next must early-exit when $native0.n === 0:\n{js_next}"
+    );
+
+    let sig_snap = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_host_map],
+        result: iter_ty,
+    };
+    let cx_snap = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        table: &interns.types,
+        interns: &interns,
+        sig: &sig_snap,
+        element_glue: None,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        utf16_str_enabled: false,
+    };
+    let snap_storage = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Snapshot,
+    };
+    let rw_keys = rewrite_collection_with_proofs(
+        &cx_snap,
+        NativeCollectionKind::HostHashMap,
+        MapOp::Keys,
+        snap_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("HostHashMap::keys snapshot must lower");
+    let js_keys = jsast::stmt_to_string(&jsast::function(
+        "host_keys_snap",
+        rw_keys.parameters,
+        rw_keys.statements,
+    ));
+    assert!(
+        js_keys.contains(".size === 0 ? [] : Array.from("),
+        "Snapshot keys() must short-circuit empty map without Array.from:\n{js_keys}"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         let nextSlotCalls = 0;\n\
+         const __rt = {{\n\
+           t1_next_slot(m, i) {{ nextSlotCalls++; const c = m.c; while (i < c.length && c[i] < 128) i++; return i < c.length ? i : -1; }},\n\
+         }};\n\
+         {js_next}\n{js_keys}\n\
+         // Empty Tier-1 iterator with 100% tombstones must NOT invoke t1_next_slot!\n\
+         const emptyIter = {{ m: {{ c: new Uint8Array(64).fill(1), k: new Uint32Array(64) }}, i: 0, n: 0 }};\n\
+         assert.strictEqual(t1_keys_next(emptyIter), null);\n\
+         assert.strictEqual(nextSlotCalls, 0);\n\
+         // Non-empty Tier-1 iterator advances and then short-circuits once exhausted!\n\
+         const it = {{ m: {{ c: new Uint8Array([1, 0x80, 1, 1]), k: new Uint32Array([0, 77, 0, 0]) }}, i: 0, n: 1 }};\n\
+         const r = t1_keys_next(it);\n\
+         assert.strictEqual(r.$b[r.$o], 77);\n\
+         assert.strictEqual(it.n, 0);\n\
+         assert.strictEqual(nextSlotCalls, 1);\n\
+         assert.strictEqual(t1_keys_next(it), null);\n\
+         assert.strictEqual(nextSlotCalls, 1);\n\
+         // Snapshot HostHashMap::keys on empty map must NOT call Array.from!\n\
+         const origFrom = Array.from;\n\
+         let fromCalls = 0;\n\
+         Array.from = function(...a) {{ fromCalls++; return origFrom.apply(Array, a); }};\n\
+         const mEmpty = new Map();\n\
+         const snapEmpty = host_keys_snap(mEmpty);\n\
+         assert.deepStrictEqual(snapEmpty, {{ a: [], i: 0 }});\n\
+         assert.strictEqual(fromCalls, 0);\n\
+         const mFull = new Map([['a', 1], ['b', 2]]);\n\
+         const snapFull = host_keys_snap(mFull);\n\
+         assert.deepStrictEqual(snapFull, {{ a: ['a', 'b'], i: 0 }});\n\
+         assert.strictEqual(fromCalls, 1);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "Tier1/Snapshot empty guard Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers Copy-struct ShallowCopy clone (Tier1 + JsMap), peeled Rc<str> map ops/SSA, per-family Live/Snapshot iterators, and AdaptiveStrMap threshold 32 in Node"
+)]
+fn wave4_copy_struct_clone_peeled_rc_str_per_family_iter_and_threshold32_run_in_node() {
+    use mires_object::jir::types::{
+        DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator, IntWidth,
+        PointerForm, StructBoundaryKind, StructCandidate, TransparentField, VariantDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let s_hm = interns.intern_str("HashMap");
+    let s_rs = interns.intern_str("RandomState");
+    let s_ext = interns.intern_str("ExtendedAttrs");
+    let s_bits = interns.intern_str("bits");
+    let s_url = interns.intern_str("url_id");
+    let s_big = interns.intern_str("BigAttrs");
+    let s_hi = interns.intern_str("hi");
+    let s_bad_cell = interns.intern_str("WithCell");
+    let s_bad_drop = interns.intern_str("WithDrop");
+    let s_bad_proto = interns.intern_str("WithProto");
+    let s_proto = interns.intern_str("__proto__");
+    let s_bad_union = interns.intern_str("RawUnion");
+    let s_rc = interns.intern_str("Rc");
+    let s_iter = interns.intern_str("Iter");
+    let s_keys = interns.intern_str("Keys");
+    let s_vals = interns.intern_str("Values");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_occ = interns.intern_str("Occupied");
+    let s_vac = interns.intern_str("Vacant");
+    let s_occ_st = interns.intern_str("OccupiedEntry");
+    let s_vac_st = interns.intern_str("VacantEntry");
+
+    let u32_ty = TypeId(1);
+    let u64_ty = TypeId(2);
+    let str_ty = TypeId(3);
+    let ref_str = TypeId(4);
+    let rs_ty = TypeId(5);
+    let ext_ty = TypeId(6);
+    let big_ty = TypeId(7);
+    let arr_u32_4 = TypeId(8);
+    let bad_cell_ty = TypeId(9);
+    let bad_drop_ty = TypeId(10);
+    let bad_proto_ty = TypeId(11);
+    let bad_union_ty = TypeId(12);
+    let t1_hm = TypeId(13);
+    let ref_t1_hm = TypeId(14);
+    let js_hm = TypeId(15);
+    let ref_js_hm = TypeId(16);
+    let ptr_str = TypeId(18);
+    let rc_str = TypeId(19);
+    let ref_rc_str = TypeId(20);
+    let rc_hm = TypeId(21);
+    let ref_rc_hm = TypeId(22);
+    let mut_rc_hm = TypeId(23);
+    let opt_u32 = TypeId(24);
+    let ref_u32 = TypeId(25);
+    let opt_ref_u32 = TypeId(26);
+    let iter_ty = TypeId(27);
+    let keys_ty = TypeId(28);
+    let vals_ty = TypeId(29);
+    let mut_iter_ty = TypeId(30);
+    let mut_keys_ty = TypeId(31);
+    let mut_vals_ty = TypeId(32);
+    let ref_keys_ty = TypeId(33);
+    let ref_iter_ty = TypeId(34);
+    let pair_ref = TypeId(35);
+    let opt_pair_ref = TypeId(36);
+    let opt_ref_str = TypeId(37);
+    let occ_ty = TypeId(38);
+    let vac_ty = TypeId(39);
+    let entry_ty = TypeId(40);
+    let str_u32_hm = TypeId(41);
+    let mut_str_u32_hm = TypeId(42);
+
+    let nz1 = NonZeroU64::new(1).unwrap();
+    let nz4 = NonZeroU64::new(4).unwrap();
+    let nz8 = NonZeroU64::new(8).unwrap();
+
+    let mk_int = |id: TypeId, width: IntWidth, size: u64| {
+        let mut js = JsFacts::plain(id);
+        js.is_freeze = true;
+        js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width,
+        });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width,
+            },
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size).unwrap()),
+            js,
+        }
+    };
+    interns.types.insert(mk_int(u32_ty, IntWidth::W32, 4));
+    interns.types.insert(mk_int(u64_ty, IntWidth::W64, 8));
+    let mut bool_js = JsFacts::plain(TypeId(17));
+    bool_js.is_freeze = true;
+    interns.types.insert(TypeDescriptor {
+        id: TypeId(17),
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, nz1),
+        js: bool_js,
+    });
+    let mut str_d = TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, nz1),
+        js: JsFacts::plain(str_ty),
+    };
+    str_d.js.is_freeze = true;
+    interns.types.insert(str_d);
+    let mut ref_str_js = JsFacts::plain(ref_str);
+    ref_str_js.is_freeze = true;
+    ref_str_js.shape = JsShape::Pointer(PointerForm::Thin);
+    interns.types.insert(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: ref_str_js,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 5,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            is_freeze: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+    let mk_struct =
+        |id: TypeId, name, fields: Vec<FieldDescriptor>, freeze: bool, drop: DropKind| {
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: id.0 as u64,
+                    },
+                    args: vec![],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(fields),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, nz4).with_drop(drop),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    is_freeze: freeze,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+    interns.types.insert(mk_struct(
+        ext_ty,
+        s_ext,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_bits),
+                ty: u32_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_url),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ],
+        true,
+        DropKind::None,
+    ));
+    interns.types.insert(mk_struct(
+        big_ty,
+        s_big,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_hi),
+                ty: u64_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_bits),
+                ty: u32_ty,
+                offset: 8,
+            },
+        ],
+        true,
+        DropKind::None,
+    ));
+    interns.types.insert(TypeDescriptor {
+        id: arr_u32_4,
+        name: None,
+        kind: TypeKind::Array {
+            element: u32_ty,
+            length: 4,
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            is_freeze: true,
+            ..JsFacts::plain(arr_u32_4)
+        },
+    });
+    interns.types.insert(mk_struct(
+        bad_cell_ty,
+        s_bad_cell,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_bits),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        false,
+        DropKind::None,
+    ));
+    interns.types.insert(mk_struct(
+        bad_drop_ty,
+        s_bad_drop,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_bits),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        true,
+        DropKind::Own,
+    ));
+    interns.types.insert(mk_struct(
+        bad_proto_ty,
+        s_bad_proto,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_proto),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        true,
+        DropKind::None,
+    ));
+    interns.types.insert(TypeDescriptor {
+        id: bad_union_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 12,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: s_bad_union,
+                opaque: false,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_bits),
+                    ty: u32_ty,
+                    offset: 0,
+                }]),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            is_freeze: true,
+            ..JsFacts::plain(bad_union_ty)
+        },
+    });
+
+    // 1. Positive + fail-closed checks for `classify_shallow_copy_plan`.
+    let ext_plan = classify_shallow_copy_plan(&interns.types, &interns, ext_ty, false)
+        .expect("Freeze drop-free 2-u32 Copy struct must classify as ShallowCopyPlan::Struct");
+    assert_eq!(
+        ext_plan,
+        ShallowCopyPlan::Struct(vec![
+            (
+                ShallowFieldKey::Name("bits".to_owned()),
+                ShallowCopyPlan::Leaf
+            ),
+            (
+                ShallowFieldKey::Name("url_id".to_owned()),
+                ShallowCopyPlan::Leaf
+            ),
+        ])
+    );
+    assert_eq!(
+        classify_shallow_copy_plan(&interns.types, &interns, big_ty, false),
+        Some(ShallowCopyPlan::FlatObjectAssign),
+        "flat struct with u64 must use FlatObjectAssign (invariant to smi_fields)"
+    );
+    assert_eq!(
+        classify_shallow_copy_plan(&interns.types, &interns, arr_u32_4, false),
+        Some(ShallowCopyPlan::ArraySlice),
+        "[u32; 4] must use ArraySlice (.slice())"
+    );
+    assert!(classify_shallow_copy_plan(&interns.types, &interns, bad_cell_ty, false).is_none());
+    assert!(classify_shallow_copy_plan(&interns.types, &interns, bad_drop_ty, false).is_none());
+    assert!(classify_shallow_copy_plan(&interns.types, &interns, bad_proto_ty, false).is_none());
+    assert!(classify_shallow_copy_plan(&interns.types, &interns, bad_union_ty, false).is_none());
+
+    let mk_std_hm = |id: TypeId, k: TypeId, v: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: id.0 as u64,
+            },
+            args: vec![k, v, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hm,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(24, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(id)
+        },
+    };
+    let mk_ref_d = |id: TypeId, pointee: TypeId, mutable: bool| {
+        let mut js = JsFacts::plain(id);
+        js.shape = JsShape::Pointer(PointerForm::Slot);
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, nz4),
+            js,
+        }
+    };
+    interns.types.insert(mk_std_hm(t1_hm, u32_ty, ext_ty));
+    interns.types.insert(mk_ref_d(ref_t1_hm, t1_hm, false));
+    interns.types.insert(mk_std_hm(js_hm, ref_str, ext_ty));
+    interns.types.insert(mk_ref_d(ref_js_hm, js_hm, false));
+
+    // Transparent-peeled `Rc<str>` where `table.peeled(rc_str) == ptr_str != rc_str`!
+    interns.types.insert(TypeDescriptor {
+        id: ptr_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ptr_str)
+        },
+    });
+    let mut rc_js = JsFacts::plain(ptr_str);
+    rc_js.transparent = Some(TransparentField {
+        field: mires_object::jir::types::FieldIdx(0),
+        ty: ptr_str,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rc_str,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 19,
+            },
+            args: vec![str_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4).with_drop(DropKind::Own),
+        js: rc_js,
+    });
+    interns.types.insert(mk_ref_d(ref_rc_str, rc_str, false));
+    interns.types.insert(mk_std_hm(rc_hm, rc_str, u32_ty));
+    interns.types.insert(mk_ref_d(ref_rc_hm, rc_hm, false));
+    interns.types.insert(mk_ref_d(mut_rc_hm, rc_hm, true));
+    interns.types.insert(mk_ref_d(ref_u32, u32_ty, false));
+
+    let mk_opt = |id: TypeId, payload: TypeId| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.shape = JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js,
+        }
+    };
+    let ref_ref_str = TypeId(52);
+    interns.types.insert(mk_ref_d(ref_ref_str, ref_str, false));
+    interns.types.insert(mk_opt(opt_u32, u32_ty));
+    interns.types.insert(mk_opt(opt_ref_u32, ref_u32));
+    interns.types.insert(mk_opt(opt_ref_str, ref_ref_str));
+    interns.types.insert(mk_ref_d(TypeId(50), ext_ty, false));
+    interns.types.insert(TypeDescriptor {
+        id: pair_ref,
+        name: None,
+        kind: TypeKind::Tuple(vec![ref_ref_str, TypeId(50)]),
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(pair_ref)
+        },
+    });
+    interns.types.insert(mk_opt(opt_pair_ref, pair_ref));
+    interns.types.insert(mk_opt(TypeId(51), TypeId(50)));
+
+    for (id, name) in [(iter_ty, s_iter), (keys_ty, s_keys), (vals_ty, s_vals)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![ref_str, ext_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.types.insert(mk_ref_d(mut_iter_ty, iter_ty, true));
+    interns.types.insert(mk_ref_d(mut_keys_ty, keys_ty, true));
+    interns.types.insert(mk_ref_d(mut_vals_ty, vals_ty, true));
+    interns.types.insert(mk_ref_d(ref_keys_ty, keys_ty, false));
+    interns.types.insert(mk_ref_d(ref_iter_ty, iter_ty, false));
+    for (id, name) in [(occ_ty, s_occ_st), (vac_ty, s_vac_st)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![rc_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    let mut entry_js = JsFacts::plain(entry_ty);
+    entry_js.is_indirect = true;
+    entry_js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: entry_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 40,
+            },
+            args: vec![rc_str, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_occ,
+                        logical_discr: 0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: occ_ty,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_vac,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: vac_ty,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(24, nz8),
+        js: entry_js,
+    });
+    interns.types.insert(mk_std_hm(str_u32_hm, ref_str, u32_ty));
+    interns
+        .types
+        .insert(mk_ref_d(mut_str_u32_hm, str_u32_hm, true));
+
+    fn mk_cx<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            semantic: BodySemantic::Ordinary,
+            table: &interns.types,
+            interns,
+            sig,
+            element_glue: None,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+
+    // 2. Gate 2: Tier-1 + JsMap clone with `ValueClonePlan::ShallowCopy(ext_plan)`.
+    let proofs_shallow = MapProofs {
+        value_clone: Some(ValueClonePlan::ShallowCopy(ext_plan)),
+        ..MapProofs::default()
+    };
+    let sig_t1_clone = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_t1_hm],
+        result: t1_hm,
+    };
+    let t1_storage = MapStorage::Tier1(Tier1Layout {
+        key: Tier1KeyKind::U32,
+        val: Tier1ValKind::JsArray,
+        key_is_bool: false,
+    });
+    let rw_t1_clone = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_t1_clone),
+        NativeCollectionKind::StdHashMap,
+        MapOp::Clone,
+        t1_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &proofs_shallow,
+    )
+    .expect("Tier1 Copy-struct clone must lower");
+    let js_t1_clone = jsast::stmt_to_string(&jsast::function(
+        "t1_clone",
+        rw_t1_clone.parameters,
+        rw_t1_clone.statements,
+    ));
+    assert!(
+        js_t1_clone.contains("bits:") && js_t1_clone.contains("url_id:"),
+        "Tier1 Copy-struct clone must emit direct field copy:\n{js_t1_clone}"
+    );
+
+    let sig_js_clone = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_js_hm],
+        result: js_hm,
+    };
+    let js_storage = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::PerFamily(HashIterFamily::MapKeys.bit()),
+    };
+    let rw_js_clone = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_js_clone),
+        NativeCollectionKind::StdHashMap,
+        MapOp::Clone,
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &proofs_shallow,
+    )
+    .expect("JsMap Copy-struct clone must lower");
+    let js_map_clone = jsast::stmt_to_string(&jsast::function(
+        "js_clone",
+        rw_js_clone.parameters,
+        rw_js_clone.statements,
+    ));
+
+    // 3. Gate 5: Transparent-peeled `Rc<str>` (`table.peeled(rc_str) != rc_str`) lowers insert/get/entry + SSA!
+    let rcfree_set = BTreeSet::from([rc_str]);
+    let rc_storage = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+    let sig_rc_ins = Signature {
+        abi: AbiSignature {
+            parameters: 3,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_rc_hm, rc_str, u32_ty],
+        result: opt_u32,
+    };
+    let sig_rc_get = Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_rc_hm, ref_rc_str],
+        result: opt_ref_u32,
+    };
+    let sig_rc_entry = Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_rc_hm, rc_str],
+        result: entry_ty,
+    };
+    let cx_rc_ins = mk_cx(&interns, &sig_rc_ins);
+    let cx_rc_get = mk_cx(&interns, &sig_rc_get);
+    let cx_rc_entry = mk_cx(&interns, &sig_rc_entry);
+    let _ = rewrite_collection_with_proofs(
+        &cx_rc_ins,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Insert,
+        rc_storage,
+        MapLowerConfig::default(),
+        &rcfree_set,
+        &MapProofs::default(),
+    )
+    .expect("peeled Rc<str> insert must lower");
+    let _ = rewrite_collection_with_proofs(
+        &cx_rc_get,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Get,
+        rc_storage,
+        MapLowerConfig::default(),
+        &rcfree_set,
+        &MapProofs::default(),
+    )
+    .expect("peeled Rc<str> get(&Rc<str>) must lower");
+    let rc_entry_storage = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    assert!(
+        classify_entry_meta_with_proofs(
+            &cx_rc_entry,
+            NativeCollectionKind::StdHashMap,
+            rc_hm,
+            rc_entry_storage,
+            MapLowerConfig::default(),
+            &rcfree_set,
+            &MapProofs::default(),
+        )
+        .is_some(),
+        "peeled Rc<str> entry must classify when committed_rcfree is threaded"
+    );
+    let item_id = crate::jir::semantic::ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 900,
+        },
+        instantiation: 0,
+    };
+    assert!(
+        try_build_ssa_op_with_proofs(
+            item_id,
+            &cx_rc_ins,
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            rc_storage,
+            MapLowerConfig::default(),
+            &rcfree_set,
+            &MapProofs::default(),
+        )
+        .is_some(),
+        "peeled Rc<str> insert must lift to SSA NativeMap"
+    );
+    assert!(
+        try_build_ssa_op_with_proofs(
+            item_id,
+            &cx_rc_get,
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            rc_storage,
+            MapLowerConfig::default(),
+            &rcfree_set,
+            &MapProofs::default(),
+        )
+        .is_some(),
+        "peeled Rc<str> get(&Rc<str>) must lift to SSA NativeMap"
+    );
+
+    // 4. Gate 6B: Per-family iter mode: `MapKeys` snapshots while `MapIter` & `MapValues` stay Live!
+    let sig_iter = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_js_hm],
+        result: iter_ty,
+    };
+    let sig_vals = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_js_hm],
+        result: vals_ty,
+    };
+    let sig_keys = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_js_hm],
+        result: keys_ty,
+    };
+    let sig_iter_next = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_iter_ty],
+        result: opt_pair_ref,
+    };
+    let sig_vals_next = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_vals_ty],
+        result: TypeId(51),
+    };
+    let sig_keys_next = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_keys_ty],
+        result: opt_ref_str,
+    };
+    let sig_keys_clone = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_keys_ty],
+        result: keys_ty,
+    };
+    let sig_iter_clone = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_iter_ty],
+        result: iter_ty,
+    };
+    let rw_iter = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_iter),
+        NativeCollectionKind::StdHashMap,
+        MapOp::Iter,
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily iter() must lower");
+    let rw_vals = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_vals),
+        NativeCollectionKind::StdHashMap,
+        MapOp::Values,
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily values() must lower");
+    let rw_keys = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_keys),
+        NativeCollectionKind::StdHashMap,
+        MapOp::Keys,
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily keys() must lower");
+    let rw_iter_next = rewrite_hash_aux_with_proofs(
+        &mk_cx(&interns, &sig_iter_next),
+        NativeCollectionKind::StdHashMap,
+        js_hm,
+        HashAuxOp::IterNext(HashIterFamily::MapIter),
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily Iter::next must lower");
+    let rw_vals_next = rewrite_hash_aux_with_proofs(
+        &mk_cx(&interns, &sig_vals_next),
+        NativeCollectionKind::StdHashMap,
+        js_hm,
+        HashAuxOp::IterNext(HashIterFamily::MapValues),
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily Values::next must lower");
+    let rw_keys_next = rewrite_hash_aux_with_proofs(
+        &mk_cx(&interns, &sig_keys_next),
+        NativeCollectionKind::StdHashMap,
+        js_hm,
+        HashAuxOp::IterNext(HashIterFamily::MapKeys),
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily Keys::next must lower");
+    let rw_keys_clone = rewrite_hash_aux_with_proofs(
+        &mk_cx(&interns, &sig_keys_clone),
+        NativeCollectionKind::StdHashMap,
+        js_hm,
+        HashAuxOp::IterClone(HashIterFamily::MapKeys),
+        js_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("PerFamily Keys::clone (snapshot family) must lower");
+    // Fail-closed: `Iter::clone` on a Live family MUST be rejected!
+    assert!(
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_iter_clone),
+            NativeCollectionKind::StdHashMap,
+            js_hm,
+            HashAuxOp::IterClone(HashIterFamily::MapIter),
+            js_storage,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_err(),
+        "Iter::clone on a Live family must fail closed"
+    );
+
+    let js_iter = jsast::stmt_to_string(&jsast::function(
+        "m_iter",
+        rw_iter.parameters,
+        rw_iter.statements,
+    ));
+    let js_vals = jsast::stmt_to_string(&jsast::function(
+        "m_vals",
+        rw_vals.parameters,
+        rw_vals.statements,
+    ));
+    let js_keys = jsast::stmt_to_string(&jsast::function(
+        "m_keys",
+        rw_keys.parameters,
+        rw_keys.statements,
+    ));
+    let js_iter_next = jsast::stmt_to_string(&jsast::function(
+        "m_iter_next",
+        rw_iter_next.parameters,
+        rw_iter_next.statements,
+    ));
+    let js_vals_next = jsast::stmt_to_string(&jsast::function(
+        "m_vals_next",
+        rw_vals_next.parameters,
+        rw_vals_next.statements,
+    ));
+    let js_keys_next = jsast::stmt_to_string(&jsast::function(
+        "m_keys_next",
+        rw_keys_next.parameters,
+        rw_keys_next.statements,
+    ));
+    let js_keys_clone = jsast::stmt_to_string(&jsast::function(
+        "m_keys_clone",
+        rw_keys_clone.parameters,
+        rw_keys_clone.statements,
+    ));
+    assert!(
+        !js_iter.contains("Array.from"),
+        "Live iter() must not use Array.from:\n{js_iter}"
+    );
+    assert!(
+        !js_vals.contains("Array.from"),
+        "Live values() must not use Array.from:\n{js_vals}"
+    );
+    assert!(
+        js_keys.contains("Array.from"),
+        "Snapshot keys() must use Array.from:\n{js_keys}"
+    );
+
+    // 5. Gate 7B: AdaptiveStrMap promotes at 32 (stays Map at 31).
+    let sig_a_new = Signature {
+        abi: AbiSignature::default(),
+        arguments: vec![],
+        result: str_u32_hm,
+    };
+    let sig_a_ins = Signature {
+        abi: AbiSignature {
+            parameters: 3,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_str_u32_hm, ref_str, u32_ty],
+        result: opt_u32,
+    };
+    let a_storage = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+    let rw_a_new = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_a_new),
+        NativeCollectionKind::StdHashMap,
+        MapOp::New,
+        a_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("AdaptiveStrMap::new must lower");
+    let rw_a_ins = rewrite_collection_with_proofs(
+        &mk_cx(&interns, &sig_a_ins),
+        NativeCollectionKind::StdHashMap,
+        MapOp::Insert,
+        a_storage,
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+    .expect("AdaptiveStrMap::insert must lower");
+    let js_a_new = jsast::stmt_to_string(&jsast::function(
+        "a_new",
+        rw_a_new.parameters,
+        rw_a_new.statements,
+    ));
+    let js_a_ins = jsast::stmt_to_string(&jsast::function(
+        "a_ins",
+        rw_a_ins.parameters,
+        rw_a_ins.statements,
+    ));
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         const __rt = {{\n\
+           t1_clone(m, kc, vc, fn) {{\n\
+             const nv = m.v.map((x, i) => m.c[i] >= 128 ? fn(x) : undefined);\n\
+             return {{ c: m.c.slice(), k: m.k.slice(), v: nv, m: m.m, size: m.size, tomb: m.tomb, s: m.s }};\n\
+           }},\n\
+         }};\n\
+         {js_t1_clone}\n{js_map_clone}\n{js_iter}\n{js_vals}\n{js_keys}\n\
+         {js_iter_next}\n{js_vals_next}\n{js_keys_next}\n{js_keys_clone}\n{js_a_new}\n{js_a_ins}\n\
+         // 1. Tier1 ShallowCopy clone isolates struct values.\n\
+         const orig = {{ c: new Uint8Array([0x80, 0]), k: new Uint32Array([7, 0]), v: [{{ bits: 11, url_id: 22 }}, undefined], m: 1, size: 1, tomb: 0, s: 0 }};\n\
+         const cloned = t1_clone(orig);\n\
+         assert.deepStrictEqual(cloned.v[0], {{ bits: 11, url_id: 22 }});\n\
+         cloned.v[0].bits = 999;\n\
+         assert.strictEqual(orig.v[0].bits, 11);\n\
+         // 2. JsMap ShallowCopy clone isolates struct values.\n\
+         const jm = new Map([['a', {{ bits: 1, url_id: 2 }}], ['b', {{ bits: 3, url_id: 4 }}]]);\n\
+         const jmc = js_clone(jm);\n\
+         jmc.get('a').url_id = 88;\n\
+         assert.strictEqual(jm.get('a').url_id, 2);\n\
+         // 3. Per-family iterators: iter & values never call Array.from; keys supports clone!\n\
+         const origFrom = Array.from;\n\
+         let fromCalls = 0;\n\
+         Array.from = function(...a) {{ fromCalls++; return origFrom.apply(Array, a); }};\n\
+         const it = m_iter(jm);\n\
+         const vit = m_vals(jm);\n\
+         assert.strictEqual(fromCalls, 0);\n\
+         const e1 = m_iter_next(it); assert.strictEqual(e1._0[0].$b[0], 'a'); assert.strictEqual(e1._0[1].bits, 1);\n\
+         const e2 = m_iter_next(it); assert.strictEqual(e2._0[0].$b[0], 'b'); assert.strictEqual(e2._0[1].bits, 3);\n\
+         assert.strictEqual(m_iter_next(it).TAG, 'None');\n\
+         assert.strictEqual(m_vals_next(vit)._0.url_id, 2);\n\
+         assert.strictEqual(m_vals_next(vit)._0.url_id, 4);\n\
+         assert.strictEqual(m_vals_next(vit).TAG, 'None');\n\
+         const kit1 = m_keys(jm);\n\
+         assert.strictEqual(fromCalls, 1);\n\
+         const kit2 = m_keys_clone(kit1);\n\
+         assert.strictEqual(m_keys_next(kit1)._0.$b[0], 'a');\n\
+         assert.strictEqual(m_keys_next(kit2)._0.$b[0], 'a');\n\
+         // 4. AdaptiveStrMap starts directly in null-prototype dictionary mode from 0 entries!\n\
+         const am = a_new();\n\
+         assert.strictEqual(am.m, null);\n\
+         assert.strictEqual(Object.getPrototypeOf(am.d), null);\n\
+         for (let i = 0; i < 31; i++) a_ins(am, 'k' + i, i);\n\
+         assert.strictEqual(am.m, null);\n\
+         assert.strictEqual(Object.getPrototypeOf(am.d), null);\n\
+         assert.strictEqual(am.size, 31);\n\
+         a_ins(am, 'k31', 31);\n\
+         assert.strictEqual(am.m, null);\n\
+         assert.strictEqual(Object.getPrototypeOf(am.d), null);\n\
+         assert.strictEqual(am.size, 32);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "Wave 4 Batch 2 map Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node verification of UnboxedDirect Entry ops on JsMap and AdaptiveStrMap plus fail-closed checks"
+)]
+fn unboxed_direct_entry_ops_work_on_js_map_and_adaptive_str_map_and_fail_closed() {
+    let mut interns = Interns::new();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let s_str = interns.intern_str("String");
+    let s_rs = interns.intern_str("RandomState");
+    let s_hm = interns.intern_str("HashMap");
+    let s_btm = interns.intern_str("BTreeMap");
+    let s_occ_st = interns.intern_str("OccupiedEntry");
+    let s_vac_st = interns.intern_str("VacantEntry");
+    let s_occ = interns.intern_str("Occupied");
+    let s_vac = interns.intern_str("Vacant");
+    let s_f0 = interns.intern_str("_0");
+
+    let u32_ty = TypeId(1);
+    let mut_u32 = TypeId(2);
+    let ref_u32 = TypeId(3);
+    let str_ty = TypeId(4);
+    let hm_ty = TypeId(5);
+    let mut_hm = TypeId(6);
+    let btm_ty = TypeId(7);
+    let mut_btm = TypeId(8);
+    let occ_ty = TypeId(9);
+    let ref_occ = TypeId(10);
+    let mut_occ = TypeId(11);
+    let vac_ty = TypeId(12);
+    let entry_ty = TypeId(13);
+    let pair_str_ty = TypeId(14);
+    let nested_hm_ty = TypeId(15);
+    let rs_ty = TypeId(16);
+
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 16,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+
+    interns.types.insert(mk_desc(
+        u32_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mk_ref_d = |id: TypeId, pointee: TypeId, mutable: bool, thin: bool| -> TypeDescriptor {
+        let mut js = JsFacts::plain(id);
+        js.shape = JsShape::Pointer(if thin {
+            mires_object::jir::types::PointerForm::Thin
+        } else {
+            mires_object::jir::types::PointerForm::Slot
+        });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(8, nz4),
+            js,
+        }
+    };
+    interns.types.insert(mk_ref_d(mut_u32, u32_ty, true, false));
+    interns
+        .types
+        .insert(mk_ref_d(ref_u32, u32_ty, false, false));
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_str,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(str_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: pair_str_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![str_ty, str_ty]),
+        layout: LayoutFacts::sized(24, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(pair_str_ty)
+        },
+    });
+    for (id, name, args, bk) in [
+        (
+            hm_ty,
+            s_hm,
+            vec![str_ty, u32_ty, rs_ty],
+            StructBoundaryKind::StdHashMap,
+        ),
+        (
+            btm_ty,
+            s_btm,
+            vec![str_ty, u32_ty],
+            StructBoundaryKind::BTreeMap(HeapAllocator::Global),
+        ),
+        (
+            nested_hm_ty,
+            s_hm,
+            vec![pair_str_ty, u32_ty, rs_ty],
+            StructBoundaryKind::StdHashMap,
+        ),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args,
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: bk,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.types.insert(mk_ref_d(mut_hm, hm_ty, true, true));
+    interns.types.insert(mk_ref_d(mut_btm, btm_ty, true, true));
+    for (id, name) in [(occ_ty, s_occ_st), (vac_ty, s_vac_st)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![str_ty, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.types.insert(mk_ref_d(ref_occ, occ_ty, false, true));
+    interns.types.insert(mk_ref_d(mut_occ, occ_ty, true, true));
+    let mut entry_js = JsFacts::plain(entry_ty);
+    entry_js.is_indirect = true;
+    entry_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: entry_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 13,
+            },
+            args: vec![str_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_occ,
+                        logical_discr: 0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: occ_ty,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_vac,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: vac_ty,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(24, nz8),
+        js: entry_js,
+    });
+
+    fn mk_cx<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            semantic: BodySemantic::Ordinary,
+            table: &interns.types,
+            interns,
+            sig,
+            element_glue: None,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: u16::try_from(args.len()).unwrap(),
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    let sig_new = mk_sig(vec![], hm_ty);
+    let sig_entry = mk_sig(vec![mut_hm, str_ty], entry_ty);
+    let sig_occ_get = mk_sig(vec![ref_occ], ref_u32);
+    let sig_occ_get_mut = mk_sig(vec![mut_occ], mut_u32);
+    let sig_occ_into_mut = mk_sig(vec![occ_ty], mut_u32);
+    let sig_occ_ins = mk_sig(vec![mut_occ, u32_ty], u32_ty);
+    let sig_occ_rem = mk_sig(vec![occ_ty], u32_ty);
+    let sig_vac_ins = mk_sig(vec![vac_ty, u32_ty], mut_u32);
+    let sig_vac_ins_entry = mk_sig(vec![vac_ty, u32_ty], occ_ty);
+
+    let emit_bundle = |prefix: &str, storage: MapStorage| -> String {
+        let lower_op = |name: &str, sig: &Signature, op: MapOp| {
+            let rw = rewrite_collection_with_proofs(
+                &mk_cx(&interns, sig),
+                NativeCollectionKind::StdHashMap,
+                op,
+                storage,
+                MapLowerConfig::default(),
+                &BTreeSet::new(),
+                &MapProofs::default(),
+            )
+            .expect("UnboxedDirect map op must lower");
+            jsast::stmt_to_string(&jsast::function(
+                format!("{prefix}_{name}"),
+                rw.parameters,
+                rw.statements,
+            ))
+        };
+        let lower_aux = |name: &str, sig: &Signature, aux: HashAuxOp| {
+            let rw = rewrite_hash_aux_with_proofs(
+                &mk_cx(&interns, sig),
+                NativeCollectionKind::StdHashMap,
+                hm_ty,
+                aux,
+                storage,
+                MapLowerConfig::default(),
+                &BTreeSet::new(),
+                &MapProofs::default(),
+            )
+            .expect("UnboxedDirect Entry aux op must lower");
+            jsast::stmt_to_string(&jsast::function(
+                format!("{prefix}_{name}"),
+                rw.parameters,
+                rw.statements,
+            ))
+        };
+        [
+            lower_op("new", &sig_new, MapOp::New),
+            lower_op("entry", &sig_entry, MapOp::Entry),
+            lower_aux("occ_get", &sig_occ_get, HashAuxOp::OccupiedGet),
+            lower_aux("occ_get_mut", &sig_occ_get_mut, HashAuxOp::OccupiedGetMut),
+            lower_aux(
+                "occ_into_mut",
+                &sig_occ_into_mut,
+                HashAuxOp::OccupiedIntoMut,
+            ),
+            lower_aux("occ_ins", &sig_occ_ins, HashAuxOp::OccupiedInsert),
+            lower_aux("occ_rem", &sig_occ_rem, HashAuxOp::OccupiedRemove),
+            lower_aux("vac_ins", &sig_vac_ins, HashAuxOp::VacantInsert),
+            lower_aux(
+                "vac_ins_entry",
+                &sig_vac_ins_entry,
+                HashAuxOp::VacantInsertEntry,
+            ),
+        ]
+        .join("\n")
+    };
+
+    let js_map_code = emit_bundle(
+        "jm",
+        MapStorage::JsMap {
+            values: JsMapValueMode::UnboxedDirect,
+            iter: JsMapIterMode::Live,
+        },
+    );
+    let adaptive_code = emit_bundle(
+        "am",
+        MapStorage::AdaptiveStrMap {
+            values: JsMapValueMode::UnboxedDirect,
+            iter: JsMapIterMode::Live,
+        },
+    );
+
+    // Fail-closed negatives: BTreeMap Entry and NestedStrMap OccupiedGetMut must reject UnboxedDirect.
+    let sig_btm_entry = mk_sig(vec![mut_btm, str_ty], entry_ty);
+    assert!(
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &sig_btm_entry),
+            NativeCollectionKind::BTreeMap,
+            MapOp::Entry,
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_err(),
+        "BTreeMap Entry with UnboxedDirect must fail closed"
+    );
+    assert!(
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_occ_get_mut),
+            NativeCollectionKind::StdHashMap,
+            nested_hm_ty,
+            HashAuxOp::OccupiedGetMut,
+            MapStorage::NestedStrMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_err(),
+        "NestedStrMap OccupiedGetMut with UnboxedDirect must fail closed"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         Object.prototype.polluted = 999;\n\
+         {js_map_code}\n{adaptive_code}\n\
+         function runSuite(api, count) {{\n\
+           const m = api.new();\n\
+           const keys = ['__proto__', 'constructor', 'toString'];\n\
+           for (let i = 0; i < count; i++) keys.push('k' + i);\n\
+           for (let i = 0; i < keys.length; i++) {{\n\
+             const e = api.entry(m, {{ s: keys[i] }});\n\
+             assert.strictEqual(e.TAG, 'Vacant');\n\
+             const r = api.vac_ins(e._0, i + 10);\n\
+             r.$b[r.$o] += 5;\n\
+           }}\n\
+           // OccupiedGetMut must sync BOTH map AND e.v so subsequent OccupiedGet/Remove see mutation!\n\
+           const e0 = api.entry(m, {{ s: '__proto__' }});\n\
+           assert.strictEqual(e0.TAG, 'Occupied');\n\
+           assert.strictEqual(api.occ_get(e0._0).$b[0], 15);\n\
+           const rm = api.occ_get_mut(e0._0);\n\
+           rm.$b[rm.$o] = 777;\n\
+           assert.strictEqual(api.occ_get(e0._0).$b[0], 777);\n\
+           assert.strictEqual(api.occ_ins(e0._0, 888), 777);\n\
+           assert.strictEqual(api.occ_get(e0._0).$b[0], 888);\n\
+           assert.strictEqual(api.occ_rem(e0._0), 888);\n\
+           assert.strictEqual(api.entry(m, {{ s: '__proto__' }}).TAG, 'Vacant');\n\
+           // VacantInsertEntry -> OccupiedIntoMut mutates map directly.\n\
+           const ev = api.entry(m, {{ s: 'fresh' }});\n\
+           const occ = api.vac_ins_entry(ev._0, 40);\n\
+           const rim = api.occ_into_mut(occ);\n\
+           rim.$b[rim.$o] += 2;\n\
+           const echeck = api.entry(m, {{ s: 'fresh' }});\n\
+           assert.strictEqual(echeck.TAG, 'Occupied');\n\
+           assert.strictEqual(api.occ_get(echeck._0).$b[0], 42);\n\
+           return m;\n\
+         }}\n\
+         const jm = runSuite({{ new: jm_new, entry: jm_entry, occ_get: jm_occ_get, occ_get_mut: jm_occ_get_mut, occ_into_mut: jm_occ_into_mut, occ_ins: jm_occ_ins, occ_rem: jm_occ_rem, vac_ins: jm_vac_ins, vac_ins_entry: jm_vac_ins_entry }}, 10);\n\
+         assert.strictEqual(jm.get('k3'), 21);\n\
+         assert.strictEqual(Array.isArray(jm.get('k3')), false, 'UnboxedDirect must not allocate [v] boxes');\n\
+         const am = runSuite({{ new: am_new, entry: am_entry, occ_get: am_occ_get, occ_get_mut: am_occ_get_mut, occ_into_mut: am_occ_into_mut, occ_ins: am_occ_ins, occ_rem: am_occ_rem, vac_ins: am_vac_ins, vac_ins_entry: am_vac_ins_entry }}, 40);\n\
+         assert.strictEqual(am.m, null, 'AdaptiveStrMap must have promoted to null-proto dict');\n\
+         assert.strictEqual(am.d['k35'], 53);\n\
+         assert.strictEqual(am.d['fresh'], 42);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "UnboxedDirect Entry Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Copy enum / NullNiche ShallowCopyPlan lowering in Node plus fail-closed negatives"
+)]
+fn shallow_copy_plan_handles_copy_enums_null_niche_and_fails_closed() {
+    let mut interns = Interns::new();
+    let nz1 = std::num::NonZeroU64::new(1).unwrap();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_default = interns.intern_str("Default");
+    let s_rgb = interns.intern_str("Rgb");
+    let s_f0 = interns.intern_str("_0");
+    let s_r = interns.intern_str("r");
+    let s_g = interns.intern_str("g");
+    let s_b = interns.intern_str("b");
+    let s_fg = interns.intern_str("fg");
+    let s_bg = interns.intern_str("bg");
+    let s_color = interns.intern_str("color");
+    let s_ext = interns.intern_str("ExtendedAttrs");
+    let s_rs = interns.intern_str("RandomState");
+    let s_hm = interns.intern_str("HashMap");
+    let s_proto = interns.intern_str("__proto__");
+
+    let u8_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let opt_u32 = TypeId(3);
+    let rgb_struct = TypeId(4);
+    let opt_rgb = TypeId(5);
+    let color_enum = TypeId(6);
+    let ext_ty = TypeId(7);
+    let hm_ty = TypeId(8);
+    let ref_hm = TypeId(9);
+    let bad_nested_enum = TypeId(10);
+    let bad_proto_enum = TypeId(11);
+    let bad_drop_enum = TypeId(12);
+    let rs_ty = TypeId(13);
+
+    let mut u8_desc = mk_desc(
+        u8_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W8,
+        },
+        1,
+        false,
+    );
+    u8_desc.js.is_freeze = true;
+    interns.types.insert(u8_desc);
+    let mut u32_desc = mk_desc(
+        u32_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    );
+    u32_desc.js.is_freeze = true;
+    interns.types.insert(u32_desc);
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 13,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+    // Direct Copy enum (`!is_indirect && !needs_clone`), e.g. `Option<u32>` specialized as Number.
+    let mut opt_u32_js = JsFacts::plain(opt_u32);
+    opt_u32_js.is_freeze = true;
+    opt_u32_js.shape = JsShape::Enum(WireEnumRepr::Number {
+        width: mires_object::jir::types::IntWidth::W32,
+        signed: false,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: opt_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 3,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::new(),
+                    },
+                ]),
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: opt_u32_js,
+    });
+    // Flat Copy struct `Rgb { r: u8, g: u8, b: u8 }`.
+    interns.types.insert(TypeDescriptor {
+        id: rgb_struct,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rgb,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_r),
+                        ty: u8_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_g),
+                        ty: u8_ty,
+                        offset: 1,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_b),
+                        ty: u8_ty,
+                        offset: 2,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(3, nz1),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            is_freeze: true,
+            ..JsFacts::plain(rgb_struct)
+        },
+    });
+    // `NullNiche` `Option<Rgb>`.
+    let mut opt_rgb_js = JsFacts::plain(opt_rgb);
+    opt_rgb_js.is_indirect = true;
+    opt_rgb_js.needs_clone = true;
+    opt_rgb_js.is_freeze = true;
+    opt_rgb_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: opt_rgb,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 5,
+            },
+            args: vec![rgb_struct],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: rgb_struct,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: opt_rgb_js,
+    });
+    interns.types.set_specialized_enum_repr(
+        opt_rgb,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+    // Flat indirect Copy enum `Color { Default, Rgb { r: u8, g: u8, b: u8 } }`.
+    let mk_tag_enum = |id: TypeId, field_key: FieldKey, field_ty: TypeId, has_drop: bool| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.is_freeze = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let mut layout = LayoutFacts::sized(4, nz4);
+        if has_drop {
+            layout.drop = mires_object::jir::types::DropKind::Structural;
+        }
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_default,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_rgb,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: field_key,
+                                ty: field_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta {
+                        structural_eq: !has_drop,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout,
+            js,
+        }
+    };
+    interns
+        .types
+        .insert(mk_tag_enum(color_enum, FieldKey::Name(s_r), u8_ty, false));
+    interns.types.insert(mk_tag_enum(
+        bad_nested_enum,
+        FieldKey::Name(s_f0),
+        rgb_struct,
+        false,
+    ));
+    interns.types.insert(mk_tag_enum(
+        bad_proto_enum,
+        FieldKey::Name(s_proto),
+        u8_ty,
+        false,
+    ));
+    interns
+        .types
+        .insert(mk_tag_enum(bad_drop_enum, FieldKey::Name(s_r), u8_ty, true));
+
+    // Composite Copy struct `ExtendedAttrs { fg: opt_u32, bg: opt_rgb, color: color_enum }`.
+    interns.types.insert(TypeDescriptor {
+        id: ext_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 7,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_ext,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_fg),
+                        ty: opt_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_bg),
+                        ty: opt_rgb,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_color),
+                        ty: color_enum,
+                        offset: 8,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            is_freeze: true,
+            ..JsFacts::plain(ext_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: hm_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 8,
+            },
+            args: vec![u32_ty, ext_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hm,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(24, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(hm_ty)
+        },
+    });
+    let mut ref_hm_js = JsFacts::plain(ref_hm);
+    ref_hm_js.shape = JsShape::Pointer(mires_object::jir::types::PointerForm::Thin);
+    interns.types.insert(TypeDescriptor {
+        id: ref_hm,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: hm_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: ref_hm_js,
+    });
+
+    let plan = classify_shallow_copy_plan(&interns.types, &interns, ext_ty, false)
+        .expect("Copy struct with direct enum, NullNiche Option, and flat Copy enum must classify");
+    assert_eq!(
+        plan,
+        ShallowCopyPlan::Struct(vec![
+            (
+                ShallowFieldKey::Name("fg".to_owned()),
+                ShallowCopyPlan::Leaf
+            ),
+            (
+                ShallowFieldKey::Name("bg".to_owned()),
+                ShallowCopyPlan::NullNiche(Box::new(ShallowCopyPlan::Struct(vec![
+                    (ShallowFieldKey::Name("r".to_owned()), ShallowCopyPlan::Leaf),
+                    (ShallowFieldKey::Name("g".to_owned()), ShallowCopyPlan::Leaf),
+                    (ShallowFieldKey::Name("b".to_owned()), ShallowCopyPlan::Leaf),
+                ]))),
+            ),
+            (
+                ShallowFieldKey::Name("color".to_owned()),
+                ShallowCopyPlan::FlatObjectAssign,
+            ),
+        ])
+    );
+    // Fail-closed negatives.
+    assert!(
+        classify_shallow_copy_plan(&interns.types, &interns, bad_nested_enum, false).is_none(),
+        "indirect enum with nested indirect payload must fail closed"
+    );
+    assert!(
+        classify_shallow_copy_plan(&interns.types, &interns, bad_proto_enum, false).is_none(),
+        "indirect enum with __proto__ field must fail closed"
+    );
+    assert!(
+        classify_shallow_copy_plan(&interns.types, &interns, bad_drop_enum, false).is_none(),
+        "enum with drop glue must fail closed"
+    );
+
+    // Execute Tier-1 clone in Node and verify deep isolation + null preservation.
+    let sig_clone = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_hm],
+        result: hm_ty,
+    };
+    let cx = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        table: &interns.types,
+        interns: &interns,
+        sig: &sig_clone,
+        element_glue: None,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        utf16_str_enabled: false,
+    };
+    let proofs = MapProofs {
+        value_clone: Some(ValueClonePlan::ShallowCopy(plan)),
+        ..MapProofs::default()
+    };
+    let rw = rewrite_collection_with_proofs(
+        &cx,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Clone,
+        MapStorage::Tier1(Tier1Layout {
+            key: Tier1KeyKind::U32,
+            val: Tier1ValKind::JsArray,
+            key_is_bool: false,
+        }),
+        MapLowerConfig::default(),
+        &BTreeSet::new(),
+        &proofs,
+    )
+    .expect("Tier1 clone with enum ShallowCopyPlan must lower");
+    let js_clone =
+        jsast::stmt_to_string(&jsast::function("t1_clone", rw.parameters, rw.statements));
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         const __rt = {{\n\
+           t1_new(kc, vc, cap) {{ return {{ c: new Uint8Array(0), k: new Uint32Array(0), v: [], m: -1, size: 0, tomb: 0, s: 0 }}; }},\n\
+           t1_clone(m, kc, vc, fn) {{\n\
+             const nv = m.v.map((x, i) => m.c[i] >= 128 ? fn(x) : undefined);\n\
+             return {{ c: m.c.slice(), k: m.k.slice(), v: nv, m: m.m, size: m.size, tomb: m.tomb, s: m.s }};\n\
+           }},\n\
+         }};\n\
+         {js_clone}\n\
+         const orig = {{\n\
+           c: new Uint8Array([0x80, 0x80]), k: new Uint32Array([1, 2]),\n\
+           v: [\n\
+             {{ fg: 1, bg: {{ r: 10, g: 20, b: 30 }}, color: {{ TAG: 'Rgb', r: 9 }} }},\n\
+             {{ fg: 0, bg: null, color: {{ TAG: 'Default' }} }},\n\
+           ],\n\
+           m: 1, size: 2, tomb: 0, s: 0,\n\
+         }};\n\
+         const cloned = t1_clone(orig);\n\
+         assert.deepStrictEqual(cloned.v, orig.v);\n\
+         assert.strictEqual(cloned.v[1].bg, null);\n\
+         cloned.v[0].bg.r = 99;\n\
+         cloned.v[0].color.r = 88;\n\
+         assert.strictEqual(orig.v[0].bg.r, 10);\n\
+         assert.strictEqual(orig.v[0].color.r, 9);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "ShallowCopyPlan enum Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node execution test verifying empty-map fast exits for Tier1, JsMap, and AdaptiveStrMap"
+)]
+fn empty_map_fast_exits_skip_alloc_and_guard_empty_iter() {
+    let mut interns = Interns::new();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let s_rs = interns.intern_str("RandomState");
+    let s_hm = interns.intern_str("HashMap");
+    let s_iter = interns.intern_str("Iter");
+    let s_keys = interns.intern_str("Keys");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let unit = TypeId(0);
+    let u32_ty = TypeId(1);
+    let bare_str_ty = TypeId(2);
+    let str_ty = TypeId(3);
+    let ref_str = TypeId(17);
+    let ref_u32 = TypeId(4);
+    let t1_hm = TypeId(5);
+    let ref_t1_hm = TypeId(6);
+    let str_hm = TypeId(7);
+    let ref_str_hm = TypeId(8);
+    let iter_ty = TypeId(9);
+    let mut_iter = TypeId(10);
+    let keys_ty = TypeId(11);
+    let mut_keys = TypeId(12);
+    let pair_ref = TypeId(13);
+    let opt_pair = TypeId(14);
+    let opt_key = TypeId(15);
+    let rs_ty = TypeId(16);
+
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 16,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+
+    interns
+        .types
+        .insert(mk_desc(unit.0, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        u32_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(TypeDescriptor {
+        id: bare_str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(bare_str_ty),
+    });
+    let mut str_ref_js = JsFacts::plain(str_ty);
+    str_ref_js.shape = JsShape::Pointer(mires_object::jir::types::PointerForm::Thin);
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: bare_str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: str_ref_js,
+    });
+    let mk_ref_d = |id: TypeId, pointee: TypeId, mutable: bool, thin: bool| -> TypeDescriptor {
+        let mut js = JsFacts::plain(id);
+        js.shape = JsShape::Pointer(if thin {
+            mires_object::jir::types::PointerForm::Thin
+        } else {
+            mires_object::jir::types::PointerForm::Slot
+        });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(8, nz4),
+            js,
+        }
+    };
+    interns
+        .types
+        .insert(mk_ref_d(ref_str, str_ty, false, false));
+    interns
+        .types
+        .insert(mk_ref_d(ref_u32, u32_ty, false, false));
+    for (id, k_ty) in [(t1_hm, u32_ty), (str_hm, str_ty)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![k_ty, u32_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns
+        .types
+        .insert(mk_ref_d(ref_t1_hm, t1_hm, false, true));
+    interns
+        .types
+        .insert(mk_ref_d(ref_str_hm, str_hm, false, true));
+    for (id, name) in [(iter_ty, s_iter), (keys_ty, s_keys)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![str_ty, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns
+        .types
+        .insert(mk_ref_d(mut_iter, iter_ty, true, true));
+    interns
+        .types
+        .insert(mk_ref_d(mut_keys, keys_ty, true, true));
+    interns.types.insert(TypeDescriptor {
+        id: pair_ref,
+        name: None,
+        kind: TypeKind::Tuple(vec![ref_str, ref_u32]),
+        layout: LayoutFacts::sized(16, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(pair_ref)
+        },
+    });
+    let mk_opt = |id: TypeId, payload: TypeId| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz4),
+            js,
+        }
+    };
+    interns.types.insert(mk_opt(opt_pair, pair_ref));
+    interns.types.insert(mk_opt(opt_key, ref_str));
+
+    fn mk_cx<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            semantic: BodySemantic::Ordinary,
+            table: &interns.types,
+            interns,
+            sig,
+            element_glue: None,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: u16::try_from(args.len()).unwrap(),
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let fn_js = |name: &str, rw: CollectionRewrite| {
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    let t1_clone_js = fn_js(
+        "t1_clone",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![ref_t1_hm], t1_hm)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clone,
+            MapStorage::Tier1(Tier1Layout {
+                key: Tier1KeyKind::U32,
+                val: Tier1ValKind::Typed(TypedArrayKind::U32),
+                key_is_bool: false,
+            }),
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("Tier1 clone must lower"),
+    );
+    let live_js = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+    let live_adaptive = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+    let jm_iter = fn_js(
+        "jm_iter",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![ref_str_hm], iter_ty)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Iter,
+            live_js,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("JsMap iter"),
+    );
+    let jm_def = fn_js(
+        "jm_def",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![], iter_ty)),
+            NativeCollectionKind::StdHashMap,
+            str_hm,
+            HashAuxOp::IterDefault(HashIterFamily::MapIter),
+            live_js,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("JsMap IterDefault"),
+    );
+    let jm_next = fn_js(
+        "jm_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![mut_iter], opt_pair)),
+            NativeCollectionKind::StdHashMap,
+            str_hm,
+            HashAuxOp::IterNext(HashIterFamily::MapIter),
+            live_js,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("JsMap IterNext"),
+    );
+    let jm_drop = fn_js(
+        "jm_drop",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![mut_iter], unit)),
+            NativeCollectionKind::StdHashMap,
+            str_hm,
+            HashAuxOp::IterDrop(HashIterFamily::MapIter),
+            live_js,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("JsMap IterDrop"),
+    );
+    let am_keys = fn_js(
+        "am_keys",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![ref_str_hm], keys_ty)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Keys,
+            live_adaptive,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("AdaptiveStrMap keys"),
+    );
+    let am_next = fn_js(
+        "am_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![mut_keys], opt_key)),
+            NativeCollectionKind::StdHashMap,
+            str_hm,
+            HashAuxOp::IterNext(HashIterFamily::MapKeys),
+            live_adaptive,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("AdaptiveStrMap IterNext"),
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         let newCalls = 0, cloneCalls = 0;\n\
+         const __rt = {{\n\
+           t1_new(kc, vc, cap) {{ newCalls++; return {{ c: new Uint8Array(0), k: new Uint32Array(0), v: new Uint32Array(0), m: -1, size: 0, tomb: 0, s: 0 }}; }},\n\
+           t1_clone(m) {{ cloneCalls++; return {{ ...m, c: m.c.slice(), k: m.k.slice(), v: m.v.slice() }}; }},\n\
+         }};\n\
+         {t1_clone_js}\n{jm_iter}\n{jm_def}\n{jm_next}\n{jm_drop}\n{am_keys}\n{am_next}\n\
+         // 1. Empty Tier1 map with pre-allocated capacity fast-exits via t1_new(..., 0).\n\
+         const emptyT1 = {{ c: new Uint8Array(8), k: new Uint32Array(8), v: new Uint32Array(8), m: 7, size: 0, tomb: 0, s: 0 }};\n\
+         const clonedEmpty = t1_clone(emptyT1);\n\
+         assert.strictEqual(newCalls, 1);\n\
+         assert.strictEqual(cloneCalls, 0);\n\
+         assert.strictEqual(clonedEmpty.size, 0);\n\
+         const nonEmptyT1 = {{ c: new Uint8Array([0x80, 0]), k: new Uint32Array([5, 0]), v: new Uint32Array([9, 0]), m: 1, size: 1, tomb: 0, s: 0 }};\n\
+         t1_clone(nonEmptyT1);\n\
+         assert.strictEqual(cloneCalls, 1);\n\
+         // 2. Empty live JsMap iter avoids calling .entries() and guards next/drop.\n\
+         const fakeEmptyJsMap = {{ size: 0, entries() {{ throw new Error('entries() must not be called on empty map'); }} }};\n\
+         const itEmpty = jm_iter(fakeEmptyJsMap);\n\
+         assert.deepStrictEqual(itEmpty, {{ it: null, n: 0 }});\n\
+         assert.strictEqual(jm_next(itEmpty).TAG, 'None');\n\
+         jm_drop(itEmpty);\n\
+         const itDef = jm_def();\n\
+         assert.deepStrictEqual(itDef, {{ it: null, n: 0 }});\n\
+         assert.strictEqual(jm_next(itDef).TAG, 'None');\n\
+         jm_drop(itDef);\n\
+         // 3. Empty live AdaptiveStrMap keys avoids Object.keys / .keys() and guards next.\n\
+         const fakeEmptyAdaptive = {{ m: {{ keys() {{ throw new Error('keys() must not be called'); }} }}, d: Object.create(null), size: 0 }};\n\
+         const origKeys = Object.keys;\n\
+         Object.keys = () => {{ throw new Error('Object.keys must not be called on empty map'); }};\n\
+         try {{\n\
+           const kit = am_keys(fakeEmptyAdaptive);\n\
+           assert.deepStrictEqual(kit, {{ it: null, n: 0 }});\n\
+           assert.strictEqual(am_next(kit).TAG, 'None');\n\
+         }} finally {{ Object.keys = origKeys; }}\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "Empty map fast-exit Node execution failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node execution and fail-closed verification for StdHashSet<String> preserve_key"
+)]
+fn std_hashset_string_preserve_key_node_and_fail_closed() {
+    use crate::jir::semantic::ItemId;
+    use crate::jir::types::{IntWidth, PointerForm};
+    use mires_object::jir::types::EnumTagLayout;
+
+    let mut interns = Interns::new();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let s_str = interns.intern_str("String");
+    let s_rs = interns.intern_str("RandomState");
+    let s_hs = interns.intern_str("HashSet");
+    let s_vec = interns.intern_str("Vec");
+    let s_it = interns.intern_str("Iter");
+    let s_into = interns.intern_str("IntoIter");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let unit = TypeId(1);
+    let bool_ty = TypeId(2);
+    let usize_ty = TypeId(3);
+    let str_slice = TypeId(4);
+    let ref_str = TypeId(5);
+    let owned_str = TypeId(6);
+    let ref_owned_str = TypeId(7);
+    let rs_ty = TypeId(8);
+    let hs_ty = TypeId(9);
+    let ref_hs = TypeId(10);
+    let mut_hs = TypeId(11);
+    let iter_ty = TypeId(12);
+    let mut_iter = TypeId(13);
+    let into_ty = TypeId(14);
+    let mut_into = TypeId(15);
+    let opt_ref_str = TypeId(16);
+    let opt_owned_str = TypeId(17);
+    let vec_str = TypeId(18);
+    let arr_str = TypeId(19);
+
+    interns.types.insert(TypeDescriptor {
+        id: unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(bool_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: usize_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(usize_ty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: str_slice,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(str_slice),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_slice,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: owned_str,
+        name: Some(s_str),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_str,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(owned_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_owned_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: owned_str,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(ref_owned_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: rs_ty,
+        name: Some(s_rs),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 8,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rs_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: hs_ty,
+        name: Some(s_hs),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 9,
+            },
+            args: vec![owned_str, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hs,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashSet,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(24, nz8),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(hs_ty)
+        },
+    });
+    for (id, pointee, mutable) in [
+        (ref_hs, hs_ty, false),
+        (mut_hs, hs_ty, true),
+        (mut_iter, iter_ty, true),
+        (mut_into, into_ty, true),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    for (id, name, h) in [(iter_ty, s_it, 12u64), (into_ty, s_into, 14u64)] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: h,
+                },
+                args: vec![owned_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    for (id, payload, h) in [
+        (opt_ref_str, ref_owned_str, 16u64),
+        (opt_owned_str, owned_str, 17u64),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: h,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(16, nz8),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.types.insert(TypeDescriptor {
+        id: vec_str,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 18,
+            },
+            args: vec![owned_str],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(vec_str)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: arr_str,
+        name: None,
+        kind: TypeKind::Array {
+            element: owned_str,
+            length: 3,
+        },
+        layout: LayoutFacts::sized(36, nz4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(arr_str)
+        },
+    });
+
+    fn mk_cx_ns<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            table: &interns.types,
+            interns,
+            sig,
+            semantic: BodySemantic::Ordinary,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+
+    let storage = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let preserve_cfg = MapLowerConfig {
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        preserve_key: true,
+    };
+    let plain_cfg = MapLowerConfig {
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        preserve_key: false,
+    };
+
+    let fn_js = |name: &str, rw: CollectionRewrite| {
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    let js_new = fn_js(
+        "hs_new",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::new"),
+    );
+    let js_ins = fn_js(
+        "hs_ins",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_hs, owned_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::insert"),
+    );
+    let js_has = fn_js(
+        "hs_has",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs, ref_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::ContainsKey,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::contains"),
+    );
+    let js_rem = fn_js(
+        "hs_rem",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_hs, ref_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Remove,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::remove"),
+    );
+    let js_len = fn_js(
+        "hs_len",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs], usize_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Len,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::len"),
+    );
+    let js_clone = fn_js(
+        "hs_clone",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Clone,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::clone"),
+    );
+    let js_from_vec = fn_js(
+        "hs_from_vec",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![vec_str], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::from_iter(Vec)"),
+    );
+    let js_from_arr = fn_js(
+        "hs_from_arr",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![arr_str], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::FromIter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::from_iter([String; 3])"),
+    );
+    let js_iter = fn_js(
+        "hs_iter",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![ref_hs], iter_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Iter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::iter"),
+    );
+    let js_iter_next = fn_js(
+        "hs_iter_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_iter], opt_ref_str)),
+            NativeCollectionKind::StdHashSet,
+            hs_ty,
+            HashAuxOp::IterNext(HashIterFamily::SetIter),
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key SetIter::next"),
+    );
+    let js_into = fn_js(
+        "hs_into",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![hs_ty], into_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::IntoIter,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key StdHashSet::into_iter"),
+    );
+    let js_into_next = fn_js(
+        "hs_into_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_into], opt_owned_str)),
+            NativeCollectionKind::StdHashSet,
+            hs_ty,
+            HashAuxOp::IterNext(HashIterFamily::SetIntoIter),
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("preserve_key SetIntoIter::next"),
+    );
+
+    assert!(
+        js_new.contains("new Map()"),
+        "preserve_key StdHashSet::new must allocate JS Map:\n{js_new}"
+    );
+    // Non-preserve_key stays on pure JS Set.
+    let js_plain_new = fn_js(
+        "hs_plain_new",
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            storage,
+            plain_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("plain StdHashSet::new"),
+    );
+    assert!(
+        js_plain_new.contains("new Set()"),
+        "non-preserve_key StdHashSet::new must stay pure JS Set:\n{js_plain_new}"
+    );
+    // Fail-closed: AdaptiveStrMap rejects preserve_key StdHashSet.
+    let adaptive_storage = MapStorage::AdaptiveStrMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    assert!(
+        rewrite_collection_with_proofs(
+            &mk_cx_ns(&interns, &mk_sig(vec![], hs_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            adaptive_storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_err(),
+        "AdaptiveStrMap MUST fail closed on preserve_key StdHashSet"
+    );
+    // Fail-closed: SSA builder returns None for preserve_key StdHashSet (never emits JsSet).
+    assert!(
+        try_build_ssa_op_with_proofs(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 99,
+                },
+                instantiation: 99,
+            },
+            &mk_cx_ns(&interns, &mk_sig(vec![mut_hs, owned_str], bool_ty)),
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            storage,
+            preserve_cfg,
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_none(),
+        "SSA builder must return None for preserve_key StdHashSet (cannot use NativeMapStorage::JsSet)"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         Object.prototype.toString_polluted = 999;\n\
+         {js_new}\n{js_ins}\n{js_has}\n{js_rem}\n{js_len}\n{js_clone}\n\
+         {js_from_vec}\n{js_from_arr}\n{js_iter}\n{js_iter_next}\n{js_into}\n{js_into_next}\n\
+         const s = hs_new();\n\
+         assert(s instanceof Map);\n\
+         const a1 = {{ s: 'alpha', cap: 64 }};\n\
+         const a2 = {{ s: 'alpha', cap: 5 }};\n\
+         const protoKey = {{ s: '__proto__', cap: 32 }};\n\
+         const ctorKey = {{ s: 'constructor', cap: 40 }};\n\
+         assert.strictEqual(hs_ins(s, a1), true);\n\
+         // Duplicate insert returns false and preserves original String object identity & cap.\n\
+         assert.strictEqual(hs_ins(s, a2), false);\n\
+         assert.strictEqual(hs_ins(s, protoKey), true);\n\
+         assert.strictEqual(hs_ins(s, ctorKey), true);\n\
+         assert.strictEqual(hs_len(s), 3);\n\
+         assert.strictEqual(hs_has(s, 'alpha'), true);\n\
+         assert.strictEqual(hs_has(s, '__proto__'), true);\n\
+         assert.strictEqual(hs_has(s, 'missing'), false);\n\
+         // SetIter yields EXACT stored String box references (=== identity + original cap).\n\
+         const seen = [];\n\
+         const it = hs_iter(s);\n\
+         for (;;) {{\n\
+           const n = hs_iter_next(it);\n\
+           if (n.TAG === 'None') break;\n\
+           seen.push(n._0);\n\
+         }}\n\
+         assert.strictEqual(seen.length, 3);\n\
+         assert.strictEqual(seen[0], a1);\n\
+         assert.strictEqual(seen[0].cap, 64);\n\
+         assert.strictEqual(seen[1], protoKey);\n\
+         assert.strictEqual(seen[2], ctorKey);\n\
+         // Clone produces non-aliasing fresh String boxes with cap === s.length.\n\
+         const sc = hs_clone(s);\n\
+         const cit = hs_iter(sc);\n\
+         const firstClone = hs_iter_next(cit)._0;\n\
+         assert.notStrictEqual(firstClone, a1);\n\
+         assert.strictEqual(firstClone.s, 'alpha');\n\
+         assert.strictEqual(firstClone.cap, 5);\n\
+         firstClone.s = 'mutated';\n\
+         assert.strictEqual(a1.s, 'alpha');\n\
+         // Remove & SetIntoIter preserve exact stored objects.\n\
+         assert.strictEqual(hs_rem(s, 'constructor'), true);\n\
+         assert.strictEqual(hs_rem(s, 'constructor'), false);\n\
+         assert.strictEqual(hs_len(s), 2);\n\
+         const moved = [];\n\
+         const iit = hs_into(s);\n\
+         for (;;) {{\n\
+           const n = hs_into_next(iit);\n\
+           if (n.TAG === 'None') break;\n\
+           moved.push(n._0);\n\
+         }}\n\
+         assert.deepStrictEqual(moved, [a1, protoKey]);\n\
+         // FromIter (Vec & Array) preserve first duplicate's exact String identity & cap.\n\
+         const v1 = {{ s: 'dup', cap: 77 }};\n\
+         const v2 = {{ s: 'dup', cap: 3 }};\n\
+         const v3 = {{ s: 'uniq', cap: 19 }};\n\
+         const sv = hs_from_vec({{ buf: [v1, v2, v3], len: 3 }});\n\
+         assert.strictEqual(hs_len(sv), 2);\n\
+         assert.strictEqual(sv.get('dup'), v1);\n\
+         assert.strictEqual(sv.get('uniq'), v3);\n\
+         const sa = hs_from_arr([v1, v2, v3]);\n\
+         assert.strictEqual(hs_len(sa), 2);\n\
+         assert.strictEqual(sa.get('dup'), v1);\n\
+         delete Object.prototype.toString_polluted;\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "StdHashSet<String> preserve_key Node test failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

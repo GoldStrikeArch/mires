@@ -75,6 +75,7 @@ fn base_desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }

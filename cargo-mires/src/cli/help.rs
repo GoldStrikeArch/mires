@@ -40,9 +40,12 @@ Safely integrate Mires into an existing Rust and/or Vite/React/Next.js/esbuild p
 Usage: cargo mires add [PATH] [OPTIONS]
 
 Arguments:
-  [PATH]                      Existing crate directory (default: `.`)
+  [PATH]                      Crate directory (default: `.`, or `./rust` with `--init-rust` in a JS-only project)
 
 Options:
+      --init-rust             Initialize a new Rust crate (`Cargo.toml` + `src/lib.rs`) if none exists
+      --name <PKG>            Set the new Cargo package name (requires `--init-rust`)
+      --example               Generate a richer interactive starter example (requires `--init-rust`)
       --react                 Add `mires-react` and `mires-web` (plus React setup with `--vite`)
       --vite                  Add `unplugin-mires` to `package.json` and wire `vite.config.*`
       --nextjs                Add `unplugin-mires` to `package.json` and wire `next.config.*`
@@ -90,6 +93,7 @@ Options:
       --project               Run reachability-backed compatibility audit on the current Rust project
   -p, --package <SPEC>        Package to inspect when running `--project` in a workspace
       --manifest-path <PATH>  Path to project Cargo.toml to inspect (default: auto-detect)
+      --js-dir <DIR>          JavaScript/TypeScript project directory (overrides `[package.metadata.mires].js-dir`)
       --mires-root <DIR>      Path to a local Mires checkout or installed toolchain bundle
       --json                  Emit machine-readable JSON diagnostics
   -h, --help                  Print help
@@ -142,6 +146,7 @@ Options:
       --sync                  Regenerate all bindings declared under `[package.metadata.mires.bindgen]`
   -p, --package <NAME>        Package whose `[package.metadata.mires.bindgen]` to sync
       --manifest-path <PATH>  Path to Cargo.toml (with `--sync`)
+      --js-dir <DIR>          JavaScript/TypeScript project directory for `node_modules` / `tsconfig.json` resolution (overrides `[package.metadata.mires].js-dir`)
       --module <SPEC>         ES module specifier (default: inferred from node_modules/package.json)
       --global                Emit host global bindings instead of an ES module import
       --include <NAMES>       Comma-separated exported names to include (+ transitive deps; repeatable)
@@ -153,6 +158,7 @@ Options:
       --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
       --strict                Fail if warnings, 0 declarations, or `JsValue` degradations occur
       --check                 Verify output file(s) match generated bindings without writing
+      --save                  Save this binding under `[package.metadata.mires.bindgen.\"<OUT>\"]` in `Cargo.toml` (requires `-o`)
   -h, --help                  Print help
 ";
 
@@ -319,9 +325,10 @@ Options:
                               Emit source map .map files (default: on)
       --boundary-checks / --no-boundary-checks
                               Validate JS arguments at exported boundaries (default: on)
-      --use-client / --no-use-client
-                              Prepend `\"use client\";` to emitted client React modules (default: off)
+      --use-client[=MODE] / --no-use-client
+                              Emit `\"use client\";` for React client boundaries: auto|always|off (bare `--use-client` = always; default: off)
       --npm / --no-npm        Emit package.json in --out-dir
+      --verify                Verify published npm package graph, `node --check`, and `.d.mts` references (requires `--npm`)
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
       --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `client_mode`)
@@ -331,6 +338,37 @@ Options:
       --discover-chunks <M>   Auto-discover `#[js_export(chunk = ...)]`: auto|on|off (default: auto)
       --message-format <FMT>  Build output format: human|json (default: human; `build` only)
       --react-report          Print React renderer, memoization, and template diagnostics
+      --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
+  -F, --features <LIST>       Space or comma separated Cargo features
+      --all-features          Activate all available features
+      --no-default-features   Do not activate the `default` feature
+      --target-dir <DIR>      Override Cargo target directory
+      --lib                   Build only the package's library target
+      --bin <NAME>            Build only the named binary target
+  -v, --verbose               Print verbose compiler/wrapper logs
+  -h, --help                  Print help
+";
+
+const HELP_PACK: &str = "\
+Build a release npm package (`--release --npm`), verify its module graph, and pack a `.tgz` tarball
+
+Usage: cargo mires pack [OPTIONS]
+
+Options:
+      --verify                Extract the packed `.tgz` into a temporary directory and verify all files, imports, dependencies, `.d.mts` references, and `node --check`
+  -p, --package <NAME>        Package to build and pack
+      --manifest-path <PATH>  Path to Cargo.toml
+      --profile <PROFILE>     Profile: release|release-fast|release-speed|release-size|dev (default: release-speed)
+      --out-dir <DIR>         Output directory for package and `.tgz` (default: <target_dir>/mires)
+      --use-client[=MODE] / --no-use-client
+                              Emit `\"use client\";` for React client boundaries: auto|always|off (bare `--use-client` = always)
+      --dts / --no-dts        Emit TypeScript `.d.mts` declarations (default: on)
+      --source-map / --no-source-map
+                              Emit source map `.map` files (default: on)
+      --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
+      --shim-module <SPEC>    External runtime specifier
+      --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable)
+      --reexport <CRATE>      Re-export `#[js_export]` items from a dependency crate (repeatable)
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
   -F, --features <LIST>       Space or comma separated Cargo features
       --all-features          Activate all available features
@@ -352,6 +390,7 @@ Commands:
   init       Initialize a Mires project in an existing directory
   add        Safely integrate Mires into an existing Rust and/or Vite/React project
   build      Compile a crate to JavaScript and publish artifacts
+  pack       Build a release npm package, verify its graph, and create a `.tgz` tarball
   check      Typecheck a crate against the Mires sysroot without codegen
   types      Generate `.d.mts` declarations and ambient `mires-env.d.ts` without a bundler run
   compile    Compile a standalone `.rs` file directly to JavaScript
@@ -386,6 +425,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("link") => HELP_LINK,
         Some("compile") => HELP_COMPILE,
         Some("check") => HELP_CHECK,
+        Some("pack") => HELP_PACK,
         Some("build" | "watch") => HELP_BUILD,
         _ => HELP_ROOT,
     }

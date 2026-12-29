@@ -6,6 +6,7 @@ use mires_object::jir::semantic::{CastKind, ConstTree, StandardOperation};
 use mires_object::jir::types::TypeKind;
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::analysis::host_str_region::{classify_host_bstr_find_char, HostBstrFindCharKind};
 use crate::lower::js::call::Lowered;
 use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
 
@@ -73,13 +74,13 @@ impl JsCx<'_> {
             StandardOperation::BstrStartsWith
             | StandardOperation::BstrEndsWith
             | StandardOperation::BstrContains => self.lower_fast_str_pred(operation, args),
-            StandardOperation::BstrFindChar
-            | StandardOperation::BstrRfindChar
-            | StandardOperation::BstrFindStr
-            | StandardOperation::BstrRfindStr
-                if is_bstr =>
+            StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar
+                if is_bstr || self.is_host_utf16() =>
             {
-                self.lower_fast_str_find(operation, args)
+                self.lower_fast_str_find(operation, op.result, args)
+            }
+            StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr if is_bstr => {
+                self.lower_fast_str_find(operation, op.result, args)
             }
             _ => Ok(None),
         }
@@ -188,12 +189,119 @@ impl JsCx<'_> {
     fn lower_fast_str_find(
         &mut self,
         operation: StandardOperation,
+        result: Option<ValueId>,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let [h_v, s_v, e_v, n_v] = args else {
             return Ok(None);
         };
-        let h = self.expr_of(*h_v)?;
+        let mut host_utf8_haystack = false;
+        if self.is_host_utf16() {
+            let Some(kind) = classify_host_bstr_find_char(self.func, self.interns, args, result)
+            else {
+                return Ok(None);
+            };
+            match kind {
+                HostBstrFindCharKind::FullRangeExistsOnly => {
+                    let mut prelude = Vec::new();
+                    let h = self.hold_str_val(*h_v, &mut prelude)?;
+                    let needle = if let Some(ch) = self.const_char_value(*n_v) {
+                        let raw = self.expr_of(*n_v)?;
+                        if !jsast::is_droppable(&raw) {
+                            prelude.push(jsast::expr_stmt(raw));
+                        }
+                        jsast::string(ch.to_string())
+                    } else {
+                        let n = self.expr_of(*n_v)?;
+                        jsast::method_call(jsast::id("String"), "fromCodePoint", vec![n])
+                    };
+                    let expr = jsast::cond(
+                        jsast::method_call(h, "includes", vec![needle]),
+                        jsast::num(0),
+                        jsast::num(4_294_967_295.0),
+                    );
+                    return Ok(Some(Lowered::Value(prelude, expr)));
+                }
+                HostBstrFindCharKind::ConstAsciiHaystack { len } => {
+                    let h = self.expr_of(*h_v)?;
+                    let s = self.expr_of(*s_v)?;
+                    let e = self.expr_of(*e_v)?;
+                    let n = self.expr_of(*n_v)?;
+                    if let Some(ch) = self.const_char_value(*n_v).or_else(|| match &n {
+                        Expr::Num(point)
+                            if point.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(point) =>
+                        {
+                            char::from_u32(*point as u32)
+                        }
+                        _ => None,
+                    }) {
+                        if !ch.is_ascii() {
+                            let mut prelude = Vec::new();
+                            for expr in [h, s, e, n] {
+                                if !jsast::is_droppable(&expr) {
+                                    prelude.push(jsast::expr_stmt(expr));
+                                }
+                            }
+                            return Ok(Some(Lowered::Value(prelude, jsast::num(4_294_967_295.0))));
+                        }
+                        // Pure ASCII haystack + pure ASCII constant char: fall through to exact
+                        // bounded UTF-16/byte `indexOf` / `lastIndexOf` lowering below.
+                    } else {
+                        let mut prelude = Vec::new();
+                        let h = self.hold_str_atom(h, &mut prelude);
+                        let n = self.hold_str_atom(n, &mut prelude);
+                        let is_full_range = matches!(s, Expr::Num(v) if v == 0.0)
+                            && matches!(e, Expr::Num(v) if v == len as f64);
+                        let found_ascii = if is_full_range {
+                            let method = if operation == StandardOperation::BstrFindChar {
+                                "indexOf"
+                            } else {
+                                "lastIndexOf"
+                            };
+                            jsast::binary(
+                                jsast::BinOp::UShr,
+                                jsast::method_call(
+                                    h,
+                                    method,
+                                    vec![jsast::method_call(
+                                        jsast::id("String"),
+                                        "fromCharCode",
+                                        vec![n.clone()],
+                                    )],
+                                ),
+                                jsast::num(0),
+                            )
+                        } else {
+                            let helper = if operation == StandardOperation::BstrFindChar {
+                                ShimHelper::BstrFindChar
+                            } else {
+                                ShimHelper::BstrRfindChar
+                            };
+                            shim_call(helper, vec![h, s, e, n.clone()])
+                        };
+                        let expr = jsast::cond(
+                            jsast::binary(jsast::BinOp::Lt, n, jsast::num(128)),
+                            found_ascii,
+                            jsast::num(4_294_967_295.0),
+                        );
+                        return Ok(Some(Lowered::Value(prelude, expr)));
+                    }
+                }
+                HostBstrFindCharKind::InternalUtf8Search => {
+                    // Convert the UTF-16 haystack to its exact UTF-8 byte-string via
+                    // `__rt.bstr_in` (fast identity on ASCII; exact UTF-8 on BMP/astral) so the
+                    // bounded search returns exact UTF-8 byte offsets for inlined `Split`/
+                    // `CharSearcher` loops without forcing the enclosing function into `Bytes`.
+                    host_utf8_haystack = true;
+                }
+            }
+        }
+        let raw_h = self.expr_of(*h_v)?;
+        let h = if host_utf8_haystack {
+            shim_call(ShimHelper::BstrIn, vec![raw_h])
+        } else {
+            raw_h
+        };
         let s = self.expr_of(*s_v)?;
         let e = self.expr_of(*e_v)?;
         let encoded_str = if matches!(

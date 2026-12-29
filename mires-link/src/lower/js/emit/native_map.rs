@@ -8,14 +8,14 @@
 
 use crate::jir::decline::OpClass;
 use crate::lower::semantic_ops::map::{
-    is_u16_ty, is_u8_ty, native_vec_string_field, BaselineStringLayout,
+    is_adaptive_str_map_meta, is_u16_ty, is_u8_ty, native_vec_string_field, BaselineStringLayout,
 };
 use crate::ptr;
 use mires_jir_ssa::repr::{
     NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage, Op,
     OpKind, Root, Tier1ArrayField, Tier1KeyKind, Tier1ValKind, ValueId,
 };
-use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt};
+use mires_jsast::jsast::{self, AssignTarget, BinOp, CompoundOp, Expr, Stmt};
 use mires_object::jir::semantic::ConstTree;
 use mires_object::jir::types::{FieldIdx, IntWidth, TypeId, VariantIdx};
 use mires_runtime::rt_helper::ShimHelper;
@@ -25,6 +25,62 @@ use super::super::value;
 use super::super::{decline, shim_call, JsCx, Res};
 
 const HASH_MAX_ITEMS_32: f64 = 0x2fff_ffffu32 as f64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeadMapResult {
+    Live,
+    /// Only direct provably-noop `Drop` uses (or `op.result.is_none()`): can return `Lowered::Done`.
+    DirectDead,
+    /// Used through `Move` / non-cloning `Copy` chains whose sole terminal uses are provably-noop
+    /// `Drop`s: takes the void mutation fast path while binding `undefined` so downstream moves
+    /// never reference an undeclared JS identifier.
+    DeadViaMoves,
+}
+
+impl DeadMapResult {
+    #[inline]
+    const fn is_dead(self) -> bool {
+        !matches!(self, Self::Live)
+    }
+}
+
+fn emit_adaptive_probe(recv: Expr, key: Expr, is_set: bool) -> Expr {
+    let dict_expr = jsast::index(jsast::member(recv, "d"), key);
+    if is_set {
+        jsast::binary(BinOp::StrictNe, dict_expr, jsast::undefined())
+    } else {
+        dict_expr
+    }
+}
+
+fn emit_adaptive_set_new_key_stmts(recv: Expr, key: Expr, val: Expr) -> Vec<Stmt> {
+    vec![
+        jsast::assign_stmt(
+            AssignTarget::index(jsast::member(recv.clone(), "d"), key),
+            val,
+        ),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            AssignTarget::member(recv, "size"),
+            jsast::num(1),
+        )),
+    ]
+}
+
+fn emit_adaptive_delete_existing_stmts(recv: Expr, key: Expr) -> Vec<Stmt> {
+    vec![
+        jsast::expr_stmt(jsast::method_call(
+            jsast::id("Reflect"),
+            "deleteProperty",
+            vec![jsast::member(recv.clone(), "d"), key],
+        )),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            AssignTarget::member(recv, "size"),
+            jsast::num(1),
+        )),
+    ]
+}
 
 pub(in crate::lower::js) fn tier1_find_helper(key: Tier1KeyKind) -> ShimHelper {
     match key {
@@ -63,6 +119,10 @@ fn unsigned_part(expr: Expr, bits: u8, is_bool: bool) -> Expr {
 
 impl<'a> JsCx<'a> {
     /// Lowers an [`OpKind::NativeMap`] op into prelude statements + optional value expression.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single dispatch covering all NativeMapAction variants across Tier-1, JsMap, and AdaptiveStrMap"
+    )]
     pub(in crate::lower::js) fn lower_native_map_op(&mut self, op: &Op) -> Res<Lowered> {
         let OpKind::NativeMap(nm) = &op.kind else {
             return Err(decline(OpClass::Statement, "expected OpKind::NativeMap"));
@@ -80,19 +140,19 @@ impl<'a> JsCx<'a> {
                         vec![jsast::expr_stmt(shim_call(ShimHelper::CapOverflow, vec![]))],
                     ));
                 }
-                let expr = if let Some(layout) = meta.tier1_layout() {
-                    shim_call(
+                if let Some(layout) = meta.tier1_layout() {
+                    let expr = shim_call(
                         ShimHelper::T1New,
                         vec![
                             jsast::num(f64::from(layout.key.code())),
                             jsast::num(f64::from(layout.val.code())),
                             cap_expr,
                         ],
-                    )
+                    );
+                    Ok(Lowered::Value(prelude, expr))
                 } else {
-                    self.emit_native_map_new(meta)
-                };
-                Ok(Lowered::Value(prelude, expr))
+                    Ok(Lowered::Value(prelude, self.emit_native_map_new(meta)))
+                }
             }
             NativeMapAction::Len { map } => {
                 let recv = self.native_map_recv(*map)?;
@@ -109,11 +169,12 @@ impl<'a> JsCx<'a> {
                 let recv = self.native_map_recv(*map)?;
                 let key_expr = self.emit_native_map_key(meta, *key, &mut prelude)?;
                 let expr = if let Some((key_kind, _)) = meta.tier1_key() {
-                    jsast::binary(
-                        BinOp::Ge,
-                        shim_call(tier1_find_helper(key_kind), vec![recv, key_expr]),
-                        jsast::num(0),
-                    )
+                    let slot = self.emit_tier1_find(key_kind, recv, key_expr, &mut prelude);
+                    jsast::binary(BinOp::Ge, slot, jsast::num(0))
+                } else if is_adaptive_str_map_meta(self.table, self.interns, meta) {
+                    let recv_ref = self.bind_if_complex(recv, &mut prelude);
+                    let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+                    emit_adaptive_probe(recv_ref, key_ref, true)
                 } else {
                     jsast::method_call(recv, "has", vec![key_expr])
                 };
@@ -124,14 +185,28 @@ impl<'a> JsCx<'a> {
                 let key_expr = self.emit_native_map_key(meta, *key, &mut prelude)?;
                 let expr = match meta.storage {
                     NativeMapStorage::JsMap { .. } => {
-                        jsast::method_call(recv, "get", vec![key_expr])
+                        if is_adaptive_str_map_meta(self.table, self.interns, meta) {
+                            let recv_ref = self.bind_if_complex(recv, &mut prelude);
+                            let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+                            emit_adaptive_probe(recv_ref, key_ref, false)
+                        } else {
+                            jsast::method_call(recv, "get", vec![key_expr])
+                        }
                     }
-                    NativeMapStorage::JsSet => jsast::method_call(recv, "has", vec![key_expr]),
+                    NativeMapStorage::JsSet => {
+                        if is_adaptive_str_map_meta(self.table, self.interns, meta) {
+                            let recv_ref = self.bind_if_complex(recv, &mut prelude);
+                            let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+                            emit_adaptive_probe(recv_ref, key_ref, true)
+                        } else {
+                            jsast::method_call(recv, "has", vec![key_expr])
+                        }
+                    }
                     NativeMapStorage::Tier1Map { layout, .. } => {
-                        shim_call(tier1_find_helper(layout.key), vec![recv, key_expr])
+                        self.emit_tier1_find(layout.key, recv, key_expr, &mut prelude)
                     }
                     NativeMapStorage::Tier1Set { key: key_kind, .. } => {
-                        shim_call(tier1_find_helper(key_kind), vec![recv, key_expr])
+                        self.emit_tier1_find(key_kind, recv, key_expr, &mut prelude)
                     }
                 };
                 Ok(Lowered::Value(prelude, expr))
@@ -247,6 +322,16 @@ impl<'a> JsCx<'a> {
                         ShimHelper::T1Clear,
                         vec![recv, jsast::boolean(layout.val.is_js_array())],
                     )));
+                } else if is_adaptive_str_map_meta(self.table, self.interns, meta) {
+                    let recv_ref = self.bind_if_complex(recv, &mut prelude);
+                    prelude.push(jsast::assign_stmt(
+                        AssignTarget::member(recv_ref.clone(), "d"),
+                        jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
+                    ));
+                    prelude.push(jsast::assign_stmt(
+                        AssignTarget::member(recv_ref, "size"),
+                        jsast::num(0),
+                    ));
                 } else {
                     prelude.push(jsast::expr_stmt(jsast::method_call(recv, "clear", vec![])));
                 }
@@ -297,7 +382,156 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Lowers a Tier-1 probe for `key_kind`. Under `ReleaseSpeed`, inlines `U32`/`I32` linear
+    /// probes directly so hot integer-keyed map lookup loops avoid megamorphic `__rt.t1_find_*`
+    /// call overhead and let V8 hoist `m.m`/`m.size`/`m.s`/`m.c`/`m.k` out of loops; under
+    /// `ReleaseSize`/dev (and for `F64` packed keys), delegates to `__rt.t1_find_*`.
+    fn emit_tier1_find(
+        &mut self,
+        key_kind: Tier1KeyKind,
+        recv: Expr,
+        key_expr: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        if self.opts.profile() != Some(mires_object::opts::Profile::ReleaseSpeed)
+            || !matches!(key_kind, Tier1KeyKind::U32 | Tier1KeyKind::I32)
+        {
+            return shim_call(tier1_find_helper(key_kind), vec![recv, key_expr]);
+        }
+        let m_ref = self.bind_if_complex(recv, prelude);
+        let k_ref = self.bind_if_complex(key_expr, prelude);
+        let (slot_stmt, slot_name) = self.temp_let(jsast::num(-1));
+        prelude.push(slot_stmt);
+        let (mk_stmt, mk_id) = self.temp(jsast::member(m_ref.clone(), "m"));
+        prelude.push(mk_stmt);
+        let (h_stmt, h_name) = self.temp_let(jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::BitXor,
+                k_ref.clone(),
+                jsast::member(m_ref.clone(), "s"),
+            ),
+            jsast::num(0),
+        ));
+        let h_id = jsast::id(h_name.clone());
+        let (tg_stmt, tg_id) = self.temp(jsast::binary(
+            BinOp::BitOr,
+            jsast::num(128),
+            jsast::binary(BinOp::UShr, h_id.clone(), jsast::num(25)),
+        ));
+        let (c_stmt, c_id) = self.temp(jsast::member(m_ref.clone(), "c"));
+        let (ka_stmt, ka_id) = self.temp(jsast::member(m_ref.clone(), "k"));
+        let (i_stmt, i_name) =
+            self.temp_let(jsast::binary(BinOp::BitAnd, h_id.clone(), mk_id.clone()));
+        let i_id = jsast::id(i_name.clone());
+        let (b_stmt, b_id) = self.temp(jsast::index(c_id, i_id.clone()));
+        let probe_body = vec![
+            h_stmt,
+            jsast::assign_stmt(
+                AssignTarget::ident(h_name.clone()),
+                jsast::method_call(
+                    jsast::id("Math"),
+                    "imul",
+                    vec![
+                        jsast::binary(
+                            BinOp::BitXor,
+                            h_id.clone(),
+                            jsast::binary(BinOp::UShr, h_id.clone(), jsast::num(16)),
+                        ),
+                        jsast::num(0x85eb_ca6bu32 as f64),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident(h_name.clone()),
+                jsast::method_call(
+                    jsast::id("Math"),
+                    "imul",
+                    vec![
+                        jsast::binary(
+                            BinOp::BitXor,
+                            h_id.clone(),
+                            jsast::binary(BinOp::UShr, h_id.clone(), jsast::num(13)),
+                        ),
+                        jsast::num(0xc2b2_ae35u32 as f64),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident(h_name),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::BitXor,
+                        h_id.clone(),
+                        jsast::binary(BinOp::UShr, h_id, jsast::num(16)),
+                    ),
+                    jsast::num(0),
+                ),
+            ),
+            tg_stmt,
+            c_stmt,
+            ka_stmt,
+            i_stmt,
+            jsast::while_(
+                jsast::boolean(true),
+                vec![
+                    b_stmt,
+                    jsast::if_(
+                        jsast::binary(BinOp::StrictEq, b_id.clone(), jsast::num(0)),
+                        vec![Stmt::Break(None)],
+                    ),
+                    jsast::if_(
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::StrictEq, b_id, tg_id),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::index(ka_id, i_id.clone()),
+                                k_ref,
+                            ),
+                        ),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::ident(slot_name.clone()),
+                                i_id.clone(),
+                            ),
+                            Stmt::Break(None),
+                        ],
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident(i_name),
+                        jsast::binary(
+                            BinOp::BitAnd,
+                            jsast::binary(BinOp::Add, i_id, jsast::num(1)),
+                            mk_id.clone(),
+                        ),
+                    ),
+                ],
+            ),
+        ];
+        prelude.push(jsast::if_(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ge, mk_id, jsast::num(0)),
+                jsast::binary(BinOp::StrictNe, jsast::member(m_ref, "size"), jsast::num(0)),
+            ),
+            probe_body,
+        ));
+        jsast::id(slot_name)
+    }
+
     fn emit_native_map_new(&mut self, meta: NativeMapMeta) -> Expr {
+        if is_adaptive_str_map_meta(self.table, self.interns, meta) {
+            return jsast::object_of(vec![
+                ("m", jsast::null()),
+                (
+                    "d",
+                    jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
+                ),
+                ("size", jsast::num(0)),
+            ]);
+        }
         match meta.storage {
             NativeMapStorage::JsMap { .. } => jsast::new(jsast::id("Map"), vec![]),
             NativeMapStorage::JsSet => jsast::new(jsast::id("Set"), vec![]),
@@ -647,25 +881,44 @@ impl<'a> JsCx<'a> {
             ));
         };
         let recv = self.native_map_recv(map)?;
-        let map_ref = self.bind_if_complex(recv, &mut prelude);
+        // Bind `map` and `key` into fresh `const` temps so the getter/setter closures capture
+        // immutable values even if outer mutable `let` locals are later reassigned or coalesced.
+        let (map_stmt, map_ref) = self.temp(recv);
+        prelude.push(map_stmt);
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-        let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+        let (key_stmt, key_ref) = self.temp(key_expr);
+        prelude.push(key_stmt);
         let null_proto = || jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]);
         let (desc_stmt, desc_id) = self.temp(null_proto());
         prelude.push(desc_stmt);
+        let adaptive = is_adaptive_str_map_meta(self.table, self.interns, meta);
         prelude.push(jsast::assign_stmt(
             AssignTarget::member(desc_id.clone(), "get"),
             jsast::arrow(
                 vec![],
-                jsast::method_call(map_ref.clone(), "get", vec![key_ref.clone()]),
+                if adaptive {
+                    emit_adaptive_probe(map_ref.clone(), key_ref.clone(), false)
+                } else {
+                    jsast::method_call(map_ref.clone(), "get", vec![key_ref.clone()])
+                },
             ),
         ));
         prelude.push(jsast::assign_stmt(
             AssignTarget::member(desc_id.clone(), "set"),
-            jsast::arrow(
-                vec!["$v".to_owned()],
-                jsast::method_call(map_ref, "set", vec![key_ref, jsast::id("$v")]),
-            ),
+            if adaptive {
+                jsast::arrow_block(
+                    vec!["$v".to_owned()],
+                    vec![jsast::assign_stmt(
+                        AssignTarget::index(jsast::member(map_ref, "d"), key_ref),
+                        jsast::id("$v"),
+                    )],
+                )
+            } else {
+                jsast::arrow(
+                    vec!["$v".to_owned()],
+                    jsast::method_call(map_ref, "set", vec![key_ref, jsast::id("$v")]),
+                )
+            },
         ));
         let slot_obj = jsast::method_call(
             jsast::id("Object"),
@@ -678,6 +931,10 @@ impl<'a> JsCx<'a> {
         ))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Tier-1, JsMap, and AdaptiveStrMap insert paths including dead-result fast paths"
+    )]
     fn lower_native_map_insert(
         &mut self,
         op: &Op,
@@ -701,7 +958,7 @@ impl<'a> JsCx<'a> {
         };
 
         if let Some(layout) = meta.tier1_layout() {
-            let dead_res = op.result.is_none_or(|r| self.native_map_result_is_dead(r));
+            let dead = self.classify_native_map_result_dead(op.result);
             let call = shim_call(
                 tier1_put_helper(layout.key),
                 vec![
@@ -710,7 +967,7 @@ impl<'a> JsCx<'a> {
                     jsast::num(f64::from(layout.val.code())),
                 ],
             );
-            if dead_res {
+            if dead.is_dead() {
                 // Void / dead-result fast path: zero old-value read, zero Option boxing.
                 if val_is_zst {
                     prelude.push(jsast::expr_stmt(call));
@@ -730,7 +987,7 @@ impl<'a> JsCx<'a> {
                         val_expr,
                     ));
                 }
-                return Ok(self.finish_dead_native_map_result(op.result, prelude));
+                return Ok(self.finish_dead_native_map_result(op.result, dead, prelude));
             }
             let (idx_stmt, idx_id) = self.temp(call);
             prelude.push(idx_stmt);
@@ -785,30 +1042,41 @@ impl<'a> JsCx<'a> {
             return Ok(Lowered::Value(prelude, jsast::id(res_name)));
         }
 
-        // Tier-2 `JsMap`.
+        // Tier-2 `JsMap` / `AdaptiveStrMap`.
+        let adaptive = is_adaptive_str_map_meta(self.table, self.interns, meta);
         let key_ref = self.bind_if_complex(key_expr, &mut prelude);
-        let dead_res = match op.result {
-            None => true,
-            Some(res) => !meta.preserve_key() && self.native_map_result_is_dead(res),
+        let dead = match op.result {
+            None => DeadMapResult::DirectDead,
+            Some(res) if !meta.preserve_key() => self.native_map_result_dead_kind(res),
+            Some(_) => DeadMapResult::Live,
         };
-        if dead_res {
-            // Void / dead-result fast path: direct `m.set(k, v)` when `!preserve_key`, zero pre-`m.get` and zero Option wrap!
+        if dead.is_dead() {
+            // Void / dead-result fast path: direct mutation when `!preserve_key`, zero Option wrap!
             if meta.preserve_key() {
                 let orig_id = key.preserve_orig().unwrap_or_else(|| key.primary_val());
                 let orig_expr = self.expr_of(orig_id)?;
-                let (e_stmt, e_id) = self.temp(jsast::method_call(
-                    recv.clone(),
-                    "get",
-                    vec![key_ref.clone()],
-                ));
+                let (e_stmt, e_id) = self.temp(if adaptive {
+                    emit_adaptive_probe(recv.clone(), key_ref.clone(), false)
+                } else {
+                    jsast::method_call(recv.clone(), "get", vec![key_ref.clone()])
+                });
                 prelude.push(e_stmt);
-                prelude.push(jsast::if_else(
-                    jsast::binary(BinOp::StrictEq, e_id.clone(), jsast::undefined()),
+                let miss_stmts = if adaptive {
+                    emit_adaptive_set_new_key_stmts(
+                        recv,
+                        key_ref,
+                        jsast::array(vec![val_expr.clone(), orig_expr]),
+                    )
+                } else {
                     vec![jsast::expr_stmt(jsast::method_call(
                         recv,
                         "set",
                         vec![key_ref, jsast::array(vec![val_expr.clone(), orig_expr])],
-                    ))],
+                    ))]
+                };
+                prelude.push(jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, e_id.clone(), jsast::undefined()),
+                    miss_stmts,
                     vec![jsast::assign_stmt(
                         AssignTarget::Index(Box::new(e_id), Box::new(jsast::num(0))),
                         val_expr,
@@ -820,23 +1088,43 @@ impl<'a> JsCx<'a> {
                 } else {
                     jsast::array(vec![val_expr])
                 };
-                prelude.push(jsast::expr_stmt(jsast::method_call(
-                    recv,
-                    "set",
-                    vec![key_ref, stored],
-                )));
+                if adaptive {
+                    let stored_ref = self.bind_if_complex(stored, &mut prelude);
+                    prelude.push(jsast::if_(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::index(jsast::member(recv.clone(), "d"), key_ref.clone()),
+                            jsast::undefined(),
+                        ),
+                        vec![jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::member(recv.clone(), "size"),
+                            jsast::num(1),
+                        ))],
+                    ));
+                    prelude.push(jsast::assign_stmt(
+                        AssignTarget::index(jsast::member(recv, "d"), key_ref),
+                        stored_ref,
+                    ));
+                } else {
+                    prelude.push(jsast::expr_stmt(jsast::method_call(
+                        recv,
+                        "set",
+                        vec![key_ref, stored],
+                    )));
+                }
             }
-            return Ok(self.finish_dead_native_map_result(op.result, prelude));
+            return Ok(self.finish_dead_native_map_result(op.result, dead, prelude));
         }
         let res = op.result.expect("checked live result above");
 
         let opt_ty = self.ty_of(res)?;
         let none_e = self.emit_option_none(opt_ty)?;
-        let (e_stmt, e_id) = self.temp(jsast::method_call(
-            recv.clone(),
-            "get",
-            vec![key_ref.clone()],
-        ));
+        let (e_stmt, e_id) = self.temp(if adaptive {
+            emit_adaptive_probe(recv.clone(), key_ref.clone(), false)
+        } else {
+            jsast::method_call(recv.clone(), "get", vec![key_ref.clone()])
+        });
         prelude.push(e_stmt);
         let (res_stmt, res_name) = self.temp_let(none_e);
         prelude.push(res_stmt);
@@ -846,13 +1134,22 @@ impl<'a> JsCx<'a> {
             let orig_expr = self.expr_of(orig_id)?;
             let (old_stmt, old_id) = self.temp(jsast::index(e_id.clone(), jsast::num(0)));
             let some_e = self.emit_option_some(opt_ty, old_id)?;
-            prelude.push(jsast::if_else(
-                jsast::binary(BinOp::StrictEq, e_id.clone(), jsast::undefined()),
+            let miss_stmts = if adaptive {
+                emit_adaptive_set_new_key_stmts(
+                    recv,
+                    key_ref,
+                    jsast::array(vec![val_expr.clone(), orig_expr]),
+                )
+            } else {
                 vec![jsast::expr_stmt(jsast::method_call(
                     recv,
                     "set",
                     vec![key_ref, jsast::array(vec![val_expr.clone(), orig_expr])],
-                ))],
+                ))]
+            };
+            prelude.push(jsast::if_else(
+                jsast::binary(BinOp::StrictEq, e_id.clone(), jsast::undefined()),
+                miss_stmts,
                 vec![
                     old_stmt,
                     jsast::assign_stmt(
@@ -864,28 +1161,48 @@ impl<'a> JsCx<'a> {
             ));
         } else if val_is_indirect || meta.unboxed_values() {
             let some_e = self.emit_option_some(opt_ty, e_id.clone())?;
-            prelude.push(jsast::expr_stmt(jsast::method_call(
-                recv,
-                "set",
-                vec![key_ref, val_expr],
-            )));
-            prelude.push(jsast::if_(
-                jsast::binary(BinOp::StrictNe, e_id, jsast::undefined()),
-                vec![jsast::assign_stmt(
-                    AssignTarget::ident(res_name.clone()),
-                    some_e,
-                )],
-            ));
+            if adaptive {
+                let val_ref = self.bind_if_complex(val_expr, &mut prelude);
+                prelude.push(jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, e_id, jsast::undefined()),
+                    emit_adaptive_set_new_key_stmts(recv.clone(), key_ref.clone(), val_ref.clone()),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(jsast::member(recv, "d"), key_ref),
+                            val_ref,
+                        ),
+                        jsast::assign_stmt(AssignTarget::ident(res_name.clone()), some_e),
+                    ],
+                ));
+            } else {
+                prelude.push(jsast::expr_stmt(jsast::method_call(
+                    recv,
+                    "set",
+                    vec![key_ref, val_expr],
+                )));
+                prelude.push(jsast::if_(
+                    jsast::binary(BinOp::StrictNe, e_id, jsast::undefined()),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident(res_name.clone()),
+                        some_e,
+                    )],
+                ));
+            }
         } else {
             let (old_stmt, old_id) = self.temp(jsast::index(e_id.clone(), jsast::num(0)));
             let some_e = self.emit_option_some(opt_ty, old_id)?;
-            prelude.push(jsast::if_else(
-                jsast::binary(BinOp::StrictEq, e_id.clone(), jsast::undefined()),
+            let miss_stmts = if adaptive {
+                emit_adaptive_set_new_key_stmts(recv, key_ref, jsast::array(vec![val_expr.clone()]))
+            } else {
                 vec![jsast::expr_stmt(jsast::method_call(
                     recv,
                     "set",
                     vec![key_ref, jsast::array(vec![val_expr.clone()])],
-                ))],
+                ))]
+            };
+            prelude.push(jsast::if_else(
+                jsast::binary(BinOp::StrictEq, e_id.clone(), jsast::undefined()),
+                miss_stmts,
                 vec![
                     old_stmt,
                     jsast::assign_stmt(
@@ -909,7 +1226,7 @@ impl<'a> JsCx<'a> {
     ) -> Res<Lowered> {
         let recv = self.native_map_recv(map)?;
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-        let dead_res = op.result.is_none_or(|r| self.native_map_result_is_dead(r));
+        let dead = self.classify_native_map_result_dead(op.result);
         if let Some((key_kind, _)) = meta.tier1_key() {
             let call = shim_call(
                 tier1_put_helper(key_kind),
@@ -919,22 +1236,57 @@ impl<'a> JsCx<'a> {
                     jsast::num(f64::from(Tier1ValKind::None.code())),
                 ],
             );
-            if dead_res {
+            if dead.is_dead() {
                 prelude.push(jsast::expr_stmt(call));
-                Ok(self.finish_dead_native_map_result(op.result, prelude))
+                Ok(self.finish_dead_native_map_result(op.result, dead, prelude))
             } else {
                 Ok(Lowered::Value(
                     prelude,
                     jsast::binary(BinOp::Lt, call, jsast::num(0)),
                 ))
             }
-        } else if dead_res {
+        } else if is_adaptive_str_map_meta(self.table, self.interns, meta) {
+            let recv_ref = self.bind_if_complex(recv, &mut prelude);
+            let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+            if dead.is_dead() {
+                prelude.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::index(jsast::member(recv_ref.clone(), "d"), key_ref.clone()),
+                        jsast::undefined(),
+                    ),
+                    emit_adaptive_set_new_key_stmts(recv_ref, key_ref, jsast::num(1)),
+                ));
+                Ok(self.finish_dead_native_map_result(op.result, dead, prelude))
+            } else {
+                let (res_stmt, res_name) = self.temp_let(jsast::boolean(false));
+                prelude.push(res_stmt);
+                let mut miss_body = emit_adaptive_set_new_key_stmts(
+                    recv_ref.clone(),
+                    key_ref.clone(),
+                    jsast::num(1),
+                );
+                miss_body.push(jsast::assign_stmt(
+                    AssignTarget::ident(res_name.clone()),
+                    jsast::boolean(true),
+                ));
+                prelude.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::index(jsast::member(recv_ref, "d"), key_ref),
+                        jsast::undefined(),
+                    ),
+                    miss_body,
+                ));
+                Ok(Lowered::Value(prelude, jsast::id(res_name)))
+            }
+        } else if dead.is_dead() {
             prelude.push(jsast::expr_stmt(jsast::method_call(
                 recv,
                 "add",
                 vec![key_expr],
             )));
-            Ok(self.finish_dead_native_map_result(op.result, prelude))
+            Ok(self.finish_dead_native_map_result(op.result, dead, prelude))
         } else {
             let recv_ref = self.bind_if_complex(recv, &mut prelude);
             let (sz_stmt, sz_id) = self.temp(jsast::member(recv_ref.clone(), "size"));
@@ -961,24 +1313,57 @@ impl<'a> JsCx<'a> {
     ) -> Res<Lowered> {
         let recv = self.native_map_recv(map)?;
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-        let dead_res = op.result.is_none_or(|r| self.native_map_result_is_dead(r));
+        let dead = self.classify_native_map_result_dead(op.result);
+        let adaptive = is_adaptive_str_map_meta(self.table, self.interns, meta);
         if meta.is_set() {
             if let Some((key_kind, _)) = meta.tier1_key() {
                 let call = shim_call(tier1_del_helper(key_kind), vec![recv, key_expr]);
-                if dead_res {
+                if dead.is_dead() {
                     prelude.push(jsast::expr_stmt(call));
-                    Ok(self.finish_dead_native_map_result(op.result, prelude))
+                    Ok(self.finish_dead_native_map_result(op.result, dead, prelude))
                 } else {
                     Ok(Lowered::Value(
                         prelude,
                         jsast::binary(BinOp::Ge, call, jsast::num(0)),
                     ))
                 }
+            } else if adaptive {
+                let recv_ref = self.bind_if_complex(recv, &mut prelude);
+                let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+                if dead.is_dead() {
+                    prelude.push(jsast::if_(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::index(jsast::member(recv_ref.clone(), "d"), key_ref.clone()),
+                            jsast::undefined(),
+                        ),
+                        emit_adaptive_delete_existing_stmts(recv_ref, key_ref),
+                    ));
+                    Ok(self.finish_dead_native_map_result(op.result, dead, prelude))
+                } else {
+                    let (res_stmt, res_name) = self.temp_let(jsast::boolean(false));
+                    prelude.push(res_stmt);
+                    let mut hit_body =
+                        emit_adaptive_delete_existing_stmts(recv_ref.clone(), key_ref.clone());
+                    hit_body.push(jsast::assign_stmt(
+                        AssignTarget::ident(res_name.clone()),
+                        jsast::boolean(true),
+                    ));
+                    prelude.push(jsast::if_(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::index(jsast::member(recv_ref, "d"), key_ref),
+                            jsast::undefined(),
+                        ),
+                        hit_body,
+                    ));
+                    Ok(Lowered::Value(prelude, jsast::id(res_name)))
+                }
             } else {
                 let call = jsast::method_call(recv, "delete", vec![key_expr]);
-                if dead_res {
+                if dead.is_dead() {
                     prelude.push(jsast::expr_stmt(call));
-                    Ok(self.finish_dead_native_map_result(op.result, prelude))
+                    Ok(self.finish_dead_native_map_result(op.result, dead, prelude))
                 } else {
                     Ok(Lowered::Value(prelude, call))
                 }
@@ -989,9 +1374,9 @@ impl<'a> JsCx<'a> {
                 tier1_del_helper(layout.key),
                 vec![recv_ref.clone(), key_expr],
             );
-            if dead_res {
+            if dead.is_dead() {
                 prelude.push(jsast::expr_stmt(call));
-                return Ok(self.finish_dead_native_map_result(op.result, prelude));
+                return Ok(self.finish_dead_native_map_result(op.result, dead, prelude));
             }
             let res = op.result.expect("checked live result above");
             let (_, val_is_zst, _) = self.native_map_val_info(meta)?;
@@ -1035,23 +1420,36 @@ impl<'a> JsCx<'a> {
             ));
             Ok(Lowered::Value(prelude, jsast::id(res_name)))
         } else {
-            if dead_res {
-                prelude.push(jsast::expr_stmt(jsast::method_call(
-                    recv,
-                    "delete",
-                    vec![key_expr],
-                )));
-                return Ok(self.finish_dead_native_map_result(op.result, prelude));
+            if dead.is_dead() {
+                if adaptive {
+                    let recv_ref = self.bind_if_complex(recv, &mut prelude);
+                    let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+                    prelude.push(jsast::if_(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::index(jsast::member(recv_ref.clone(), "d"), key_ref.clone()),
+                            jsast::undefined(),
+                        ),
+                        emit_adaptive_delete_existing_stmts(recv_ref, key_ref),
+                    ));
+                } else {
+                    prelude.push(jsast::expr_stmt(jsast::method_call(
+                        recv,
+                        "delete",
+                        vec![key_expr],
+                    )));
+                }
+                return Ok(self.finish_dead_native_map_result(op.result, dead, prelude));
             }
             let res = op.result.expect("checked live result above");
             let (val_is_indirect, _, _) = self.native_map_val_info(meta)?;
             let recv_ref = self.bind_if_complex(recv, &mut prelude);
             let key_ref = self.bind_if_complex(key_expr, &mut prelude);
-            let (e_stmt, e_id) = self.temp(jsast::method_call(
-                recv_ref.clone(),
-                "get",
-                vec![key_ref.clone()],
-            ));
+            let (e_stmt, e_id) = self.temp(if adaptive {
+                emit_adaptive_probe(recv_ref.clone(), key_ref.clone(), false)
+            } else {
+                jsast::method_call(recv_ref.clone(), "get", vec![key_ref.clone()])
+            });
             prelude.push(e_stmt);
             let opt_ty = self.ty_of(res)?;
             let none_e = self.emit_option_none(opt_ty)?;
@@ -1063,71 +1461,126 @@ impl<'a> JsCx<'a> {
                 jsast::index(e_id.clone(), jsast::num(0))
             };
             let some_e = self.emit_option_some(opt_ty, unwrapped)?;
+            let mut hit_stmts = if adaptive {
+                emit_adaptive_delete_existing_stmts(recv_ref, key_ref)
+            } else {
+                vec![jsast::expr_stmt(jsast::method_call(
+                    recv_ref,
+                    "delete",
+                    vec![key_ref],
+                ))]
+            };
+            hit_stmts.push(jsast::assign_stmt(
+                AssignTarget::ident(res_name.clone()),
+                some_e,
+            ));
             prelude.push(jsast::if_(
                 jsast::binary(BinOp::StrictNe, e_id, jsast::undefined()),
-                vec![
-                    jsast::expr_stmt(jsast::method_call(recv_ref, "delete", vec![key_ref])),
-                    jsast::assign_stmt(AssignTarget::ident(res_name.clone()), some_e),
-                ],
+                hit_stmts,
             ));
             Ok(Lowered::Value(prelude, jsast::id(res_name)))
         }
     }
 
-    /// Returns `true` iff `res` has zero live uses in `self.func` beyond provably-skipped
-    /// `OpKind::Drop` ops (as checked by [`Self::drop_is_noop_in_js`]), so `NativeMap::Insert` /
-    /// `SetInsert` / `Remove` can take the void mutation fast path with zero pre-lookup or
-    /// `Option` allocation.
-    fn native_map_result_is_dead(&self, res: ValueId) -> bool {
+    fn classify_native_map_result_dead(&self, result: Option<ValueId>) -> DeadMapResult {
+        match result {
+            None => DeadMapResult::DirectDead,
+            Some(res) => self.native_map_result_dead_kind(res),
+        }
+    }
+
+    /// Classifies whether `res` has zero live uses in `self.func` beyond provably-skipped
+    /// `OpKind::Drop` ops (directly, or through `OpKind::Move` / non-cloning `OpKind::Copy`
+    /// chains), so `NativeMap::Insert` / `SetInsert` / `Remove` can take the void mutation fast
+    /// path with zero pre-lookup or `Option` allocation.
+    fn native_map_result_dead_kind(&self, res: ValueId) -> DeadMapResult {
         if self.is_inline(res)
             && (self.is_i64_pair_value(res)
                 || self.is_i128_limbs_value(res)
                 || self.is_null_niche_i64_value(res)
                 || self.state.special_value(res).is_some())
         {
-            return false;
+            return DeadMapResult::Live;
         }
-        for block in &self.func.blocks {
-            if block.term.uses().contains(&res) {
-                return false;
+        let mut via_moves = false;
+        let mut visited = std::collections::BTreeSet::from([res]);
+        let mut stack = vec![res];
+        while let Some(cur) = stack.pop() {
+            if visited.len() > 16 {
+                return DeadMapResult::Live;
             }
-            for op in block.all_ops() {
-                if !op.kind.uses().contains(&res) {
-                    continue;
+            for block in &self.func.blocks {
+                if block.term.uses().contains(&cur) {
+                    return DeadMapResult::Live;
                 }
-                let OpKind::Drop {
-                    root: Root::Value(r),
-                    path,
-                    glue,
-                } = &op.kind
-                else {
-                    return false;
-                };
-                if *r != res
-                    || !path.is_empty()
-                    || !self.drop_is_noop_in_js(&Root::Value(*r), path, *glue)
-                {
-                    return false;
+                for op in block.all_ops() {
+                    if !op.kind.uses().contains(&cur) {
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue,
+                        } if *r == cur
+                            && path.is_empty()
+                            && self.drop_is_noop_in_js(&Root::Value(*r), path, *glue) => {}
+                        OpKind::Move(src) if *src == cur => {
+                            let Some(next) = op.result else {
+                                return DeadMapResult::Live;
+                            };
+                            via_moves = true;
+                            if visited.insert(next) {
+                                stack.push(next);
+                            }
+                        }
+                        OpKind::Copy(src) if *src == cur => {
+                            let Some(next) = op.result else {
+                                return DeadMapResult::Live;
+                            };
+                            if self
+                                .func
+                                .values
+                                .get(cur)
+                                .is_none_or(|d| self.table.needs_clone(d.ty))
+                            {
+                                return DeadMapResult::Live;
+                            }
+                            via_moves = true;
+                            if visited.insert(next) {
+                                stack.push(next);
+                            }
+                        }
+                        _ => return DeadMapResult::Live,
+                    }
                 }
             }
         }
-        true
+        if via_moves {
+            DeadMapResult::DeadViaMoves
+        } else {
+            DeadMapResult::DirectDead
+        }
     }
 
     /// Completes a dead-result `NativeMap` mutation: returns `Lowered::Value(prelude, undefined)`
-    /// when `result` was fused inline (so downstream skipped drops read a droppable cached
-    /// `undefined` without declining), and `Lowered::Done(prelude)` otherwise.
+    /// when `result` was fused inline or feeds dead `Move`/`Copy` aliases, and
+    /// `Lowered::Done(prelude)` otherwise.
     fn finish_dead_native_map_result(
         &self,
         result: Option<ValueId>,
+        dead: DeadMapResult,
         prelude: Vec<Stmt>,
     ) -> Lowered {
         debug_assert!(
             !prelude.is_empty(),
             "dead-result NativeMap fast path must emit its side-effecting mutation in prelude"
         );
-        match result {
-            Some(res) if self.is_inline(res) => Lowered::Value(prelude, jsast::undefined()),
+        match (result, dead) {
+            (Some(_), DeadMapResult::DeadViaMoves) => Lowered::Value(prelude, jsast::undefined()),
+            (Some(res), DeadMapResult::DirectDead) if self.is_inline(res) => {
+                Lowered::Value(prelude, jsast::undefined())
+            }
             _ => Lowered::Done(prelude),
         }
     }
@@ -1578,6 +2031,1737 @@ mod w9b_tests {
         assert!(
             js_preserve_ins.contains(".get("),
             "preserve_key Insert must retain .get:\n{js_preserve_ins}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers DeadViaMoves void Insert/Remove and AdaptiveStrMap SSA lowering + Node execution"
+    )]
+    fn dead_via_moves_and_adaptive_str_ssa_lowering_execute_in_node() {
+        use crate::jir::ItemSummary;
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm, Root,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, DefinitionId, DropGlue, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind,
+            StructMeta, TypeDescriptor, TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        const O: OriginId = OriginId(0);
+        let item_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_hm = interns.intern_str("HashMap");
+        let s_str = interns.intern_str("String");
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str = TypeId(5);
+        let hm_ty = TypeId(6);
+        let opt_u32 = TypeId(7);
+
+        let mk_plain = |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool| {
+            let shape = match kind {
+                TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+                _ => JsShape::Plain,
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
+                js: JsFacts {
+                    is_indirect,
+                    needs_clone: is_indirect,
+                    shape,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+        interns
+            .types
+            .insert(mk_plain(unit_ty, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_plain(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_plain(bool_ty, TypeKind::Bool, 1, false));
+        let mut str_d = mk_plain(str_ty, TypeKind::Str, 0, false);
+        str_d.layout = LayoutFacts::unsized_layout(0, NonZeroU64::MIN);
+        interns.types.insert(str_d);
+        interns.types.insert(mk_plain(
+            ref_str,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        ));
+        let _ = s_str;
+        interns.types.insert(TypeDescriptor {
+            id: hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 6,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(hm_ty)
+            },
+        });
+        let mut opt_d = TypeDescriptor {
+            id: opt_u32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 7,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: u32_ty,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_u32)
+            },
+        };
+        opt_d.layout = opt_d
+            .layout
+            .with_drop(mires_object::jir::types::DropKind::Structural);
+        interns.types.insert(opt_d);
+
+        let host_hm_ty = TypeId(8);
+        interns.types.insert(TypeDescriptor {
+            id: host_hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 8,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(host_hm_ty)
+            },
+        });
+        let adaptive_meta = NativeMapMeta {
+            map_ty: hm_ty,
+            key_ty: ref_str,
+            storage: NativeMapStorage::JsMap {
+                val_ty: u32_ty,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
+            checks_hash_capacity: true,
+        };
+        assert!(crate::lower::semantic_ops::map::is_adaptive_str_map_meta(
+            &interns.types,
+            &interns,
+            adaptive_meta
+        ));
+        // Range-elided `checks_hash_capacity: false` on a `StdHashMap` MUST remain AdaptiveStrMap!
+        assert!(crate::lower::semantic_ops::map::is_adaptive_str_map_meta(
+            &interns.types,
+            &interns,
+            NativeMapMeta {
+                checks_hash_capacity: false,
+                ..adaptive_meta
+            }
+        ));
+
+        let lower_func = |name: &str, sig: Signature, func: mires_jir_ssa::repr::Func| {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(1)));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id(1),
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. DeadViaMoves on non-adaptive HostHashMap (`host_hm_ty`): Insert -> Move -> Drop::None
+        //    must emit direct `.set(` with zero `.get(`!
+        let plain_meta = NativeMapMeta {
+            map_ty: host_hm_ty,
+            checks_hash_capacity: false,
+            ..adaptive_meta
+        };
+        let sig_ins = Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+            arguments: vec![host_hm_ty, ref_str, u32_ty],
+            result: unit_ty,
+        };
+        let mut b = FuncBuilder::new(item_id(10), sig_ins.clone());
+        let p_m = b.param(host_hm_ty, O);
+        let p_k = b.param(ref_str, O);
+        let p_v = b.param(u32_ty, O);
+        let r0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: plain_meta,
+                action: NativeMapAction::Insert {
+                    map: p_m,
+                    key: NativeMapKey::Direct {
+                        val: p_k,
+                        is_bool: false,
+                    },
+                    val: p_v,
+                },
+            })),
+            opt_u32,
+            O,
+        );
+        let r1 = b.op(FuncBuilder::ENTRY, OpKind::Move(r0), opt_u32, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(r1),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_dead_move = lower_func("plain_ins_move_dead", sig_ins.clone(), b.finish());
+        assert!(
+            js_dead_move.contains(".set(") && !js_dead_move.contains(".get("),
+            "DeadViaMoves Insert must emit direct .set with zero .get:\n{js_dead_move}"
+        );
+
+        // 2. AdaptiveStrMap SSA New + Insert (dead) + Has + Remove (dead) execute end-to-end in Node!
+        let sig_new = Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![],
+            result: hm_ty,
+        };
+        let mut bn = FuncBuilder::new(item_id(11), sig_new.clone());
+        let nm = bn.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: adaptive_meta,
+                action: NativeMapAction::New,
+            })),
+            hm_ty,
+            O,
+        );
+        bn.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(nm)));
+        let js_new = lower_func("ssa_new", sig_new, bn.finish());
+
+        let mut bi = FuncBuilder::new(item_id(12), sig_ins.clone());
+        let p_m = bi.param(hm_ty, O);
+        let p_k = bi.param(ref_str, O);
+        let p_v = bi.param(u32_ty, O);
+        let ri = bi.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: adaptive_meta,
+                action: NativeMapAction::Insert {
+                    map: p_m,
+                    key: NativeMapKey::Direct {
+                        val: p_k,
+                        is_bool: false,
+                    },
+                    val: p_v,
+                },
+            })),
+            opt_u32,
+            O,
+        );
+        bi.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(ri),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        bi.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_ins = lower_func("ssa_ins", sig_ins, bi.finish());
+
+        let sig_has = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hm_ty, ref_str],
+            result: bool_ty,
+        };
+        let mut bh = FuncBuilder::new(item_id(13), sig_has.clone());
+        let p_m = bh.param(hm_ty, O);
+        let p_k = bh.param(ref_str, O);
+        let rh = bh.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: adaptive_meta,
+                action: NativeMapAction::Has {
+                    map: p_m,
+                    key: NativeMapKey::Direct {
+                        val: p_k,
+                        is_bool: false,
+                    },
+                },
+            })),
+            bool_ty,
+            O,
+        );
+        bh.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(rh)));
+        let js_has = lower_func("ssa_has", sig_has, bh.finish());
+
+        let sig_rem = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hm_ty, ref_str],
+            result: unit_ty,
+        };
+        let mut br = FuncBuilder::new(item_id(14), sig_rem.clone());
+        let p_m = br.param(hm_ty, O);
+        let p_k = br.param(ref_str, O);
+        let rr = br.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: adaptive_meta,
+                action: NativeMapAction::Remove {
+                    map: p_m,
+                    key: NativeMapKey::Direct {
+                        val: p_k,
+                        is_bool: false,
+                    },
+                },
+            })),
+            opt_u32,
+            O,
+        );
+        br.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(rr),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        br.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_rem = lower_func("ssa_rem", sig_rem, br.finish());
+        assert!(
+            js_rem.contains("Reflect.deleteProperty"),
+            "AdaptiveStrMap SSA Remove must use Reflect.deleteProperty:\n{js_rem}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_dead_move}\n{js_new}\n{js_ins}\n{js_has}\n{js_rem}\n\
+             const pm = new Map();\n\
+             plain_ins_move_dead(pm, 'ok', 9);\n\
+             assert.equal(pm.get('ok'), 9);\n\
+             const am = ssa_new();\n\
+             assert.equal(am.m, null);\n\
+             assert.equal(Object.getPrototypeOf(am.d), null);\n\
+             ssa_ins(am, '__proto__', 123);\n\
+             assert.equal(ssa_has(am, '__proto__'), true);\n\
+             assert.equal(am.d['__proto__'], 123);\n\
+             ssa_rem(am, '__proto__');\n\
+             assert.equal(ssa_has(am, '__proto__'), false);\n\
+             assert.equal(am.size, 0);\n\
+             for (let i = 0; i < 70; i++) ssa_ins(am, 'k' + i, i);\n\
+             assert.equal(am.m, null);\n\
+             assert.equal(am.size, 70);\n\
+             assert.equal(ssa_has(am, 'k69'), true);\n\
+             ssa_rem(am, 'k69');\n\
+             assert.equal(ssa_has(am, 'k69'), false);\n\
+             assert.equal(am.size, 69);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "AdaptiveStrMap SSA Node test failed:\n{}\nJS:\n{js_new}\n{js_ins}\n{js_has}\n{js_rem}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Node execution test for lower_unboxed_mut_slot_ref under polluted Object.prototype on JsMap and AdaptiveStrMap"
+    )]
+    fn unboxed_mut_slot_ref_executes_under_polluted_proto_and_outer_local_reassignment() {
+        use crate::jir::ItemSummary;
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, DefinitionId, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            PointerForm, StructBoundaryKind, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        const O: OriginId = OriginId(0);
+        let item_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mut interns = Interns::new();
+        let s_hm = interns.intern_str("HashMap");
+        let s_rs = interns.intern_str("RandomState");
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let mut_u32_ty = TypeId(4);
+        let str_ty = TypeId(5);
+        let ref_str = TypeId(6);
+        let rs_ty = TypeId(7);
+        let hm_ty = TypeId(8);
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: mut_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(mut_u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(str_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(ref_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: rs_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 7,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rs,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(rs_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 8,
+                },
+                args: vec![ref_str, u32_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(hm_ty)
+            },
+        });
+        let host_hm_ty = TypeId(9);
+        interns.types.insert(TypeDescriptor {
+            id: host_hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(host_hm_ty)
+            },
+        });
+
+        let build_slot_fn = |name: &str, checks_hash_capacity: bool| -> String {
+            let map_ty = if checks_hash_capacity {
+                hm_ty
+            } else {
+                host_hm_ty
+            };
+            let meta = NativeMapMeta {
+                map_ty,
+                key_ty: ref_str,
+                storage: NativeMapStorage::JsMap {
+                    val_ty: u32_ty,
+                    unboxed_values: true,
+                    preserve_key: false,
+                    is_btree_str: false,
+                },
+                checks_hash_capacity,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![map_ty, ref_str],
+                result: mut_u32_ty,
+            };
+            let mut b = FuncBuilder::new(item_id(21), sig.clone());
+            let p_m = b.param(map_ty, O);
+            let p_k = b.param(ref_str, O);
+            let slot = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::Probe {
+                        map: p_m,
+                        key: NativeMapKey::Direct {
+                            val: p_k,
+                            is_bool: false,
+                        },
+                    },
+                })),
+                u32_ty,
+                O,
+            );
+            let mref = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::SlotReadRef {
+                        map: p_m,
+                        slot,
+                        mutable: true,
+                    },
+                })),
+                mut_u32_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(mref)));
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(21)));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id(21),
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = b
+                .finish()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("valid SSA")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower_unboxed_mut_slot_ref must succeed");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let js_host = build_slot_fn("host_slot_mut", false);
+        let js_adapt = build_slot_fn("adapt_slot_mut", true);
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             Object.prototype.value = 999;\n\
+             Object.prototype.writable = true;\n\
+             Object.prototype.enumerable = true;\n\
+             {js_host}\n{js_adapt}\n\
+             // 1. HostHashMap (JsMap) unboxed mutable proxy slot.\n\
+             const hm = new Map([['a', 10], ['b', 20]]);\n\
+             let k = 'a';\n\
+             const r = host_slot_mut(hm, k);\n\
+             k = 'b';\n\
+             assert.equal(r.$b[r.$o], 10);\n\
+             r.$b[r.$o] = 77;\n\
+             assert.equal(hm.get('a'), 77);\n\
+             assert.equal(hm.get('b'), 20);\n\
+             // 2. AdaptiveStrMap unboxed mutable proxy slot directly in Object.create(null) dict mode.\n\
+             const d1 = Object.create(null);\n\
+             d1['__proto__'] = 5;\n\
+             const am = {{ m: null, d: d1, size: 1 }};\n\
+             const ar = adapt_slot_mut(am, '__proto__');\n\
+             assert.equal(ar.$b[ar.$o], 5);\n\
+             ar.$b[ar.$o] = 55;\n\
+             assert.equal(am.d['__proto__'], 55);\n\
+             const d = Object.create(null);\n\
+             d['__proto__'] = 88;\n\
+             const am2 = {{ m: null, d, size: 64 }};\n\
+             const ar2 = adapt_slot_mut(am2, '__proto__');\n\
+             assert.equal(ar2.$b[ar2.$o], 88);\n\
+             ar2.$b[ar2.$o] = 99;\n\
+             assert.equal(am2.d['__proto__'], 99);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "unboxed_mut_slot_ref Node execution failed:\n{}\nJS:\n{js_host}\n{js_adapt}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ReleaseSpeed inline probe vs ReleaseSize delegate Node execution test"
+    )]
+    fn tier1_int_probe_inlines_in_release_speed_and_delegates_in_release_size() {
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm, Tier1KeyKind, Tier1Layout, Tier1ValKind,
+            TypedArrayKind,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, DefinitionId, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructBoundaryKind, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+
+        const O: OriginId = OriginId(0);
+        let lower_probe = |fn_name: &str,
+                           key_kind: Tier1KeyKind,
+                           profile: mires_object::opts::Profile|
+         -> String {
+            let mut interns = Interns::new();
+            let s_hm = interns.intern_str("HashMap");
+            let map_ty = TypeId(1);
+            let k_ty = TypeId(2);
+            let i32_ty = TypeId(3);
+            let k_desc = match key_kind {
+                Tier1KeyKind::U32 => TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                Tier1KeyKind::I32 => TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                Tier1KeyKind::F64 => TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: k_ty,
+                name: None,
+                kind: k_desc,
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(k_ty),
+            });
+            let mut i32_js = JsFacts::plain(i32_ty);
+            i32_js.shape = JsShape::Int(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: i32_ty,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: i32_js,
+            });
+            let mut map_js = JsFacts::plain(map_ty);
+            map_js.is_indirect = true;
+            interns.intern_type(TypeDescriptor {
+                id: map_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 41,
+                    },
+                    args: vec![k_ty, i32_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_hm,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::StdHashMap,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+                js: map_js,
+            });
+            let meta = NativeMapMeta {
+                map_ty,
+                key_ty: k_ty,
+                storage: NativeMapStorage::Tier1Map {
+                    val_ty: i32_ty,
+                    layout: Tier1Layout {
+                        key: key_kind,
+                        val: Tier1ValKind::Typed(TypedArrayKind::I32),
+                        key_is_bool: false,
+                    },
+                },
+                checks_hash_capacity: true,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![map_ty, k_ty],
+                result: i32_ty,
+            };
+            let id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(id, sig.clone());
+            let p_m = b.param(map_ty, O);
+            let p_k = b.param(k_ty, O);
+            let slot = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::Probe {
+                        map: p_m,
+                        key: NativeMapKey::Direct {
+                            val: p_k,
+                            is_bool: false,
+                        },
+                    },
+                })),
+                i32_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(slot)));
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(id));
+            let dummy_body = Body::Function(FnBody {
+                item: id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(profile);
+            let heap = crate::analysis::heap::HeapPlan::default();
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = b
+                .finish()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("valid SSA")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let speed_u32 = lower_probe(
+            "probe_u32",
+            Tier1KeyKind::U32,
+            mires_object::opts::Profile::ReleaseSpeed,
+        );
+        let speed_i32 = lower_probe(
+            "probe_i32",
+            Tier1KeyKind::I32,
+            mires_object::opts::Profile::ReleaseSpeed,
+        );
+        let size_u32 = lower_probe(
+            "probe_size_u32",
+            Tier1KeyKind::U32,
+            mires_object::opts::Profile::ReleaseSize,
+        );
+        let speed_f64 = lower_probe(
+            "probe_f64",
+            Tier1KeyKind::F64,
+            mires_object::opts::Profile::ReleaseSpeed,
+        );
+        assert!(
+            !speed_u32.contains("t1_find_u32") && speed_u32.contains("Math.imul"),
+            "ReleaseSpeed U32 Probe must inline probe:\n{speed_u32}"
+        );
+        assert!(
+            !speed_i32.contains("t1_find_i32") && speed_i32.contains("Math.imul"),
+            "ReleaseSpeed I32 Probe must inline probe:\n{speed_i32}"
+        );
+        assert!(
+            size_u32.contains("t1_find_u32"),
+            "ReleaseSize U32 Probe must delegate to t1_find_u32:\n{size_u32}"
+        );
+        assert!(
+            speed_f64.contains("t1_find_f64"),
+            "F64 Probe must delegate to t1_find_f64:\n{speed_f64}"
+        );
+
+        // Execute inlined probes in Node against real Tier-1 put/del helpers (including empty map,
+        // cleared tombstones, high-bit u32, negative i32, and collisions).
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             function mkHash(key, s) {{\n\
+               let h = (key ^ s) | 0;\n\
+               h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);\n\
+               h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);\n\
+               return (h ^ (h >>> 16)) >>> 0;\n\
+             }}\n\
+             function put(m, key) {{\n\
+               const h = mkHash(key, m.s), tg = 0x80 | (h >>> 25);\n\
+               let idx = h & m.m;\n\
+               while (m.c[idx] >= 128 && !(m.c[idx] === tg && m.k[idx] === key)) idx = (idx + 1) & m.m;\n\
+               m.c[idx] = tg; m.k[idx] = key; m.size++; return idx;\n\
+             }}\n\
+             {speed_u32}\n{speed_i32}\n\
+             // Empty table (m: -1) and cleared table with tombstones (size: 0, c filled with 1).\n\
+             const empty = {{ c: new Uint8Array(0), k: new Uint32Array(0), v: null, m: -1, size: 0, tomb: 0, s: 123 }};\n\
+             assert.strictEqual(probe_u32(empty, 0), -1);\n\
+             const tombOnly = {{ c: new Uint8Array(8).fill(1), k: new Uint32Array(8), v: null, m: 7, size: 0, tomb: 8, s: 123 }};\n\
+             assert.strictEqual(probe_u32(tombOnly, 0), -1);\n\
+             const um = {{ c: new Uint8Array(16), k: new Uint32Array(16), v: null, m: 15, size: 0, tomb: 0, s: 0x12345678 }};\n\
+             const uKeys = [0, 1, 42, 0x7fffffff, 0x80000000, 0xffffffff];\n\
+             const uSlots = uKeys.map(k => put(um, k));\n\
+             uKeys.forEach((k, i) => assert.strictEqual(probe_u32(um, k), uSlots[i]));\n\
+             assert.strictEqual(probe_u32(um, 9999), -1);\n\
+             const im = {{ c: new Uint8Array(16), k: new Int32Array(16), v: null, m: 15, size: 0, tomb: 0, s: 0x55aa55aa }};\n\
+             const iKeys = [-2147483648, -1, 0, 1, 12345, 2147483647];\n\
+             const iSlots = iKeys.map(k => put(im, k));\n\
+             iKeys.forEach((k, i) => assert.strictEqual(probe_i32(im, k), iSlots[i]));\n\
+             assert.strictEqual(probe_i32(im, -42), -1);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "inlined tier1 probe Node test failed:\n{}\nJS:\n{speed_u32}\n{speed_i32}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds NativeMap New/SetInsert/Has SSA fixtures and verifies pure JS Set execution in Node"
+    )]
+    fn string_keyed_native_set_stays_pure_js_set_without_dict_promotion() {
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{Body, FnBody, ItemSummary};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, BodySemantic, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind,
+            StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::jir::StrId;
+        use std::num::NonZeroU64;
+
+        const O: OriginId = OriginId(0);
+        let item_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 20,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        let mut interns = Interns::new();
+        let s_hs = interns.intern_str("HashSet");
+        let s_hm = interns.intern_str("HashMap");
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let str_ty = TypeId(3);
+        let ref_str = TypeId(4);
+        let u32_ty = TypeId(5);
+        let hs_ty = TypeId(6);
+        let hm_ty = TypeId(7);
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee: str_ty,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(ref_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: hs_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 20,
+                    local_hash: 100,
+                },
+                args: vec![ref_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hs,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashSet,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(hs_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 20,
+                    local_hash: 101,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(hm_ty)
+            },
+        });
+
+        let set_meta = NativeMapMeta {
+            map_ty: hs_ty,
+            key_ty: ref_str,
+            storage: NativeMapStorage::JsSet,
+            checks_hash_capacity: true,
+        };
+        let map_meta = NativeMapMeta {
+            map_ty: hm_ty,
+            key_ty: ref_str,
+            storage: NativeMapStorage::JsMap {
+                val_ty: u32_ty,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
+            checks_hash_capacity: true,
+        };
+        assert!(
+            !is_adaptive_str_map_meta(&interns.types, &interns, set_meta),
+            "string-keyed NativeSet must NOT promote to AdaptiveStrMap dict mode"
+        );
+        assert!(
+            is_adaptive_str_map_meta(&interns.types, &interns, map_meta),
+            "string-keyed StdHashMap must retain AdaptiveStrMap"
+        );
+
+        let lower_one = |name: &str, sig: Signature, func: mires_jir_ssa::repr::Func| -> String {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(1)));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id(1),
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("valid SSA")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let sig_new = Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: hs_ty,
+        };
+        let mut b_new = FuncBuilder::new(item_id(1), sig_new.clone());
+        let s = b_new.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::New,
+            })),
+            hs_ty,
+            O,
+        );
+        b_new.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+        let js_new = lower_one("set_new", sig_new, b_new.finish());
+
+        let sig_ins = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hs_ty, ref_str],
+            result: bool_ty,
+        };
+        let mut b_ins = FuncBuilder::new(item_id(2), sig_ins.clone());
+        let pm = b_ins.param(hs_ty, O);
+        let pk = b_ins.param(ref_str, O);
+        let r = b_ins.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::SetInsert {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                },
+            })),
+            bool_ty,
+            O,
+        );
+        b_ins.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        let js_ins = lower_one("set_insert", sig_ins, b_ins.finish());
+
+        let sig_has = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hs_ty, ref_str],
+            result: bool_ty,
+        };
+        let mut b_has = FuncBuilder::new(item_id(3), sig_has.clone());
+        let pm = b_has.param(hs_ty, O);
+        let pk = b_has.param(ref_str, O);
+        let r = b_has.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::Has {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                },
+            })),
+            bool_ty,
+            O,
+        );
+        b_has.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        let js_has = lower_one("set_has", sig_has, b_has.finish());
+
+        assert!(
+            js_new.contains("new Set()") && !js_new.contains("Object.create"),
+            "string-keyed NativeSet::New must emit bare new Set():\n{js_new}"
+        );
+        assert!(
+            js_ins.contains(".add(") && !js_ins.contains("Object.create"),
+            "string-keyed NativeSet::SetInsert must emit Set.add without dict promotion:\n{js_ins}"
+        );
+        assert!(
+            js_has.contains(".has(") && !js_has.contains("Object.create"),
+            "string-keyed NativeSet::Has must emit Set.has without dict lookup:\n{js_has}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_new}\n{js_ins}\n{js_has}\n\
+             const s = set_new();\n\
+             assert(s instanceof Set, 'must be a bare JS Set');\n\
+             for (let i = 0; i < 64; i++) {{\n\
+               assert.strictEqual(set_insert(s, 'kw_' + i), true);\n\
+               assert.strictEqual(set_insert(s, 'kw_' + i), false);\n\
+             }}\n\
+             assert.strictEqual(set_insert(s, '__proto__'), true);\n\
+             assert.strictEqual(set_has(s, '__proto__'), true);\n\
+             assert.strictEqual(set_has(s, 'kw_63'), true);\n\
+             assert.strictEqual(set_has(s, 'missing'), false);\n\
+             assert(s instanceof Set, 'must stay pure JS Set after >= 32 entries');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "string-keyed NativeSet Node test failed:\n{}\nJS:\n{js_new}\n{js_ins}\n{js_has}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies direct null-prototype AdaptiveStrMap SSA emission and Node execution under polluted Object.prototype"
+    )]
+    fn adaptive_str_map_starts_directly_in_null_proto_dict_mode_node() {
+        use mires_jir_ssa::repr::{
+            FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+            NativeMapStorage, OpKind, RTerm,
+        };
+        use mires_object::jir::types::{
+            AdtKind, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            PointerForm, StructBoundaryKind, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let s_hm = interns.intern_str("HashMap");
+        let unit_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let usize_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str = TypeId(5);
+        let u32_ty = TypeId(6);
+        let hm_ty = TypeId(7);
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(usize_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: hm_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 21,
+                    local_hash: 201,
+                },
+                args: vec![ref_str, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(hm_ty)
+            },
+        });
+
+        let map_meta = NativeMapMeta {
+            map_ty: hm_ty,
+            key_ty: ref_str,
+            storage: NativeMapStorage::JsMap {
+                val_ty: u32_ty,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
+            checks_hash_capacity: true,
+        };
+        assert!(is_adaptive_str_map_meta(&interns.types, &interns, map_meta));
+
+        let item_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 21,
+                local_hash: h,
+            },
+            instantiation: u128::from(h),
+        };
+        let lower_one = |name: &str, sig: Signature, func: mires_jir_ssa::repr::Func| -> String {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(1)));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id(1),
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("valid SSA")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let o = OriginId(0);
+        let sig_new = Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: hm_ty,
+        };
+        let mut b_new = FuncBuilder::new(item_id(1), sig_new.clone());
+        let m = b_new.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: map_meta,
+                action: NativeMapAction::New,
+            })),
+            hm_ty,
+            o,
+        );
+        b_new.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(m)));
+        let js_new = lower_one("am_new", sig_new, b_new.finish());
+
+        let sig_ins = Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hm_ty, ref_str, u32_ty],
+            result: unit_ty,
+        };
+        let mut b_ins = FuncBuilder::new(item_id(2), sig_ins.clone());
+        let pm = b_ins.param(hm_ty, o);
+        let pk = b_ins.param(ref_str, o);
+        let pv = b_ins.param(u32_ty, o);
+        b_ins.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: map_meta,
+                action: NativeMapAction::Insert {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                    val: pv,
+                },
+            })),
+            o,
+        );
+        b_ins.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_ins = lower_one("am_ins", sig_ins, b_ins.finish());
+
+        let sig_has = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hm_ty, ref_str],
+            result: bool_ty,
+        };
+        let mut b_has = FuncBuilder::new(item_id(3), sig_has.clone());
+        let pm = b_has.param(hm_ty, o);
+        let pk = b_has.param(ref_str, o);
+        let r = b_has.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: map_meta,
+                action: NativeMapAction::Has {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                },
+            })),
+            bool_ty,
+            o,
+        );
+        b_has.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        let js_has = lower_one("am_has", sig_has, b_has.finish());
+
+        let sig_rem = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hm_ty, ref_str],
+            result: unit_ty,
+        };
+        let mut b_rem = FuncBuilder::new(item_id(4), sig_rem.clone());
+        let pm = b_rem.param(hm_ty, o);
+        let pk = b_rem.param(ref_str, o);
+        b_rem.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: map_meta,
+                action: NativeMapAction::Remove {
+                    map: pm,
+                    key: NativeMapKey::StrRef { val: pk },
+                },
+            })),
+            o,
+        );
+        b_rem.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_rem = lower_one("am_rem", sig_rem, b_rem.finish());
+
+        let sig_clr = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![hm_ty],
+            result: unit_ty,
+        };
+        let mut b_clr = FuncBuilder::new(item_id(5), sig_clr.clone());
+        let pm = b_clr.param(hm_ty, o);
+        b_clr.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: map_meta,
+                action: NativeMapAction::Clear { map: pm },
+            })),
+            o,
+        );
+        b_clr.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_clr = lower_one("am_clr", sig_clr, b_clr.finish());
+
+        for (label, js) in [
+            ("new", &js_new),
+            ("ins", &js_ins),
+            ("has", &js_has),
+            ("rem", &js_rem),
+            ("clr", &js_clr),
+        ] {
+            assert!(
+                !js.contains("new Map(") && !js.contains(".d !== null"),
+                "AdaptiveStrMap {label} must start directly on Object.create(null) without Map allocation or dual-mode branch:\n{js}"
+            );
+        }
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             Object.prototype.polluted_key = 777;\n\
+             {js_new}\n{js_ins}\n{js_has}\n{js_rem}\n{js_clr}\n\
+             const m = am_new();\n\
+             assert.strictEqual(m.m, null);\n\
+             assert.strictEqual(Object.getPrototypeOf(m.d), null);\n\
+             assert.strictEqual(m.size, 0);\n\
+             assert.strictEqual(am_has(m, 'polluted_key'), false);\n\
+             assert.strictEqual(am_has(m, 'toString'), false);\n\
+             assert.strictEqual(am_has(m, '__proto__'), false);\n\
+             am_ins(m, '__proto__', 11);\n\
+             am_ins(m, 'constructor', 22);\n\
+             am_ins(m, 'toString', 33);\n\
+             am_ins(m, '0', 44);\n\
+             am_ins(m, '__proto__', 111);\n\
+             assert.strictEqual(m.size, 4);\n\
+             assert.strictEqual(m.d['__proto__'], 111);\n\
+             assert.strictEqual(am_has(m, '__proto__'), true);\n\
+             assert.strictEqual(am_has(m, '0'), true);\n\
+             am_rem(m, '__proto__');\n\
+             am_rem(m, '__proto__');\n\
+             assert.strictEqual(m.size, 3);\n\
+             assert.strictEqual(am_has(m, '__proto__'), false);\n\
+             am_clr(m);\n\
+             assert.strictEqual(m.m, null);\n\
+             assert.strictEqual(Object.getPrototypeOf(m.d), null);\n\
+             assert.strictEqual(m.size, 0);\n\
+             assert.strictEqual(am_has(m, 'toString'), false);\n\
+             delete Object.prototype.polluted_key;\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "AdaptiveStrMap direct null-proto dict Node test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

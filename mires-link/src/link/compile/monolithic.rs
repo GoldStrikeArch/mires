@@ -53,6 +53,7 @@ use super::stage6_synth::{
     make_generated_link_item, str_range_from, wrap_es2018_bigint_const, SyntheticNames,
 };
 
+#[cfg(test)]
 pub(super) fn run_with_opts(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
@@ -60,8 +61,26 @@ pub(super) fn run_with_opts(
     opts: &Opts,
     fault: Option<&str>,
 ) -> LaneRun {
+    run_with_opts_and_policy(
+        dcx,
+        table,
+        reachable,
+        opts,
+        crate::link::DevirtWorldPolicy::WholeProgram,
+        fault,
+    )
+}
+
+pub(super) fn run_with_opts_and_policy(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
+    fault: Option<&str>,
+) -> LaneRun {
     let _lane_scope = crate::profile::scope("lane.total");
-    LaneSession::new(dcx, table, reachable, opts, fault)
+    LaneSession::new(dcx, table, reachable, opts, devirt_policy, fault)
         .build_phase_a()
         .run_phase_o_and_b1()
         .plan_abi_phase_b2()
@@ -133,6 +152,7 @@ impl PruneDropsAssumptions {
 /// independently of [`LinkWorld`] / [`WorldTxn`].
 pub(super) struct LaneIndexes<'a> {
     pub(super) opts: &'a Opts,
+    pub(super) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(super) items: ItemIndex,
     pub(super) drop_glue: DropGlueIndex,
     pub(super) vec_oob_asserts: crate::lower::js::host::VecOobAssertIndex,
@@ -195,6 +215,7 @@ impl LaneIndexes<'_> {
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             opts: self.opts,
+            devirt_policy: self.devirt_policy,
             items: &self.items,
             drop_glue: &self.drop_glue,
             vec_oob_asserts: &self.vec_oob_asserts,
@@ -441,6 +462,8 @@ struct StageB1Committed {
     o_range_comparisons: u64,
     repr_report: Option<super::report::ReprBlock>,
     committed_iter_types: BTreeSet<mires_object::jir::TypeId>,
+    committed_collections:
+        BTreeMap<mires_object::jir::TypeId, crate::lower::semantic_ops::map::NativeCollectionKind>,
     fat_str_opt: FatStrOptCtx,
     str_region: InstalledStrRegion,
     react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
@@ -454,6 +477,7 @@ impl StageB1Committed {
             o_range_comparisons: 0,
             repr_report: None,
             committed_iter_types: BTreeSet::new(),
+            committed_collections: BTreeMap::new(),
             fat_str_opt: FatStrOptCtx::default(),
             str_region,
             react_report: None,
@@ -528,6 +552,7 @@ impl<'a> Speculation<'a> {
         } = self;
         let repr_report = repr.report_block();
         let committed_iter_types = repr.outcome().committed_iter_types.clone();
+        let committed_collections = repr.outcome().committed_collections().clone();
         drop(effects);
         drop(repr);
         let world = world.commit();
@@ -539,6 +564,7 @@ impl<'a> Speculation<'a> {
                 o_range_comparisons,
                 repr_report,
                 committed_iter_types,
+                committed_collections,
                 fat_str_opt,
                 str_region,
                 react_report: react_report.map(AtEpoch::into_inner),
@@ -643,6 +669,7 @@ impl<'a> BaselinePlans<'a> {
     fn into_committed(self) -> (LinkWorld<'a>, StageB1Committed, StageB2) {
         let repr_report = self.repr.report_block();
         let committed_iter_types = self.repr.outcome().committed_iter_types.clone();
+        let committed_collections = self.repr.outcome().committed_collections().clone();
         drop(self.effects);
         drop(self.repr);
         (
@@ -653,6 +680,7 @@ impl<'a> BaselinePlans<'a> {
                 o_range_comparisons: self.o_range_comparisons,
                 repr_report,
                 committed_iter_types,
+                committed_collections,
                 fat_str_opt: self.fat_str_opt,
                 str_region: self.str_region,
                 react_report: None,
@@ -692,6 +720,7 @@ struct LaneSession<'a> {
     table: &'a mut BTreeMap<JsName, LinkItem>,
     reachable: &'a [JsName],
     opts: &'a Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     fault: Option<&'a str>,
 }
 
@@ -735,6 +764,7 @@ impl<'a> LaneCoreCommitted<'a> {
         } = core;
         let LaneIndexes {
             opts: _,
+            devirt_policy: _,
             items: _,
             drop_glue: _,
             vec_oob_asserts: _,
@@ -891,6 +921,7 @@ impl<'a> LaneSession<'a> {
         table: &'a mut BTreeMap<JsName, LinkItem>,
         reachable: &'a [JsName],
         opts: &'a Opts,
+        devirt_policy: crate::link::DevirtWorldPolicy,
         fault: Option<&'a str>,
     ) -> Self {
         Self {
@@ -898,6 +929,7 @@ impl<'a> LaneSession<'a> {
             table,
             reachable,
             opts,
+            devirt_policy,
             fault,
         }
     }
@@ -908,6 +940,7 @@ impl<'a> LaneSession<'a> {
             table,
             reachable,
             opts,
+            devirt_policy,
             fault,
         } = self;
         let mut world = LinkWorld::from_reachable(table, reachable);
@@ -940,6 +973,7 @@ impl<'a> LaneSession<'a> {
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts,
+            devirt_policy,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: &vec_oob_asserts,
@@ -1011,6 +1045,7 @@ impl<'a> LaneSession<'a> {
             fault,
             indexes: LaneIndexes {
                 opts,
+                devirt_policy,
                 items,
                 drop_glue,
                 vec_oob_asserts,
@@ -1946,6 +1981,16 @@ impl<'a> PhaseB1Opt<'a> {
             }
         }
         abi_excluded.extend(self.stage_b1.str_region.abi_excluded_ids());
+        if self.core.indexes.heap().native_string_enabled() && !self.core.indexes.fat_str() {
+            crate::analysis::host_str_region::collect_str_join_abi_excluded_ids(
+                self.stage_b1
+                    .world
+                    .live()
+                    .iter()
+                    .filter_map(|name| self.stage_b1.world.table().get(name)),
+                &mut abi_excluded,
+            );
+        }
         // Preserve unflattened `&[[E; N]]` / `&mut [[E; N]]` parameters on functions proven safe
         // for windowed chunk slices so `abi_flat` does not strip `$w` into `(buf, off, len)` lanes
         // and force callers back onto `__rt.chunk_slice` (`new Proxy`).
@@ -1954,12 +1999,20 @@ impl<'a> PhaseB1Opt<'a> {
                 abi_excluded.insert(func.item);
             }
         }
+        let encode_utf16_abi_opaque = !self.core.indexes.heap().utf16_str_enabled()
+            && !self.core.indexes.fat_str()
+            && (self.core.indexes.heap().native_string_enabled()
+                || !matches!(
+                    self.stage_b1.str_region.host_str_mask(),
+                    crate::plan::bstr_abi::HostStrMask::None
+                ));
         let mut abi_opaque_types;
         let opaque_types = if self.core.indexes.pod_flat().is_empty()
             && self.core.indexes.flat_i64_array.is_empty()
             && self.core.indexes.flat_fields.is_empty()
             && self.core.indexes.heap().split_i64_fields().is_empty()
             && !self.core.indexes.heap().utf16_str_enabled()
+            && !encode_utf16_abi_opaque
         {
             Some(&repr_outcome.committed_native_types)
         } else {
@@ -1977,6 +2030,15 @@ impl<'a> PhaseB1Opt<'a> {
             );
             if self.core.indexes.heap().utf16_str_enabled() {
                 crate::analysis::utf16_str::collect_abi_opaque_types(
+                    self.stage_b1
+                        .world
+                        .live()
+                        .iter()
+                        .filter_map(|name| self.stage_b1.world.table().get(name)),
+                    &mut abi_opaque_types,
+                );
+            } else if encode_utf16_abi_opaque {
+                crate::analysis::utf16_str::collect_encode_utf16_abi_opaque_types(
                     self.stage_b1
                         .world
                         .live()
@@ -2393,10 +2455,11 @@ fn run_speculative_attempt<'a>(
         let windowed = post_abi_windowed
             .as_ref()
             .unwrap_or_else(|| core.indexes.windowed_chunk_slice_params());
-        let vtable_pics = matches!(
-            core.opts.profile(),
-            Some(mires_object::opts::Profile::ReleaseSpeed)
-        )
+        let vtable_pics = (ctx.devirt_policy.allows_whole_program()
+            && matches!(
+                core.opts.profile(),
+                Some(mires_object::opts::Profile::ReleaseSpeed)
+            ))
         .then(|| build_vtable_pic_index(spec.world.table(), spec.world.live()));
         let lcx = LowerAllCx {
             table: spec.world.table(),
@@ -2511,10 +2574,11 @@ fn run_baseline_attempt<'a>(
     let soa_plan = Arc::new(SoaPlan::default());
     let (rows, recursive_fns, _retry) = crate::profile::time("lane.C.lower_all", || {
         let ctx = core.indexes.ctx();
-        let vtable_pics = matches!(
-            core.opts.profile(),
-            Some(mires_object::opts::Profile::ReleaseSpeed)
-        )
+        let vtable_pics = (ctx.devirt_policy.allows_whole_program()
+            && matches!(
+                core.opts.profile(),
+                Some(mires_object::opts::Profile::ReleaseSpeed)
+            ))
         .then(|| build_vtable_pic_index(baseline.world.table(), baseline.world.live()));
         let lcx = LowerAllCx {
             table: baseline.world.table(),
@@ -2883,6 +2947,8 @@ impl<'a> PhaseCLowered<'a> {
                         soa: Some(&self.result.final_soa_plan),
                         native_map_iters: (!committed_iter_types.is_empty())
                             .then_some(committed_iter_types),
+                        committed_collections: Some(&self.stage_b1.committed_collections),
+                        heap: Some(&self.core.heap),
                         string_capacity_observed: Some(self.core.heap.string_capacity_observed()),
                     },
                 )
@@ -3434,13 +3500,18 @@ impl LaneCore<'_> {
         }
         self.indexes.heap_state.heap.set_utf16_str_enabled(true);
         if repr.allows_native_repr() && PassConfig::from_opts(self.opts).native_representations() {
-            let repr_live = crate::analysis::heap::filter_live_for_repr(
+            let mut repr_live = crate::analysis::heap::filter_live_for_repr(
                 table,
                 funcs.as_map(),
                 live,
                 self.opts,
                 self.indexes.heap(),
             );
+            for name in repr.outcome().touched.iter() {
+                if live.contains(name) {
+                    repr_live.insert(name.clone());
+                }
+            }
             let repr_cx = crate::plan::native_types::ReprCx {
                 opts: self.opts,
                 drop_glue: &self.indexes.drop_glue,
@@ -3454,20 +3525,21 @@ impl LaneCore<'_> {
                 repr.outcome(),
             );
             let cur = repr.outcome();
-            if !cur.is_compatible_post_o_upgrade(&new_repr) {
+            if cur.is_compatible_post_o_upgrade(&new_repr) {
+                let out = repr.outcome_mut();
+                for (name, ssa_func) in &new_repr.ssa_bodies {
+                    if !out.ssa_bodies.contains_key(name) {
+                        funcs.replace_ok(name.clone(), ssa_func.clone());
+                    }
+                }
+                let mut merged_touched = std::mem::take(&mut out.touched);
+                merged_touched.extend(new_repr.touched.iter().cloned());
+                *out = new_repr;
+                out.touched = merged_touched;
+            } else if crate::analysis::utf16_str::repr_needs_utf16_str_upgrade(table, cur, &plan) {
                 self.indexes.heap_state.heap.disable_utf16_str();
                 return;
             }
-            let out = repr.outcome_mut();
-            for (name, ssa_func) in &new_repr.ssa_bodies {
-                if !out.ssa_bodies.contains_key(name) {
-                    funcs.replace_ok(name.clone(), ssa_func.clone());
-                }
-            }
-            let mut merged_touched = std::mem::take(&mut out.touched);
-            merged_touched.extend(new_repr.touched.iter().cloned());
-            *out = new_repr;
-            out.touched = merged_touched;
         }
         crate::analysis::utf16_str::install_utf16_str_stub_bodies(
             &plan,

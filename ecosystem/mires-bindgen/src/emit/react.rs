@@ -19,8 +19,8 @@ use super::rust_type::{is_react_namespace_ident, MiresBuiltin, RustType, TypePos
 use super::scope::ScopeId;
 use super::ts_ops::{
     build_type_param_subst, flatten_union, insert_or_override_member, instantiate_type_alias,
-    merge_union_object_members, strip_undefined, substitute_iface_member, substitute_type,
-    substitute_type_ref, unwrap_parens,
+    is_string_branded_intersection, merge_union_object_members, strip_undefined,
+    substitute_iface_member, substitute_type, substitute_type_ref, unwrap_parens,
 };
 use super::type_map::{LocalTypeDef, VisitedGuard};
 
@@ -91,17 +91,39 @@ impl PropsSpec {
 pub(super) struct ComponentSig {
     pub(super) type_params: Vec<TsTypeParam>,
     pub(super) props: PropsSpec,
+    /// Literal-value sets from defaulted finite-literal-union generic parameters (e.g.
+    /// `<Variant extends 'outlined' | 'filled' | 'standard' = 'outlined'>`). Any discriminated
+    /// union prop whose values are covered by one of these sets is emitted optional so callers
+    /// need not supply the defaulted discriminant explicitly.
+    pub(super) defaulted_discriminants: Vec<BTreeSet<String>>,
 }
 
 impl ComponentSig {
     pub(super) fn new(type_params: Vec<TsTypeParam>, props: PropsSpec) -> Self {
-        Self { type_params, props }
+        Self {
+            type_params,
+            props,
+            defaulted_discriminants: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_discriminants(
+        type_params: Vec<TsTypeParam>,
+        props: PropsSpec,
+        defaulted_discriminants: Vec<BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            type_params,
+            props,
+            defaulted_discriminants,
+        }
     }
 
     fn untyped(wrapper: &'static str) -> Self {
         Self {
             type_params: Vec::new(),
             props: PropsSpec::UntypedWrapper(wrapper),
+            defaulted_discriminants: Vec::new(),
         }
     }
 }
@@ -492,39 +514,6 @@ fn is_react_element_type_constraint(
     }
 }
 
-/// Splits component type parameters into non-defaulted data generics to preserve on
-/// `extern_components!` and defaulted or polymorphic (`React.ElementType` /
-/// `keyof JSX.IntrinsicElements`) parameters to substitute with their TypeScript default so
-/// callers are not forced to write turbofish (`<Link::<JsValue, ...>>`) for defaulted generics.
-fn split_component_type_params(
-    params: &[TsTypeParam],
-    react_namespaces: &BTreeSet<String>,
-) -> (Vec<TsTypeParam>, BTreeMap<String, TsType>) {
-    let mut kept = Vec::new();
-    let mut subst = BTreeMap::new();
-    for tp in params {
-        if tp.default.is_some()
-            || is_react_element_type_constraint(tp.constraint.as_ref(), react_namespaces)
-        {
-            let replacement = tp
-                .default
-                .as_ref()
-                .map(|d| {
-                    if subst.is_empty() {
-                        d.clone()
-                    } else {
-                        substitute_type(d, &subst)
-                    }
-                })
-                .unwrap_or(TsType::Primitive(TsPrimitive::Unknown));
-            subst.insert(tp.name.clone(), replacement);
-        } else {
-            kept.push(tp.clone());
-        }
-    }
-    (kept, subst)
-}
-
 impl IndexedProgram {
     /// Detects a React component (plus any compound sub-components like `Dialog.Trigger`,
     /// `Form.Field.Label`, default-export compounds `Form.Item`, and non-callable namespace-object
@@ -586,12 +575,16 @@ impl IndexedProgram {
     }
 
     /// Detects a function-declared React component (`export function Card(props: CardProps): JSX.Element`).
-    pub(super) fn detect_fn_component(&self, f: &TsFunction) -> Option<DetectedReactComponent> {
+    pub(super) fn detect_fn_component(
+        &self,
+        f: &TsFunction,
+        scope_id: ScopeId<'_>,
+    ) -> Option<DetectedReactComponent> {
         if !(is_pascal_case_ident(&f.name) || f.export.is_default()) {
             return None;
         }
         let ret = f.return_type.as_ref()?;
-        let sig = self.extract_fn_component_sig(&f.type_params, &f.params, ret)?;
+        let sig = self.extract_fn_component_sig(&f.type_params, &f.params, ret, scope_id)?;
         let rust_base_name = if f.name == "default" {
             "DefaultComponent".to_owned()
         } else {
@@ -607,13 +600,17 @@ impl IndexedProgram {
     }
 
     /// Detects a class-based React component (`export class Widget extends React.Component<Props>`).
-    pub(super) fn detect_class_component(&self, cls: &TsClass) -> Option<DetectedReactComponent> {
+    pub(super) fn detect_class_component(
+        &self,
+        cls: &TsClass,
+        scope_id: ScopeId<'_>,
+    ) -> Option<DetectedReactComponent> {
         if !is_react_class_component(cls, &self.react_namespaces) {
             return None;
         }
         let ext = cls.extends.as_ref()?;
-        let (kept_params, subst) =
-            split_component_type_params(&cls.type_params, &self.react_namespaces);
+        let (kept_params, subst, discriminants) =
+            self.split_component_type_params(&cls.type_params, scope_id);
         let props = PropsSpec::from_option(ext.type_args.first().cloned()).substitute(&subst);
         let rust_base_name = if cls.name == "default" {
             "DefaultComponent".to_owned()
@@ -625,8 +622,108 @@ impl IndexedProgram {
             rust_base_name,
             export: ComponentExport::from_export_kind(&cls.export, &cls.name),
             compound_path: None,
-            sig: ComponentSig::new(kept_params, props),
+            sig: ComponentSig::with_discriminants(kept_params, props, discriminants),
         })
+    }
+
+    /// Splits component type parameters into non-defaulted data generics to preserve on
+    /// `extern_components!` and defaulted or polymorphic (`React.ElementType` /
+    /// `keyof JSX.IntrinsicElements`) parameters to substitute. When a defaulted parameter has a
+    /// finite union of literals as its constraint (`<V extends 'outlined' | 'filled' = 'outlined'>`),
+    /// substitutes the full constraint union so props from every arm remain available, and records
+    /// the discriminant literal set so the discriminant prop becomes optional.
+    fn split_component_type_params(
+        &self,
+        params: &[TsTypeParam],
+        scope_id: ScopeId<'_>,
+    ) -> (
+        Vec<TsTypeParam>,
+        BTreeMap<String, TsType>,
+        Vec<BTreeSet<String>>,
+    ) {
+        let mut kept = Vec::new();
+        let mut subst = BTreeMap::new();
+        let mut defaulted_discriminants = Vec::new();
+        for tp in params {
+            if tp.default.is_some()
+                || is_react_element_type_constraint(tp.constraint.as_ref(), &self.react_namespaces)
+            {
+                if tp.default.is_some() {
+                    if let Some(constraint) = &tp.constraint {
+                        let resolved_constraint = if subst.is_empty() {
+                            constraint.clone()
+                        } else {
+                            substitute_type(constraint, &subst)
+                        };
+                        if let Some((union_ty, lit_keys)) =
+                            self.extract_finite_literal_union(&resolved_constraint, scope_id)
+                        {
+                            subst.insert(tp.name.clone(), union_ty);
+                            defaulted_discriminants.push(lit_keys);
+                            continue;
+                        }
+                    }
+                }
+                let replacement = tp
+                    .default
+                    .as_ref()
+                    .map(|d| {
+                        if subst.is_empty() {
+                            d.clone()
+                        } else {
+                            substitute_type(d, &subst)
+                        }
+                    })
+                    .unwrap_or(TsType::Primitive(TsPrimitive::Unknown));
+                subst.insert(tp.name.clone(), replacement);
+            } else {
+                kept.push(tp.clone());
+            }
+        }
+        (kept, subst, defaulted_discriminants)
+    }
+
+    /// Extracts a finite union of `>= 2` string/number/boolean literals (resolving aliases such as
+    /// `type TextFieldVariants = 'outlined' | 'filled' | 'standard'`), returning the normalized
+    /// union `TsType` and the set of canonical literal labels.
+    fn extract_finite_literal_union(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+    ) -> Option<(TsType, BTreeSet<String>)> {
+        let resolved = self
+            .eval_ts_type(ty, scope_id, &mut BTreeSet::new(), 16)
+            .unwrap_or_else(|| ty.clone());
+        let TsType::Union(members) = unwrap_parens(&resolved) else {
+            return None;
+        };
+        let mut flat = Vec::new();
+        flatten_union(members, &mut flat);
+        let mut keys = BTreeSet::new();
+        let mut arms = Vec::new();
+        for m in flat {
+            match unwrap_parens(m) {
+                TsType::Primitive(
+                    TsPrimitive::Null | TsPrimitive::Undefined | TsPrimitive::Never,
+                ) => continue,
+                lit_ty @ TsType::Literal(lit) => {
+                    let key = match lit {
+                        TsLiteral::String(s) => format!("s:{s}"),
+                        TsLiteral::Number(n) => format!("n:{n}"),
+                        TsLiteral::Boolean(b) => format!("b:{b}"),
+                    };
+                    if keys.insert(key) {
+                        arms.push(lit_ty.clone());
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if (2..=32).contains(&arms.len()) {
+            Some((TsType::Union(arms), keys))
+        } else {
+            None
+        }
     }
 
     fn extract_fn_component_sig(
@@ -634,6 +731,7 @@ impl IndexedProgram {
         type_params: &[TsTypeParam],
         params: &[TsParam],
         return_type: &TsType,
+        scope_id: ScopeId<'_>,
     ) -> Option<ComponentSig> {
         if !is_react_element_return_type(return_type, &self.react_namespaces) {
             return None;
@@ -642,10 +740,15 @@ impl IndexedProgram {
         if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
             return None;
         }
-        let (kept_params, subst) = split_component_type_params(type_params, &self.react_namespaces);
+        let (kept_params, subst, discriminants) =
+            self.split_component_type_params(type_params, scope_id);
         let props =
             PropsSpec::from_option(non_this.first().map(|p| p.ty.clone())).substitute(&subst);
-        Some(ComponentSig::new(kept_params, props))
+        Some(ComponentSig::with_discriminants(
+            kept_params,
+            props,
+            discriminants,
+        ))
     }
 
     fn extract_component_shape(
@@ -673,7 +776,7 @@ impl IndexedProgram {
                 params,
                 return_type,
             } if fn_policy == FnShapePolicy::AllowCallables => self
-                .extract_fn_component_sig(type_params, params, return_type)
+                .extract_fn_component_sig(type_params, params, return_type, scope_id)
                 .map(ComponentShape::callable),
             TsType::Object(members) => {
                 self.extract_component_from_members(members, scope_id, fn_policy, visited, depth)
@@ -919,9 +1022,13 @@ impl IndexedProgram {
         let root = match raw_calls.as_slice() {
             [] => ComponentRoot::BundleOnly,
             [(tps, prop_opt)] => {
-                let (kept, subst) = split_component_type_params(tps, &self.react_namespaces);
+                let (kept, subst, discriminants) = self.split_component_type_params(tps, scope_id);
                 let props = PropsSpec::from_option(prop_opt.cloned()).substitute(&subst);
-                ComponentRoot::Callable(ComponentSig::new(kept, props))
+                ComponentRoot::Callable(ComponentSig::with_discriminants(
+                    kept,
+                    props,
+                    discriminants,
+                ))
             }
             many => {
                 let mut overload_props = Vec::new();
@@ -1754,14 +1861,15 @@ fn synthesize_react_html_attr_members(name: &str) -> Vec<TsInterfaceMember> {
 }
 
 impl<'a> EmitContext<'a> {
-    /// Emits one detected React component declaration into `mires_react::extern_components!`.
+    /// Emits one detected React component declaration into `mires_react::extern_components!`,
+    /// returning the allocated Rust component identifier on success.
     pub(super) fn emit_react_component(
         &mut self,
         out: &mut String,
         comp: &DetectedReactComponent,
         scope: ScopeEmitCtx<'_>,
         used_type_ns: &mut BTreeSet<String>,
-    ) -> bool {
+    ) -> Option<String> {
         let use_default_attr =
             comp.export.is_default() && scope.import_mode.is_module() && scope.js_prefix.is_none();
         let js_path = qualify_js_name(scope.js_prefix, comp.export.js_name());
@@ -1769,7 +1877,7 @@ impl<'a> EmitContext<'a> {
             self.sink.warnings.push(format!(
                 "skipped React component `{js_path}`: not a valid JS identifier path"
             ));
-            return false;
+            return None;
         }
 
         if let PropsSpec::UntypedWrapper(wrapper) = &comp.sig.props {
@@ -1790,7 +1898,7 @@ impl<'a> EmitContext<'a> {
         });
 
         let mut mixins = BTreeSet::new();
-        let raw_members = renamed_props_ty
+        let mut raw_members = renamed_props_ty
             .as_ref()
             .map(|ty| {
                 self.program.resolve_react_props_with_mixins(
@@ -1801,6 +1909,31 @@ impl<'a> EmitContext<'a> {
                 )
             })
             .unwrap_or_default();
+
+        // When a component has a defaulted generic discriminant (`<V extends U = D>`), mark the
+        // corresponding finite-literal-union discriminant prop optional so callers need not pass
+        // the defaulted variant explicitly (e.g. `<TextField label="Email" />`).
+        if !comp.sig.defaulted_discriminants.is_empty() {
+            for member in &mut raw_members {
+                if let TsInterfaceMember::Property { ty, optional, .. } = member {
+                    if !*optional {
+                        if let Some((_, prop_lits)) = self
+                            .program
+                            .extract_finite_literal_union(ty, scope.scope_id)
+                        {
+                            let covered = comp
+                                .sig
+                                .defaulted_discriminants
+                                .iter()
+                                .any(|disc| prop_lits.is_subset(disc));
+                            if covered {
+                                *optional = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // When a specific tag mixin (`html = "button"`, `html = "a"`, ...) is already present,
         // drop redundant generic `html` since every tag mixin already includes common HTML props.
@@ -1857,7 +1990,7 @@ impl<'a> EmitContext<'a> {
             }
             let _ = writeln!(out, "{pad});\n");
         }
-        true
+        Some(rust_ident)
     }
 
     fn collect_emitted_react_props(
@@ -1876,11 +2009,16 @@ impl<'a> EmitContext<'a> {
         let mut props = Vec::new();
 
         for member in raw_members {
-            let (name, ty, optional) = match member {
+            let (doc, name, ty, optional) = match member {
                 TsInterfaceMember::Property {
-                    name, ty, optional, ..
-                } => (name.as_str(), ty.clone(), *optional),
+                    doc,
+                    name,
+                    ty,
+                    optional,
+                    ..
+                } => (doc.as_deref(), name.as_str(), ty.clone(), *optional),
                 TsInterfaceMember::Method {
+                    doc,
                     name,
                     type_params,
                     params,
@@ -1888,6 +2026,7 @@ impl<'a> EmitContext<'a> {
                     optional,
                     ..
                 } => (
+                    doc.as_deref(),
                     name.as_str(),
                     TsType::Function {
                         type_params: type_params.clone(),
@@ -1932,8 +2071,8 @@ impl<'a> EmitContext<'a> {
             for warning in &mut self.sink.warnings[before..] {
                 *warning = format!("`{js_path}.{name}`: {warning}");
             }
-            // Only attach an `Allowed values:` doc comment when the prop did not already resolve to
-            // a named Rust string-literal enum (which documents its variants directly).
+            // Only attach an `Allowed values:` / `Known values:` doc comment when the prop did not
+            // already resolve to a named Rust string-literal enum (which documents its variants).
             let mapped_is_string = matches!(mapped_ty, RustType::OwnedString)
                 || matches!(
                     &mapped_ty,
@@ -1950,14 +2089,17 @@ impl<'a> EmitContext<'a> {
                             .collect();
                         format!("Allowed values: {}", formatted.join(" | "))
                     })
+                    .or_else(|| extract_open_string_union_doc(&ty))
+                    .or_else(|| extract_known_values_from_doc(doc))
             } else {
                 None
             };
             // React `children` props commonly use render-prop unions (`ReactNode | ((bag) => ReactNode)`)
-            // or `any`/`unknown`; mapping degraded `JsValue` children to `mires_react::ReactNode` keeps
-            // `<Comp>...</Comp>` ergonomic in `rsx!` while still allowing `JsValue` via `IntoReactNode`.
+            // or aliases resolving to `JsValue` (e.g. `ChildrenOrFunction<T>`); promoting them to
+            // `mires_react::ReactNode` keeps `<Comp>...</Comp>` ergonomic in `rsx!`.
             if name == "children" {
-                mapped_ty = promote_degraded_children_to_react_node(mapped_ty);
+                mapped_ty =
+                    promote_degraded_children_to_react_node(self.program, scope_id, mapped_ty);
             }
             if optional {
                 mapped_ty = mapped_ty.option_wrap();
@@ -1995,18 +2137,73 @@ impl<'a> EmitContext<'a> {
     }
 }
 
-fn promote_degraded_children_to_react_node(ty: RustType) -> RustType {
+fn extract_open_string_union_doc(ty: &TsType) -> Option<String> {
+    let TsType::Union(members) = unwrap_parens(ty) else {
+        return None;
+    };
+    let mut flat = Vec::new();
+    flatten_union(members, &mut flat);
+    let mut has_open_string = false;
+    let mut seen = BTreeSet::new();
+    let mut lits = Vec::new();
+    for m in flat {
+        match unwrap_parens(m) {
+            TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined | TsPrimitive::Never) => {}
+            TsType::Primitive(TsPrimitive::String) => has_open_string = true,
+            other if is_string_branded_intersection(other) => has_open_string = true,
+            TsType::Literal(TsLiteral::String(s)) => {
+                if seen.insert(s.clone()) {
+                    lits.push(format!("`\"{s}\"`"));
+                }
+            }
+            _ => return None,
+        }
+    }
+    if has_open_string && !lits.is_empty() {
+        Some(format!(
+            "Known values: {} (or any string)",
+            lits.join(" | ")
+        ))
+    } else {
+        None
+    }
+}
+
+fn extract_known_values_from_doc(doc: Option<&str>) -> Option<String> {
+    let doc = doc?;
+    doc.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("Known values:"))
+        .map(str::to_owned)
+}
+
+fn promote_degraded_children_to_react_node(
+    program: &IndexedProgram,
+    scope_id: ScopeId<'_>,
+    ty: RustType,
+) -> RustType {
     let react_node = || RustType::Named {
         path: "mires_react::ReactNode".to_owned(),
         args: Vec::new(),
     };
     match ty {
         RustType::Mires(MiresBuiltin::JsValue) => react_node(),
-        RustType::Option(inner)
-            if matches!(inner.as_ref(), RustType::Mires(MiresBuiltin::JsValue)) =>
-        {
-            RustType::Option(Box::new(react_node()))
+        RustType::Named { ref path, .. } if program.is_js_value_type_alias_path(scope_id, path) => {
+            if program.is_nullable_return(scope_id, &ty) {
+                RustType::Option(Box::new(react_node()))
+            } else {
+                react_node()
+            }
         }
+        RustType::Option(inner) => match *inner {
+            RustType::Mires(MiresBuiltin::JsValue) => RustType::Option(Box::new(react_node())),
+            RustType::Named { ref path, .. }
+                if program.is_js_value_type_alias_path(scope_id, path) =>
+            {
+                RustType::Option(Box::new(react_node()))
+            }
+            other => RustType::Option(Box::new(other)),
+        },
         other => other,
     }
 }

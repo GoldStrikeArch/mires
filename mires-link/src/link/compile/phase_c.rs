@@ -67,6 +67,7 @@ pub(super) struct LoweringResult {
 /// What every lowering of one lane pass shares: the options and the program-wide indexes/analyses.
 pub(super) struct Ctx<'a> {
     pub(super) opts: &'a Opts,
+    pub(super) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(super) items: &'a ItemIndex,
     pub(super) drop_glue: &'a DropGlueIndex,
     pub(super) vec_oob_asserts: &'a VecOobAssertIndex,
@@ -530,7 +531,23 @@ fn build_evicted_fn_header(
     live_jir_fn_names: &HashSet<&str>,
 ) -> crate::item::FnBodyHeader {
     let mut caller_location_tys = Vec::new();
-    let mut has_host_block_or_extern = false;
+    let mut has_host_block_or_extern = matches!(
+        fn_body.semantic,
+        crate::jir::semantic::BodySemantic::JsExportOut
+            | crate::jir::semantic::BodySemantic::JsMarshalToJs
+            | crate::jir::semantic::BodySemantic::JsMarshalFromJs
+            | crate::jir::semantic::BodySemantic::JsCodecToJs
+            | crate::jir::semantic::BodySemantic::JsCodecFromJs
+    ) && crate::link::partition::body_needs_box_sym_non_enum(
+        Some(&crate::jir::Body::Function(crate::jir::FnBody {
+            item: fn_body.item,
+            signature: fn_body.signature.clone(),
+            locals: Default::default(),
+            blocks: Default::default(),
+            semantic: fn_body.semantic,
+        })),
+        interns,
+    );
     let mut boundary_call_tys = Vec::new();
     let mut boundary_host_helpers = Vec::new();
     let mut std_call_crates = Vec::new();

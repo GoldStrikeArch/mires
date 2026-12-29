@@ -35,7 +35,7 @@ use super::repr_probe::{
 use super::slices::is_offered_item;
 use super::summary::{valid_thin, SummaryScan};
 use super::{
-    thin_lto_opts_hash, Stage1PrebuiltState, Stage1ProgramView, ThinLtoLowerer,
+    thin_lto_opts_hash_for_policy, Stage1PrebuiltState, Stage1ProgramView, ThinLtoLowerer,
     MAX_WITNESS_PARTITIONS,
 };
 
@@ -89,11 +89,12 @@ pub(super) fn compute_program_b1_key(
     part_ids: &[PartitionId],
     part_keys: &[ContentKey],
     opts: &Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.b1_prog.v2\0");
+    hasher.write(b"mires.thin_lto.b1_prog.v3\0");
     hasher.write(&exe_fingerprint().to_bytes());
-    hasher.write(&thin_lto_opts_hash(opts).to_bytes());
+    hasher.write(&thin_lto_opts_hash_for_policy(opts, devirt_policy).to_bytes());
     let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
     roots.sort_unstable();
     roots.dedup();

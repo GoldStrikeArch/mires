@@ -36,16 +36,18 @@ pub mod style;
 #[path = "private.rs"]
 pub mod __private;
 
+pub use mires::JsInterfaceExt;
 pub use mires_react_macro::{component, extern_components, rsx};
 
 pub use dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
 pub use element::{
     create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
-    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode, RestProps,
+    Element, IntoExternJsProp, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode,
+    RestProps,
 };
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
-    SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
+    ReactEvent, SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
 };
 pub use hooks::{
     create_context, create_js_context, try_use_js_context, use_callback, use_context,
@@ -535,6 +537,17 @@ mod tests {
             use_effect(|| {}, EveryRender);
             use_effect(|| {}, (count.get(), "k"));
             use_effect_with_cleanup(|| Some(Box::new(|| {}) as Box<dyn FnOnce()>), ());
+            use_effect_with_cleanup(|| Some(Box::new(|| {})), ());
+            use_effect_with_cleanup(|| Some(|| {}), ());
+            use_layout_effect_with_cleanup(
+                move || {
+                    if count.get() == 0 {
+                        return None;
+                    }
+                    Some(Box::new(|| {}))
+                },
+                count.get(),
+            );
             let _memo = use_memo(|| 123_i32, count.get());
             let r = use_ref(|| String::from("abc"));
             r.set(String::from("def"));
@@ -573,10 +586,22 @@ mod tests {
             crate::__private::props_set_children_slice(&props, &[node]);
             let _ = crate::__private::children_from_slice(&[node]);
             let packed = crate::__private::pack_rust_props(42_i32);
-            let _ = crate::__private::unpack_rust_props::<i32, i32>(packed.as_value(), |v| *v);
+            let _ =
+                crate::__private::unpack_rust_props::<i32, i32>(packed.as_value(), "Demo", |v| *v);
+            let packed_rest =
+                crate::__private::pack_rust_props_with_rest(42_i32, Some(RestProps::new()));
+            let _ = crate::__private::unpack_rust_props_declared::<i32, i32>(
+                packed_rest.as_value(),
+                |v| *v,
+            );
+            crate::__private::warn_dropped_props_dev(packed.as_value(), "Demo");
             let f: JsFn<(JsValue,), Element> = JsFn::new(move |_raw: JsValue| el);
             let _reg: Component<i32> =
                 crate::__private::register_component(f, "Demo", "demo::Demo");
+            let _ = crate::__private::jsx_component_with_ref_unkeyed(_reg, packed_rest);
+            let _ = crate::__private::jsx_component_with_ref_keyed(_reg, packed_rest, container);
+            let _ = crate::__private::jsx_type_with_ref_unkeyed(container, packed_rest);
+            let _ = crate::__private::jsx_type_with_ref_keyed(container, packed_rest, container);
         }
 
         let _keep: fn(SurfaceArgs) = check_full_surface;
@@ -1421,6 +1446,109 @@ mod tests {
         let _keep_untyped: fn(UntypedRestBoxProps) -> Element = __mires_export_UntypedRestBox;
     }
 
+    #[test]
+    fn rest_props_composition_helpers_and_hoisted_edge_cases_compile_and_run() {
+        // Composition helpers execute cleanly on native host and never mutate the receiver.
+        let base = RestProps::new()
+            .with("className", "caller-cls")
+            .with("aria-label", "Open");
+        let with_cls = base.merge_class("btn primary");
+        let with_empty_cls = with_cls.merge_class("");
+        let with_style = with_empty_cls.merge_style(Style::new().display("flex").gap("8px"));
+
+        let cb: Callback<MouseEvent> = Callback::new(|ev: MouseEvent| ev.prevent_default());
+        let opt_cb: Option<Callback<MouseEvent>> = Some(cb);
+        let none_cb: Option<Callback<MouseEvent>> = None;
+        let with_closure = with_style.compose_event("onClick", move |ev: MouseEvent| {
+            ev.stop_propagation();
+        });
+        let with_synth = with_closure.compose_event("onKeyDown", move |ev: KeyboardEvent| {
+            let _ = ev.key();
+        });
+        let cb_ref: &Callback<MouseEvent> = &cb;
+        let with_cb = with_synth.compose_event("onClick", cb);
+        let with_cb_ref = with_cb.compose_event("onClick", cb_ref);
+        let with_opt_cb = with_cb_ref.compose_event("onClick", opt_cb);
+        let with_none_cb = with_opt_cb.compose_event("onClick", none_cb);
+        let _ = (base, with_none_cb);
+
+        // Chaining all three helpers in a RestProps component wrapped by Radix Slot `as_child`,
+        // plus generic rest-only with non-Clone T and exported component with non-Clone prop + rest.
+        pub struct NonClonePayload {
+            _id: u32,
+        }
+
+        #[component]
+        fn ComposedButton(label: String, #[props(html = "button")] rest: RestProps) -> Element {
+            let rest = rest
+                .merge_class("btn")
+                .merge_style(Style::new().cursor("pointer"))
+                .compose_event("onClick", move |ev: MouseEvent| {
+                    let _ = ev.button();
+                });
+            rsx! { <button {...rest}>{label}</button> }
+        }
+
+        #[component]
+        fn GenericRestOnly<T: 'static>(#[props(html)] rest: RestProps) -> Element {
+            let _ = core::marker::PhantomData::<T>;
+            rsx! { <div {...rest} /> }
+        }
+
+        #[component(export)]
+        pub fn NonCloneExportedRest(
+            payload: NonClonePayload,
+            #[props(html)] rest: RestProps,
+        ) -> Element {
+            let _ = payload._id;
+            rsx! { <div {...rest} /> }
+        }
+
+        crate::extern_components! {
+            module = "@radix-ui/react-slot";
+
+            #[props(html = "button")]
+            pub fn TriggerSlot(as_child: Option<bool>);
+        }
+
+        fn check_radix_and_edge_cases(
+            dom_ref: NodeRef<Element>,
+            on_click: Callback<MouseEvent>,
+            js_fn: JsFn<(MouseEvent,), ()>,
+            rest: RestProps,
+        ) -> Element {
+            let _ = rest.compose_event("onClick", js_fn);
+            let built_tuple = ComposedButton::__mires_props_builder()
+                .label(String::from("SpreadTuple"))
+                .disabled(true)
+                .build();
+            rsx! {
+                <div>
+                    <TriggerSlot as_child>
+                        <ComposedButton
+                            label="Open"
+                            class="custom"
+                            r#ref={dom_ref}
+                            on_click={on_click}
+                        />
+                    </TriggerSlot>
+                    <ComposedButton {...built_tuple} />
+                    <GenericRestOnly::<NonClonePayload> id="gen-rest" />
+                </div>
+            }
+        }
+
+        type RadixCheckFn = fn(
+            NodeRef<Element>,
+            Callback<MouseEvent>,
+            JsFn<(MouseEvent,), ()>,
+            RestProps,
+        ) -> Element;
+        let _keep_radix: RadixCheckFn = check_radix_and_edge_cases;
+        let _keep_non_clone: fn(NonCloneExportedRestProps) -> Element =
+            __mires_export_NonCloneExportedRest;
+    }
+
     #[cfg(feature = "ssr")]
     #[test]
     fn ssr_context_refs_and_provider_probe_dispatch_work_at_runtime() {
@@ -1929,5 +2057,1568 @@ mod tests {
             let _ssr_runnable: fn(Element, Counter, Counter) -> SsrHtml =
                 __mires_ssr_UserProviderRunnable;
         }
+    }
+
+    #[test]
+    fn extern_js_value_props_string_children_and_validated_rsx_typecheck() {
+        #[derive(Clone, Copy)]
+        enum ButtonColor {
+            Primary,
+        }
+
+        impl From<ButtonColor> for JsValue {
+            fn from(value: ButtonColor) -> Self {
+                match value {
+                    ButtonColor::Primary => Self::erase("primary"),
+                }
+            }
+        }
+
+        impl IntoPropValue for ButtonColor {
+            fn into_prop_value(self) -> JsValue {
+                self.into()
+            }
+        }
+
+        struct CustomExternProp;
+
+        impl IntoExternJsProp for CustomExternProp {
+            fn into_extern_js_prop(self) -> JsValue {
+                JsValue::erase("custom")
+            }
+        }
+
+        #[derive(Clone)]
+        struct CustomNode(ReactNode);
+
+        impl From<ReactNode> for CustomNode {
+            fn from(node: ReactNode) -> Self {
+                Self(node)
+            }
+        }
+
+        #[derive(Clone)]
+        struct IntOnlyChild(i32);
+
+        impl From<i32> for IntOnlyChild {
+            fn from(n: i32) -> Self {
+                Self(n)
+            }
+        }
+
+        crate::extern_components! {
+            module = "@mui/material";
+
+            pub fn MuiButton(
+                variant: Option<JsValue>,
+                color: Option<mires::JsValue>,
+                sx: Option<mires::prelude::JsValue>,
+                payload: JsValue,
+                disabled: Option<bool>,
+                children: Option<ReactNode>,
+            );
+
+            #[js(default, module = "react-markdown")]
+            pub fn Markdown(children: Option<String>);
+
+            #[js(module = "react-markdown")]
+            pub fn StrictMarkdown(children: String);
+        }
+
+        #[component]
+        fn TextChildRustComp(children: Option<String>) -> Element {
+            rsx! { <p>{children.unwrap_or_default()}</p> }
+        }
+
+        #[component]
+        fn ReqTextChildRustComp(children: String) -> Element {
+            rsx! { <p>{children}</p> }
+        }
+
+        #[component]
+        fn NodeChildRustComp(children: ReactNode) -> Element {
+            rsx! { <div>{children}</div> }
+        }
+
+        #[component]
+        fn OptNodeChildRustComp(children: Option<ReactNode>) -> Element {
+            rsx! { <div>{children}</div> }
+        }
+
+        #[component]
+        fn CustomIntoChildComp(#[prop(into)] children: CustomNode) -> Element {
+            rsx! { <section>{children.0}</section> }
+        }
+
+        #[component]
+        fn OptCustomIntoChildComp(#[prop(into)] children: Option<CustomNode>) -> Element {
+            rsx! { <section>{children.map(|c| c.0)}</section> }
+        }
+
+        #[component]
+        fn DefCustomIntoChildComp(
+            #[prop(into, default = CustomNode(ReactNode::empty()))] children: CustomNode,
+        ) -> Element {
+            rsx! { <section>{children.0}</section> }
+        }
+
+        #[component]
+        fn IntOnlyIntoChildComp(#[prop(into)] children: IntOnlyChild) -> Element {
+            rsx! { <span>{children.0}</span> }
+        }
+
+        struct DocsViewArgs {
+            raw: JsValue,
+            obj: JsObject,
+            arr: JsArray<JsValue>,
+            js_str: JsString,
+            el: Element,
+            node: ReactNode,
+            cb: Callback<MouseEvent>,
+            synth_cb: Callback<SyntheticEvent>,
+            js_fn: JsFn<(MouseEvent,), ()>,
+            owned: String,
+        }
+
+        // Exercise both VDOM and `--features ssr` companion generation with string children,
+        // ergonomic `JsValue` props (including bare `None`), custom `From<ReactNode>` children,
+        // SVG snake_case/kebab-case attrs, MathML, and escape hatches.
+        #[component]
+        fn DocsView(args: DocsViewArgs) -> Element {
+            let DocsViewArgs {
+                raw,
+                obj,
+                arr,
+                js_str,
+                el,
+                node,
+                cb,
+                synth_cb,
+                js_fn,
+                owned,
+            } = args;
+            let opt_cb: Option<Callback<MouseEvent>> = Some(cb);
+            let none_cb: Option<Callback<MouseEvent>> = None;
+            let opt_bool: Option<bool> = Some(false);
+            let cls = classes!("a", "b");
+            let sty = Style::new().color("red");
+            rsx! {
+                <article
+                    data-testid="docs"
+                    aria-label="Docs"
+                    attr:hx-get="/api/docs"
+                    on:custom_evt={synth_cb}
+                >
+                    <Markdown>"**From Rust**"</Markdown>
+                    <StrictMarkdown>"# Heading"</StrictMarkdown>
+                    <TextChildRustComp>"Optional Rust String <child>"</TextChildRustComp>
+                    <ReqTextChildRustComp>"Required Rust String & child"</ReqTextChildRustComp>
+                    <NodeChildRustComp>"ReactNode <text> & child"</NodeChildRustComp>
+                    <OptNodeChildRustComp>"Optional ReactNode \"text\" child"</OptNodeChildRustComp>
+                    <CustomIntoChildComp>"Custom From<ReactNode> & text"</CustomIntoChildComp>
+                    <OptCustomIntoChildComp>"Opt custom From<ReactNode>"</OptCustomIntoChildComp>
+                    <DefCustomIntoChildComp>"Defaulted custom From<ReactNode>"</DefCustomIntoChildComp>
+                    <IntOnlyIntoChildComp children={42} />
+                    <Suspense fallback={rsx! { <span>"..."</span> }}>"Loaded <text>"</Suspense>
+                    <ErrorBoundary fallback={rsx! { <span>"Err"</span> }}>"Safe & text"</ErrorBoundary>
+
+                    <MuiButton variant="contained" color={ButtonColor::Primary} sx={obj} payload={false} disabled>
+                        "Click"
+                    </MuiButton>
+                    <MuiButton variant={false} color={0} sx={1.5} payload={"str"} disabled={Some(true)} />
+                    <MuiButton variant={None} color={None} sx={None} payload={raw} />
+                    <MuiButton variant={Some(JsValue::from(true))} color={Some(false.into())} sx={Some("x".into())} payload={CustomExternProp} />
+                    <MuiButton variant={owned.clone()} color={&owned} sx={js_str} payload={arr} />
+                    <MuiButton variant={el} color={node} sx={sty} payload={cls} />
+                    <MuiButton variant={cb} color={&cb} sx={&sty} payload={js_fn} />
+                    <MuiButton variant={opt_bool.map(JsValue::from)} color={opt_cb.map(JsValue::from)} sx={none_cb.map(JsValue::from)} payload={ButtonColor::Primary} />
+                    <MuiButton variant={JsValue::undefined()} color={JsValue::null()} payload="lit" />
+
+                    <svg view_box="0 0 24 24" preserve_aspect_ratio="xMidYMid meet">
+                        <path d="M0 0 L10 10" stroke_width="2" stroke_linecap="round" stroke-linejoin="round" />
+                        <rect transform_box="fill-box" mix_blend_mode="multiply" isolation="isolate" />
+                    </svg>
+                    <math display="block">
+                        <maction actiontype="toggle">
+                            <menclose notation="box">
+                                <mfrac linethickness="2">
+                                    <mi mathvariant="bold">"x"</mi>
+                                    <mn>"2"</mn>
+                                </mfrac>
+                            </menclose>
+                        </maction>
+                    </math>
+                    <my-widget custom_prop="1" on_custom={synth_cb} />
+                </article>
+            }
+        }
+
+        let _keep: fn(DocsViewArgs) -> Element = DocsView;
+    }
+
+    #[test]
+    #[expect(
+        clippy::boxed_local,
+        reason = "exercises #[prop(into)] children: Box<str>"
+    )]
+    fn prop_into_children_two_tier_probe_supports_str_types_custom_nodes_and_generics() {
+        use alloc::borrow::Cow;
+        use alloc::sync::Arc;
+
+        #[derive(Clone)]
+        struct CustomNode(ReactNode);
+
+        impl From<ReactNode> for CustomNode {
+            fn from(node: ReactNode) -> Self {
+                Self(node)
+            }
+        }
+
+        #[derive(Clone)]
+        struct BothNode {
+            _node: Option<ReactNode>,
+        }
+
+        impl From<ReactNode> for BothNode {
+            fn from(node: ReactNode) -> Self {
+                Self { _node: Some(node) }
+            }
+        }
+
+        impl From<&'static str> for BothNode {
+            fn from(_raw: &'static str) -> Self {
+                Self { _node: None }
+            }
+        }
+
+        #[derive(Clone)]
+        struct IntOnlyChild {
+            _n: i32,
+        }
+
+        impl From<i32> for IntOnlyChild {
+            fn from(n: i32) -> Self {
+                Self { _n: n }
+            }
+        }
+
+        #[component]
+        fn BadgeCow(#[prop(into)] children: Cow<'static, str>) -> Element {
+            rsx! { <span>{children.as_ref()}</span> }
+        }
+
+        #[component]
+        fn BadgeJsStr(#[prop(into)] children: JsString) -> Element {
+            rsx! { <span>{children}</span> }
+        }
+
+        #[component]
+        fn BadgeBoxStr(#[prop(into)] children: Box<str>) -> Element {
+            rsx! { <span>{&*children}</span> }
+        }
+
+        #[component]
+        fn BadgeArcStr(#[prop(into)] children: Arc<str>) -> Element {
+            rsx! { <span>{&*children}</span> }
+        }
+
+        #[component]
+        fn BadgeOptCow(#[prop(into)] children: Option<Cow<'static, str>>) -> Element {
+            let text = children.as_deref().unwrap_or("");
+            rsx! { <span>{text}</span> }
+        }
+
+        #[component]
+        fn BadgeDefCow(
+            #[prop(into, default = Cow::Borrowed("default"))] children: Cow<'static, str>,
+        ) -> Element {
+            rsx! { <span>{children.as_ref()}</span> }
+        }
+
+        #[component]
+        fn CustomNodeWrap(#[prop(into)] children: CustomNode) -> Element {
+            rsx! { <div>{children.0}</div> }
+        }
+
+        #[component]
+        fn BothNodeWrap(#[prop(into)] children: BothNode) -> Element {
+            rsx! { <div>{children._node}</div> }
+        }
+
+        #[component]
+        fn GenReactWrap<T: From<ReactNode> + 'static>(#[prop(into)] children: T) -> Element {
+            let _ = children;
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenStrWrap<T: From<&'static str> + 'static>(#[prop(into)] children: T) -> Element {
+            let _ = children;
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenAnyWrap<T: 'static>(#[prop(into)] children: T) -> Element {
+            let _ = children;
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn CallerGenericReact<U: From<ReactNode> + Clone + 'static>() -> Element {
+            rsx! { <GenReactWrap::<U>>"Generic & <react>"</GenReactWrap> }
+        }
+
+        #[component]
+        fn CallerGenericStr<U: From<&'static str> + Clone + 'static>() -> Element {
+            rsx! { <GenStrWrap::<U>>"Generic & <str>"</GenStrWrap> }
+        }
+
+        #[component]
+        fn AllLiteralChildrenView() -> Element {
+            rsx! {
+                <div>
+                    <BadgeCow>"New & <hot>"</BadgeCow>
+                    <BadgeCow children="Attr & <cow>" />
+                    <BadgeJsStr>"Hot"</BadgeJsStr>
+                    <BadgeBoxStr>"Boxed"</BadgeBoxStr>
+                    <BadgeArcStr>"Arced"</BadgeArcStr>
+                    <BadgeOptCow>"Opt"</BadgeOptCow>
+                    <BadgeOptCow />
+                    <BadgeDefCow>"Def"</BadgeDefCow>
+                    <BadgeDefCow />
+                    <CustomNodeWrap>"Custom & <safe>"</CustomNodeWrap>
+                    <CustomNodeWrap children="Attr & <safe>" />
+                    <BothNodeWrap>"Both & <safe>"</BothNodeWrap>
+                    <GenReactWrap::<CustomNode>>"Gen & <node>"</GenReactWrap>
+                    <GenReactWrap::<ReactNode>>"Gen & <rn>"</GenReactWrap>
+                    <GenStrWrap::<Cow<'static, str>>>"Gen & <cow>"</GenStrWrap>
+                    <GenStrWrap::<JsString>>"GenJs"</GenStrWrap>
+                    <GenStrWrap::<Box<str>>>"GenBox"</GenStrWrap>
+                    <GenStrWrap::<Arc<str>>>"GenArc"</GenStrWrap>
+                    <GenStrWrap::<ReactNode>>"Gen & <rn-via-str>"</GenStrWrap>
+                    <GenAnyWrap::<CustomNode>>"Any & <node>"</GenAnyWrap>
+                    <GenAnyWrap::<Cow<'static, str>>>"Any & <cow>"</GenAnyWrap>
+                    <GenAnyWrap::<IntOnlyChild> children={42} />
+                </div>
+            }
+        }
+
+        // Probe types are zero-sized and resolve deterministically to Tier 1 (`From<ReactNode>`)
+        // vs Tier 2 (`From<&'static str>`).
+        assert_eq!(size_of::<crate::__private::LitChildProbe<CustomNode>>(), 0);
+        assert_eq!(
+            size_of::<crate::__private::LitChildStrFallback<Cow<'static, str>>>(),
+            0
+        );
+
+        assert!(!BadgeCow::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeJsStr::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeBoxStr::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeArcStr::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeOptCow::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!BadgeDefCow::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(CustomNodeWrap::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(BothNodeWrap::__mires_props_builder()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(GenReactWrap::__mires_props_builder::<CustomNode>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!GenStrWrap::__mires_props_builder::<Cow<'static, str>>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(GenStrWrap::__mires_props_builder::<ReactNode>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(GenAnyWrap::__mires_props_builder::<CustomNode>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+        assert!(!GenAnyWrap::__mires_props_builder::<Cow<'static, str>>()
+            .__mires_lit_children_probe()
+            .uses_react_node_tier());
+
+        // Exercise Tier 2 builder conversions directly at runtime.
+        let cow_b = BadgeCow::__mires_props_builder();
+        let cow_val = cow_b
+            .__mires_lit_children_probe()
+            .into_lit_child("New & <hot>");
+        let cow_props = cow_b.__mires_lit_children(cow_val).build();
+        assert!(matches!(cow_props.children, Cow::Borrowed("New & <hot>")));
+
+        let box_b = BadgeBoxStr::__mires_props_builder();
+        let box_val = box_b
+            .__mires_lit_children_probe()
+            .into_lit_child("Boxed & <1>");
+        let box_props = box_b.__mires_lit_children(box_val).build();
+        assert_eq!(&*box_props.children, "Boxed & <1>");
+
+        let arc_b = BadgeArcStr::__mires_props_builder();
+        let arc_val = arc_b
+            .__mires_lit_children_probe()
+            .into_lit_child("Arced & <2>");
+        let arc_props = arc_b.__mires_lit_children(arc_val).build();
+        assert_eq!(&*arc_props.children, "Arced & <2>");
+
+        let opt_b = BadgeOptCow::__mires_props_builder();
+        let opt_val = opt_b
+            .__mires_lit_children_probe()
+            .into_lit_child("Opt & <3>");
+        let opt_props = opt_b.__mires_lit_children(opt_val).build();
+        assert!(matches!(
+            opt_props.children,
+            Some(Cow::Borrowed("Opt & <3>"))
+        ));
+
+        let _keep_all: fn() -> Element = AllLiteralChildrenView;
+        let _keep_gen_react: fn() -> Element = CallerGenericReact::<CustomNode>;
+        let _keep_gen_str: fn() -> Element = CallerGenericStr::<Cow<'static, str>>;
+
+        #[cfg(feature = "ssr")]
+        {
+            use crate::__private::SsrHtml;
+            let _ssr_all: fn() -> SsrHtml = __mires_ssr_AllLiteralChildrenView;
+            let _ssr_gen_react: fn() -> SsrHtml = __mires_ssr_CallerGenericReact::<CustomNode>;
+            let _ssr_gen_str: fn() -> SsrHtml = __mires_ssr_CallerGenericStr::<Cow<'static, str>>;
+        }
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    #[expect(
+        clippy::boxed_local,
+        reason = "exercises #[prop(into)] children: Box<str> in compiled SSR"
+    )]
+    fn ssr_lit_children_probe_escapes_react_node_tier_and_preserves_raw_str_tier() {
+        use alloc::borrow::Cow;
+        use alloc::sync::Arc;
+        use core::cell::RefCell;
+
+        #[derive(Clone)]
+        struct CustomNode {
+            ssr_html: String,
+        }
+
+        impl From<ReactNode> for CustomNode {
+            fn from(_node: ReactNode) -> Self {
+                let ssr_html = crate::ssr::last_test_ssr_static_fragment().expect(
+                    "Tier 1 SSR conversion must pass escaped HTML through ssr_html_from_str",
+                );
+                Self { ssr_html }
+            }
+        }
+
+        #[derive(Clone)]
+        struct BothNode {
+            via_react_node: bool,
+            text: String,
+        }
+
+        impl From<ReactNode> for BothNode {
+            fn from(_node: ReactNode) -> Self {
+                let text = crate::ssr::last_test_ssr_static_fragment().expect(
+                    "Tier 1 SSR conversion must pass escaped HTML through ssr_html_from_str",
+                );
+                Self {
+                    via_react_node: true,
+                    text,
+                }
+            }
+        }
+
+        impl From<&'static str> for BothNode {
+            fn from(raw: &'static str) -> Self {
+                Self {
+                    via_react_node: false,
+                    text: String::from(raw),
+                }
+            }
+        }
+
+        type Log = Rc<RefCell<Vec<String>>>;
+
+        #[component]
+        fn CustomNodeWrap(#[prop(into)] children: CustomNode, log: Log) -> Element {
+            log.borrow_mut().push(children.ssr_html);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BothNodeWrap(#[prop(into)] children: BothNode, log: Log) -> Element {
+            assert!(
+                children.via_react_node,
+                "Tier 1 (From<ReactNode>) must beat Tier 2 (From<&'static str>) when both exist"
+            );
+            log.borrow_mut().push(children.text);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeCow(#[prop(into)] children: Cow<'static, str>, log: Log) -> Element {
+            assert!(
+                matches!(children, Cow::Borrowed(_)),
+                "Cow<'static, str> literal child must stay Cow::Borrowed without allocating"
+            );
+            log.borrow_mut().push(String::from(children.as_ref()));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeBoxStr(#[prop(into)] children: Box<str>, log: Log) -> Element {
+            log.borrow_mut().push(String::from(&*children));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeArcStr(#[prop(into)] children: Arc<str>, log: Log) -> Element {
+            log.borrow_mut().push(String::from(&*children));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn BadgeOptCow(#[prop(into)] children: Option<Cow<'static, str>>, log: Log) -> Element {
+            let cow = children.expect("Some literal child");
+            assert!(matches!(cow, Cow::Borrowed(_)));
+            log.borrow_mut().push(String::from(cow.as_ref()));
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenReactWrap<T: From<ReactNode> + 'static>(
+            #[prop(into)] children: T,
+            sink: Rc<RefCell<Option<T>>>,
+        ) -> Element {
+            *sink.borrow_mut() = Some(children);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn GenStrWrap<T: From<&'static str> + 'static>(
+            #[prop(into)] children: T,
+            sink: Rc<RefCell<Option<T>>>,
+        ) -> Element {
+            *sink.borrow_mut() = Some(children);
+            rsx! { <span /> }
+        }
+
+        #[component]
+        fn SsrCustomPage(log: Log) -> Element {
+            rsx! { <CustomNodeWrap log={log}>"Custom & <safe>"</CustomNodeWrap> }
+        }
+
+        #[component]
+        fn SsrCustomAttrPage(log: Log) -> Element {
+            rsx! { <CustomNodeWrap log={log} children="Attr & <safe>" /> }
+        }
+
+        #[component]
+        fn SsrBothPage(log: Log) -> Element {
+            rsx! { <BothNodeWrap log={log}>"Both & <safe>"</BothNodeWrap> }
+        }
+
+        #[component]
+        fn SsrCowPage(log: Log) -> Element {
+            rsx! { <BadgeCow log={log}>"New & <hot>"</BadgeCow> }
+        }
+
+        #[component]
+        fn SsrCowAttrPage(log: Log) -> Element {
+            rsx! { <BadgeCow log={log} children="Attr & <hot>" /> }
+        }
+
+        #[component]
+        fn SsrBoxPage(log: Log) -> Element {
+            rsx! { <BadgeBoxStr log={log}>"Box & <1>"</BadgeBoxStr> }
+        }
+
+        #[component]
+        fn SsrArcPage(log: Log) -> Element {
+            rsx! { <BadgeArcStr log={log}>"Arc & <2>"</BadgeArcStr> }
+        }
+
+        #[component]
+        fn SsrOptCowPage(log: Log) -> Element {
+            rsx! { <BadgeOptCow log={log}>"Opt & <3>"</BadgeOptCow> }
+        }
+
+        #[component]
+        fn SsrGenReactPage(sink: Rc<RefCell<Option<CustomNode>>>) -> Element {
+            rsx! { <GenReactWrap::<CustomNode> sink={sink}>"Gen & <node>"</GenReactWrap> }
+        }
+
+        #[component]
+        fn SsrGenStrCowPage(sink: Rc<RefCell<Option<Cow<'static, str>>>>) -> Element {
+            rsx! { <GenStrWrap::<Cow<'static, str>> sink={sink}>"Gen & <cow>"</GenStrWrap> }
+        }
+
+        #[component]
+        fn SsrGenStrBothPage(sink: Rc<RefCell<Option<BothNode>>>) -> Element {
+            rsx! { <GenStrWrap::<BothNode> sink={sink}>"Gen & <both>"</GenStrWrap> }
+        }
+
+        // 1. CustomNode (From<ReactNode> only) receives compile-time escaped HTML.
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCustomPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Custom &amp; &lt;safe&gt;"]);
+        let frags = crate::ssr::take_test_ssr_static_fragments();
+        assert_eq!(frags, vec!["Custom &amp; &lt;safe&gt;", "<span></span>"]);
+
+        // 1b. Attribute form `children="..."` also receives compile-time escaped HTML.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCustomAttrPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Attr &amp; &lt;safe&gt;"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 2. BothNode (From<ReactNode> + From<&'static str>) picks Tier 1 compile-time escaping.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrBothPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Both &amp; &lt;safe&gt;"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 3. BadgeCow (From<&'static str>) receives raw unescaped text and never routes the
+        //    escaped string through ssr_html_from_str.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCowPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["New & <hot>"]);
+        assert_eq!(
+            crate::ssr::take_test_ssr_static_fragments(),
+            vec!["<span></span>"]
+        );
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrCowAttrPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Attr & <hot>"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 4. Box<str>, Arc<str>, Option<Cow<'static, str>> all receive raw unescaped text.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let _ = __mires_ssr_SsrBoxPage(Rc::clone(&log));
+        let _ = __mires_ssr_SsrArcPage(Rc::clone(&log));
+        let _ = __mires_ssr_SsrOptCowPage(Rc::clone(&log));
+        assert_eq!(*log.borrow(), vec!["Box & <1>", "Arc & <2>", "Opt & <3>"]);
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        // 5. Generic components resolve Tier 1 vs Tier 2 cleanly at the call site.
+        let custom_sink = Rc::new(RefCell::new(None));
+        let _ = __mires_ssr_SsrGenReactPage(Rc::clone(&custom_sink));
+        assert_eq!(
+            custom_sink.borrow().as_ref().expect("captured").ssr_html,
+            "Gen &amp; &lt;node&gt;"
+        );
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        let cow_sink = Rc::new(RefCell::new(None));
+        let _ = __mires_ssr_SsrGenStrCowPage(Rc::clone(&cow_sink));
+        assert!(matches!(
+            cow_sink.borrow().as_ref(),
+            Some(Cow::Borrowed("Gen & <cow>"))
+        ));
+        assert_eq!(
+            crate::ssr::take_test_ssr_static_fragments(),
+            vec!["<span></span>"]
+        );
+
+        let both_sink = Rc::new(RefCell::new(None));
+        let _ = __mires_ssr_SsrGenStrBothPage(Rc::clone(&both_sink));
+        let both_val = both_sink.borrow();
+        let both_val = both_val.as_ref().expect("captured");
+        assert!(both_val.via_react_node);
+        assert_eq!(both_val.text, "Gen &amp; &lt;both&gt;");
+        let _ = crate::ssr::take_test_ssr_static_fragments();
+
+        let _keep_fns = (
+            SsrCustomPage as fn(Log) -> Element,
+            SsrCustomAttrPage as fn(Log) -> Element,
+            SsrBothPage as fn(Log) -> Element,
+            SsrCowPage as fn(Log) -> Element,
+            SsrCowAttrPage as fn(Log) -> Element,
+            SsrBoxPage as fn(Log) -> Element,
+            SsrArcPage as fn(Log) -> Element,
+            SsrOptCowPage as fn(Log) -> Element,
+            SsrGenReactPage as fn(Rc<RefCell<Option<CustomNode>>>) -> Element,
+            SsrGenStrCowPage as fn(Rc<RefCell<Option<Cow<'static, str>>>>) -> Element,
+            SsrGenStrBothPage as fn(Rc<RefCell<Option<BothNode>>>) -> Element,
+        );
+    }
+
+    #[test]
+    fn rest_props_identity_dep_value_slot_event_composition_and_js_interface_ext_typecheck() {
+        fn assert_dep<T: DepValue>() {}
+        assert_dep::<RestProps>();
+        assert_dep::<&RestProps>();
+
+        let stub = HostHandle::__host_stub(0).as_value();
+        let _empty = crate::__private::empty_rest_props();
+        let _e0 = crate::__private::extract_rest_props(stub, &[]);
+        let _ep = crate::__private::extract_rest_props(stub, &["__p"]);
+        let _e1 = crate::__private::extract_rest_props(stub, &["variant"]);
+        let _e2 = crate::__private::extract_rest_props(stub, &["variant", "size"]);
+        let _keys = _empty.keys();
+        _empty.set("id", "mutated");
+        let _ = _empty.delete("id");
+        _empty.assign(stub);
+        let cloned = RestProps::new().with("id", "btn").without("id");
+        let _ = cloned;
+
+        crate::extern_components! {
+            module = "@radix-ui/react-slot";
+
+            #[props(html = "button")]
+            pub fn RadixSlot(as_child: Option<bool>);
+        }
+
+        #[component]
+        fn ButtonSpreadLastOneWins(
+            loading: bool,
+            pay: Callback<MouseEvent>,
+            #[props(html = "button")] rest: RestProps,
+        ) -> Element {
+            let rest_ref: &RestProps = &rest;
+            use_effect(|| {}, rest);
+            use_effect(|| {}, rest_ref);
+            let composed = rest.compose_event("onClick", move |ev: MouseEvent| {
+                ev.prevent_default();
+            });
+            let _ = composed;
+            rsx! {
+                <button {...rest} on_click={if loading { None } else { Some(pay) }}>
+                    "Pay"
+                </button>
+            }
+        }
+
+        #[component]
+        fn ButtonEventFirst(
+            on_click: Option<Callback<MouseEvent>>,
+            #[props(html = "button")] rest: RestProps,
+        ) -> Element {
+            rsx! { <button on_click={on_click} {...rest}>"EventFirst"</button> }
+        }
+
+        fn check_slot_composition(
+            slot_click: Callback<MouseEvent>,
+            btn_click: Callback<MouseEvent>,
+        ) -> Element {
+            rsx! {
+                <>
+                    <RadixSlot as_child on_click={slot_click}>
+                        <ButtonSpreadLastOneWins loading={false} pay={btn_click} />
+                    </RadixSlot>
+                    <RadixSlot as_child on_click={slot_click}>
+                        <ButtonEventFirst on_click={btn_click} />
+                    </RadixSlot>
+                </>
+            }
+        }
+        let _keep_slot: fn(Callback<MouseEvent>, Callback<MouseEvent>) -> Element =
+            check_slot_composition;
+
+        // `mires_react::prelude::*` re-exports `JsInterfaceExt` for `#[js_interface]` views.
+        #[mires::js_interface]
+        struct ReactJsCfg {
+            pub label: JsString,
+        }
+
+        #[derive(Default)]
+        struct RustCfg {
+            _label: String,
+        }
+
+        fn check_ext(cfg: ReactJsCfg, rust_cfg: &RustCfg) {
+            let _: Result<RustCfg, mires::JsDecodeError> = cfg.decode::<RustCfg>();
+            let _: RustCfg = cfg.decode_or_default::<RustCfg>();
+            let _: ReactJsCfg = ReactJsCfg::from_rust(rust_cfg);
+        }
+        let _keep_ext: fn(ReactJsCfg, &RustCfg) = check_ext;
+    }
+
+    #[test]
+    fn component_callback_props_accept_inferred_closures_unit_arities_options_into_and_generics() {
+        use core::cell::RefCell;
+
+        #[component]
+        fn Counter(on_change: Callback<i32>) -> Element {
+            let _ = on_change;
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn UnitButton(on_click: Callback<()>, on_bare: crate::Callback) -> Element {
+            let _ = (on_click, on_bare);
+            rsx! { <button /> }
+        }
+
+        #[component]
+        fn DefaultedCallbacks(
+            #[prop(default = Callback::noop())] on_change: Callback<i32>,
+            #[prop(default)] on_click: Callback<()>,
+            #[prop(default = Some(Callback::noop()))] on_opt_def: Option<Callback<i32>>,
+        ) -> Element {
+            let _ = (on_change, on_click, on_opt_def);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn OptCounter(on_change: Option<Callback<i32>>, on_click: Option<Callback<()>>) -> Element {
+            let _ = (on_change, on_click);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn IntoCallbacks(
+            #[prop(into)] on_change: Callback<i32>,
+            #[prop(into, default)] on_click: Callback<()>,
+            #[prop(into)] on_opt: Option<Callback<String>>,
+            #[prop(into, default = None)] on_opt_def: Option<Callback<()>>,
+        ) -> Element {
+            let _ = (on_change, on_click, on_opt, on_opt_def);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn Picker<T: Clone + 'static>(
+            items: Vec<T>,
+            on_select: Callback<T>,
+            on_hover: Option<Callback<T>>,
+            on_clear: Callback<()>,
+        ) -> Element {
+            let _ = (items, on_select, on_hover, on_clear);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn UnboundedPicker<T: Clone>(on_select: Option<Callback<T>>) -> Element {
+            let _ = on_select;
+            rsx! { <div /> }
+        }
+
+        crate::extern_components! {
+            module = "ui";
+
+            #[props(html = "button")]
+            pub fn ExtAction(
+                on_submit: Callback<i32>,
+                on_close: Callback<()>,
+                on_hover: Option<Callback<String>>,
+            );
+        }
+
+        #[component]
+        fn AllCallbackCallers(
+            set_val: StateSetter<i32>,
+            count: StateSetter<i32>,
+            existing_i32: Callback<i32>,
+            existing_unit: Callback<()>,
+            existing_str: Callback<String>,
+            existing_err: Callback<JsValue>,
+        ) -> Element {
+            rsx! {
+                <div>
+                    // Required Callback<i32>: zero-annotation inferred closure + Callback::new + existing
+                    <Counter on_change={move |n| { let _ = n.abs(); set_val.set(n + 1); }} />
+                    <Counter on_change={Callback::new(|n| { let _ = n + 1; })} />
+                    <Counter on_change={existing_i32} />
+
+                    // Required Callback<()> and bare Callback: both 0-arg `||` and 1-arg `|_|`
+                    <UnitButton on_click={move || count.set(1)} on_bare={move || count.set(2)} />
+                    <UnitButton on_click={move |_| count.set(1)} on_bare={move |_| count.set(2)} />
+                    <UnitButton on_click={existing_unit} on_bare={Callback::new(|()| {})} />
+
+                    // Defaulted callbacks: omitted, closures (0-arg and 1-arg), Some, None, Callback
+                    <DefaultedCallbacks />
+                    <DefaultedCallbacks
+                        on_change={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_click={move || count.set(0)}
+                        on_opt_def={move |n| { let _ = n.abs(); set_val.set(n); }}
+                    />
+                    <DefaultedCallbacks
+                        on_change={existing_i32}
+                        on_click={move |_| count.set(0)}
+                        on_opt_def={None}
+                    />
+                    <DefaultedCallbacks on_opt_def={Some(existing_i32)} />
+
+                    // Optional Option<Callback<T>>: bare inferred closure, 0-arg, 1-arg, Callback, Some, None
+                    <OptCounter />
+                    <OptCounter
+                        on_change={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_click={move || count.set(3)}
+                    />
+                    <OptCounter on_change={existing_i32} on_click={move |_| count.set(4)} />
+                    <OptCounter on_change={Some(existing_i32)} on_click={Some(existing_unit)} />
+                    <OptCounter on_change={None} on_click={None} />
+
+                    // Explicit `#[prop(into)]` continues compiling with zero conflict
+                    <IntoCallbacks
+                        on_change={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_click={move || count.set(5)}
+                        on_opt={move |s| { let _ = s.len(); }}
+                        on_opt_def={move || count.set(6)}
+                    />
+                    <IntoCallbacks
+                        on_change={existing_i32}
+                        on_click={move |_| count.set(5)}
+                        on_opt={Some(existing_str)}
+                        on_opt_def={None}
+                    />
+                    <IntoCallbacks on_change={existing_i32} on_opt={None} />
+
+                    // Generic components: inferred T and explicit turbofish
+                    <Picker
+                        items={vec![1_i32, 2, 3]}
+                        on_select={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_hover={move |n| { let _ = n.abs(); }}
+                        on_clear={move || count.set(0)}
+                    />
+                    <Picker::<String>
+                        items={vec![String::from("a")]}
+                        on_select={move |s| { let _ = s.len(); }}
+                        on_hover={None}
+                        on_clear={move |_| count.set(0)}
+                    />
+                    <UnboundedPicker::<i32> on_select={move |n| { let _ = n.abs(); }} />
+                    <UnboundedPicker::<i32> on_select={None} />
+                    <UnboundedPicker::<i32> on_select={Some(existing_i32)} />
+
+                    // Built-in ErrorBoundary & Suspense: closures + string-literal fallback/reset_key
+                    <ErrorBoundary
+                        fallback={move |err| { let _ = err.is_null(); rsx! { <p>"Err"</p> } }}
+                        on_error={move |err| { let _ = err.is_null(); }}
+                        reset_key="reset-1"
+                    >
+                        <Suspense fallback="Loading...">
+                            <span />
+                        </Suspense>
+                    </ErrorBoundary>
+                    <ErrorBoundary on_error={existing_err} />
+                    <ErrorBoundary on_error={Some(existing_err)} />
+                    <ErrorBoundary on_error={None} />
+
+                    // External components: inferred closures + 0-arg Callback<()> + mixin events
+                    <ExtAction
+                        on_submit={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_close={move || count.set(0)}
+                        on_hover={move |s| { let _ = s.len(); }}
+                        on_click={move |ev| ev.prevent_default()}
+                    />
+                    <ExtAction
+                        on_submit={existing_i32}
+                        on_close={move |_| count.set(0)}
+                        on_hover={None}
+                    />
+                </div>
+            }
+        }
+
+        // Runtime execution check: closures lowered through builder views actually invoke and
+        // preserve arguments/unit semantics.
+        let log = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let log_req = Rc::clone(&log);
+        let counter_props =
+            crate::__private::into_closure_builder(Counter::__mires_props_builder())
+                .on_change(move |n| log_req.borrow_mut().push(n * 10))
+                .build();
+        counter_props.on_change.emit(4);
+
+        let log_unit0 = Rc::clone(&log);
+        let log_unit1 = Rc::clone(&log);
+        let unit_props = crate::__private::into_closure_builder(
+            crate::__private::into_closure0_builder(UnitButton::__mires_props_builder())
+                .on_click(move || log_unit0.borrow_mut().push(100)),
+        )
+        .on_bare(move |_| log_unit1.borrow_mut().push(200))
+        .build();
+        unit_props.on_click.emit(());
+        unit_props.on_bare.emit(());
+
+        let log_opt = Rc::clone(&log);
+        let log_opt_unit = Rc::clone(&log);
+        let opt_props = crate::__private::into_closure0_builder(
+            crate::__private::into_closure_builder(OptCounter::__mires_props_builder())
+                .on_change(move |n| log_opt.borrow_mut().push(n + 1)),
+        )
+        .on_click(move || log_opt_unit.borrow_mut().push(300))
+        .build();
+        opt_props.on_change.expect("some on_change").emit(7);
+        opt_props.on_click.expect("some on_click").emit(());
+
+        let opt_none_props = OptCounter::__mires_props_builder()
+            .on_change(None)
+            .on_click(None)
+            .build();
+        assert!(opt_none_props.on_change.is_none());
+        assert!(opt_none_props.on_click.is_none());
+
+        let log_def = Rc::clone(&log);
+        let def_props =
+            crate::__private::into_closure_builder(DefaultedCallbacks::__mires_props_builder())
+                .on_change(move |n| log_def.borrow_mut().push(n))
+                .on_opt_def(None)
+                .build();
+        def_props.on_change.emit(99);
+        assert!(def_props.on_opt_def.is_none());
+
+        assert_eq!(&*log.borrow(), &[40, 100, 200, 8, 300, 99]);
+
+        // Zero-overhead representation check: LitBuilder and ClosureBuilders are transparent.
+        assert_eq!(
+            size_of::<__MiresLitBuilder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(),
+            size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
+        );
+        assert_eq!(
+            size_of::<__MiresClosureBuilder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(
+            ),
+            size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
+        );
+        assert_eq!(
+            size_of::<__MiresClosure0Builder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(
+            ),
+            size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
+        );
+
+        type CallersFn<R> = fn(
+            StateSetter<i32>,
+            StateSetter<i32>,
+            Callback<i32>,
+            Callback<()>,
+            Callback<String>,
+            Callback<JsValue>,
+        ) -> R;
+        let _keep: CallersFn<Element> = AllCallbackCallers;
+
+        #[cfg(feature = "ssr")]
+        {
+            use crate::__private::SsrHtml;
+            let _ssr: CallersFn<SsrHtml> = __mires_ssr_AllCallbackCallers;
+        }
+    }
+
+    #[test]
+    fn user_non_generic_callback_struct_is_not_hijacked_by_component_macro() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Callback(i32);
+
+        #[component]
+        fn UserCallbackComp(cb: Callback, opt: Option<Callback>) -> Element {
+            let total = cb.0 + opt.map_or(0, |c| c.0);
+            rsx! { <span>{total}</span> }
+        }
+
+        #[component(export)]
+        fn UserExportBareCallbackComp(cb: Callback, opt: Option<Callback>) -> Element {
+            let total = cb.0 + opt.map_or(0, |c| c.0);
+            rsx! { <span>{total}</span> }
+        }
+
+        let props = UserCallbackComp::__mires_props_builder()
+            .cb(Callback(40))
+            .opt(Callback(2))
+            .build();
+        assert_eq!(props.cb, Callback(40));
+        assert_eq!(props.opt, Some(Callback(2)));
+
+        let export_props = UserExportBareCallbackCompProps {
+            cb: Callback(10),
+            opt: Some(Callback(5)),
+        };
+        let converted: __MiresProps_UserExportBareCallbackComp = export_props.into();
+        assert_eq!(converted.cb, Callback(10));
+        assert_eq!(converted.opt, Some(Callback(5)));
+
+        fn render_user_cb() -> Element {
+            rsx! { <UserCallbackComp cb={Callback(7)} opt={Callback(3)} /> }
+        }
+        let _keep: fn() -> Element = render_user_cb;
+        let _keep_export: fn(UserExportBareCallbackCompProps) -> Element =
+            __mires_export_UserExportBareCallbackComp;
+    }
+
+    #[test]
+    fn type_based_callback_resolution_supports_bare_aliases_fn_ptrs_and_user_generic_callbacks() {
+        use core::cell::RefCell;
+
+        // 1. User-defined generic `struct Callback<T>` and `enum Callback` work in both
+        //    `#[component]` and `#[component(export)]` without E0277 or Callback hijacking.
+        mod user_generic {
+            use crate::prelude::{component, rsx, Element};
+
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            pub struct Callback<T>(pub T);
+
+            #[component]
+            pub fn UserGenericComp(
+                cb: Callback<i32>,
+                opt: Option<Callback<alloc::string::String>>,
+                #[prop(default = Callback(9))] def: Callback<i32>,
+            ) -> Element {
+                let _ = (cb, opt, def);
+                rsx! { <div /> }
+            }
+
+            #[component(export)]
+            pub fn ExportUserGenericComp(
+                cb: Callback<i32>,
+                opt: Option<Callback<alloc::string::String>>,
+            ) -> Element {
+                let _ = (cb, opt);
+                rsx! { <div /> }
+            }
+
+            pub fn render_user_generic() -> Element {
+                rsx! {
+                    <>
+                        <UserGenericComp
+                            cb={Callback(42)}
+                            opt={Callback(alloc::string::String::from("ok"))}
+                        />
+                        <UserGenericComp cb={Callback(1)} opt={None} def={Callback(2)} />
+                    </>
+                }
+            }
+        }
+
+        mod user_enum {
+            use crate::prelude::{component, rsx, Element};
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum Callback {
+                Alpha,
+                Beta,
+            }
+
+            #[component]
+            pub fn UserEnumComp(cb: Callback, opt: Option<Callback>) -> Element {
+                let _ = (cb, opt);
+                rsx! { <div /> }
+            }
+
+            #[component(export)]
+            pub fn ExportUserEnumComp(cb: Callback, opt: Option<Callback>) -> Element {
+                let _ = (cb, opt);
+                rsx! { <div /> }
+            }
+
+            pub fn render_user_enum() -> Element {
+                rsx! { <UserEnumComp cb={Callback::Alpha} opt={Some(Callback::Beta)} /> }
+            }
+        }
+
+        let user_gen_props = user_generic::UserGenericComp::__mires_props_builder()
+            .cb(user_generic::Callback(11))
+            .opt(user_generic::Callback(String::from("hi")))
+            .build();
+        assert_eq!(user_gen_props.cb, user_generic::Callback(11));
+        assert_eq!(
+            user_gen_props.opt,
+            Some(user_generic::Callback(String::from("hi")))
+        );
+        assert_eq!(user_gen_props.def, user_generic::Callback(9));
+        let _keep_ug: fn() -> Element = user_generic::render_user_generic;
+        let _keep_ug_exp: fn(user_generic::ExportUserGenericCompProps) -> Element =
+            user_generic::__mires_export_ExportUserGenericComp;
+        let _keep_ue: fn() -> Element = user_enum::render_user_enum;
+        let _keep_ue_exp: fn(user_enum::ExportUserEnumCompProps) -> Element =
+            user_enum::__mires_export_ExportUserEnumComp;
+
+        // 2. Bare `Callback`, `Option<Callback>`, type aliases, and `fn(i32) -> i32` in
+        //    `#[component]`, `#[component(export)]`, and `extern_components!`.
+        type OnClose = Callback;
+        type OnChange = Callback<i32>;
+
+        #[component]
+        fn BareDialog(on_close: Callback, opt_close: Option<Callback>) -> Element {
+            let _ = (on_close, opt_close);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn AliasComp(
+            cb: OnChange,
+            on_close: OnClose,
+            opt_cb: Option<OnChange>,
+            opt_close: Option<OnClose>,
+        ) -> Element {
+            let _ = (cb, on_close, opt_cb, opt_close);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn FnPropComp(f: fn(i32) -> i32, opt_f: Option<fn(i32) -> i32>) -> Element {
+            let _ = (f, opt_f);
+            rsx! { <div /> }
+        }
+
+        #[component(export)]
+        pub fn ExportDialog(
+            on_close: Callback,
+            opt_close: Option<Callback>,
+            on_alias_close: OnClose,
+            on_alias_change: OnChange,
+        ) -> Element {
+            let _ = (on_close, opt_close, on_alias_close, on_alias_change);
+            rsx! { <div /> }
+        }
+
+        #[component(export)]
+        pub fn ExportRangeDialog(
+            #[prop(arg = "next")] on_named: Callback<i32>,
+            #[prop(args("min", "max"))] on_range: Option<Callback<(i32, i32)>>,
+            on_tuple: Callback<(i32, i32)>,
+            #[prop(args())] on_reset: Callback<()>,
+        ) -> Element {
+            let _ = (on_named, on_range, on_tuple, on_reset);
+            rsx! { <div /> }
+        }
+
+        crate::extern_components! {
+            module = "ui";
+            pub fn ExtBareDialog(on_close: Callback, opt_close: Option<Callback>, on_alias: OnClose);
+        }
+
+        fn add_one(x: i32) -> i32 {
+            x + 1
+        }
+
+        fn check_all_call_sites(set_count: StateSetter<i32>) -> Element {
+            let close = Callback::noop();
+            rsx! {
+                <div>
+                    <BareDialog on_close={move || close.emit(())} opt_close={move || close.emit(())} />
+                    <BareDialog on_close={move |_| close.emit(())} opt_close={move |_| close.emit(())} />
+                    <BareDialog on_close={close} opt_close={None} />
+                    <AliasComp
+                        cb={move |n| { let _ = n.abs(); set_count.set(n); }}
+                        on_close={move || close.emit(())}
+                        opt_cb={move |n| { let _ = n.abs(); set_count.set(n); }}
+                        opt_close={move || close.emit(())}
+                    />
+                    <AliasComp
+                        cb={move |n| set_count.set(n + 1)}
+                        on_close={move |_| close.emit(())}
+                        opt_cb={None}
+                        opt_close={move |_| close.emit(())}
+                    />
+                    <FnPropComp f={|x| x + 1} opt_f={|x| x * 2} />
+                    <FnPropComp f={add_one} opt_f={None} />
+                    <ExtBareDialog
+                        on_close={move || close.emit(())}
+                        opt_close={move || close.emit(())}
+                        on_alias={move || close.emit(())}
+                    />
+                    <ExtBareDialog
+                        on_close={move |_| close.emit(())}
+                        opt_close={None}
+                        on_alias={move |_| close.emit(())}
+                    />
+                </div>
+            }
+        }
+
+        // Runtime execution check for bare Callback, type alias, and fn-pointer builders.
+        let log = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let l1 = Rc::clone(&log);
+        let l2 = Rc::clone(&log);
+        let dlg_props = crate::__private::into_closure0_builder(
+            crate::__private::into_closure0_builder(BareDialog::__mires_props_builder())
+                .on_close(move || l1.borrow_mut().push(1)),
+        )
+        .opt_close(move || l2.borrow_mut().push(2))
+        .build();
+        dlg_props.on_close.emit(());
+        dlg_props.opt_close.expect("some opt_close").emit(());
+
+        let l3 = Rc::clone(&log);
+        let l4 = Rc::clone(&log);
+        let alias_props = crate::__private::into_closure0_builder(
+            crate::__private::into_closure_builder(AliasComp::__mires_props_builder())
+                .cb(move |n| l3.borrow_mut().push(n)),
+        )
+        .on_close(move || l4.borrow_mut().push(4))
+        .build();
+        alias_props.cb.emit(3);
+        alias_props.on_close.emit(());
+
+        let fn_props = crate::__private::into_closure_builder(FnPropComp::__mires_props_builder())
+            .f(|x| x + 10)
+            .build();
+        log.borrow_mut().push((fn_props.f)(5));
+
+        assert_eq!(&*log.borrow(), &[1, 2, 3, 4, 15]);
+
+        // Host ExportDialogProps / ExportRangeDialogProps forward Callback directly without JsCallback rewriting.
+        let export_props = ExportDialogProps {
+            on_close: Callback::noop(),
+            opt_close: Some(Callback::noop()),
+            on_alias_close: Callback::noop(),
+            on_alias_change: Callback::noop(),
+        };
+        let _: __MiresProps_ExportDialog = export_props.into();
+        let range_props = ExportRangeDialogProps {
+            on_named: Callback::noop(),
+            on_range: Some(Callback::noop()),
+            on_tuple: Callback::noop(),
+            on_reset: Callback::noop(),
+        };
+        let _: __MiresProps_ExportRangeDialog = range_props.into();
+        let _keep_callers: fn(StateSetter<i32>) -> Element = check_all_call_sites;
+        let _keep_export_dlg: fn(ExportDialogProps) -> Element = __mires_export_ExportDialog;
+        let _keep_export_rng: fn(ExportRangeDialogProps) -> Element =
+            __mires_export_ExportRangeDialog;
+    }
+
+    #[test]
+    fn js_fn_handlers_with_js_value_and_promise_return_work_on_html_and_extern_forms() {
+        fn assert_into_event<E, H: IntoEventHandler<E>>() {}
+
+        assert_into_event::<FormEvent, JsFn<(JsValue,), mires::Promise>>();
+        assert_into_event::<FormEvent, Option<JsFn<(JsValue,), mires::Promise>>>();
+        assert_into_event::<FormEvent, JsFn<(JsValue,), mires::TypedPromise<()>>>();
+        assert_into_event::<FormEvent, JsFn<(FormEvent,), mires::Promise>>();
+        assert_into_event::<FormEvent, JsFn<(), mires::Promise>>();
+        assert_into_event::<MouseEvent, JsFn<(JsValue,), mires::Promise>>();
+        assert_into_event::<MouseEvent, JsFn<(MouseEvent,), mires::Promise>>();
+        assert_into_event::<MouseEvent, Option<JsFn<(MouseEvent,), mires::Promise>>>();
+        assert_into_event::<JsValue, JsFn<(JsValue,), mires::Promise>>();
+
+        crate::extern_components! {
+            module = "ui";
+
+            #[props(html = "form")]
+            pub fn ExternForm();
+
+            pub fn ExplicitForm(on_submit: Option<crate::Callback<FormEvent>>);
+        }
+
+        #[component]
+        fn WrapForm(#[props(html = "form")] rest: RestProps) -> Element {
+            rsx! { <form {...rest} /> }
+        }
+
+        struct FormHandlers {
+            submit_fn: JsFn<(JsValue,), mires::Promise>,
+            typed_submit_fn: JsFn<(JsValue,), mires::TypedPromise<()>>,
+            unit_submit_fn: JsFn<(), ()>,
+            click_fn: JsFn<(JsValue,), mires::Promise>,
+            typed_click_fn: JsFn<(MouseEvent,), mires::Promise>,
+            opt_submit_fn: Option<JsFn<(JsValue,), mires::Promise>>,
+            rest: RestProps,
+        }
+
+        fn check_handlers(h: FormHandlers) -> Element {
+            let _composed = h
+                .rest
+                .compose_event::<FormEvent, _>("onSubmit", h.submit_fn);
+            rsx! {
+                <div>
+                    <form on_submit={h.submit_fn} />
+                    <form on_submit={h.typed_submit_fn} />
+                    <form on_submit={h.unit_submit_fn} />
+                    <form on_submit={h.opt_submit_fn} />
+                    <button on_click={h.click_fn} />
+                    <button on_click={h.typed_click_fn} />
+                    <ExternForm on_submit={h.submit_fn} />
+                    <ExternForm on_submit={h.typed_submit_fn} />
+                    <ExternForm on_submit={h.unit_submit_fn} />
+                    <ExternForm on_submit={None} />
+                    <ExplicitForm on_submit={h.submit_fn} />
+                    <ExplicitForm on_submit={None} />
+                    <WrapForm on_submit={h.submit_fn} />
+                </div>
+            }
+        }
+
+        let _keep: fn(FormHandlers) -> Element = check_handlers;
+    }
+
+    #[test]
+    fn expected_type_inference_preserved_for_component_default_option_and_extern_props() {
+        #[derive(Clone, Default)]
+        struct Config {
+            retries: u32,
+        }
+
+        #[derive(Clone)]
+        struct RawItem {
+            id: u32,
+        }
+
+        #[derive(Clone)]
+        struct DisplayItem {
+            id: u32,
+        }
+
+        impl From<RawItem> for DisplayItem {
+            fn from(item: RawItem) -> Self {
+                Self { id: item.id }
+            }
+        }
+
+        #[component]
+        fn ReqProps(
+            title: String,
+            s: i32,
+            v: Vec<i32>,
+            c: Config,
+            r: Rc<dyn Fn(i32) -> i32>,
+            item: DisplayItem,
+        ) -> Element {
+            let _ = (title, s, v, c.retries, r(1), item.id);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn DefProps(
+            #[prop(default)] title: String,
+            #[prop(default)] s: i32,
+            #[prop(default)] v: Vec<i32>,
+            #[prop(default)] c: Config,
+            #[prop(default = Rc::new(|n| n))] r: Rc<dyn Fn(i32) -> i32>,
+            #[prop(default = DisplayItem { id: 0 })] item: DisplayItem,
+        ) -> Element {
+            let _ = (title, s, v, c.retries, r(1), item.id);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn OptProps(
+            title: Option<String>,
+            s: Option<i32>,
+            v: Option<Vec<i32>>,
+            c: Option<Config>,
+            item: Option<DisplayItem>,
+        ) -> Element {
+            let _ = (title, s, v, c, item);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn List(v: Vec<i32>) -> Element {
+            let _ = v;
+            rsx! { <ul /> }
+        }
+
+        type OnUser = Callback<i32>;
+
+        crate::extern_components! {
+            module = "ui-inference";
+
+            pub fn ExtReq(
+                title: String,
+                s: i32,
+                items: Vec<i32>,
+                cfg: Config,
+                render: Rc<dyn Fn(i32) -> i32>,
+                item: DisplayItem,
+                raw: JsValue,
+                on_close: Callback,
+                on_user: OnUser,
+            );
+
+            pub fn ExtOpt(
+                items: Option<Vec<i32>>,
+                cfg: Option<Config>,
+                item: Option<DisplayItem>,
+                raw: Option<JsValue>,
+                on_close: Option<Callback>,
+                on_user: Option<OnUser>,
+            );
+        }
+
+        fn check_all_inference_sites(raw_num: &str) -> Element {
+            let v_req = [1_i32, 2, 3].into_iter().collect();
+            let v_def = [4_i32, 5].into_iter().collect();
+            let v_opt = [6_i32, 7].into_iter().collect();
+            let v_ext = [8_i32, 9].into_iter().collect();
+            let v_ext_opt = [10_i32, 11].into_iter().collect();
+            rsx! {
+                <div>
+                    <ReqProps
+                        title={"x".into()}
+                        s={raw_num.parse().unwrap()}
+                        v={[1_i32, 2].into_iter().collect()}
+                        c={Default::default()}
+                        r={Rc::new(|n| n + 1)}
+                        item={RawItem { id: 1 }.into()}
+                    />
+                    <List v={v_req} />
+
+                    <DefProps
+                        title={"x".into()}
+                        s={raw_num.parse().unwrap()}
+                        v={[1_i32, 2].into_iter().collect()}
+                        c={Default::default()}
+                        r={Rc::new(|n| n + 1)}
+                        item={RawItem { id: 2 }.into()}
+                    />
+                    <DefProps v={v_def} />
+
+                    <OptProps
+                        title={Some("x".into())}
+                        s={Some(raw_num.parse().unwrap())}
+                        v={Some([1_i32, 2].into_iter().collect())}
+                        c={Some(Default::default())}
+                        item={Some(RawItem { id: 3 }.into())}
+                    />
+                    <OptProps v={Some(v_opt)} />
+                    <OptProps title={String::from("bare")} c={Config::default()} />
+                    <OptProps title={None} s={None} v={None} c={None} item={None} />
+
+                    <ExtReq
+                        title={"x".into()}
+                        s={raw_num.parse().unwrap()}
+                        items={[1_i32, 2].into_iter().collect()}
+                        cfg={Default::default()}
+                        render={Rc::new(|n| n + 1)}
+                        item={RawItem { id: 4 }.into()}
+                        raw="ergonomic-js-val"
+                        on_close={move || {}}
+                        on_user={move |n| { let _ = n.abs(); }}
+                    />
+                    <ExtReq
+                        title="lit"
+                        s={1}
+                        items={v_ext}
+                        cfg={Config::default()}
+                        render={Rc::new(|n| n * 2)}
+                        item={DisplayItem { id: 5 }}
+                        raw={42_i32}
+                        on_close={move |_| {}}
+                        on_user={Callback::new(|_n: i32| {})}
+                    />
+                    <ExtOpt
+                        items={Some([1_i32, 2].into_iter().collect())}
+                        cfg={Some(Default::default())}
+                        item={Some(RawItem { id: 6 }.into())}
+                        raw="opt-js"
+                        on_close={move || {}}
+                        on_user={move |n| { let _ = n.abs(); }}
+                    />
+                    <ExtOpt
+                        items={Some(v_ext_opt)}
+                        cfg={None}
+                        item={None}
+                        raw={None}
+                        on_close={None}
+                        on_user={None}
+                    />
+                </div>
+            }
+        }
+
+        let _keep: fn(&str) -> Element = check_all_inference_sites;
     }
 }

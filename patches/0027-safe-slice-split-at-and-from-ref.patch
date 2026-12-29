@@ -1,0 +1,284 @@
+mires: avoid raw-pointer call boundaries in slice/str split_at and slice::from_ref.
+
+Upstream `slice::split_at*` / `str::split_at*_unchecked` call `from_raw_parts` and `ptr::add`
+across raw-pointer function boundaries, forcing `__rt.slice_from_parts` -> `_field_view`
+(`Object.defineProperty` runtime bloat) and poisoning `_boxes` WeakMap tracking. Building the
+halves inline via `aggregate_raw_ptr` + `intrinsics::offset` (mirroring
+`slice::index::get_offset_len_noubcheck`) keeps the exact `"mid > len"` panic, `const fn`
+stability, and UB checks while letting SSA/JS lower both halves directly to zero-helper
+buffer-slice views.
+
+Similarly, `core::slice::from_ref` / `from_mut` previously delegated to `array::from_ref`
+(`*const T -> *const [T; 1]`), which forced `__rt.pod_window_slot` / `__rt.array_ref` and
+marked `T` in `needs_weakmap_box`. Constructing the 1-element slice directly via
+`aggregate_raw_ptr` avoids the cross-type pointer cast and its runtime helpers.
+
+--- a/library/core/src/slice/mod.rs
++++ b/library/core/src/slice/mod.rs
+@@ -98,6 +98,13 @@
+ enum Direction {
+     Front,
+     Back,
++}
++
++#[cfg_attr(not(panic = "immediate-abort"), inline(never), cold)]
++#[cfg_attr(panic = "immediate-abort", inline)]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
++const fn split_at_fail() -> ! {
++    crate::panicking::panic("mid > len")
+ }
+ 
+ impl<T> [T] {
+@@ -1981,9 +1988,21 @@
+     #[track_caller]
+     #[must_use]
+     pub const fn split_at(&self, mid: usize) -> (&[T], &[T]) {
+-        match self.split_at_checked(mid) {
+-            Some(pair) => pair,
+-            None => panic!("mid > len"),
++        let len = self.len();
++        if mid <= len {
++            // SAFETY: `mid <= len` was just checked above. Mirroring
++            // `slice::index::get_offset_len_noubcheck` avoids `from_raw_parts` / `ptr::add`
++            // raw-pointer call boundaries.
++            unsafe {
++                let ptr = (self as *const [T]) as *const T;
++                let left = &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(ptr, mid);
++                let right_ptr = crate::intrinsics::offset(ptr, mid);
++                let right =
++                    &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(right_ptr, unchecked_sub(len, mid));
++                (left, right)
++            }
++        } else {
++            split_at_fail()
+         }
+     }
+ 
+@@ -2015,9 +2034,21 @@
+     #[must_use]
+     #[rustc_const_stable(feature = "const_slice_split_at_mut", since = "1.83.0")]
+     pub const fn split_at_mut(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
+-        match self.split_at_mut_checked(mid) {
+-            Some(pair) => pair,
+-            None => panic!("mid > len"),
++        let len = self.len();
++        if mid <= len {
++            // SAFETY: `mid <= len` was just checked above, so `[0..mid)` and `[mid..len)`
++            // are disjoint. Mirroring `slice::index::get_offset_len_mut_noubcheck` avoids
++            // `from_raw_parts_mut` / `ptr::add` raw-pointer call boundaries.
++            unsafe {
++                let ptr = (self as *mut [T]) as *mut T;
++                let left = &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(ptr, mid);
++                let right_ptr = crate::intrinsics::offset(ptr, mid);
++                let right =
++                    &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(right_ptr, unchecked_sub(len, mid));
++                (left, right)
++            }
++        } else {
++            split_at_fail()
+         }
+     }
+ 
+@@ -2067,12 +2098,7 @@
+     #[must_use]
+     #[track_caller]
+     pub const unsafe fn split_at_unchecked(&self, mid: usize) -> (&[T], &[T]) {
+-        // FIXME(const-hack): the const function `from_raw_parts` is used to make this
+-        // function const; previously the implementation used
+-        // `(self.get_unchecked(..mid), self.get_unchecked(mid..))`
+-
+         let len = self.len();
+-        let ptr = self.as_ptr();
+ 
+         assert_unsafe_precondition!(
+             check_library_ub,
+@@ -2081,7 +2107,13 @@
+         );
+ 
+         // SAFETY: Caller has to check that `0 <= mid <= self.len()`
+-        unsafe { (from_raw_parts(ptr, mid), from_raw_parts(ptr.add(mid), unchecked_sub(len, mid))) }
++        unsafe {
++            let ptr = (self as *const [T]) as *const T;
++            let left = &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(ptr, mid);
++            let right_ptr = crate::intrinsics::offset(ptr, mid);
++            let right = &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(right_ptr, unchecked_sub(len, mid));
++            (left, right)
++        }
+     }
+ 
+     /// Divides one mutable slice into two at an index, without doing bounds checking.
+@@ -2122,7 +2154,6 @@
+     #[track_caller]
+     pub const unsafe fn split_at_mut_unchecked(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
+         let len = self.len();
+-        let ptr = self.as_mut_ptr();
+ 
+         assert_unsafe_precondition!(
+             check_library_ub,
+@@ -2135,10 +2166,12 @@
+         // `[ptr; mid]` and `[mid; len]` are not overlapping, so returning a mutable reference
+         // is fine.
+         unsafe {
+-            (
+-                from_raw_parts_mut(ptr, mid),
+-                from_raw_parts_mut(ptr.add(mid), unchecked_sub(len, mid)),
+-            )
++            let ptr = (self as *mut [T]) as *mut T;
++            let left = &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(ptr, mid);
++            let right_ptr = crate::intrinsics::offset(ptr, mid);
++            let right =
++                &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(right_ptr, unchecked_sub(len, mid));
++            (left, right)
+         }
+     }
+ 
+@@ -2182,10 +2215,17 @@
+     #[inline]
+     #[must_use]
+     pub const fn split_at_checked(&self, mid: usize) -> Option<(&[T], &[T])> {
+-        if mid <= self.len() {
+-            // SAFETY: `[ptr; mid]` and `[mid; len]` are inside `self`, which
+-            // fulfills the requirements of `split_at_unchecked`.
+-            Some(unsafe { self.split_at_unchecked(mid) })
++        let len = self.len();
++        if mid <= len {
++            // SAFETY: `mid <= len` was just checked above.
++            unsafe {
++                let ptr = (self as *const [T]) as *const T;
++                let left = &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(ptr, mid);
++                let right_ptr = crate::intrinsics::offset(ptr, mid);
++                let right =
++                    &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(right_ptr, unchecked_sub(len, mid));
++                Some((left, right))
++            }
+         } else {
+             None
+         }
+@@ -2221,10 +2261,18 @@
+     #[inline]
+     #[must_use]
+     pub const fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut [T], &mut [T])> {
+-        if mid <= self.len() {
+-            // SAFETY: `[ptr; mid]` and `[mid; len]` are inside `self`, which
+-            // fulfills the requirements of `split_at_unchecked`.
+-            Some(unsafe { self.split_at_mut_unchecked(mid) })
++        let len = self.len();
++        if mid <= len {
++            // SAFETY: `mid <= len` was just checked above, so `[0..mid)` and `[mid..len)`
++            // are disjoint.
++            unsafe {
++                let ptr = (self as *mut [T]) as *mut T;
++                let left = &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(ptr, mid);
++                let right_ptr = crate::intrinsics::offset(ptr, mid);
++                let right =
++                    &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(right_ptr, unchecked_sub(len, mid));
++                Some((left, right))
++            }
+         } else {
+             None
+         }
+--- a/library/core/src/slice/raw.rs
++++ b/library/core/src/slice/raw.rs
+@@ -1,7 +1,7 @@
+ //! Free functions to create `&[T]` and `&mut [T]`.
+ 
+ use crate::ops::Range;
+-use crate::{array, ptr, ub_checks};
++use crate::{ptr, ub_checks};
+ 
+ /// Forms a slice from a pointer and a length.
+ ///
+@@ -196,20 +196,26 @@
+ }
+ 
+ /// Converts a reference to T into a slice of length 1 (without copying).
++#[inline]
+ #[stable(feature = "from_ref", since = "1.28.0")]
+ #[rustc_const_stable(feature = "const_slice_from_ref_shared", since = "1.63.0")]
+ #[rustc_diagnostic_item = "slice_from_ref"]
+ #[must_use]
+ pub const fn from_ref<T>(s: &T) -> &[T] {
+-    array::from_ref(s)
++    // SAFETY: `s` is a valid reference to a single initialized `T`.
++    // Build the 1-element slice directly via `aggregate_raw_ptr` rather than
++    // `array::from_ref`'s `*const T -> *const [T; 1]` window cast.
++    unsafe { &*crate::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(s as *const T, 1) }
+ }
+ 
+ /// Converts a reference to T into a slice of length 1 (without copying).
++#[inline]
+ #[stable(feature = "from_ref", since = "1.28.0")]
+ #[rustc_const_stable(feature = "const_slice_from_ref", since = "1.83.0")]
+ #[must_use]
+ pub const fn from_mut<T>(s: &mut T) -> &mut [T] {
+-    array::from_mut(s)
++    // SAFETY: `s` is a valid unique reference to a single initialized `T`.
++    unsafe { &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(s as *mut T, 1) }
+ }
+ 
+ /// Forms a slice from a pointer range.
+--- a/library/core/src/str/mod.rs
++++ b/library/core/src/str/mod.rs
+@@ -17,7 +17,7 @@
+ use crate::char::{self, EscapeDebugExtArgs};
+ use crate::hint::assert_unchecked;
+ use crate::range::Range;
+-use crate::slice::{self, SliceIndex};
++use crate::slice::SliceIndex;
+ use crate::ub_checks::assert_unsafe_precondition;
+ use crate::{ascii, mem};
+ 
+@@ -1011,7 +1011,6 @@
+     #[unstable(feature = "str_split_at_unchecked", issue = "165545")]
+     pub const unsafe fn split_at_unchecked(&self, mid: usize) -> (&str, &str) {
+         let len = self.len();
+-        let ptr = self.as_ptr();
+ 
+         assert_unsafe_precondition!(
+             check_library_ub,
+@@ -1021,10 +1020,14 @@
+ 
+         // SAFETY: caller guarantees `mid` is on a char boundary.
+         unsafe {
+-            (
+-                from_utf8_unchecked(slice::from_raw_parts(ptr, mid)),
+-                from_utf8_unchecked(slice::from_raw_parts(ptr.add(mid), len - mid)),
+-            )
++            let ptr = (self.as_bytes() as *const [u8]) as *const u8;
++            let left = &*crate::intrinsics::aggregate_raw_ptr::<*const [u8], _, _>(ptr, mid);
++            let right_ptr = crate::intrinsics::offset(ptr, mid);
++            let right = &*crate::intrinsics::aggregate_raw_ptr::<*const [u8], _, _>(
++                right_ptr,
++                crate::intrinsics::unchecked_sub(len, mid),
++            );
++            (from_utf8_unchecked(left), from_utf8_unchecked(right))
+         }
+     }
+ 
+@@ -1039,7 +1042,6 @@
+     #[unstable(feature = "str_split_at_unchecked", issue = "165545")]
+     pub const unsafe fn split_at_mut_unchecked(&mut self, mid: usize) -> (&mut str, &mut str) {
+         let len = self.len();
+-        let ptr = self.as_mut_ptr();
+ 
+         assert_unsafe_precondition!(
+             check_library_ub,
+@@ -1049,10 +1051,14 @@
+ 
+         // SAFETY: caller guarantees `mid` is on a char boundary.
+         unsafe {
+-            (
+-                from_utf8_unchecked_mut(slice::from_raw_parts_mut(ptr, mid)),
+-                from_utf8_unchecked_mut(slice::from_raw_parts_mut(ptr.add(mid), len - mid)),
+-            )
++            let ptr = (self.as_bytes_mut() as *mut [u8]) as *mut u8;
++            let left = &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [u8], _, _>(ptr, mid);
++            let right_ptr = crate::intrinsics::offset(ptr, mid);
++            let right = &mut *crate::intrinsics::aggregate_raw_ptr::<*mut [u8], _, _>(
++                right_ptr,
++                crate::intrinsics::unchecked_sub(len, mid),
++            );
++            (from_utf8_unchecked_mut(left), from_utf8_unchecked_mut(right))
+         }
+     }
+ 

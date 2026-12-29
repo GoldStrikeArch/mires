@@ -72,6 +72,9 @@ pub(super) struct ExternBuilderLayout<'a> {
     pub(super) raw_name: &'a str,
     pub(super) rename_mode: RenameProps,
     pub(super) builder: &'a Ident,
+    pub(super) lit_builder: &'a Ident,
+    pub(super) closure_builder: &'a Ident,
+    pub(super) closure0_builder: &'a Ident,
     pub(super) missing: &'a Ident,
     pub(super) set: &'a Ident,
     pub(super) slot_trait: &'a Ident,
@@ -96,7 +99,7 @@ impl ExternBuilderLayout<'_> {
         self.generics().builder_decl_tokens(self.req_type_params())
     }
 
-    fn builder_self_args(&self) -> TokenStream {
+    pub(super) fn builder_self_args(&self) -> TokenStream {
         self.generics()
             .builder_args_tokens(self.req_type_params().map(|tp| quote! { #tp }))
     }
@@ -128,6 +131,17 @@ impl ExternBuilderLayout<'_> {
                 ParamSlot::Required { .. } => None,
             })
     }
+
+    /// True when no declared prop uses a `data-*` or `aria-*` JS key. Mixin setters already
+    /// exclude all declared JS keys, so `__mires_extra_obj` keys are statically disjoint from
+    /// declared prop keys and declared props can be written directly onto `__mires_extra_obj`
+    /// without allocating a second props object + calling `Object.assign`.
+    fn extra_keys_disjoint(&self) -> bool {
+        self.item.params.iter().all(|p| {
+            let k = p.js_key(self.rename_mode);
+            !k.starts_with("data-") && !k.starts_with("aria-")
+        })
+    }
 }
 
 fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
@@ -148,6 +162,27 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
             }
         }
     });
+    let init_spread_obj = if layout.extra_keys_disjoint() {
+        quote! {
+            let __mires_obj = self
+                .__mires_extra_obj
+                .take()
+                .unwrap_or_else(::mires_react::__private::props_new);
+            #(#req_spread_flushes)*
+            #(#opt_spread_flushes)*
+            __mires_obj
+        }
+    } else {
+        quote! {
+            let __mires_obj = ::mires_react::__private::props_new();
+            #(#req_spread_flushes)*
+            #(#opt_spread_flushes)*
+            if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj.take() {
+                ::mires_react::__private::props_assign_obj(&__mires_obj, __mires_ex);
+            }
+            __mires_obj
+        }
+    };
     let spread_where = if layout.has_required() {
         let req_tps = layout.req_type_params();
         quote! { where #(#req_tps: #slot_trait_ident,)* }
@@ -156,7 +191,7 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
     };
     quote! {
         #[doc(hidden)]
-        #[inline]
+        #[inline(always)]
         #[allow(
             dead_code,
             reason = "called by rsx! {...spread} expansion on external components"
@@ -170,13 +205,7 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
             let __mires_sp = match self.__mires_spread_obj {
                 ::core::option::Option::Some(__mires_obj) => __mires_obj,
                 ::core::option::Option::None => {
-                    let __mires_obj = ::mires_react::__private::props_new();
-                    #(#req_spread_flushes)*
-                    #(#opt_spread_flushes)*
-                    if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj.take() {
-                        ::mires_react::__private::props_assign(&__mires_obj, __mires_ex);
-                    }
-                    __mires_obj
+                    #init_spread_obj
                 }
             };
             ::mires_react::__private::props_assign(&__mires_sp, __mires_extra);
@@ -208,6 +237,90 @@ fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
     }
 }
 
+fn emit_extern_companion_builders(layout: &ExternBuilderLayout<'_>) -> TokenStream {
+    let vis = &layout.item.vis;
+    let cfg_attrs = &layout.item.cfg_attrs;
+    let builder_decl_generics = layout.builder_decl_generics();
+    let builder_self_args = layout.builder_self_args();
+    let where_clause = layout.generics().where_clause_tokens();
+    let builder_ident = layout.builder;
+    let lit_builder_ident = layout.lit_builder;
+    let closure_builder_ident = layout.closure_builder;
+    let closure0_builder_ident = layout.closure0_builder;
+    let builder_ty = quote! { #builder_ident #builder_self_args };
+
+    quote! {
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated external React component string-literal props builder"
+        )]
+        #vis struct #lit_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #builder_decl_generics ::mires_react::__private::IntoLitBuilder
+            for #builder_ty
+        #where_clause
+        {
+            type LitBuilder = #lit_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_lit_builder(self) -> Self::LitBuilder {
+                #lit_builder_ident(self)
+            }
+        }
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated external React component closure props builder"
+        )]
+        #vis struct #closure_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #builder_decl_generics ::mires_react::__private::IntoClosureBuilder
+            for #builder_ty
+        #where_clause
+        {
+            type ClosureBuilder = #closure_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_closure_builder(self) -> Self::ClosureBuilder {
+                #closure_builder_ident(self)
+            }
+        }
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated external React component zero-arg closure props builder"
+        )]
+        #vis struct #closure0_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #builder_decl_generics ::mires_react::__private::IntoClosure0Builder
+            for #builder_ty
+        #where_clause
+        {
+            type Closure0Builder = #closure0_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_closure0_builder(self) -> Self::Closure0Builder {
+                #closure0_builder_ident(self)
+            }
+        }
+    }
+}
+
 pub(super) fn emit_extern_component(
     block: &ExternComponentsBlock,
     item: &ExternComponentItem,
@@ -225,6 +338,9 @@ pub(super) fn emit_extern_component(
 
     let getter_ident = format_ident!("__mires_ext_get_{raw_name}");
     let builder_ident = format_ident!("__MiresExtBuilder_{raw_name}");
+    let lit_builder_ident = format_ident!("__MiresExtLitBuilder_{raw_name}");
+    let closure_builder_ident = format_ident!("__MiresExtClosureBuilder_{raw_name}");
+    let closure0_builder_ident = format_ident!("__MiresExtClosure0Builder_{raw_name}");
     let missing_ident = format_ident!("__MiresExtMissing_{raw_name}");
     let set_ident = format_ident!("__MiresExtSet_{raw_name}");
     let slot_trait_ident = format_ident!("__MiresExtSlot_{raw_name}");
@@ -276,6 +392,9 @@ pub(super) fn emit_extern_component(
         raw_name: &raw_name,
         rename_mode,
         builder: &builder_ident,
+        lit_builder: &lit_builder_ident,
+        closure_builder: &closure_builder_ident,
+        closure0_builder: &closure0_builder_ident,
         missing: &missing_ident,
         set: &set_ident,
         slot_trait: &slot_trait_ident,
@@ -310,12 +429,63 @@ pub(super) fn emit_extern_component(
         generics.builder_args_tokens(layout.req_type_params().map(|_| quote! { #missing_ident }));
     let init_builder_ty = quote! { #builder_ident #init_builder_args };
 
-    let (required_impls, optional_methods) = emit_extern_builder_setters(&layout);
+    let builder_ty = quote! { #builder_ident #builder_self_args };
+    let setter_blocks = emit_extern_builder_setters(&layout);
     let mixin_methods = emit_mixin_prop_methods(
         &item.mixins,
         &mut explicit_rust_names,
         &mut explicit_js_keys,
+        &builder_ty,
     );
+    let required_main_impls = &setter_blocks.required_main_impls;
+    let required_lit_impls = &setter_blocks.required_lit_impls;
+    let required_closure_impls = &setter_blocks.required_closure_impls;
+    let required_closure0_impls = &setter_blocks.required_closure0_impls;
+    let optional_main_methods = &setter_blocks.optional_main_methods;
+    let optional_lit_methods = &setter_blocks.optional_lit_methods;
+    let optional_closure_methods = &setter_blocks.optional_closure_methods;
+    let optional_closure0_methods = &setter_blocks.optional_closure0_methods;
+    let mixin_main_methods = &mixin_methods.main;
+    let mixin_lit_methods = &mixin_methods.lit;
+    let mixin_closure_methods = &mixin_methods.closure;
+    let mixin_closure0_methods = &mixin_methods.closure0;
+
+    let optional_lit_impl = if !optional_lit_methods.is_empty() || !mixin_lit_methods.is_empty() {
+        quote! {
+            #(#cfg_attrs)*
+            impl #builder_decl_generics #lit_builder_ident<#builder_ty> #where_clause {
+                #(#optional_lit_methods)*
+                #(#mixin_lit_methods)*
+            }
+        }
+    } else {
+        quote! {}
+    };
+    let optional_closure_impl =
+        if !optional_closure_methods.is_empty() || !mixin_closure_methods.is_empty() {
+            quote! {
+                #(#cfg_attrs)*
+                impl #builder_decl_generics #closure_builder_ident<#builder_ty> #where_clause {
+                    #(#optional_closure_methods)*
+                    #(#mixin_closure_methods)*
+                }
+            }
+        } else {
+            quote! {}
+        };
+    let optional_closure0_impl =
+        if !optional_closure0_methods.is_empty() || !mixin_closure0_methods.is_empty() {
+            quote! {
+                #(#cfg_attrs)*
+                impl #builder_decl_generics #closure0_builder_ident<#builder_ty> #where_clause {
+                    #(#optional_closure0_methods)*
+                    #(#mixin_closure0_methods)*
+                }
+            }
+        } else {
+            quote! {}
+        };
+    let companion_builders = emit_extern_companion_builders(&layout);
     let spread_method = emit_extern_spread_method(&layout);
     let build_impl = emit_extern_build_impl(&layout);
     let render_methods = emit_extern_render_methods(&getter_ident);
@@ -354,14 +524,23 @@ pub(super) fn emit_extern_component(
             #(#builder_phantom_fields,)*
         }
 
-        #(#required_impls)*
+        #companion_builders
+
+        #(#required_main_impls)*
+        #(#required_lit_impls)*
+        #(#required_closure_impls)*
+        #(#required_closure0_impls)*
 
         #(#cfg_attrs)*
-        impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
+        impl #builder_decl_generics #builder_ty #where_clause {
             #spread_method
-            #(#optional_methods)*
-            #(#mixin_methods)*
+            #(#optional_main_methods)*
+            #(#mixin_main_methods)*
         }
+
+        #optional_lit_impl
+        #optional_closure_impl
+        #optional_closure0_impl
 
         #build_impl
 
@@ -537,13 +716,42 @@ fn emit_extern_build_impl(layout: &ExternBuilderLayout<'_>) -> TokenStream {
             };
             (__mires_props, false)
         }
+    } else if layout.extra_keys_disjoint() {
+        let all_req_sets_ex = req_fields.iter().map(|(fid, js_key)| {
+            quote! {
+                ::mires_react::__private::prop_set(&__mires_ex, #js_key, self.#fid);
+            }
+        });
+        let all_opt_sets_ex = opt_fields.iter().map(|(fid, js_key)| {
+            quote! {
+                if let ::core::option::Option::Some(__mires_ov) = self.#fid {
+                    ::mires_react::__private::prop_set(&__mires_ex, #js_key, __mires_ov);
+                }
+            }
+        });
+        quote! {
+            let __mires_props = match self.__mires_extra_obj {
+                ::core::option::Option::Some(__mires_ex) => {
+                    #(#all_req_sets_ex)*
+                    #(#all_opt_sets_ex)*
+                    __mires_ex
+                }
+                ::core::option::Option::None => {
+                    let __mires_props = ::mires_react::__private::#obj_fn(#(#inline_obj_args),*);
+                    #(#overflow_req_sets)*
+                    #(#opt_sets)*
+                    __mires_props
+                }
+            };
+            (__mires_props, false)
+        }
     } else {
         quote! {
             let __mires_props = ::mires_react::__private::#obj_fn(#(#inline_obj_args),*);
             #(#overflow_req_sets)*
             #(#opt_sets)*
             if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj {
-                ::mires_react::__private::props_assign(&__mires_props, __mires_ex);
+                ::mires_react::__private::props_assign_obj(&__mires_props, __mires_ex);
             }
             (__mires_props, false)
         }

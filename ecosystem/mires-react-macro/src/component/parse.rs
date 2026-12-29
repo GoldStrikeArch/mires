@@ -1,15 +1,210 @@
 //! Attribute parsing, signature validation, and parameter extraction for `#[component]`.
 
+use std::collections::BTreeSet;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, FnArg, Ident, ItemFn, LitStr, Pat, Token, Type};
+use syn::{
+    Attribute, FnArg, GenericArgument, Ident, ItemFn, LitStr, Pat, PathArguments, Token, Type,
+};
 
 use crate::props_common::{
-    option_inner_type, parse_props_mixin_list, PropDefault, PropShape, PropsMixin, RenameProps,
+    option_inner_type, parse_props_mixin_list, unwrap_type_group, PropDefault, PropShape,
+    PropsMixin, RenameProps,
 };
+
+/// ECMAScript strict-mode reserved words plus strict parameter restricted bindings (`arguments`,
+/// `eval`), sorted for binary search (mirrors `mires_marker_abi::export::is_js_param_reserved_word`).
+const JS_PARAM_RESERVED_WORDS: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+fn is_js_param_reserved_word(ident: &str) -> bool {
+    JS_PARAM_RESERVED_WORDS.binary_search(&ident).is_ok()
+}
+
+fn validate_callback_param_ident(name: &str, span: Span) -> syn::Result<()> {
+    if name.is_empty() {
+        return Err(syn::Error::new(
+            span,
+            "callback parameter name in `#[prop(arg = \"..\")]` / `#[prop(args(..))]` must not be empty",
+        ));
+    }
+    if is_js_param_reserved_word(name) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` is a JavaScript reserved word and cannot be used as a callback \
+                 parameter name"
+            ),
+        ));
+    }
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if !valid {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` is not a valid JavaScript parameter identifier: it must start with an \
+                 ASCII letter, `_`, or `$`, and contain only ASCII alphanumerics, `_`, or `$`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn unwrap_type_parens(mut ty: &Type) -> &Type {
+    loop {
+        ty = unwrap_type_group(ty);
+        if let Type::Paren(paren) = ty {
+            ty = &paren.elem;
+        } else {
+            return ty;
+        }
+    }
+}
+
+fn callback_param_arity(ty: &Type) -> Option<usize> {
+    let inner = option_inner_type(ty).unwrap_or(ty);
+    let Type::Path(type_path) = unwrap_type_parens(inner) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
+    let last = segments.last()?;
+    let ident = last.ident.to_string();
+    match ident.as_str() {
+        "Callback" => {
+            let matches_path = match segments.as_slice() {
+                [_] => true,
+                [a, _] => matches!(
+                    a.ident.to_string().as_str(),
+                    "mires_react" | "events" | "prelude" | "crate"
+                ),
+                [a, b, _] => {
+                    matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                        && matches!(
+                            b.ident.to_string().as_str(),
+                            "events" | "prelude" | "__private"
+                        )
+                }
+                _ => false,
+            };
+            if !matches_path {
+                return None;
+            }
+            match &last.arguments {
+                PathArguments::None => Some(0),
+                PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
+                    match args.args.first()? {
+                        GenericArgument::Type(arg_ty) => Some(match unwrap_type_parens(arg_ty) {
+                            Type::Tuple(tuple) if tuple.elems.len() <= 4 => tuple.elems.len(),
+                            _ => 1,
+                        }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        "JsCallback" | "JsFn" | "DisposableCallback" => {
+            let PathArguments::AngleBracketed(args) = &last.arguments else {
+                return None;
+            };
+            let first_ty = args.args.iter().find_map(|arg| match arg {
+                GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })?;
+            Some(match unwrap_type_parens(first_ty) {
+                Type::Tuple(tuple) => tuple.elems.len(),
+                _ => 1,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn validate_callback_param_arity(ty: &Type, names: &[String], span: Span) -> syn::Result<()> {
+    let Some(expected) = callback_param_arity(ty) else {
+        return Err(syn::Error::new(
+            span,
+            "`#[prop(arg = \"..\")]` / `#[prop(args(..))]` can only be used on callback \
+             parameters (`Callback`, `JsCallback`, `JsFn`, `DisposableCallback`, or `Option<...>`)",
+        ));
+    };
+    let actual = names.len();
+    if actual != expected {
+        let expected_noun = if expected == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        let actual_noun = if actual == 1 { "name" } else { "names" };
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "callback takes {expected} {expected_noun}, but {actual} parameter {actual_noun} \
+                 were provided"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RenderMode {
@@ -368,8 +563,14 @@ impl RestPropsKind {
 }
 
 pub(super) enum ComponentParamKind {
-    Declared { shape: Box<PropShape>, into: bool },
-    Rest { kind: RestPropsKind },
+    Declared {
+        shape: Box<PropShape>,
+        into: bool,
+        arg_names: Option<Vec<String>>,
+    },
+    Rest {
+        kind: RestPropsKind,
+    },
 }
 
 pub(super) struct ComponentParam {
@@ -394,7 +595,7 @@ impl ComponentParam {
 
     pub(super) fn declared_shape(&self) -> Option<(&PropShape, bool)> {
         match &self.kind {
-            ComponentParamKind::Declared { shape, into } => Some((shape, *into)),
+            ComponentParamKind::Declared { shape, into, .. } => Some((shape, *into)),
             ComponentParamKind::Rest { .. } => None,
         }
     }
@@ -430,6 +631,8 @@ enum PropAttrEntry {
     Default(Span, Option<syn::Expr>),
     Rest(Span),
     Mixin(Span, PropsMixin),
+    Arg(Span, LitStr),
+    Args(Span, Vec<LitStr>),
 }
 
 impl Parse for PropAttrEntry {
@@ -493,11 +696,44 @@ impl Parse for PropAttrEntry {
                 }
                 Ok(Self::Mixin(key.span(), PropsMixin::Svg))
             }
+            "arg" => {
+                if !input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`arg` in `#[prop(...)]` requires a parameter name string, \
+                         e.g. `#[prop(arg = \"next\")]`",
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                let lit: LitStr = input.parse()?;
+                Ok(Self::Arg(lit.span(), lit))
+            }
+            "args" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "use `#[prop(args(\"a\", \"b\"))]` with parentheses, or \
+                         `#[prop(arg = \"a\")]` for a single parameter",
+                    ));
+                }
+                if !input.peek(syn::token::Paren) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`args` in `#[prop(...)]` requires a parenthesized list of parameter names, \
+                         e.g. `#[prop(args(\"min\", \"max\"))]`",
+                    ));
+                }
+                let content;
+                let paren = syn::parenthesized!(content in input);
+                let lits: Punctuated<LitStr, Token![,]> = Punctuated::parse_terminated(&content)?;
+                Ok(Self::Args(paren.span.join(), lits.into_iter().collect()))
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
                     "unknown `#[prop(...)]` argument `{other}`; expected `into`, `default`, \
-                     `default = <expr>`, `rest`, `html`, `html = \"tag\"`, or `svg`"
+                     `default = <expr>`, `rest`, `html`, `html = \"tag\"`, `svg`, \
+                     `arg = \"..\"`, or `args(..)`"
                 ),
             )),
         }
@@ -510,6 +746,7 @@ struct ParsedParamAttrs {
     into_span: Option<Span>,
     default: Option<(Span, PropDefault)>,
     rest: Option<(Span, RestPropsKind)>,
+    arg_names: Option<(Span, Vec<String>)>,
 }
 
 fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs> {
@@ -518,6 +755,7 @@ fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs>
     let mut into_span: Option<Span> = None;
     let mut default: Option<(Span, PropDefault)> = None;
     let mut rest: Option<(Span, RestPropsKind)> = None;
+    let mut arg_names: Option<(Span, Vec<String>)> = None;
     let mut kept = Vec::with_capacity(attrs.len());
 
     for attr in attrs.drain(..) {
@@ -557,7 +795,7 @@ fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs>
                 return Err(syn::Error::new(
                     attr.span(),
                     "`#[prop(...)]` requires at least one argument (`into`, `default`, \
-                     `default = <expr>`, or `rest`)",
+                     `default = <expr>`, `rest`, `arg = \"..\"`, or `args(..)`)",
                 ));
             }
             let mut local_rest: Option<Span> = None;
@@ -608,6 +846,43 @@ fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs>
                         }
                         local_mixin = Some((span, mixin));
                     }
+                    PropAttrEntry::Arg(span, lit) => {
+                        if arg_names.is_some() {
+                            return Err(syn::Error::new(
+                                span,
+                                "duplicate callback parameter names: specify either `arg = \"..\"` \
+                                 or `args(..)` once in `#[prop(...)]`",
+                            ));
+                        }
+                        let value = lit.value();
+                        validate_callback_param_ident(&value, lit.span())?;
+                        arg_names = Some((span, vec![value]));
+                    }
+                    PropAttrEntry::Args(span, lits) => {
+                        if arg_names.is_some() {
+                            return Err(syn::Error::new(
+                                span,
+                                "duplicate callback parameter names: specify either `arg = \"..\"` \
+                                 or `args(..)` once in `#[prop(...)]`",
+                            ));
+                        }
+                        let mut names = Vec::with_capacity(lits.len());
+                        let mut seen = BTreeSet::new();
+                        for lit in lits {
+                            let value = lit.value();
+                            validate_callback_param_ident(&value, lit.span())?;
+                            if !seen.insert(value.clone()) {
+                                return Err(syn::Error::new(
+                                    lit.span(),
+                                    format!(
+                                        "duplicate callback parameter name `{value}` in `#[prop(args(..))]`"
+                                    ),
+                                ));
+                            }
+                            names.push(value);
+                        }
+                        arg_names = Some((span, names));
+                    }
                 }
             }
             if let Some(rest_span) = local_rest {
@@ -642,6 +917,13 @@ fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs>
                  rest props always default to an empty `RestProps`",
             ));
         }
+        if let Some((arg_span, _)) = &arg_names {
+            return Err(syn::Error::new(
+                *arg_span,
+                "cannot combine rest props (`#[prop(rest)]` / `#[props(...)]`) with \
+                 `#[prop(arg = \"..\")]` / `#[prop(args(..))]`",
+            ));
+        }
         let _ = rest_span;
     }
 
@@ -652,6 +934,7 @@ fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs>
         into_span,
         default,
         rest,
+        arg_names,
     })
 }
 
@@ -752,10 +1035,17 @@ pub(super) fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentP
                     saw_rest = true;
                     ComponentParamKind::Rest { kind: rest_kind }
                 } else {
+                    let arg_names = if let Some((arg_span, names)) = parsed.arg_names {
+                        validate_callback_param_arity(&ty, &names, arg_span)?;
+                        Some(names)
+                    } else {
+                        None
+                    };
                     let shape = PropShape::from_type(ty.clone(), parsed.default.map(|(_, d)| d));
                     ComponentParamKind::Declared {
                         shape: Box::new(shape),
                         into: parsed.into,
+                        arg_names,
                     }
                 };
                 let _ = parsed.into_span;

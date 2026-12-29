@@ -70,13 +70,15 @@ impl ReactMemoPresence {
     const REACT_HOOK: u8 = 1 << 4;
     const ISLAND_DISPATCH_MARKER: u8 = 1 << 5;
     const NO_MEMO_MARKER: u8 = 1 << 6;
+    const CALLBACK: u8 = 1 << 7;
     const ALL: u8 = Self::BOX_NEW
         | Self::ANY_HOST_BOX
         | Self::SLOT_SET
         | Self::MEMO_CACHE_ALLOC
         | Self::REACT_HOOK
         | Self::ISLAND_DISPATCH_MARKER
-        | Self::NO_MEMO_MARKER;
+        | Self::NO_MEMO_MARKER
+        | Self::CALLBACK;
 
     #[inline]
     const fn has(self, flag: u8) -> bool {
@@ -134,6 +136,13 @@ fn scan_presence(
                                 }
                                 HostIntrinsic::NoMemo => {
                                     p.set(ReactMemoPresence::NO_MEMO_MARKER);
+                                }
+                                HostIntrinsic::Callback0
+                                | HostIntrinsic::Callback1
+                                | HostIntrinsic::Callback2
+                                | HostIntrinsic::Callback3
+                                | HostIntrinsic::Callback4 => {
+                                    p.set(ReactMemoPresence::CALLBACK);
                                 }
                                 _ => {}
                             }
@@ -802,7 +811,7 @@ pub(crate) fn run_with_rcfree_cached(
         }
         if (presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC)
             || !stats.memo_scopes_by_fn.is_empty())
-            && presence.has(ReactMemoPresence::BOX_NEW)
+            && presence.has(ReactMemoPresence::BOX_NEW | ReactMemoPresence::CALLBACK)
         {
             let (cb_touched, cb_counts) = crate::profile::time("react_memo.callbacks", || {
                 if let (Some(cache), Some(ds), Some((items_d, _, _, live_d, meta_d))) =

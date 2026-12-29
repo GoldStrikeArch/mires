@@ -63,4 +63,32 @@ for (const compiler of ['mires-v2']) {
     assert.notEqual(broken, source)
     assert.throws(() => getterContract(runtime(broken)), /then getter must run once/)
   })
+  test(`${compiler}: cb_replace stabilizes callback identity and resists Object.prototype.$f pollution`, () => {
+    const extracted = minimalShim(['__rt.cb_replace(fn, prev)'], source)
+    assert.deepEqual(extracted.names, ['cb_replace'])
+    const context = vm.createContext({})
+    vm.runInContext(extracted.source, context)
+    const { cb_replace } = context.__rt
+
+    const sentinel = Symbol.for('react.memo_cache_sentinel')
+    const w1 = cb_replace((a, b) => a + b, sentinel)
+    assert.equal(typeof w1, 'function')
+    assert.equal(w1(2, 3), 5)
+
+    const w2 = cb_replace((a, b) => a * b, w1)
+    assert.strictEqual(w2, w1)
+    assert.equal(w1(2, 3), 6)
+
+    // Polluting Object.prototype.$f must not trick cb_replace into mutating an unrelated function.
+    const plain = (x) => x + 10
+    vm.runInContext('Object.prototype.$f = () => -1;', context)
+    try {
+      const w3 = cb_replace((x) => x + 20, plain)
+      assert.notStrictEqual(w3, plain)
+      assert.equal(w3(5), 25)
+      assert.equal(plain(5), 15)
+    } finally {
+      vm.runInContext('delete Object.prototype.$f;', context)
+    }
+  })
 }

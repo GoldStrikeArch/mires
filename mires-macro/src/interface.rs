@@ -3,14 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::descriptor::{Descriptor, IndexedRoot, JsOp, MemberRoot, ReturnKind};
-use mires_marker_abi::export::{RenameRule, OPAQUE_TS_CONST_NAME};
+use mires_marker_abi::export::{
+    is_js_param_reserved_word, is_ts_default_param_reserved_word, RenameRule, OPAQUE_TS_CONST_NAME,
+};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Item, Path,
+    Attribute, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Item, LitStr, Path,
     PathArguments, Token, Type, TypePath, Visibility,
 };
 
@@ -145,6 +147,9 @@ enum FieldJsEntry {
     Rename(Span, String),
     Mutable(Span),
     Readonly(Span),
+    NoGetter(Span),
+    Arg(Span, String),
+    Args(Span, Vec<(Span, String)>),
 }
 
 impl Parse for FieldJsEntry {
@@ -168,11 +173,42 @@ impl Parse for FieldJsEntry {
                 reject_flag_value(key.span(), input, "readonly", Some("js"))?;
                 Ok(Self::Readonly(key.span()))
             }
+            "no_getter" => {
+                reject_flag_value(key.span(), input, "no_getter", Some("js"))?;
+                Ok(Self::NoGetter(key.span()))
+            }
+            "arg" => {
+                let lit = parse_required_str(
+                    key.span(),
+                    input,
+                    "`arg` in field `#[js(..)]` requires a JavaScript parameter name \
+                     string, e.g. `#[js(arg = \"value\")]`",
+                )?;
+                Ok(Self::Arg(lit.span(), lit.value()))
+            }
+            "args" => {
+                if !input.peek(syn::token::Paren) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`args` in field `#[js(..)]` requires parenthesized parameter name \
+                         strings, e.g. `#[js(args(\"a\", \"b\"))]`",
+                    ));
+                }
+                let content;
+                syn::parenthesized!(content in input);
+                let lits = Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?;
+                let names = lits
+                    .into_iter()
+                    .map(|lit| (lit.span(), lit.value()))
+                    .collect();
+                Ok(Self::Args(key.span(), names))
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
                     "unknown `#[js_interface]` field attribute `{other}`; expected \
-                     `rename = \"..\"`, `mutable`, or `readonly`"
+                     `rename = \"..\"`, `mutable`, `readonly`, `no_getter`, `arg = \"..\"`, or \
+                     `args(\"..\", ..)`"
                 ),
             )),
         }
@@ -186,11 +222,50 @@ enum FieldMutability {
     Readonly,
 }
 
+/// Explicit callback parameter naming supplied via `#[js(arg = "..")]` or `#[js(args(..))]`.
+enum CallbackArgNamesAttr {
+    Single { span: Span, name: String },
+    List { span: Span, names: Vec<String> },
+}
+
+impl CallbackArgNamesAttr {
+    fn span(&self) -> Span {
+        match self {
+            Self::Single { span, .. } | Self::List { span, .. } => *span,
+        }
+    }
+
+    fn into_names(self) -> Vec<String> {
+        match self {
+            Self::Single { name, .. } => vec![name],
+            Self::List { names, .. } => names,
+        }
+    }
+}
+
 /// Parsed field-level `#[js(..)]` options for one `#[js_interface]` field.
 #[derive(Default)]
 struct FieldJsOpts {
     rename: Option<(Span, String)>,
     mutability: Option<FieldMutability>,
+    no_getter: Option<Span>,
+    callback_args: Option<CallbackArgNamesAttr>,
+}
+
+fn validate_callback_param_name(span: Span, name: &str, attr_name: &str) -> syn::Result<()> {
+    if !is_js_ident(name) {
+        return Err(syn::Error::new(
+            span,
+            format!("`{attr_name}` parameter `{name}` is not a valid JavaScript identifier"),
+        ));
+    }
+    if is_js_param_reserved_word(name) {
+        return Err(syn::Error::new(
+            span,
+            format!("`{attr_name}` parameter `{name}` is a reserved JavaScript keyword"),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
@@ -241,6 +316,46 @@ fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
                         ));
                     }
                 },
+                FieldJsEntry::NoGetter(span) => {
+                    if opts.no_getter.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `no_getter` in `#[js(..)]`",
+                        ));
+                    }
+                    opts.no_getter = Some(span);
+                }
+                FieldJsEntry::Arg(span, value) => {
+                    if opts.callback_args.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate callback parameter naming (`arg`/`args`) in `#[js(..)]`",
+                        ));
+                    }
+                    validate_callback_param_name(span, &value, "arg")?;
+                    opts.callback_args = Some(CallbackArgNamesAttr::Single { span, name: value });
+                }
+                FieldJsEntry::Args(span, pairs) => {
+                    if opts.callback_args.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate callback parameter naming (`arg`/`args`) in `#[js(..)]`",
+                        ));
+                    }
+                    let mut seen = BTreeSet::new();
+                    let mut names = Vec::with_capacity(pairs.len());
+                    for (name_span, name) in pairs {
+                        validate_callback_param_name(name_span, &name, "args")?;
+                        if !seen.insert(name.clone()) {
+                            return Err(syn::Error::new(
+                                name_span,
+                                format!("duplicate callback parameter name `{name}` in `#[js(args(..))]`"),
+                            ));
+                        }
+                        names.push(name);
+                    }
+                    opts.callback_args = Some(CallbackArgNamesAttr::List { span, names });
+                }
             }
         }
     }
@@ -364,6 +479,8 @@ struct InterfaceField {
     lowering: FieldValueLowering,
     js_key: String,
     mutability: FieldMutability,
+    no_getter: bool,
+    callback_arg_names: Option<Vec<String>>,
     docs: Vec<Attribute>,
     cfg_attrs: Vec<TokenStream>,
 }
@@ -401,6 +518,60 @@ impl InterfaceField {
     }
 }
 
+/// Returns whether `bounds` syntactically mention any type parameter in `type_params` (or
+/// contain an opaque `Verbatim` bound, failing closed).
+fn bounds_mention_any_param(
+    bounds: &Punctuated<syn::TypeParamBound, Token![+]>,
+    type_params: &BTreeSet<String>,
+) -> bool {
+    if type_params.is_empty() {
+        return false;
+    }
+    bounds.iter().any(|bound| match bound {
+        syn::TypeParamBound::Trait(tb) => tb.path.segments.iter().any(|seg| match &seg.arguments {
+            PathArguments::None => false,
+            PathArguments::AngleBracketed(bracketed) => {
+                bracketed.args.iter().any(|arg| match arg {
+                    GenericArgument::Type(inner) => type_mentions_any_param(inner, type_params),
+                    GenericArgument::AssocType(assoc) => {
+                        type_mentions_any_param(&assoc.ty, type_params)
+                            || assoc.generics.as_ref().is_some_and(|g| {
+                                g.args.iter().any(|ga| match ga {
+                                    GenericArgument::Type(inner) => {
+                                        type_mentions_any_param(inner, type_params)
+                                    }
+                                    GenericArgument::AssocType(inner) => {
+                                        type_mentions_any_param(&inner.ty, type_params)
+                                    }
+                                    GenericArgument::Constraint(c) => {
+                                        bounds_mention_any_param(&c.bounds, type_params)
+                                    }
+                                    _ => false,
+                                })
+                            })
+                    }
+                    GenericArgument::Constraint(c) => {
+                        bounds_mention_any_param(&c.bounds, type_params)
+                    }
+                    _ => false,
+                })
+            }
+            PathArguments::Parenthesized(paren) => {
+                paren
+                    .inputs
+                    .iter()
+                    .any(|input| type_mentions_any_param(input, type_params))
+                    || matches!(
+                        &paren.output,
+                        syn::ReturnType::Type(_, ret) if type_mentions_any_param(ret, type_params)
+                    )
+            }
+        }),
+        syn::TypeParamBound::Lifetime(_) | syn::TypeParamBound::PreciseCapture(_) => false,
+        _ => true,
+    })
+}
+
 /// Returns whether `ty` syntactically mentions any type parameter in `type_params`.
 fn type_mentions_any_param(ty: &Type, type_params: &BTreeSet<String>) -> bool {
     if type_params.is_empty() {
@@ -433,6 +604,9 @@ fn type_mentions_any_param(ty: &Type, type_params: &BTreeSet<String>) -> bool {
                             }
                             GenericArgument::AssocType(assoc) => {
                                 type_mentions_any_param(&assoc.ty, type_params)
+                            }
+                            GenericArgument::Constraint(c) => {
+                                bounds_mention_any_param(&c.bounds, type_params)
                             }
                             _ => false,
                         })
@@ -468,6 +642,8 @@ fn type_mentions_any_param(ty: &Type, type_params: &BTreeSet<String>) -> bool {
                     syn::ReturnType::Type(_, ret) if type_mentions_any_param(ret, type_params)
                 )
         }
+        Type::TraitObject(obj) => bounds_mention_any_param(&obj.bounds, type_params),
+        Type::ImplTrait(imp) => bounds_mention_any_param(&imp.bounds, type_params),
         _ => false,
     }
 }
@@ -487,7 +663,7 @@ fn classify_field_lowering(core_ty: &Type, type_params: &BTreeSet<String>) -> Fi
                     };
                 }
                 return match ident.as_str() {
-                    "HostBox" | "TypedPromise" => FieldValueLowering::AsValue,
+                    "HostBox" | "TypedPromise" | "JsCallback" => FieldValueLowering::AsValue,
                     "DisposableCallback" => FieldValueLowering::DisposableCallback,
                     "JsArray" => FieldValueLowering::JsArray,
                     "JsFn" => FieldValueLowering::HostValue {
@@ -533,6 +709,32 @@ fn parse_fields(
     Ok(parsed)
 }
 
+/// If `core_ty` names a callback handle (`JsFn`, `JsCallback`, or `DisposableCallback`),
+/// returns its parameter arity from the first generic argument tuple.
+fn callback_field_arity(core_ty: &Type) -> Option<usize> {
+    let Type::Path(type_path) = unwrap_type_parens(core_ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    if !matches!(
+        last.ident.to_string().as_str(),
+        "JsFn" | "JsCallback" | "DisposableCallback"
+    ) {
+        return None;
+    }
+    let type_args = angle_type_args(&last.arguments);
+    Some(match type_args.first() {
+        Some(args_ty) => match unwrap_type_parens(args_ty) {
+            Type::Tuple(tuple) => tuple.elems.len(),
+            _ => 1,
+        },
+        None => 0,
+    })
+}
+
 fn parse_one_field(
     field: &Field,
     args: &InterfaceAttr,
@@ -555,6 +757,41 @@ fn parse_one_field(
         FieldMutability::Readonly
     });
     let field_ty = FieldType::from_type(field.ty.clone());
+    let callback_arg_names = if let Some(cb_attr) = opts.callback_args {
+        let Some(arity) = callback_field_arity(field_ty.core()) else {
+            return Err(syn::Error::new(
+                cb_attr.span(),
+                "`#[js(arg = \"..\")]` / `#[js(args(..))]` can only be used on callback fields \
+                 (`JsFn`, `JsCallback`, or `DisposableCallback`)",
+            ));
+        };
+        let span = cb_attr.span();
+        match &cb_attr {
+            CallbackArgNamesAttr::Single { .. } if arity != 1 => {
+                return Err(syn::Error::new(
+                    span,
+                    format!(
+                        "`#[js(arg = \"..\")]` requires a single-argument callback, but field \
+                         `{raw_name}` takes {arity} argument(s)"
+                    ),
+                ));
+            }
+            CallbackArgNamesAttr::List { names, .. } if names.len() != arity => {
+                return Err(syn::Error::new(
+                    span,
+                    format!(
+                        "`#[js(args(..))]` specified {} parameter name(s), but callback field \
+                         `{raw_name}` takes {arity} argument(s)",
+                        names.len()
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        Some(cb_attr.into_names())
+    } else {
+        None
+    };
     let lowering = classify_field_lowering(field_ty.core(), type_params);
     let docs = field
         .attrs
@@ -572,6 +809,8 @@ fn parse_one_field(
         lowering,
         js_key,
         mutability,
+        no_getter: opts.no_getter.is_some(),
+        callback_arg_names,
         docs,
         cfg_attrs,
     })
@@ -634,22 +873,128 @@ fn angle_type_args(args: &PathArguments) -> Vec<&Type> {
         .collect()
 }
 
-/// Formats the `(arg0: A, ...) => Ret` TypeScript function type shared by `JsFn` and
-/// `DisposableCallback`.
-fn format_ts_fn_type(type_args: &[&Type], type_params: &BTreeSet<String>) -> String {
-    let params = match type_args.first() {
-        Some(args_ty) => match unwrap_type_parens(args_ty) {
-            Type::Tuple(tuple) => tuple
-                .elems
-                .iter()
-                .enumerate()
-                .map(|(idx, elem)| format!("arg{idx}: {}", rust_type_to_ts(elem, type_params)))
-                .collect::<Vec<_>>()
-                .join(", "),
-            other => format!("arg0: {}", rust_type_to_ts(other, type_params)),
-        },
-        None => String::new(),
+/// Converts a PascalCase / acronym Rust type identifier (e.g. `User`, `MouseEvent`,
+/// `HTMLElement`, `URL`) into a `lowerCamelCase` JS parameter name.
+fn pascal_to_lower_camel(ident: &str) -> String {
+    let chars: Vec<char> = ident.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(ident.len());
+    let mut i = 0usize;
+    while i < chars.len() && chars[i].is_ascii_uppercase() {
+        let next_is_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+        if i > 0 && next_is_lower {
+            break;
+        }
+        out.push(chars[i].to_ascii_lowercase());
+        i += 1;
+    }
+    for &ch in &chars[i..] {
+        out.push(ch);
+    }
+    out
+}
+
+/// Computes the Option B default parameter name for an unnamed single-argument callback:
+/// `"value"` for primitives, built-ins, standard wrappers, and generic type parameters, or
+/// `lowerCamelCase` of user-defined named types (falling back to `"value"` if reserved).
+fn default_single_callback_param_name(arg_ty: &Type, type_params: &BTreeSet<String>) -> String {
+    let Type::Path(type_path) = unwrap_type_parens(arg_ty) else {
+        return "value".to_owned();
     };
+    if type_path.qself.is_some() {
+        return "value".to_owned();
+    }
+    let Some(last) = type_path.path.segments.last() else {
+        return "value".to_owned();
+    };
+    let ident = last.ident.to_string();
+    if type_path.path.segments.len() == 1
+        && matches!(last.arguments, PathArguments::None)
+        && type_params.contains(&ident)
+    {
+        return "value".to_owned();
+    }
+    if matches!(
+        ident.as_str(),
+        "bool"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "char"
+            | "str"
+            | "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "JsString"
+            | "JsValue"
+            | "JsObject"
+            | "JsArray"
+            | "JsUint8Array"
+            | "JsFn"
+            | "JsCallback"
+            | "DisposableCallback"
+            | "HostHandle"
+            | "HostBox"
+            | "Promise"
+            | "TypedPromise"
+    ) {
+        return "value".to_owned();
+    }
+    let candidate = pascal_to_lower_camel(&ident);
+    if is_js_ident(&candidate) && !is_ts_default_param_reserved_word(&candidate) {
+        candidate
+    } else {
+        "value".to_owned()
+    }
+}
+
+/// Formats the `(param: A, ...) => Ret` TypeScript function type shared by `JsFn`, `JsCallback`,
+/// and `DisposableCallback`, applying Option B parameter naming.
+fn format_ts_fn_type(
+    type_args: &[&Type],
+    type_params: &BTreeSet<String>,
+    explicit_arg_names: Option<&[String]>,
+) -> String {
+    let elems: Vec<&Type> = match type_args.first() {
+        Some(args_ty) => match unwrap_type_parens(args_ty) {
+            Type::Tuple(tuple) => tuple.elems.iter().collect(),
+            other => vec![other],
+        },
+        None => Vec::new(),
+    };
+    let params = elems
+        .iter()
+        .enumerate()
+        .map(|(idx, elem)| {
+            let param_name = if let Some(names) = explicit_arg_names {
+                names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{idx}"))
+            } else if elems.len() == 1 {
+                default_single_callback_param_name(elem, type_params)
+            } else {
+                format!("arg{idx}")
+            };
+            format!("{param_name}: {}", rust_type_to_ts(elem, type_params))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let ret = match type_args.get(1) {
         Some(ret_ty) if is_unit_type(ret_ty) => "void".to_owned(),
         Some(ret_ty) => rust_type_to_ts(ret_ty, type_params),
@@ -660,6 +1005,14 @@ fn format_ts_fn_type(type_args: &[&Type], type_params: &BTreeSet<String>) -> Str
 
 /// Synthesizes a TypeScript type spelling for a Rust field type without requiring `TyCtxt`.
 fn rust_type_to_ts(ty: &Type, type_params: &BTreeSet<String>) -> String {
+    rust_type_to_ts_with_fn_args(ty, type_params, None)
+}
+
+fn rust_type_to_ts_with_fn_args(
+    ty: &Type,
+    type_params: &BTreeSet<String>,
+    explicit_fn_args: Option<&[String]>,
+) -> String {
     match unwrap_type_parens(ty) {
         Type::Never(_) => "never".to_owned(),
         Type::Tuple(tuple) if tuple.elems.is_empty() => "undefined".to_owned(),
@@ -742,11 +1095,13 @@ fn rust_type_to_ts(ty: &Type, type_params: &BTreeSet<String>) -> String {
                         format!("{inner} | undefined")
                     }
                 }
-                "JsFn" => format_ts_fn_type(&type_args, type_params),
+                "JsFn" | "JsCallback" => {
+                    format_ts_fn_type(&type_args, type_params, explicit_fn_args)
+                }
                 "DisposableCallback" => {
                     format!(
                         "({}) & {{ dispose(): void }}",
-                        format_ts_fn_type(&type_args, type_params)
+                        format_ts_fn_type(&type_args, type_params, explicit_fn_args)
                     )
                 }
                 _ => "unknown".to_owned(),
@@ -796,10 +1151,24 @@ fn synthesize_ts_interface_expr(
             let key = format_ts_prop_key(&field.js_key);
             let member = match &field.field_ty {
                 FieldType::Optional { inner, .. } => {
-                    format!("{prefix}{key}?: {}", rust_type_to_ts(inner, type_params))
+                    format!(
+                        "{prefix}{key}?: {}",
+                        rust_type_to_ts_with_fn_args(
+                            inner,
+                            type_params,
+                            field.callback_arg_names.as_deref()
+                        )
+                    )
                 }
                 FieldType::Required(ty) => {
-                    format!("{prefix}{key}: {}", rust_type_to_ts(ty, type_params))
+                    format!(
+                        "{prefix}{key}: {}",
+                        rust_type_to_ts_with_fn_args(
+                            ty,
+                            type_params,
+                            field.callback_arg_names.as_deref()
+                        )
+                    )
                 }
             };
             (field.cfg_attrs.clone(), member)
@@ -1005,6 +1374,27 @@ fn emit_field_setter(
     }
 }
 
+/// If `core_ty` syntactically names `JsFn<Args>` or `JsFn<Args, Ret>` (with optional leading path
+/// segments), returns `(args_ty, ret_ty)` where a missing return parameter defaults to `()`.
+fn extract_js_fn_args_ret(core_ty: &Type) -> Option<(TokenStream, TokenStream)> {
+    let Type::Path(type_path) = unwrap_type_parens(core_ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    if last.ident != "JsFn" {
+        return None;
+    }
+    let type_args = angle_type_args(&last.arguments);
+    match type_args.as_slice() {
+        [args] => Some((quote! { #args }, quote! { () })),
+        [args, ret] => Some((quote! { #args }, quote! { #ret })),
+        _ => None,
+    }
+}
+
 /// Emits the value builder method for one `#[js_interface]` field.
 fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> TokenStream {
     let field_vis = &field.vis;
@@ -1013,6 +1403,38 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
     let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
     let method_where = field.host_value_where(rt);
+
+    if let Some((args_ty, ret_ty)) = extract_js_fn_args_ret(field.core_ty()) {
+        if field.field_ty.is_optional() {
+            return quote! {
+                #(#field_cfgs)*
+                #[must_use]
+                #field_vis fn #field_ident<__MiresM>(
+                    self,
+                    value: impl #rt::IntoOptionalJsFn<#args_ty, #ret_ty, __MiresM>,
+                ) -> Self {
+                    let __mires_val = match #rt::IntoOptionalJsFn::into_optional_js_fn(value) {
+                        ::core::option::Option::Some(v) => #rt::JsValue::erase(v),
+                        ::core::option::Option::None => #rt::JsValue::undefined(),
+                    };
+                    let _ = self.obj.set(#js_key, __mires_val);
+                    self
+                }
+            };
+        }
+        return quote! {
+            #(#field_cfgs)*
+            #[must_use]
+            #field_vis fn #field_ident<__MiresM>(
+                self,
+                value: impl #rt::IntoJsFn<#args_ty, #ret_ty, __MiresM>,
+            ) -> Self {
+                let __mires_fn = #rt::IntoJsFn::into_js_fn(value);
+                let _ = self.obj.set(#js_key, #rt::JsValue::erase(__mires_fn));
+                self
+            }
+        };
+    }
 
     if field.field_ty.is_optional() {
         let some_expr = field.erase_expr(quote! { v }, rt);
@@ -1162,6 +1584,9 @@ fn emit_clone_copy_and_host_impls(
                     value.is_object()
                 }
             }
+
+            #(#cfg_attrs)*
+            impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #where_clause {}
         };
         return CloneCopyAndHostTokens {
             derive_attr,
@@ -1232,6 +1657,9 @@ fn emit_clone_copy_and_host_impls(
                     value.is_object()
                 }
             }
+
+            #(#cfg_attrs)*
+            impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #hv_where {}
         }
     } else {
         quote! {
@@ -1245,6 +1673,9 @@ fn emit_clone_copy_and_host_impls(
                     value.is_object()
                 }
             }
+
+            #(#cfg_attrs)*
+            impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #where_clause {}
         }
     };
 
@@ -1289,6 +1720,317 @@ fn emit_ts_deps_fn(extends: &[TypePath], fields: &[InterfaceField]) -> TokenStre
         #[doc(hidden)]
         #[allow(dead_code, reason = "queried by rustc_codegen_mires to emit referenced TypeScript definitions")]
         fn __mires_ts_deps(#(#params),*) {}
+    }
+}
+
+/// Substitutes type-parameter identifiers inside `bounds` according to `subst`. Returns `None`
+/// (fail closed) on opaque verbatim/unknown bounds so defaulted parameters can never leak into a
+/// generated `impl`.
+fn substitute_type_param_bounds(
+    bounds: &Punctuated<syn::TypeParamBound, Token![+]>,
+    subst: &BTreeMap<String, Type>,
+) -> Option<Punctuated<syn::TypeParamBound, Token![+]>> {
+    let mut cloned = bounds.clone();
+    for bound in &mut cloned {
+        match bound {
+            syn::TypeParamBound::Trait(tb) => {
+                for seg in &mut tb.path.segments {
+                    match &mut seg.arguments {
+                        PathArguments::None => {}
+                        PathArguments::AngleBracketed(bracketed) => {
+                            for arg in &mut bracketed.args {
+                                match arg {
+                                    GenericArgument::Type(inner) => {
+                                        *inner = substitute_syn_type(inner, subst);
+                                    }
+                                    GenericArgument::AssocType(assoc) => {
+                                        assoc.ty = substitute_syn_type(&assoc.ty, subst);
+                                        if let Some(g) = &mut assoc.generics {
+                                            for ga in &mut g.args {
+                                                match ga {
+                                                    GenericArgument::Type(inner) => {
+                                                        *inner = substitute_syn_type(inner, subst);
+                                                    }
+                                                    GenericArgument::AssocType(inner) => {
+                                                        inner.ty =
+                                                            substitute_syn_type(&inner.ty, subst);
+                                                    }
+                                                    GenericArgument::Constraint(c) => {
+                                                        c.bounds = substitute_type_param_bounds(
+                                                            &c.bounds, subst,
+                                                        )?;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    GenericArgument::Constraint(c) => {
+                                        c.bounds = substitute_type_param_bounds(&c.bounds, subst)?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PathArguments::Parenthesized(paren) => {
+                            for input in &mut paren.inputs {
+                                *input = substitute_syn_type(input, subst);
+                            }
+                            if let syn::ReturnType::Type(_, ret) = &mut paren.output {
+                                **ret = substitute_syn_type(ret, subst);
+                            }
+                        }
+                    }
+                }
+            }
+            syn::TypeParamBound::Lifetime(_) | syn::TypeParamBound::PreciseCapture(_) => {}
+            _ => return None,
+        }
+    }
+    Some(cloned)
+}
+
+/// Substitutes type-parameter identifiers inside `ty` according to `subst` so chained
+/// generic defaults (e.g. `struct Foo<A = JsValue, B = A>`) resolve cleanly in concrete `impl`s.
+fn substitute_syn_type(ty: &Type, subst: &BTreeMap<String, Type>) -> Type {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    let mut cloned = ty.clone();
+    match &mut cloned {
+        Type::Path(type_path) => {
+            if let Some(qself) = &mut type_path.qself {
+                *qself.ty = substitute_syn_type(&qself.ty, subst);
+            } else if type_path.path.segments.len() == 1 {
+                let seg = &type_path.path.segments[0];
+                if matches!(seg.arguments, PathArguments::None) {
+                    if let Some(replacement) = subst.get(&seg.ident.to_string()) {
+                        return replacement.clone();
+                    }
+                }
+            }
+            for seg in &mut type_path.path.segments {
+                match &mut seg.arguments {
+                    PathArguments::None => {}
+                    PathArguments::AngleBracketed(bracketed) => {
+                        for arg in &mut bracketed.args {
+                            match arg {
+                                GenericArgument::Type(inner) => {
+                                    *inner = substitute_syn_type(inner, subst);
+                                }
+                                GenericArgument::AssocType(assoc) => {
+                                    assoc.ty = substitute_syn_type(&assoc.ty, subst);
+                                }
+                                GenericArgument::Constraint(c) => {
+                                    if let Some(new_bounds) =
+                                        substitute_type_param_bounds(&c.bounds, subst)
+                                    {
+                                        c.bounds = new_bounds;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    PathArguments::Parenthesized(paren) => {
+                        for input in &mut paren.inputs {
+                            *input = substitute_syn_type(input, subst);
+                        }
+                        if let syn::ReturnType::Type(_, ret) = &mut paren.output {
+                            **ret = substitute_syn_type(ret, subst);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Tuple(tuple) => {
+            for elem in &mut tuple.elems {
+                *elem = substitute_syn_type(elem, subst);
+            }
+        }
+        Type::Array(array) => {
+            *array.elem = substitute_syn_type(&array.elem, subst);
+        }
+        Type::Slice(slice) => {
+            *slice.elem = substitute_syn_type(&slice.elem, subst);
+        }
+        Type::Reference(reference) => {
+            *reference.elem = substitute_syn_type(&reference.elem, subst);
+        }
+        Type::Ptr(ptr) => {
+            *ptr.elem = substitute_syn_type(&ptr.elem, subst);
+        }
+        Type::BareFn(bare_fn) => {
+            for input in &mut bare_fn.inputs {
+                input.ty = substitute_syn_type(&input.ty, subst);
+            }
+            if let syn::ReturnType::Type(_, ret) = &mut bare_fn.output {
+                **ret = substitute_syn_type(ret, subst);
+            }
+        }
+        Type::TraitObject(obj) => {
+            if let Some(new_bounds) = substitute_type_param_bounds(&obj.bounds, subst) {
+                obj.bounds = new_bounds;
+            }
+        }
+        Type::ImplTrait(imp) => {
+            if let Some(new_bounds) = substitute_type_param_bounds(&imp.bounds, subst) {
+                imp.bounds = new_bounds;
+            }
+        }
+        Type::Paren(paren) => {
+            *paren.elem = substitute_syn_type(&paren.elem, subst);
+        }
+        Type::Group(group) => {
+            *group.elem = substitute_syn_type(&group.elem, subst);
+        }
+        _ => {}
+    }
+    cloned
+}
+
+/// Emits a zero-turbofish `default_builder()` constructor on `impl<UnDefaulted...> Foo<..., Default...>`
+/// when a generic `#[js_interface]` struct declares trailing default type arguments.
+fn emit_defaulted_builder_impl(
+    struct_ident: &Ident,
+    builder_ident: &Ident,
+    vis: &Visibility,
+    parsed_generics: &ParsedGenerics<'_>,
+    fields: &[InterfaceField],
+    cfg_attrs: &[TokenStream],
+) -> TokenStream {
+    if !parsed_generics.is_generic()
+        || fields
+            .iter()
+            .any(|f| !f.no_getter && f.raw_name == "default_builder")
+    {
+        return quote! {};
+    }
+    let type_params: Vec<&syn::TypeParam> = parsed_generics
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            GenericParam::Type(tp) => Some(tp),
+            _ => None,
+        })
+        .collect();
+
+    let mut default_start = type_params.len();
+    while default_start > 0 && type_params[default_start - 1].default.is_some() {
+        default_start -= 1;
+    }
+    if default_start == type_params.len() {
+        return quote! {};
+    }
+
+    // Fail safely when any defaulted type parameter carries inline bounds that the concrete
+    // default type might not satisfy (`E0277`) or that reference another defaulted parameter.
+    if type_params[default_start..]
+        .iter()
+        .any(|tp| !tp.bounds.is_empty())
+    {
+        return quote! {};
+    }
+
+    let kept_names: BTreeSet<String> = type_params[..default_start]
+        .iter()
+        .map(|tp| tp.ident.to_string())
+        .collect();
+    let defaulted_names: BTreeSet<String> = type_params[default_start..]
+        .iter()
+        .map(|tp| tp.ident.to_string())
+        .collect();
+
+    let mut subst: BTreeMap<String, Type> = BTreeMap::new();
+    let mut concrete_args: Vec<TokenStream> = Vec::with_capacity(type_params.len());
+    for tp in &type_params[..default_start] {
+        let id = &tp.ident;
+        concrete_args.push(quote! { #id });
+    }
+    for tp in &type_params[default_start..] {
+        let Some(def) = &tp.default else {
+            return quote! {};
+        };
+        let resolved = substitute_syn_type(def, &subst);
+        if type_mentions_any_param(&resolved, &defaulted_names) {
+            return quote! {};
+        }
+        subst.insert(tp.ident.to_string(), resolved.clone());
+        concrete_args.push(quote! { #resolved });
+    }
+
+    // Substitute defaulted parameters inside kept parameters' inline bounds (e.g. `A: From<B>`
+    // with `B = JsValue` -> `A: From<JsValue>`), failing closed if any defaulted name survives.
+    let mut impl_params: Vec<TokenStream> = Vec::with_capacity(default_start);
+    for tp in &type_params[..default_start] {
+        let mut stripped = (*tp).clone();
+        stripped.eq_token = None;
+        stripped.default = None;
+        if bounds_mention_any_param(&stripped.bounds, &defaulted_names) {
+            let Some(new_bounds) = substitute_type_param_bounds(&stripped.bounds, &subst) else {
+                return quote! {};
+            };
+            if bounds_mention_any_param(&new_bounds, &defaulted_names) {
+                return quote! {};
+            }
+            stripped.bounds = new_bounds;
+        }
+        impl_params.push(quote! { #stripped });
+    }
+    let impl_generics_tokens = if impl_params.is_empty() {
+        quote! {}
+    } else {
+        quote! { <#(#impl_params),*> }
+    };
+
+    // Inspect and rewrite `where` predicates consistently:
+    // - Skip cleanly if `bounded_ty` mentions a defaulted param (could produce `E0277` or
+    //   `trivial_bounds`), or if a predicate mentions a defaulted param in `bounds` without
+    //   constraining any kept param, or on unknown/verbatim predicates.
+    // - Substitute defaulted params in `bounds` when constraining a kept parameter (e.g.
+    //   `where A: From<B>` with `B = JsValue` -> `where A: From<JsValue>`).
+    let substituted_where: Option<syn::WhereClause> =
+        if let Some(where_clause) = &parsed_generics.generics.where_clause {
+            let mut rewritten = where_clause.clone();
+            for pred in &mut rewritten.predicates {
+                match pred {
+                    syn::WherePredicate::Type(pt) => {
+                        if type_mentions_any_param(&pt.bounded_ty, &defaulted_names) {
+                            return quote! {};
+                        }
+                        if bounds_mention_any_param(&pt.bounds, &defaulted_names) {
+                            if !type_mentions_any_param(&pt.bounded_ty, &kept_names) {
+                                return quote! {};
+                            }
+                            let Some(new_bounds) = substitute_type_param_bounds(&pt.bounds, &subst)
+                            else {
+                                return quote! {};
+                            };
+                            if bounds_mention_any_param(&new_bounds, &defaulted_names) {
+                                return quote! {};
+                            }
+                            pt.bounds = new_bounds;
+                        }
+                    }
+                    syn::WherePredicate::Lifetime(_) => {}
+                    _ => return quote! {},
+                }
+            }
+            Some(rewritten)
+        } else {
+            None
+        };
+
+    quote! {
+        #(#cfg_attrs)*
+        impl #impl_generics_tokens #struct_ident <#(#concrete_args),*> #substituted_where {
+            /// Creates a builder pre-instantiated with this interface's default type arguments.
+            #[must_use]
+            #vis fn default_builder() -> #builder_ident <#(#concrete_args),*> {
+                <#builder_ident <#(#concrete_args),*>>::new()
+            }
+        }
     }
 }
 
@@ -1387,7 +2129,9 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
 
     let mut accessors = Vec::with_capacity(fields.len() * 2);
     for field in &fields {
-        accessors.push(emit_field_getter(ident, generics, field));
+        if !field.no_getter {
+            accessors.push(emit_field_getter(ident, generics, field));
+        }
         if field.is_mutable() {
             accessors.push(emit_field_setter(ident, generics, field, &rt));
         }
@@ -1417,6 +2161,14 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         &parsed_generics,
         &fields,
         &rt,
+        &cfg_attrs,
+    );
+    let defaulted_builder_impl = emit_defaulted_builder_impl(
+        ident,
+        &builder_ident,
+        vis,
+        &parsed_generics,
+        &fields,
         &cfg_attrs,
     );
     let ts_deps_fn = emit_ts_deps_fn(&args.extends, &fields);
@@ -1482,6 +2234,8 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
 
             #inline_accessors
         }
+
+        #defaulted_builder_impl
 
         #copy_bounded_accessors
 
@@ -1551,6 +2305,10 @@ mod tests {
             expanded.contains("impl :: mires :: __export :: HostValue for CounterProps"),
             "{expanded}"
         );
+        assert!(
+            expanded.contains("impl :: mires :: __export :: JsInterfaceExt for CounterProps"),
+            "{expanded}"
+        );
         assert!(expanded.contains("value . is_object ()"), "{expanded}");
         assert!(
             expanded.contains("pub struct CounterPropsBuilder"),
@@ -1560,7 +2318,7 @@ mod tests {
         // Synthesized inline TypeScript interface shape.
         assert_eq!(
             extract_ts_const(&expanded),
-            r#"{ readonly initialCount: number; readonly label?: string; readonly onChange: (arg0: number) => void; readonly "data-id": string; count: number; readonly id: string }"#
+            r#"{ readonly initialCount: number; readonly label?: string; readonly onChange: (value: number) => void; readonly "data-id": string; count: number; readonly id: string }"#
         );
 
         // Plain identifier getters use `Shape::Get` (`g-` / `gn`).
@@ -1699,8 +2457,8 @@ mod tests {
                 "readonly voidProm: Promise<void>; ",
                 "readonly cb: (arg0: number, arg1: string) => boolean; ",
                 "readonly cbVoid: () => void; ",
-                "readonly cbDefaultRet: (arg0: boolean) => void; ",
-                "readonly optCb?: (arg0: number) => void; ",
+                "readonly cbDefaultRet: (value: boolean) => void; ",
+                "readonly optCb?: (value: number) => void; ",
                 "readonly custom: unknown",
                 " }"
             )
@@ -1823,7 +2581,7 @@ mod tests {
         );
         assert_eq!(
             extract_ts_const(&expanded),
-            "{ readonly items: T[]; readonly onSelect: (arg0: T) => void; readonly selected?: T; readonly label: string }"
+            "{ readonly items: T[]; readonly onSelect: (value: T) => void; readonly selected?: T; readonly label: string }"
         );
         // Never emit unsafe blocks, unsafe fn, or unsafe impl in user crates.
         assert!(!expanded.contains("unsafe {"), "{expanded}");
@@ -2004,8 +2762,8 @@ mod tests {
                 "extra: Record<string, unknown>; ",
                 "boxed: HostBox<T>; ",
                 "optBoxed?: HostBox<T>; ",
-                "onDispose: ((arg0: number) => void) & { dispose(): void }; ",
-                "optDispose?: ((arg0: T) => boolean) & { dispose(): void }; ",
+                "onDispose: ((value: number) => void) & { dispose(): void }; ",
+                "optDispose?: ((value: T) => boolean) & { dispose(): void }; ",
                 "pending: Promise<T>",
                 " }"
             )
@@ -2253,6 +3011,420 @@ mod tests {
         assert!(
             expanded.contains("__MIRES_ITEMS"),
             "__MIRES_TS_TYPE must use cfg-filtered const joiner: {expanded}"
+        );
+    }
+
+    #[test]
+    fn omits_inherent_decode_from_rust_helpers_and_emits_defaulted_builder() {
+        let expanded = expand_str(
+            r#"crate = custom_mires"#,
+            r#"
+                pub struct QueryOptions<TData = JsValue, TOut = TData> {
+                    pub data: Option<TData>,
+                    pub select: Option<JsFn<(TData,), TOut>>,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&expanded).expect("expanded interface with defaulted generics parses");
+        // `decode`, `decode_or_default`, and `from_rust` are provided via `mires::JsInterfaceExt`
+        // rather than inherent methods so user `impl` blocks and `js_bindings!` never hit E0592.
+        assert!(
+            !expanded.contains("pub fn decode"),
+            "#[js_interface] must not emit inherent decode/decode_or_default:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("pub fn from_rust"),
+            "#[js_interface] must not emit inherent from_rust:\n{expanded}"
+        );
+        assert!(
+            expanded.contains("impl QueryOptions < JsValue , JsValue >")
+                && expanded.contains(
+                    "pub fn default_builder () -> QueryOptionsBuilder < JsValue , JsValue >"
+                ),
+            "{expanded}"
+        );
+
+        let partial = expand_str(
+            "",
+            r#"
+                pub struct PartialDefaults<A, B = JsString, C = B> {
+                    pub a: A,
+                    pub b: B,
+                    pub c: C,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&partial).expect("partial defaults interface parses");
+        assert!(
+            partial.contains("impl < A > PartialDefaults < A , JsString , JsString >"),
+            "{partial}"
+        );
+    }
+
+    #[test]
+    fn option_b_callback_param_naming_and_explicit_arg_attrs() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct Events<T> {
+                    pub on_count: JsFn<(i32,), ()>,
+                    pub on_generic: JsFn<(T,), ()>,
+                    pub on_user: JsCallback<(User,), bool>,
+                    pub on_click: Option<JsFn<(MouseEvent,), ()>>,
+                    pub on_dom: JsFn<(HTMLElement,), ()>,
+                    pub on_reserved: JsFn<(Class,), ()>,
+                    pub on_multi: JsFn<(User, i32), ()>,
+                    #[js(arg = "nextCount")]
+                    pub on_custom_single: JsFn<(i32,), ()>,
+                    #[js(args("prev", "next"))]
+                    pub on_custom_pair: JsCallback<(i32, i32), bool>,
+                    #[js(args())]
+                    pub on_zero: JsFn<(), ()>,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&expanded).expect("Option B callback naming expansion parses");
+        assert_eq!(
+            extract_ts_const(&expanded),
+            concat!(
+                "{ ",
+                "readonly onCount: (value: number) => void; ",
+                "readonly onGeneric: (value: T) => void; ",
+                "readonly onUser: (user: unknown) => boolean; ",
+                "readonly onClick?: (mouseEvent: unknown) => void; ",
+                "readonly onDom: (htmlElement: unknown) => void; ",
+                "readonly onReserved: (value: unknown) => void; ",
+                "readonly onMulti: (arg0: unknown, arg1: number) => void; ",
+                "readonly onCustomSingle: (nextCount: number) => void; ",
+                "readonly onCustomPair: (prev: number, next: number) => boolean; ",
+                "readonly onZero: () => void",
+                " }"
+            )
+        );
+        // JsCallback uses `.as_value()` in builder (no HostValue bound needed).
+        assert!(expanded.contains("value . as_value ()"), "{expanded}");
+
+        for (item, expected) in [
+            (
+                r#"pub struct Bad { #[js(arg = "x")] pub n: i32 }"#,
+                "can only be used on callback fields",
+            ),
+            (
+                r#"pub struct Bad { #[js(arg = "x")] pub f: JsFn<(i32, i32), ()> }"#,
+                "requires a single-argument callback",
+            ),
+            (
+                r#"pub struct Bad { #[js(args("a"))] pub f: JsFn<(i32, i32), ()> }"#,
+                "specified 1 parameter name(s), but callback field `f` takes 2 argument(s)",
+            ),
+            (
+                r#"pub struct Bad { #[js(arg = "class")] pub f: JsFn<(i32,), ()> }"#,
+                "reserved JavaScript keyword",
+            ),
+            (
+                r#"pub struct Bad { #[js(args("1bad"))] pub f: JsFn<(i32,), ()> }"#,
+                "not a valid JavaScript identifier",
+            ),
+            (
+                r#"pub struct Bad { #[js(args("a", "a"))] pub f: JsFn<(i32, i32), ()> }"#,
+                "duplicate callback parameter name `a`",
+            ),
+            (
+                r#"pub struct Bad { #[js(arg = "a", args("a"))] pub f: JsFn<(i32,), ()> }"#,
+                "duplicate callback parameter naming",
+            ),
+            (
+                r#"pub struct Bad { #[js(arg = "arguments")] pub f: JsFn<(i32,), ()> }"#,
+                "reserved JavaScript keyword",
+            ),
+            (
+                r#"pub struct Bad { #[js(arg = "eval")] pub f: JsFn<(i32,), ()> }"#,
+                "reserved JavaScript keyword",
+            ),
+            (
+                r#"pub struct Bad { #[js(args("ok", "arguments"))] pub f: JsFn<(i32, i32), ()> }"#,
+                "reserved JavaScript keyword",
+            ),
+            (
+                r#"pub struct Bad { #[js(args("eval"))] pub f: JsFn<(i32,), ()> }"#,
+                "reserved JavaScript keyword",
+            ),
+        ] {
+            let err = expand_str("", item).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected `{expected}` for `{item}`, got `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn guards_decode_decode_or_default_and_from_rust_against_colliding_fields() {
+        let expanded = expand_str(
+            "",
+            r#"
+                pub struct CodecView {
+                    pub decode: JsFn<(JsString,), JsValue>,
+                    pub decode_or_default: JsFn<(JsValue,), JsValue>,
+                    pub from_rust: JsFn<(JsValue,), JsValue>,
+                }
+            "#,
+        )
+        .unwrap();
+        let file =
+            syn::parse_file(&expanded).expect("interface with colliding helper field names parses");
+
+        let codec_impl_methods: Vec<(&syn::Ident, usize)> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Impl(imp)
+                    if imp.trait_.is_none()
+                        && matches!(&*imp.self_ty, Type::Path(p) if p.path.is_ident("CodecView")) =>
+                {
+                    Some(imp)
+                }
+                _ => None,
+            })
+            .flat_map(|imp| &imp.items)
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(f) => Some((&f.sig.ident, f.sig.generics.params.len())),
+                _ => None,
+            })
+            .collect();
+
+        for name in ["decode", "decode_or_default", "from_rust"] {
+            let matches: Vec<usize> = codec_impl_methods
+                .iter()
+                .filter(|(ident, _)| *ident == name)
+                .map(|(_, generics)| *generics)
+                .collect();
+            assert_eq!(
+                matches,
+                vec![0],
+                "impl CodecView must emit only the non-generic getter `{name}` without colliding helper:\n{expanded}"
+            );
+        }
+    }
+
+    #[test]
+    fn defaulted_builder_impl_handles_where_and_inline_bounds_safely() {
+        // `where A: From<B>` with `B = JsValue` substitutes `B -> JsValue` cleanly.
+        let where_bound = expand_str(
+            "",
+            r#"
+                pub struct WhereBound<A, B = JsValue>
+                where
+                    A: From<B>,
+                {
+                    pub a: A,
+                    pub b: B,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&where_bound).expect("where-bounded defaulted builder parses");
+        assert!(
+            where_bound
+                .contains("impl < A > WhereBound < A , JsValue > where A : From < JsValue >"),
+            "where predicate bound must substitute defaulted param B -> JsValue:\n{where_bound}"
+        );
+
+        // Inline bound `A: From<B>` with `B = JsValue` substitutes `B -> JsValue` cleanly.
+        let inline_bound = expand_str(
+            "",
+            r#"
+                pub struct InlineBound<A: From<B>, B = JsValue> {
+                    pub a: A,
+                    pub b: B,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&inline_bound).expect("inline-bounded defaulted builder parses");
+        assert!(
+            inline_bound.contains("impl < A : From < JsValue > > InlineBound < A , JsValue >"),
+            "kept param inline bound must substitute defaulted param B -> JsValue:\n{inline_bound}"
+        );
+
+        // Defaulted parameter carrying its own inline bound (`B: Clone = JsValue`) skips
+        // `default_builder()` so concrete defaults that do not satisfy the bound never E0277.
+        let defaulted_inline = expand_str(
+            "",
+            r#"
+                pub struct DefaultedInline<A, B: Clone = JsValue> {
+                    pub a: A,
+                    pub b: B,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&defaulted_inline).expect("defaulted inline bound interface parses");
+        assert!(
+            !defaulted_inline.contains("fn default_builder"),
+            "defaulted param with inline bound must skip default_builder:\n{defaulted_inline}"
+        );
+
+        // `where B: Clone` skips `default_builder()`.
+        let defaulted_where = expand_str(
+            "",
+            r#"
+                pub struct DefaultedWhere<A, B = JsValue>
+                where
+                    B: Clone,
+                {
+                    pub a: A,
+                    pub b: B,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&defaulted_where).expect("defaulted where bound interface parses");
+        assert!(
+            !defaulted_where.contains("fn default_builder"),
+            "{defaulted_where}"
+        );
+
+        // `where i32: From<B>` mentions defaulted `B` in `bounds` without constraining any kept
+        // param -> skips `default_builder()` rather than emitting E0412 or trivial concrete bounds.
+        let concrete_where = expand_str(
+            "",
+            r#"
+                pub struct ConcreteWhere<A, B = JsValue>
+                where
+                    i32: From<B>,
+                {
+                    pub a: A,
+                    pub b: B,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&concrete_where).expect("concrete where bound interface parses");
+        assert!(
+            !concrete_where.contains("fn default_builder"),
+            "{concrete_where}"
+        );
+    }
+
+    #[test]
+    fn single_arg_callback_defaults_fall_back_on_strict_js_and_ts_reserved_words() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct ReservedCallbacks {
+                    pub on_arguments: JsFn<(Arguments,), ()>,
+                    pub on_eval: JsFn<(Eval,), ()>,
+                    pub on_type: JsFn<(Type,), ()>,
+                    pub on_async: JsFn<(Async,), ()>,
+                    pub on_undefined: JsFn<(Undefined,), ()>,
+                    pub on_normal: JsFn<(Payload,), ()>,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&expanded).expect("reserved callbacks expansion parses");
+        assert_eq!(
+            extract_ts_const(&expanded),
+            concat!(
+                "{ ",
+                "readonly onArguments: (value: unknown) => void; ",
+                "readonly onEval: (value: unknown) => void; ",
+                "readonly onType: (value: unknown) => void; ",
+                "readonly onAsync: (value: unknown) => void; ",
+                "readonly onUndefined: (value: unknown) => void; ",
+                "readonly onNormal: (payload: unknown) => void",
+                " }"
+            )
+        );
+    }
+
+    #[test]
+    fn field_no_getter_omits_getter_while_keeping_builder_setter_and_ts() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct QueryHandle {
+                    pub data: JsValue,
+                    #[js(no_getter)]
+                    pub refetch: JsFn<(), Promise>,
+                    #[js(no_getter, mutable)]
+                    pub on_change: JsFn<(JsString, JsValue), ()>,
+                }
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&expanded).expect("no_getter interface parses");
+
+        assert!(expanded.contains("pub fn data (& self)"), "{expanded}");
+        assert!(!expanded.contains("pub fn refetch (& self)"), "{expanded}");
+        assert!(
+            !expanded.contains("pub fn on_change (& self)"),
+            "{expanded}"
+        );
+        // Mutable no_getter field still emits `set_on_change`.
+        assert!(expanded.contains("pub fn set_on_change"), "{expanded}");
+        // Builder still exposes typed `IntoJsFn` setters for both no_getter fields.
+        assert!(
+            expanded.contains("pub fn refetch < __MiresM > (self , value : impl :: mires :: __export :: IntoJsFn < () , Promise , __MiresM > ,)"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("pub fn on_change < __MiresM > (self , value : impl :: mires :: __export :: IntoJsFn < (JsString , JsValue) , () , __MiresM > ,)"),
+            "{expanded}"
+        );
+        // Synthesized TypeScript still includes the fields.
+        assert_eq!(
+            extract_ts_const(&expanded),
+            "{ readonly data: unknown; readonly refetch: () => Promise<unknown>; onChange: (arg0: string, arg1: unknown) => void }"
+        );
+
+        // Reject invalid `no_getter` usages.
+        let val_err = expand_str(
+            "",
+            "pub struct Bad { #[js(no_getter = true)] pub f: JsFn<(), ()> }",
+        )
+        .unwrap_err();
+        assert!(val_err.contains("takes no value"), "{val_err}");
+
+        let dup_err = expand_str(
+            "",
+            "pub struct Bad { #[js(no_getter, no_getter)] pub f: JsFn<(), ()> }",
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("duplicate `no_getter`"), "{dup_err}");
+    }
+
+    #[test]
+    fn js_array_required_builder_setter_takes_concrete_js_array_for_inference() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct QueryOpts {
+                    pub items: JsArray<JsValue>,
+                    pub opt_items: Option<JsArray<JsString>>,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&expanded).expect("JsArray interface parses as valid Rust");
+        assert!(
+            expanded.contains("pub fn items (self , value : JsArray < JsValue >) -> Self"),
+            "required JsArray builder setter must take concrete JsArray<T> for `.read()` / `Default::default()` inference:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("impl :: core :: convert :: Into < JsArray"),
+            "required JsArray builder setter must not be generic over Into:\n{expanded}"
+        );
+        assert!(
+            expanded.contains(":: mires :: __export :: JsObject :: __erase_array (value)"),
+            "{expanded}"
         );
     }
 }

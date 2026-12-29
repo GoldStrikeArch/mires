@@ -47,8 +47,8 @@ use crate::ptr_key::TypeTableKey;
 
 pub(crate) use audit::SoaFuncAuditOutcome;
 use discover::{
-    assign_soa_layouts, audit_live_items_with_pod_flat, collect_any_soa_mentions,
-    discover_candidates, discover_candidates_with_pod_flat, refine_live_for_soa, SoaAuditInputs,
+    assign_soa_layouts, audit_live_items_with_pod_flat, discover_candidates,
+    discover_candidates_with_pod_flat, refine_live_for_soa, SoaAuditInputs,
 };
 
 /// Inspection hook allowing [`plan_with_pod_flat`] to distinguish inert `repr_bodies` stubs
@@ -740,7 +740,7 @@ impl CandidateSet {
         self.candidates.remove(&ty);
     }
 
-    pub(super) fn disqualify_func_mentions(
+    pub(super) fn disqualify_func_container_or_ptr_mentions(
         &mut self,
         name: &JsName,
         func: &Func,
@@ -749,7 +749,12 @@ impl CandidateSet {
     ) {
         let mut mentioned = BTreeSet::new();
         for ty in func_referenced_types(func) {
-            collect_any_soa_mentions(types, ty, &self.candidates, &mut mentioned);
+            discover::collect_soa_container_or_ptr_mentions(
+                types,
+                ty,
+                &self.candidates,
+                &mut mentioned,
+            );
         }
         for ty in mentioned {
             if soa_debug() {

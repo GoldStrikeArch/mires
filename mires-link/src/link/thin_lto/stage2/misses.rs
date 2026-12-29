@@ -91,6 +91,7 @@ pub(super) struct ThinLtoMissCtx<'a> {
     pub(super) partitions: &'a IndexVec<PartIdx, PartitionWork>,
     pub(super) plan: &'a mut ThinLtoPlan,
     pub(super) opts: &'a Opts,
+    pub(super) devirt_policy: crate::link::DevirtWorldPolicy,
     pub(super) runner: &'a dyn ThinLtoLowerer,
     pub(super) cache: Option<&'a PartitionCache>,
     pub(super) ram_caches: Option<&'a LinkCaches>,
@@ -432,6 +433,7 @@ pub(super) struct ThinLtoMissRunner<'a> {
     partitions: &'a IndexVec<PartIdx, PartitionWork>,
     plan: &'a mut ThinLtoPlan,
     opts: &'a Opts,
+    devirt_policy: crate::link::DevirtWorldPolicy,
     runner: &'a dyn ThinLtoLowerer,
     cache: Option<&'a PartitionCache>,
     ram_caches: Option<&'a LinkCaches>,
@@ -624,13 +626,14 @@ impl<'a> ThinLtoMissRunner<'a> {
             partitions,
             plan,
             opts,
+            devirt_policy,
             runner,
             cache,
             ram_caches,
             bigint_names,
         } = ctx;
         let opts_digest = if ram_caches.is_some() {
-            super::super::stage1::thin_lto_opts_hash(opts)
+            super::super::stage1::thin_lto_opts_hash_for_policy(opts, devirt_policy)
         } else {
             ZERO_HASH
         };
@@ -647,6 +650,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             partitions,
             plan,
             opts,
+            devirt_policy,
             runner,
             cache,
             ram_caches,
@@ -1216,6 +1220,7 @@ impl<'a> ThinLtoMissRunner<'a> {
         if !really_missing_build_list.is_empty() {
             let build_env = ThinLtoLowerEnv {
                 opts: self.opts,
+                devirt_policy: self.devirt_policy,
                 items: item_index,
                 drop_glue: drop_glue_index,
                 vec_oob_asserts,
@@ -1295,6 +1300,10 @@ impl<'a> ThinLtoMissRunner<'a> {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs pre-O native_types planning, symbol-once promotion, and digest/heap invalidation in one stage"
+    )]
     fn run_pre_o_native_types(&mut self, work: &mut BuiltMissWork) -> ReprOutcome {
         // Whole-program B1 #1: `plan::native_types` (`Box`/`BTreeMap`/`HashMap`) before Phase O so
         // committed `repr.bodies` are excluded from Phase O inlining and refresh `HeapPlan` before
@@ -1305,9 +1314,31 @@ impl<'a> ThinLtoMissRunner<'a> {
         if !run_native {
             return ReprOutcome::default();
         }
+        // Mirror `monolithic.rs`: promote pure `js_once` initializers and devirtualize immutable /
+        // `const LocalKey` `fn`-pointer indirect calls BEFORE `plan::native_types::plan_and_commit`
+        // (`rc_cell::plan_and_commit`), so `RefCell` guards spanning `thread_local!` reads see
+        // direct callees instead of opaque `RCallee::Indirect` calls.
+        let pre_sym_touched =
+            if self.opts.is_optimized() && strategy.runs_whole_program(B1Step::DeadStaticOnce) {
+                crate::profile::time("thin_lto.b1_pre_repr_promote_symbol_once", || {
+                    crate::opt::dead_static_once::promote_pure_symbol_once(
+                        self.table,
+                        &mut work.built_funcs,
+                        &self.live,
+                        self.opts,
+                        &work.item_index,
+                    )
+                })
+            } else {
+                BTreeSet::new()
+            };
+        if !pre_sym_touched.is_empty() {
+            self.stats.dce_items.extend(pre_sym_touched.iter().cloned());
+            work.pre_o_mutated.extend(pre_sym_touched.iter().cloned());
+        }
         let post_o_cache = self.ram_caches.map(|c| &c.post_o_b1);
         let mut pre_o_non_fn_handoff: Option<PreONonFnHandoff> = None;
-        let outcome = crate::profile::time("thin_lto.b1_native_types", || {
+        let mut outcome = crate::profile::time("thin_lto.b1_native_types", || {
             if let Some(cache) = post_o_cache {
                 let mut pre_o_digests = crate::profile::time("thin_lto.stage_fn_digests", || {
                     type PreOKeyInput<'b> =
@@ -1483,6 +1514,9 @@ impl<'a> ThinLtoMissRunner<'a> {
                 )
             }
         });
+        if !pre_sym_touched.is_empty() {
+            outcome.touched.extend(pre_sym_touched);
+        }
         crate::profile::time("thin_lto.b1_native_types_apply", || {
             for (name, ssa_func) in &outcome.ssa_bodies {
                 work.built_funcs.insert(name.clone(), Ok(ssa_func.clone()));
@@ -1594,6 +1628,7 @@ impl<'a> ThinLtoMissRunner<'a> {
         let phase_o_results = {
             let phase_o_env = ThinLtoLowerEnv {
                 opts: self.opts,
+                devirt_policy: self.devirt_policy,
                 items: &work.item_index,
                 drop_glue: &work.drop_glue_index,
                 vec_oob_asserts: &work.vec_oob_asserts,
@@ -2379,13 +2414,28 @@ impl<'a> ThinLtoMissRunner<'a> {
                 env_digests.invalidate_heap();
                 let mut touched_ssa: BTreeSet<JsName> = BTreeSet::new();
                 if PassConfig::from_opts(self.opts).native_representations() {
-                    let repr_live = crate::analysis::heap::filter_live_for_repr(
+                    let mut repr_live = crate::analysis::heap::filter_live_for_repr(
                         self.table,
                         all_funcs,
                         &self.live,
                         self.opts,
                         &work.eff_heap.snapshot.heap,
                     );
+                    // Preserve already-committed `repr` items that Phase O (`inline`,
+                    // `prune_drops`, `react_memo`) made unreachable from root SSA bodies so
+                    // `plan_and_commit_post_o` does not drop them and trigger a false rollback.
+                    for name in repr
+                        .bodies
+                        .keys()
+                        .chain(repr.ssa_bodies.keys())
+                        .chain(repr.noop_drop_glues.iter())
+                        .chain(repr.rc_cell_ops.keys())
+                        .chain(repr.map_inline_ops.keys())
+                    {
+                        if self.live.contains(name) {
+                            repr_live.insert(name.clone());
+                        }
+                    }
                     let repr_cx = crate::plan::native_types::ReprCx {
                         opts: self.opts,
                         drop_glue: &work.drop_glue_index,
@@ -2401,8 +2451,23 @@ impl<'a> ThinLtoMissRunner<'a> {
                         post_o_digests.as_ref(),
                     );
                     if !repr.is_compatible_post_o_upgrade(&new_repr) {
-                        work.eff_heap.snapshot.heap.disable_utf16_str();
-                        env_digests.invalidate_heap();
+                        if crate::analysis::utf16_str::repr_needs_utf16_str_upgrade(
+                            self.table,
+                            repr,
+                            &utf16_plan,
+                        ) {
+                            if crate::analysis::utf16_str::debug_enabled() {
+                                eprintln!(
+                                    "[utf16_str] rolled back: incompatible post-O repr upgrade with [u16] repr deps"
+                                );
+                            }
+                            work.eff_heap.snapshot.heap.disable_utf16_str();
+                            env_digests.invalidate_heap();
+                        } else if crate::analysis::utf16_str::debug_enabled() {
+                            eprintln!(
+                                "[utf16_str] kept prior repr (no [u16] repr deps) after post-O repr mismatch"
+                            );
+                        }
                     } else {
                         let new_ssa: Vec<(JsName, VerifiedFunc<PreAbi>)> = new_repr
                             .ssa_bodies
@@ -2471,6 +2536,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             );
             let phase_b2_env = ThinLtoLowerEnv {
                 opts: self.opts,
+                devirt_policy: self.devirt_policy,
                 items: &work.item_index,
                 drop_glue: &work.drop_glue_index,
                 vec_oob_asserts: &work.vec_oob_asserts,
@@ -2698,6 +2764,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                 funcs: rewritten_funcs,
                 env: ThinLtoLowerEnv {
                     opts: self.opts,
+                    devirt_policy: self.devirt_policy,
                     items: &work.item_index,
                     drop_glue: &work.drop_glue_index,
                     vec_oob_asserts: &work.vec_oob_asserts,

@@ -30,6 +30,9 @@ enum OpInterception {
     NativeVecHook,
     /// High-level `Vec` operations lowered at call sites when `native_vec` is active.
     NativeVecCallSite,
+    /// Universal GC-native `Rc<T, Global>` / `Arc<T, Global>` / `Weak<T, Global>` hooks
+    /// (`mires_rc_*` / `mires_arc_*` / `mires_weak_*`).
+    NativeRcHook,
     /// `core::str` fast comparison/search hooks (`Bstr*`).
     FastStrHook,
     StrCallSite,
@@ -61,8 +64,9 @@ impl InterceptedOpPolicy {
     pub(crate) const NATIVE_VEC: u8 = 1 << 3;
     pub(crate) const FAT_STR: u8 = 1 << 4;
     pub(crate) const SKIP_FAST_STR_HOOKS: u8 = 1 << 5;
+    pub(crate) const NATIVE_RC: u8 = 1 << 6;
 
-    /// Pre-heap baseline policy: all Tier-A native heap/string/vec hooks disabled, `fat_str = false`.
+    /// Pre-heap baseline policy: all Tier-A native heap/string/vec/rc hooks disabled, `fat_str = false`.
     pub(crate) const fn baseline() -> Self {
         Self { bits: 0 }
     }
@@ -74,6 +78,7 @@ impl InterceptedOpPolicy {
                 | Self::RC_ALLOC_SLICE
                 | Self::NATIVE_STRING
                 | Self::NATIVE_VEC
+                | Self::NATIVE_RC
                 | Self::SKIP_FAST_STR_HOOKS,
         }
     }
@@ -114,6 +119,11 @@ impl InterceptedOpPolicy {
     }
 
     #[inline]
+    pub(crate) const fn native_rc(self) -> bool {
+        self.has(Self::NATIVE_RC)
+    }
+
+    #[inline]
     pub(crate) const fn fat_str(self) -> bool {
         self.has(Self::FAT_STR)
     }
@@ -131,6 +141,7 @@ impl InterceptedOpPolicy {
             .with_flag(Self::RC_ALLOC_SLICE, heap.rc_alloc_slice_enabled())
             .with_flag(Self::NATIVE_STRING, heap.native_string_enabled())
             .with_flag(Self::NATIVE_VEC, heap.native_vec_enabled())
+            .with_flag(Self::NATIVE_RC, heap.native_rc_enabled())
             .with_flag(Self::FAT_STR, fat_str)
             .with_flag(Self::SKIP_FAST_STR_HOOKS, typed_heap && !fat_str)
     }
@@ -197,7 +208,21 @@ impl InterceptedOpPolicy {
             | S::StrToLowercase
             | S::StrToUppercase
             | S::StrFromUtf16
-            | S::StrFromUtf16Lossy => OpInterception::NativeStringCallSite,
+            | S::StrFromUtf16Lossy
+            | S::StrEncodeUtf16
+            | S::EncodeUtf16Next
+            | S::EncodeUtf16SizeHint
+            | S::EncodeUtf16Count
+            | S::VecFromEncodeUtf16
+            | S::VecExtendEncodeUtf16
+            | S::StrReplace
+            | S::StrReplacen
+            | S::StrChars
+            | S::CharsNext
+            | S::CharsNextBack
+            | S::CharsCount
+            | S::CharsAsStr
+            | S::CharsSizeHint => OpInterception::NativeStringCallSite,
 
             S::NativeVecNew
             | S::NativeVecWithCapacity
@@ -264,7 +289,16 @@ impl InterceptedOpPolicy {
             | S::StrIsAscii
             | S::SliceIsAscii
             | S::StrByteAt
-            | S::StrSliceUnchecked => OpInterception::StrCallSite,
+            | S::StrSliceUnchecked
+            | S::StrEqIgnoreAsciiCase
+            | S::StrTrimAscii
+            | S::StrTrimAsciiStart
+            | S::StrTrimAsciiEnd
+            | S::StrSplitOnce
+            | S::StrRsplitOnce
+            | S::SliceContainsU8
+            | S::SliceStartsWithU8
+            | S::SliceEndsWithU8 => OpInterception::StrCallSite,
 
             S::BTreeMapNew
             | S::BTreeMapLen
@@ -358,30 +392,7 @@ impl InterceptedOpPolicy {
             | S::TypeIdEq
             | S::TypeIdPartialEq
             | S::TypeIdPartialNe
-            | S::StrEncodeUtf16
-            | S::EncodeUtf16Next
-            | S::EncodeUtf16SizeHint
-            | S::EncodeUtf16Count
-            | S::VecFromEncodeUtf16
-            | S::VecExtendEncodeUtf16
             | S::VecExtendFromVec
-            | S::StrEqIgnoreAsciiCase
-            | S::StrTrimAscii
-            | S::StrTrimAsciiStart
-            | S::StrTrimAsciiEnd
-            | S::StrReplace
-            | S::StrReplacen
-            | S::StrSplitOnce
-            | S::StrRsplitOnce
-            | S::StrChars
-            | S::CharsNext
-            | S::CharsNextBack
-            | S::CharsCount
-            | S::CharsAsStr
-            | S::CharsSizeHint
-            | S::SliceContainsU8
-            | S::SliceStartsWithU8
-            | S::SliceEndsWithU8
             | S::SliceReverse
             | S::SliceStartsWithU16
             | S::SliceEndsWithU16
@@ -400,6 +411,40 @@ impl InterceptedOpPolicy {
             | S::ManagedDealloc
             | S::DropInPlace
             | S::NoAllocShimMarker => OpInterception::Ordinary,
+
+            S::NativeRcNew
+            | S::NativeRcClone
+            | S::NativeRcDeref
+            | S::NativeRcDrop
+            | S::NativeRcStrongCount
+            | S::NativeRcWeakCount
+            | S::NativeRcDowngrade
+            | S::NativeRcGetMutUnchecked
+            | S::NativeRcIsUnique
+            | S::NativeRcDetachWeak
+            | S::NativeRcTryTake
+            | S::NativeRcFromVec
+            | S::NativeRcFromSliceCopy
+            | S::NativeRcFromStr
+            | S::NativeRcFromString
+            | S::NativeRcAsPtr
+            | S::NativeRcIntoRaw
+            | S::NativeRcFromRaw
+            | S::NativeRcIncStrong
+            | S::NativeRcDecStrong
+            | S::NativeRcNewCyclicAlloc
+            | S::NativeRcNewCyclicInit
+            | S::NativeRcDowncastUnchecked
+            | S::NativeWeakNew
+            | S::NativeWeakClone
+            | S::NativeWeakDrop
+            | S::NativeWeakUpgrade
+            | S::NativeWeakStrongCount
+            | S::NativeWeakWeakCount
+            | S::NativeWeakPtrEq
+            | S::NativeWeakAsPtr
+            | S::NativeWeakIntoRaw
+            | S::NativeWeakFromRaw => OpInterception::NativeRcHook,
 
             S::RcNew
             | S::RcClone
@@ -471,6 +516,7 @@ impl InterceptedOpPolicy {
                 self.native_string()
             }
             OpInterception::NativeVecHook | OpInterception::NativeVecCallSite => self.native_vec(),
+            OpInterception::NativeRcHook => self.native_rc(),
             OpInterception::FastStrHook => !self.fat_str(),
             OpInterception::RcCellOp | OpInterception::Ordinary => false,
         }
@@ -485,6 +531,7 @@ impl InterceptedOpPolicy {
             OpInterception::RcAllocSliceHook => self.rc_alloc_slice(),
             OpInterception::NativeStringHook => self.native_string(),
             OpInterception::NativeVecHook => self.native_vec(),
+            OpInterception::NativeRcHook => self.native_rc(),
             OpInterception::FastStrHook => self.skip_fast_str_hooks(),
             OpInterception::NativeStringCallSite
             | OpInterception::NativeVecCallSite
@@ -506,6 +553,7 @@ impl InterceptedOpPolicy {
             OpInterception::RcAllocSliceHook => self.rc_alloc_slice(),
             OpInterception::NativeStringHook => self.native_string(),
             OpInterception::NativeVecHook => self.native_vec(),
+            OpInterception::NativeRcHook => self.native_rc(),
             OpInterception::HostDelegatedFloatParse
             | OpInterception::NativeStringCallSite
             | OpInterception::NativeVecCallSite
@@ -649,6 +697,10 @@ mod tests {
         StandardOperation::NativeVecNew,
         StandardOperation::NativeVecPush,
         StandardOperation::NativeVecIntoBoxedSlice,
+        StandardOperation::NativeRcNew,
+        StandardOperation::NativeRcDeref,
+        StandardOperation::NativeRcDrop,
+        StandardOperation::NativeWeakUpgrade,
         StandardOperation::VecAsSlice,
         StandardOperation::VecResize,
         StandardOperation::VecClear,
@@ -682,101 +734,109 @@ mod tests {
         for typed_heap in [false, true] {
             for native_string in [false, true] {
                 for native_vec in [false, true] {
-                    for fat_str in [false, true] {
-                        let heap = HeapPlan::default()
-                            .with_typed_heap_mode(if typed_heap {
-                                crate::analysis::heap::TypedHeapMode::Unregistered
-                            } else {
-                                crate::analysis::heap::TypedHeapMode::Off
-                            })
-                            .with_native_string(native_string)
-                            .with_native_vec(native_vec)
-                            .with_fat_str(fat_str);
-                        let policy = InterceptedOpPolicy::from_heap(&heap, fat_str);
-                        assert_eq!(policy.typed_heap(), typed_heap);
-                        assert_eq!(policy.native_string(), native_string);
-                        assert_eq!(policy.native_vec(), native_vec);
-                        assert_eq!(policy.fat_str(), fat_str);
-                        assert_eq!(policy.skip_fast_str_hooks(), typed_heap && !fat_str);
+                    for native_rc in [false, true] {
+                        for fat_str in [false, true] {
+                            let heap = HeapPlan::default()
+                                .with_typed_heap_mode(if typed_heap {
+                                    crate::analysis::heap::TypedHeapMode::Unregistered
+                                } else {
+                                    crate::analysis::heap::TypedHeapMode::Off
+                                })
+                                .with_native_string(native_string)
+                                .with_native_vec(native_vec)
+                                .with_native_rc(native_rc)
+                                .with_fat_str(fat_str);
+                            let policy = InterceptedOpPolicy::from_heap(&heap, fat_str);
+                            assert_eq!(policy.typed_heap(), typed_heap);
+                            assert_eq!(policy.native_string(), native_string);
+                            assert_eq!(policy.native_vec(), native_vec);
+                            assert_eq!(policy.native_rc(), native_rc);
+                            assert_eq!(policy.fat_str(), fat_str);
+                            assert_eq!(policy.skip_fast_str_hooks(), typed_heap && !fat_str);
 
-                        for &op in FAMILY_SAMPLES {
-                            let is_float = matches!(
-                                op,
-                                StandardOperation::F64FromStr | StandardOperation::F32FromStr
-                            );
-                            let is_str_call = matches!(
-                                op,
-                                StandardOperation::StringAsStr
-                                    | StandardOperation::StrToLowercase
-                                    | StandardOperation::StrToUppercase
-                            );
-                            let is_vec_call = matches!(
-                                op,
-                                StandardOperation::VecAsSlice
-                                    | StandardOperation::VecResize
-                                    | StandardOperation::VecClear
-                                    | StandardOperation::VecTruncate
-                                    | StandardOperation::VecRemove
-                                    | StandardOperation::VecSwapRemove
-                                    | StandardOperation::VecInsert
-                                    | StandardOperation::VecSplitOff
-                                    | StandardOperation::VecExtendFromSlice
-                                    | StandardOperation::VecClone
-                                    | StandardOperation::SliceToVec
-                            );
-                            let is_fmt =
-                                crate::lower::semantic_ops::fmt_kernel::is_format_machinery(op);
-                            let is_sort = matches!(
-                                op,
-                                StandardOperation::SliceSort | StandardOperation::SliceSortCmp
-                            );
-                            let is_box_drop = op == StandardOperation::BoxDrop;
+                            for &op in FAMILY_SAMPLES {
+                                let is_float = matches!(
+                                    op,
+                                    StandardOperation::F64FromStr | StandardOperation::F32FromStr
+                                );
+                                let is_str_call = matches!(
+                                    op,
+                                    StandardOperation::StringAsStr
+                                        | StandardOperation::StrToLowercase
+                                        | StandardOperation::StrToUppercase
+                                );
+                                let is_vec_call = matches!(
+                                    op,
+                                    StandardOperation::VecAsSlice
+                                        | StandardOperation::VecResize
+                                        | StandardOperation::VecClear
+                                        | StandardOperation::VecTruncate
+                                        | StandardOperation::VecRemove
+                                        | StandardOperation::VecSwapRemove
+                                        | StandardOperation::VecInsert
+                                        | StandardOperation::VecSplitOff
+                                        | StandardOperation::VecExtendFromSlice
+                                        | StandardOperation::VecClone
+                                        | StandardOperation::SliceToVec
+                                );
+                                let is_fmt =
+                                    crate::lower::semantic_ops::fmt_kernel::is_format_machinery(op);
+                                let is_sort = matches!(
+                                    op,
+                                    StandardOperation::SliceSort | StandardOperation::SliceSortCmp
+                                );
+                                let is_box_drop = op == StandardOperation::BoxDrop;
 
-                            assert_eq!(
-                                InterceptedOpPolicy::is_host_delegated(op),
-                                is_float,
-                                "is_host_delegated({op:?})"
-                            );
-                            assert_eq!(
-                                policy.is_intercepted_call_site(op),
-                                op.is_str()
-                                    || (!fat_str && op.is_fast_str_op())
-                                    || (native_string && (op.is_native_string() || is_str_call))
-                                    || (native_vec && (op.is_native_vec() || is_vec_call))
-                                    || (typed_heap && op.is_typed_heap())
-                                    || op.is_btree_map_op()
-                                    || is_box_drop
-                                    || is_sort
-                                    || is_fmt
-                                    || is_float,
-                                "is_intercepted_call_site({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {fat_str})"
-                            );
-                            assert_eq!(
-                                policy.skips_hook_in_reachability(op),
-                                is_float
-                                    || (typed_heap && op.is_typed_heap())
-                                    || (native_string && op.is_native_string())
-                                    || (native_vec && op.is_native_vec())
-                                    || (typed_heap && !fat_str && op.is_fast_str_op()),
-                                "skips_hook_in_reachability({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {fat_str})"
-                            );
-                            assert_eq!(
-                                policy.is_dead_hook_item(op),
-                                (typed_heap && op.is_typed_heap())
-                                    || (native_string && op.is_native_string())
-                                    || (native_vec && op.is_native_vec()),
-                                "is_dead_hook_item({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {fat_str})"
-                            );
-                            assert_eq!(
-                                policy.is_intercepted_native_vec(op),
-                                native_vec && op.is_native_vec(),
-                                "is_intercepted_native_vec({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {fat_str})"
-                            );
-                            assert_eq!(
-                                InterceptedOpPolicy::is_abi_flat_pinned(op),
-                                is_float || is_fmt || op.is_typed_heap(),
-                                "is_abi_flat_pinned({op:?})"
-                            );
+                                assert_eq!(
+                                    InterceptedOpPolicy::is_host_delegated(op),
+                                    is_float,
+                                    "is_host_delegated({op:?})"
+                                );
+                                assert_eq!(
+                                    policy.is_intercepted_call_site(op),
+                                    op.is_str()
+                                        || (!fat_str && op.is_fast_str_op())
+                                        || (native_string
+                                            && (op.is_native_string() || is_str_call))
+                                        || (native_vec && (op.is_native_vec() || is_vec_call))
+                                        || (native_rc && op.is_native_rc_or_weak())
+                                        || (typed_heap && op.is_typed_heap())
+                                        || op.is_btree_map_op()
+                                        || is_box_drop
+                                        || is_sort
+                                        || is_fmt
+                                        || is_float,
+                                    "is_intercepted_call_site({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {native_rc}, {fat_str})"
+                                );
+                                assert_eq!(
+                                    policy.skips_hook_in_reachability(op),
+                                    is_float
+                                        || (typed_heap && op.is_typed_heap())
+                                        || (native_string && op.is_native_string())
+                                        || (native_vec && op.is_native_vec())
+                                        || (native_rc && op.is_native_rc_or_weak())
+                                        || (typed_heap && !fat_str && op.is_fast_str_op()),
+                                    "skips_hook_in_reachability({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {native_rc}, {fat_str})"
+                                );
+                                assert_eq!(
+                                    policy.is_dead_hook_item(op),
+                                    (typed_heap && op.is_typed_heap())
+                                        || (native_string && op.is_native_string())
+                                        || (native_vec && op.is_native_vec())
+                                        || (native_rc && op.is_native_rc_or_weak()),
+                                    "is_dead_hook_item({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {native_rc}, {fat_str})"
+                                );
+                                assert_eq!(
+                                    policy.is_intercepted_native_vec(op),
+                                    native_vec && op.is_native_vec(),
+                                    "is_intercepted_native_vec({op:?}) under ({typed_heap}, {native_string}, {native_vec}, {native_rc}, {fat_str})"
+                                );
+                                assert_eq!(
+                                    InterceptedOpPolicy::is_abi_flat_pinned(op),
+                                    is_float || is_fmt || op.is_typed_heap(),
+                                    "is_abi_flat_pinned({op:?})"
+                                );
+                            }
                         }
                     }
                 }
@@ -791,6 +851,7 @@ mod tests {
         assert!(!base.skips_hook_in_reachability(StandardOperation::TypedAlloc));
         assert!(!base.skips_hook_in_reachability(StandardOperation::NativeStrNew));
         assert!(!base.skips_hook_in_reachability(StandardOperation::NativeVecNew));
+        assert!(!base.skips_hook_in_reachability(StandardOperation::NativeRcNew));
         assert!(!base.skips_hook_in_reachability(StandardOperation::BstrEq));
         assert!(!base.is_dead_hook_item(StandardOperation::F64FromStr));
         assert!(!base.is_dead_hook_item(StandardOperation::TypedAlloc));
@@ -880,6 +941,11 @@ mod tests {
                 matches!(class, OpInterception::NativeVecHook),
                 op.is_native_vec(),
                 "native_vec mismatch for {op:?}"
+            );
+            assert_eq!(
+                matches!(class, OpInterception::NativeRcHook),
+                op.is_native_rc_or_weak(),
+                "native_rc mismatch for {op:?}"
             );
             assert_eq!(
                 matches!(class, OpInterception::FastStrHook),

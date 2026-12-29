@@ -69,6 +69,7 @@ use self::fixpoint::{CandidateFieldKind, ElemCtorSummary};
 use self::monotone_vec::MonotoneFuncBoundaryFlags;
 
 pub(crate) use param_bounds::find_counted_push_loop_len;
+pub(crate) use return_len::{adt_slice_field_of_len, adt_slice_field_of_slice};
 
 /// Whole-program bounds facts computed before per-function optimization and checked by witnesses.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -95,6 +96,10 @@ pub struct ProgramBoundsFacts {
     /// Element ADT `DefinitionId`s whose every reachable `Vec<Elem, Global>` in the closed
     /// program is monotonically non-decreasing in length and never overwritten across calls.
     pub monotone_len_vecs: BTreeSet<DefinitionId>,
+    /// Closed-world private ADT fields `(adt_def, variant_idx, field_idx)` of slice /
+    /// `Box<[T], Global>` / `Rc<[T], Global>` / `Arc<[T], Global>` / `Vec<T, Global>` type
+    /// whose every reachable construction and mutation in the program proves `len >= 1`.
+    pub nonempty_adt_slice_fields: BTreeSet<(DefinitionId, u32, u32)>,
 }
 
 /// Whole-program invariant for one arena element struct `Elem`.
@@ -227,6 +232,7 @@ pub(crate) struct ArenaFuncLocalFacts {
     return_vec_len: Option<ReturnVecLen>,
     return_vec_elem_bound: Option<ReturnVecElemBound>,
     slice_param_pairs: Vec<(usize, usize)>,
+    touches_slice_field_adt: bool,
     /// Content digest covering every IR reachability/trust/candidate-relevant fact of `func`.
     reach_and_shape_hash: Hash128,
     /// Fail-closed arena-skeleton digest covering every IR op, CFG edge, sensitive scalar
@@ -252,6 +258,7 @@ pub(crate) struct BoundsSnapshot {
     pub(crate) user_item_names: BTreeSet<JsName>,
     pub(crate) duplicate_item_ids: BTreeSet<ItemId>,
     pub(crate) poisoned_all: bool,
+    pub(crate) has_nonempty_slice_adt_candidate: bool,
 }
 
 impl ArenaFuncLocalFacts {
@@ -347,13 +354,103 @@ pub fn analyze<F: std::borrow::Borrow<Func>>(
     }
 
     // 5. Stage 2: Interprocedural return-length, return-elem-bound, param-arena,
-    //    and equal-slice-length summaries (never fed back into Stage 1!).
+    //    equal-slice-length, and closed-world non-empty ADT slice-field summaries
+    //    (never fed back into Stage 1!).
     return_len::analyze_return_vec_lens(&program, &mut facts);
     return_len::analyze_return_vec_elem_bounds(&program, &mut facts);
+    if !program.poisoned_defs.is_all() {
+        return_len::analyze_nonempty_adt_slice_fields(&program, &mut facts);
+    }
     param_bounds::analyze_param_arena_indices(&program, &mut facts, None);
     param_bounds::analyze_param_slice_eq_len(&program, &mut facts, None);
 
     facts
+}
+
+fn is_slice_like_adt_field_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if desc.layout.is_zst() {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } => matches!(
+            types.get(types.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Slice(_))
+        ),
+        TypeKind::Adt {
+            args,
+            kind: AdtKind::Struct { meta, .. },
+            ..
+        } => match meta.candidate {
+            StructCandidate::Vec(HeapAllocator::Global) => true,
+            StructCandidate::Box(HeapAllocator::Global)
+            | StructCandidate::Rc(HeapAllocator::Global)
+            | StructCandidate::Arc(HeapAllocator::Global) => args.first().is_some_and(|&p| {
+                matches!(
+                    types.get(types.peeled(p)).map(|d| &d.kind),
+                    Some(TypeKind::Slice(_))
+                )
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn func_touches_slice_field_adt(func: &Func, types: &TypeTable) -> bool {
+    let mut seen: HashSet<TypeId> = HashSet::new();
+    let mut stack: Vec<TypeId> = Vec::new();
+    for ty in func
+        .sig
+        .arguments
+        .iter()
+        .copied()
+        .chain(std::iter::once(func.sig.result))
+        .chain(func.values.iter().map(|v| v.ty))
+        .chain(func.cells.iter().map(|c| c.ty))
+    {
+        if seen.insert(ty) {
+            stack.push(ty);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        let Some(desc) = types.get(cur) else {
+            continue;
+        };
+        if let TypeKind::Adt { kind, .. } = &desc.kind {
+            match kind {
+                AdtKind::Struct { fields, .. } => {
+                    if fields
+                        .iter()
+                        .any(|f| is_slice_like_adt_field_ty(types, f.ty))
+                    {
+                        return true;
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    if variants.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|f| is_slice_like_adt_field_ty(types, f.ty))
+                    }) {
+                        return true;
+                    }
+                }
+                AdtKind::Union { .. } | AdtKind::Opaque => {}
+            }
+        }
+        for_each_type_child(&desc.kind, |child, _| {
+            if seen.insert(child) {
+                stack.push(child);
+            }
+        });
+    }
+    false
 }
 
 fn hash_str_lp(h: &mut Hasher128, s: &str) {
@@ -525,7 +622,8 @@ pub(crate) fn extract_func_local_facts(func: &Func, interns: &Interns) -> ArenaF
                             }
                             match semantic {
                                 CallSemantic::Standard(std_op) => {
-                                    reach_h.write(&[1, *std_op as u8]);
+                                    reach_h.write(&[1]);
+                                    reach_h.write(&(*std_op as u16).to_le_bytes());
                                     std_direct_calls.push((*item, *std_op));
                                 }
                                 _ => {
@@ -697,7 +795,9 @@ pub(crate) fn extract_func_local_facts(func: &Func, interns: &Interns) -> ArenaF
         }
     }
 
-    reach_h.write(&[monotone_flags.bits()]);
+    let touches_slice_field_adt = func_touches_slice_field_adt(func, types);
+
+    reach_h.write(&[monotone_flags.bits(), u8::from(touches_slice_field_adt)]);
     reach_h.write(&(slice_param_pairs.len() as u64).to_le_bytes());
     for &(a, b) in &slice_param_pairs {
         reach_h.write(&(a as u64).to_le_bytes());
@@ -757,6 +857,7 @@ pub(crate) fn extract_func_local_facts(func: &Func, interns: &Interns) -> ArenaF
         return_vec_len,
         return_vec_elem_bound,
         slice_param_pairs,
+        touches_slice_field_adt,
         reach_and_shape_hash: reach_h.finish(),
         bounds_skeleton_hash,
     }
@@ -1987,11 +2088,13 @@ fn compute_bounds_env_digest<F: std::borrow::Borrow<Func>>(
     heap: &HeapPlan,
 ) -> Hash128 {
     let mut h = Hasher128::new();
-    h.write(b"mires.arena.env.v2\0");
+    h.write(b"mires.arena.env.v3\0");
     h.write(&crate::link::partition::cache::exe_fingerprint().to_bytes());
     h.write(&[
         u8::from(heap.native_vec_enabled()),
         u8::from(heap.native_string_enabled()),
+        u8::from(heap.native_rc_enabled()),
+        u8::from(heap.rc_alloc_slice_enabled()),
         u8::from(heap.fat_str()),
         u8::from(heap.any_native_enabled()),
         u8::from(heap.typed_heap_enabled()),
@@ -2253,6 +2356,9 @@ pub(crate) fn analyze_cached<F: std::borrow::Borrow<Func> + Sync>(
                                 continue;
                             }
                             if snapshot.poisoned_all
+                                || snapshot.has_nonempty_slice_adt_candidate
+                                || !snapshot.facts.nonempty_adt_slice_fields.is_empty()
+                                || local.touches_slice_field_adt
                                 || snapshot.fn_item_ids.get(name) != Some(&local.item)
                                 || snapshot.duplicate_item_ids.contains(&local.item)
                                 || snapshot.fn_reach_sigs.get(name)
@@ -2397,6 +2503,9 @@ pub(crate) fn analyze_cached<F: std::borrow::Borrow<Func> + Sync>(
     }
     return_len::analyze_return_vec_lens(&program, &mut facts);
     return_len::analyze_return_vec_elem_bounds(&program, &mut facts);
+    if !program.poisoned_defs.is_all() {
+        return_len::analyze_nonempty_adt_slice_fields(&program, &mut facts);
+    }
     param_bounds::analyze_param_arena_indices(&program, &mut facts, Some(&mut run_meta));
     param_bounds::analyze_param_slice_eq_len(&program, &mut facts, Some(&mut run_meta));
 
@@ -2406,8 +2515,12 @@ pub(crate) fn analyze_cached<F: std::borrow::Borrow<Func> + Sync>(
         let mut fn_item_ids = BTreeMap::new();
         let mut seen_ids: BTreeSet<ItemId> = BTreeSet::new();
         let mut duplicate_item_ids: BTreeSet<ItemId> = BTreeSet::new();
+        let mut has_nonempty_slice_adt_candidate = false;
         for (name, &(_, meta_d)) in &cur_fn_digests {
             if let Some(local) = local_by_name.get(name) {
+                if local.touches_slice_field_adt {
+                    has_nonempty_slice_adt_candidate = true;
+                }
                 fn_skeleton_digests.insert(name.clone(), local.bounds_skeleton_hash);
                 fn_reach_sigs.insert(name.clone(), fn_reach_sig(local, meta_d));
                 fn_item_ids.insert(name.clone(), local.item);
@@ -2437,6 +2550,7 @@ pub(crate) fn analyze_cached<F: std::borrow::Borrow<Func> + Sync>(
                 user_item_names,
                 duplicate_item_ids,
                 poisoned_all: program.poisoned_defs.is_all(),
+                has_nonempty_slice_adt_candidate,
             }),
         );
     }

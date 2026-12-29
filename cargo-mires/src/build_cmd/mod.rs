@@ -3,10 +3,12 @@
 mod compile;
 mod fingerprint;
 mod leaf_replay;
+mod local_assets;
 mod manifest;
 mod plan;
 mod publish;
 mod source_map;
+mod verify;
 
 #[cfg(test)]
 mod tests;
@@ -19,5 +21,5 @@ pub(crate) use plan::{
     build_artifacts_for_doctor, build_artifacts_for_types, ensure_toolchain_for_plan,
     run_build_with_plan, BuildPlan,
 };
-pub use plan::{run_build, run_check};
+pub use plan::{run_build, run_check, run_pack};
 pub(crate) use publish::{emit_external_runtime, external_shim_relative_path_str};

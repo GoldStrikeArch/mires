@@ -66,10 +66,10 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             .collect();
 
         let has_declared_params = params.iter().any(|p| !p.is_rest());
+        let has_rest = params.iter().any(|p| p.is_rest());
         #[cfg(feature = "ssr")]
         let (ssr_plan, ssr_companion) = {
             let param_tys: Vec<&Type> = params.iter().map(|p| p.value_type()).collect();
-            let has_rest = params.iter().any(|p| p.is_rest());
             if crate::ssr::is_ssr_eligible(&orig_fn) {
                 let ssr_fn_ident = format_ident!("__mires_ssr_{fn_raw_name}");
                 let register_root_ssr =
@@ -90,9 +90,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
         #[cfg(not(feature = "ssr"))]
         let ssr_companion = quote! {};
 
+        // Exclude RestProps components from flattening so debug and release builds produce the
+        // same React component element under Radix `asChild` / `React.cloneElement` and never
+        // attach cloned props to an outer wrapper element instead of where `{...rest}` is spread.
         let can_flatten = !parsed_attr.is_exported()
             && !parsed_attr.no_memo
             && !parsed_attr.explicit_react()
+            && !has_rest
             && !orig_fn.block.stmts.is_empty()
             && !block_has_hook(&orig_fn.block)
             && !contains_early_return(&orig_fn.block)

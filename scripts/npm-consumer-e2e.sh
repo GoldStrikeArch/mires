@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end clean-consumer npm tarball verification:
-#   1. Verify `cargo-mires build --npm` rejects non-portable app-local `@/...` imports.
-#   2. Build a real Rust library + React component crate with `--release --npm` containing:
+#   1. Verify `cargo-mires build --npm` rejects non-portable app-local `@/...` imports
+#      and fails closed on raw `.tsx` local assets when no JS bundler is installed.
+#   2. Build a real Rust library + React component crate with `--release --npm --verify` containing:
 #        - `Option<u32>` without `skip_if_none` (own key emitted as `undefined`)
 #        - `Option<String>` with `#[js_export(skip_if_none)]` (key omitted on `None`)
 #        - `&[u32]` export accepting both `Uint32Array` and `number[]` under strict TS + Node
+#        - A multi-file local `.mjs` asset graph (`./helper.mjs` -> `./leaf.mjs`)
 #        - A server-safe `chunk = "logic"` export alongside a `"use client"` React entry with `RestProps`
-#   3. Pack a real `.tgz` tarball with `npm pack` from `target/mires/`.
+#   3. Pack and verify a real `.tgz` tarball with `cargo mires pack --verify`.
 #   4. Unpack the tarball into an isolated consumer directory with ZERO Cargo/Rust files and
 #      `CARGO`/`RUSTC` unset, verify `"use client"` separation, type-check with
 #      `tsc --noEmit --strict --exactOptionalPropertyTypes` (including `@ts-expect-error` on
@@ -94,10 +96,89 @@ if ! printf '%s\n' "$bad_out" | grep -q '@/components/Widgets' \
 fi
 echo "NPM_NON_PORTABLE_REJECT_OK"
 
-echo "==> [npm-consumer-e2e] 2/4: Build portable Rust+React package with --release --npm"
+echo "==> [npm-consumer-e2e] 1b/4: Verify --npm fails closed on raw .tsx when unbundled"
+raw_tsx_dir="$tmp/raw_tsx_pkg"
+out_raw_tsx="$tmp/out-raw-tsx"
+mkdir -p "$raw_tsx_dir/src"
+cat >"$raw_tsx_dir/Cargo.toml" <<EOF
+[package]
+name = "raw_tsx_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+EOF
+cp "$root/Cargo.lock" "$raw_tsx_dir/Cargo.lock"
+cat >"$raw_tsx_dir/src/widget.tsx" <<'EOF'
+export function RawWidget() {
+  return <span data-raw="true">raw</span>;
+}
+EOF
+cat >"$raw_tsx_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+
+use mires_react::prelude::*;
+
+extern_components! {
+    module = "./widget.tsx";
+    pub fn RawWidget();
+}
+
+#[component(export)]
+pub fn RawWidgetHost() -> Element {
+    rsx! { <RawWidget /> }
+}
+EOF
+
+set +e
+raw_tsx_out=$(
+	cd "$raw_tsx_dir" && "$cargo_mires" build \
+		--manifest-path "$raw_tsx_dir/Cargo.toml" \
+		--release \
+		--npm \
+		--verify \
+		--out-dir "$out_raw_tsx" \
+		--target-dir "$target_dir" \
+		--mires-root "$root" 2>&1
+)
+raw_tsx_status=$?
+set -e
+if [ "$raw_tsx_status" -eq 0 ]; then
+	echo "npm-consumer-e2e.sh: expected unbundled raw .tsx --npm build to fail closed" >&2
+	exit 1
+fi
+if ! printf '%s\n' "$raw_tsx_out" | grep -q 'cannot compile local TS/TSX/JSX assets'; then
+	echo "npm-consumer-e2e.sh: expected bundler-required failure for unbundled raw .tsx, got:" >&2
+	printf '%s\n' "$raw_tsx_out" >&2
+	exit 1
+fi
+if [ -e "$out_raw_tsx/package.json" ] || [ -e "$out_raw_tsx/widget.tsx" ]; then
+	echo "npm-consumer-e2e.sh: failed raw .tsx build must not leave package.json or raw widget.tsx behind" >&2
+	exit 1
+fi
+echo "NPM_RAW_TSX_FAIL_CLOSED_OK"
+
+echo "==> [npm-consumer-e2e] 2/4: Build portable Rust+React package with --release --npm --verify (including ./helper.mjs -> ./leaf.mjs)"
 pkg_dir="$tmp/demo_npm_pkg"
 out_pkg="$tmp/out-pkg"
 mkdir -p "$pkg_dir/src"
+cat >"$pkg_dir/leaf.mjs" <<'EOF'
+export function decorateLeaf(text) {
+  return `[leaf:${text}]`;
+}
+EOF
+cat >"$pkg_dir/helper.mjs" <<'EOF'
+import { decorateLeaf } from "./leaf.mjs";
+
+export function formatWithHelper(text) {
+  return decorateLeaf(text.trim());
+}
+EOF
 cat >"$pkg_dir/Cargo.toml" <<EOF
 [package]
 name = "demo-npm-pkg"
@@ -125,6 +206,16 @@ cat >"$pkg_dir/src/lib.rs" <<'EOF'
 
 use mires::prelude::*;
 use mires_react::prelude::*;
+
+js_bindings! {
+    #[js(module = "./helper.mjs", call = "formatWithHelper")]
+    fn format_with_helper(text: &str) -> JsString;
+}
+
+#[js_export(name = "decorateText", chunk = "logic")]
+pub fn decorate_text(text: &str) -> String {
+    format_with_helper(text).to_rust_string()
+}
 
 #[js_export]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,22 +281,38 @@ EOF
 	--manifest-path "$pkg_dir/Cargo.toml" \
 	--release \
 	--npm \
+	--verify \
 	--out-dir "$out_pkg" \
 	--target-dir "$target_dir" \
 	--mires-root "$root"
 
-echo "==> [npm-consumer-e2e] 3/4: Pack tarball via npm pack and install in clean Cargo-free consumer"
-tarball_dir="$tmp/tarballs"
-consumer_dir="$tmp/clean-consumer"
-mkdir -p "$tarball_dir" "$consumer_dir/node_modules/demo-npm-pkg"
+for expected_asset in helper.mjs leaf.mjs package.json; do
+	if [ ! -f "$out_pkg/$expected_asset" ]; then
+		echo "npm-consumer-e2e.sh: expected $expected_asset in $out_pkg" >&2
+		exit 1
+	fi
+done
+echo "NPM_BUILD_VERIFY_OK"
 
-tarball_name=$(cd "$out_pkg" && npm pack --silent --pack-destination "$tarball_dir" | tail -n 1)
-tarball_path="$tarball_dir/$tarball_name"
-if [ ! -f "$tarball_path" ]; then
-	echo "npm-consumer-e2e.sh: npm pack failed to create tarball at $tarball_path" >&2
+echo "==> [npm-consumer-e2e] 3/4: Pack and verify tarball via cargo mires pack --verify"
+out_pack="$tmp/out-pack"
+consumer_dir="$tmp/clean-consumer"
+mkdir -p "$consumer_dir/node_modules/demo-npm-pkg"
+
+"$cargo_mires" pack \
+	--verify \
+	--manifest-path "$pkg_dir/Cargo.toml" \
+	--out-dir "$out_pack" \
+	--target-dir "$target_dir" \
+	--mires-root "$root"
+
+tarball_path=$(find "$out_pack" -maxdepth 1 -type f -name '*.tgz' | head -n 1)
+if [ -z "$tarball_path" ] || [ ! -f "$tarball_path" ]; then
+	echo "npm-consumer-e2e.sh: cargo mires pack --verify failed to create a .tgz tarball in $out_pack" >&2
 	exit 1
 fi
 tar -xzf "$tarball_path" --strip-components=1 -C "$consumer_dir/node_modules/demo-npm-pkg"
+echo "NPM_PACK_VERIFY_OK"
 
 # Install zero-network React 19 runtime + @types/react in the clean consumer directory.
 mkdir -p \
@@ -361,11 +468,13 @@ EOF
 
 cat >"$consumer_dir/check.tsx" <<'EOF'
 import { RestActionButton } from "demo-npm-pkg";
-import { preview, sumU32, type LinePreview } from "demo-npm-pkg/logic";
+import { decorateText, preview, sumU32, type LinePreview } from "demo-npm-pkg/logic";
 
 const line: LinePreview = preview("coffee", 10);
+const decorated: string = decorateText("  coffee  ");
 const sumFromTypedArray: number = sumU32(new Uint32Array([1, 2, 3]));
 const sumFromArray: number = sumU32([1, 2, 3]);
+void decorated;
 void sumFromTypedArray;
 void sumFromArray;
 
@@ -413,12 +522,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { __withInstance } from "react";
 import { RestActionButton } from "demo-npm-pkg";
-import { preview, sumU32 } from "demo-npm-pkg/logic";
+import { decorateText, preview, sumU32 } from "demo-npm-pkg/logic";
 
 const pkgRoot = path.resolve("node_modules/demo-npm-pkg");
 const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
 const mainCode = fs.readFileSync(path.join(pkgRoot, pkgJson.exports["."].import), "utf8");
 const logicCode = fs.readFileSync(path.join(pkgRoot, pkgJson.exports["./logic"].import), "utf8");
+
+assert.ok(pkgJson.files.includes("helper.mjs"), `expected helper.mjs in files: ${JSON.stringify(pkgJson.files)}`);
+assert.ok(pkgJson.files.includes("leaf.mjs"), `expected leaf.mjs in files: ${JSON.stringify(pkgJson.files)}`);
+assert.ok(fs.existsSync(path.join(pkgRoot, "helper.mjs")), "expected helper.mjs unpacked from tarball");
+assert.ok(fs.existsSync(path.join(pkgRoot, "leaf.mjs")), "expected leaf.mjs unpacked from tarball");
+assert.equal(decorateText("  coffee  "), "[leaf:coffee]");
 
 assert.ok(mainCode.startsWith('"use client";\n'), "React entry must start with \"use client\"");
 assert.ok(!logicCode.includes("use client"), "server-safe ./logic chunk must not carry \"use client\"");

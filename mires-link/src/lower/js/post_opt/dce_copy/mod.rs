@@ -32,9 +32,9 @@ use super::fold::{
 
 pub(super) use dce::{
     cleanup_dead_local_assigns, collapse_overwritten_ephemeral_rt_box, drop_dead_pure_expr_stmts,
-    drop_redundant_entry_undef_assigns,
+    drop_redundant_entry_undef_assigns, propagate_straight_line_copy_chains,
 };
-pub(super) use same_key::fold_identical_key_member_access;
+pub(super) use same_key::{cse_straight_line_index_loads, fold_identical_key_member_access};
 pub(super) use sink_offset::sink_guarded_byte_offset_allocs;
 pub(super) use slot_deref::{
     fuse_local_slot_offset_derefs_with_slices, fuse_nullable_field_ref_slots, sink_cold_slot_allocs,
@@ -47,7 +47,10 @@ use obj_fields::{
     remove_dead_write_only_obj_fields, unbox_single_slot_cell_arrays,
     unwrap_single_field_read_obj_lits,
 };
-use slice_elision::{elide_dead_source_slices, strip_redundant_read_array_slices};
+use slice_elision::{
+    elide_dead_source_slices, elide_non_escaping_str_slices,
+    fold_char_code_linear_search_to_index_of, strip_redundant_read_array_slices,
+};
 use unwindow::cse_straight_line_unwindow;
 use zero_fill::elide_fresh_typed_array_zero_fill_loops;
 
@@ -459,6 +462,8 @@ impl FoldPreScan {
     const LOCAL_OBJ_LIT: u16 = 1 << 8;
     const LOCAL_ARRAY_LIT: u16 = 1 << 9;
     const LOOP: u16 = 1 << 10;
+    const CHAR_CODE_AT: u16 = 1 << 11;
+    const LOCAL_RANGE_SLICE: u16 = 1 << 12;
 
     #[inline]
     fn set(&mut self, bit: u16) {
@@ -619,6 +624,18 @@ fn prescan_fold_targets(
                     {
                         self.out.set(FoldPreScan::UNWINDOW);
                     }
+                    if !self.in_arrow {
+                        if let Expr::Member(recv, prop) = callee.as_ref() {
+                            if prop == "charCodeAt" && args.len() == 1 {
+                                self.out.set(FoldPreScan::CHAR_CODE_AT);
+                            } else if prop == "slice"
+                                && (args.len() == 1 || args.len() == 2)
+                                && matches!(recv.as_ref(), Expr::Ident(id) if self.local_names.contains(id))
+                            {
+                                self.out.set(FoldPreScan::LOCAL_RANGE_SLICE);
+                            }
+                        }
+                    }
                     if args.is_empty() {
                         if let Expr::Member(recv, prop) = callee.as_ref() {
                             if prop == "slice" {
@@ -731,6 +748,18 @@ fn fold_constants_and_switches_with_slices_bounded(
         }
         if !local_names.is_empty() && (pre.has(FoldPreScan::LOCAL_IDENT_SLICE) || strip_changed) {
             changed |= elide_dead_source_slices(body, local_names);
+        }
+        if !local_names.is_empty()
+            && pre.has(FoldPreScan::CHAR_CODE_AT)
+            && pre.has(FoldPreScan::LOCAL_RANGE_SLICE)
+        {
+            changed |= elide_non_escaping_str_slices(body, local_names);
+        }
+        if !local_names.is_empty()
+            && pre.has(FoldPreScan::LOOP)
+            && pre.has(FoldPreScan::CHAR_CODE_AT)
+        {
+            changed |= fold_char_code_linear_search_to_index_of(body, local_names);
         }
         if !local_names.is_empty() && pre.has(FoldPreScan::LOCAL_OBJ_LIT) {
             changed |= unwrap_single_field_read_obj_lits(body, local_names);

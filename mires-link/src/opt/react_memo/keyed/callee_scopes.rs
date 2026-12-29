@@ -360,12 +360,12 @@ impl<'a> RegionPurityChecker<'a> {
                 | HostIntrinsic::OpaqueToJs
                 | HostIntrinsic::OpaqueFromJs
                 | HostIntrinsic::Init
-                | HostIntrinsic::Once
-                | HostIntrinsic::Callback0
+                | HostIntrinsic::Once => Some(()),
+                HostIntrinsic::Callback0
                 | HostIntrinsic::Callback1
                 | HostIntrinsic::Callback2
                 | HostIntrinsic::Callback3
-                | HostIntrinsic::Callback4 => Some(()),
+                | HostIntrinsic::Callback4 => (args.len() == 1).then_some(()),
                 HostIntrinsic::BoxNew if args.len() == 1 => op
                     .result
                     .is_none_or(|r| !self.inp.ctx.mut_info.mutable_box.vals[r])
@@ -789,9 +789,11 @@ fn discover_form1_scopes(
                 NestedListKind::CalleeCall { block, op_idx, .. } => {
                     doms.dominates(b, *block) && (b != *block || oi < *op_idx)
                 }
-                NestedListKind::InlineLoop { header, .. } => {
-                    b != *header && doms.dominates(b, *header)
-                }
+                NestedListKind::InlineLoop {
+                    header,
+                    loop_blocks,
+                    ..
+                } => b != *header && !loop_blocks.contains(&b) && doms.dominates(b, *header),
             },
         }
     };
@@ -955,8 +957,14 @@ fn discover_form2_scopes(
             if let Some(np) = nested_plan {
                 let precedes = match &np.kind {
                     NestedListKind::CalleeCall { block, .. } => doms.dominates(exit_bb, *block),
-                    NestedListKind::InlineLoop { header, .. } => {
-                        exit_bb != *header && doms.dominates(exit_bb, *header)
+                    NestedListKind::InlineLoop {
+                        header,
+                        loop_blocks,
+                        ..
+                    } => {
+                        exit_bb != *header
+                            && !loop_blocks.contains(&exit_bb)
+                            && doms.dominates(exit_bb, *header)
                     }
                 };
                 if !precedes {

@@ -7,10 +7,11 @@ use mires_config::{CfgSpec, Profile, Sha256Hex};
 use crate::error::{MiresError, Result};
 
 use super::super::types::{
-    normalize_reexport_crate, AddCliOptions, BindgenCliOptions, BindgenTarget, CleanScope,
-    DoctorCliOptions, ProfileSelection, ScaffoldCliOptions, ScaffoldMode, ScaffoldTemplate,
-    SetupCliOptions, SetupSource, TargetSelection, ToolchainCleanOptions, ToolchainCliCommand,
-    ToolchainPackageOptions, ToolchainPathOptions, TypesCliOptions, TypesShimTarget,
+    normalize_reexport_crate, AddCliOptions, AddInitRustOptions, BindgenCliOptions, BindgenTarget,
+    CleanScope, DoctorCliOptions, ProfileSelection, ScaffoldCliOptions, ScaffoldMode,
+    ScaffoldTemplate, SetupCliOptions, SetupSource, TargetSelection, ToolchainCleanOptions,
+    ToolchainCliCommand, ToolchainPackageOptions, ToolchainPathOptions, TypesCliOptions,
+    TypesShimTarget,
 };
 use super::{reject_value, split_flag, ArgParser, ParsedSubcommand};
 
@@ -307,11 +308,19 @@ pub(super) fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenC
                 reject_value(flag, inline_value)?;
                 opts.sync = true;
             }
+            "--save" => {
+                reject_value(flag, inline_value)?;
+                opts.save = true;
+            }
             "--manifest-path" => {
                 opts.manifest_path = Some(parser.take_path(flag, inline_value)?);
             }
             "-p" | "--package" => {
                 opts.package = Some(parser.take_value(flag, inline_value)?);
+            }
+            "--js-dir" => {
+                let raw = parser.take_non_empty(flag, inline_value, "directory path")?;
+                opts.js_dir = Some(PathBuf::from(raw));
             }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
@@ -352,6 +361,11 @@ pub(super) fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenC
                 "`bindgen --sync` cannot be combined with `-o` / `--out`".to_owned(),
             ));
         }
+        if opts.save {
+            return Err(MiresError::Cli(
+                "`bindgen --save` cannot be combined with `--sync`".to_owned(),
+            ));
+        }
     } else {
         opts.input = input.ok_or_else(|| {
             MiresError::Cli(
@@ -359,6 +373,19 @@ pub(super) fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenC
                     .to_owned(),
             )
         })?;
+        if opts.save {
+            if opts.check {
+                return Err(MiresError::Cli(
+                    "`bindgen --save` cannot be combined with `--check`".to_owned(),
+                ));
+            }
+            if opts.output.is_none() {
+                return Err(MiresError::Cli(
+                    "`bindgen --save` requires `-o` / `--out <PATH>` so the target path can be saved to `Cargo.toml`"
+                        .to_owned(),
+                ));
+            }
+        }
     }
 
     Ok(ParsedSubcommand::Opts(opts))
@@ -449,6 +476,9 @@ pub(super) fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOption
     let mut opts = AddCliOptions::default();
     let mut parser = ArgParser::new(args);
     let mut saw_path = false;
+    let mut init_rust = false;
+    let mut init_name: Option<String> = None;
+    let mut init_example = false;
 
     while let Some(arg) = parser.next_arg() {
         if matches!(arg, "-h" | "--help") {
@@ -456,6 +486,17 @@ pub(super) fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOption
         }
         let (flag, inline_value) = split_flag(arg);
         match flag {
+            "--init-rust" => {
+                reject_value(flag, inline_value)?;
+                init_rust = true;
+            }
+            "--name" => {
+                init_name = Some(parser.take_non_empty(flag, inline_value, "package name")?);
+            }
+            "--example" => {
+                reject_value(flag, inline_value)?;
+                init_example = true;
+            }
             "--react" => {
                 reject_value(flag, inline_value)?;
                 opts.react = true;
@@ -489,6 +530,11 @@ pub(super) fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOption
                         "unexpected extra positional argument `{other}` for `add`"
                     )));
                 }
+                if other.trim().is_empty() {
+                    return Err(MiresError::Cli(
+                        "crate directory path must not be empty".to_owned(),
+                    ));
+                }
                 opts.path = PathBuf::from(other);
                 saw_path = true;
             }
@@ -497,6 +543,24 @@ pub(super) fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOption
                     "unknown argument `{other}` for `add`"
                 )));
             }
+        }
+    }
+
+    if init_rust {
+        opts.init_rust = Some(AddInitRustOptions {
+            name: init_name,
+            example: init_example,
+        });
+    } else {
+        if init_name.is_some() {
+            return Err(MiresError::Cli(
+                "`--name` requires `--init-rust`".to_owned(),
+            ));
+        }
+        if init_example {
+            return Err(MiresError::Cli(
+                "`--example` requires `--init-rust`".to_owned(),
+            ));
         }
     }
 
@@ -644,6 +708,10 @@ pub(super) fn parse_doctor(args: &[String]) -> Result<ParsedSubcommand<DoctorCli
             }
             "-p" | "--package" => {
                 opts.package = Some(parser.take_value(flag, inline_value)?);
+            }
+            "--js-dir" => {
+                let raw = parser.take_non_empty(flag, inline_value, "directory path")?;
+                opts.js_dir = Some(PathBuf::from(raw));
             }
             "--mires-root" => {
                 opts.mires_root = Some(parser.take_path(flag, inline_value)?);

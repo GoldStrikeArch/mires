@@ -4338,6 +4338,26 @@ pub fn collect_forwarded_env() -> BTreeMap<String, String> {
             env.insert(knob.name().to_owned(), value);
         }
     }
+    if let Some(val) = crate::env::read_rsc_split_raw() {
+        env.insert(crate::env::ENV_RSC_SPLIT.to_owned(), val);
+    }
+    if let Some(val) = crate::env::read_rsc_client_specifiers_raw() {
+        env.insert(crate::env::ENV_RSC_CLIENT_SPECIFIERS.to_owned(), val);
+    }
+    if let Some(mut val) = crate::env::read_rsc_client_specifiers_file_raw() {
+        if !val.trim().is_empty() {
+            let p = PathBuf::from(&val);
+            if p.is_relative() {
+                if let Some(dir) = cwd.as_deref() {
+                    val = dir.join(p).to_string_lossy().into_owned();
+                }
+            }
+        }
+        env.insert(crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE.to_owned(), val);
+    }
+    if let Some(val) = crate::env::read_rsc_local_dirs_raw() {
+        env.insert(crate::env::ENV_RSC_LOCAL_DIRS.to_owned(), val);
+    }
     env
 }
 
@@ -4584,6 +4604,30 @@ impl DaemonProcessor {
             None
         };
 
+        let rsc_split = env
+            .get(crate::env::ENV_RSC_SPLIT)
+            .map(|raw| crate::env::parse_rsc_split_mode(raw))
+            .unwrap_or(crate::env::RscSplitMode::Off);
+        let rsc_client_specifiers = match crate::env::resolve_rsc_client_specifiers(
+            env.get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
+                .map(String::as_str),
+            env.get(crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE)
+                .map(String::as_str),
+            cwd.as_deref(),
+        ) {
+            Ok(specs) => specs,
+            Err(err) => {
+                return DaemonResponse::LinkResult {
+                    exit_code: 1,
+                    stderr: format!("error: {err}\n"),
+                    stdout: String::new(),
+                };
+            }
+        };
+        let rsc_local_dirs = env
+            .get(crate::env::ENV_RSC_LOCAL_DIRS)
+            .map(|raw| crate::env::parse_rsc_local_dirs(raw))
+            .unwrap_or_default();
         let _env_guard = ScopedEnvGuard::apply(env);
         let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
         self.caches.begin_daemon_link(DaemonLinkTarget {
@@ -4592,8 +4636,16 @@ impl DaemonProcessor {
             test_main: test_main_sym.clone(),
             profile: manifest.opts.profile(),
         });
-        let (errors, mut captured_stderr) =
-            crate::link::run_for_daemon(&manifest, test_main_sym.as_deref(), &self.caches);
+        let (errors, mut captured_stderr) = crate::link::run_for_daemon(
+            &manifest,
+            crate::link::LinkRunOptions {
+                test_main: test_main_sym.as_deref(),
+                caches: Some(&self.caches),
+                rsc_split,
+                rsc_client_specifiers: &rsc_client_specifiers,
+                rsc_local_dirs: &rsc_local_dirs,
+            },
+        );
         // Immediately release stale `InternsSnapshot` (`Arc<Object>` / `Arc<Interns>`) pins from
         // superseded edits so old object files never accumulate across repeated edit cycles.
         let _pruned_interns = self.caches.phase_c_analyses.prune_stale_interns_snapshots();
@@ -5197,12 +5249,38 @@ pub fn try_run_manifest_via_daemon(socket_path: &Path, args: &ManifestCliArgs) -
         args.manifest.clone()
     };
 
+    let mut env = collect_forwarded_env();
+    if let Some(enabled) = args.rsc_split {
+        env.insert(
+            crate::env::ENV_RSC_SPLIT.to_owned(),
+            if enabled { "1" } else { "0" }.to_owned(),
+        );
+    }
+    if !args.rsc_client_specifiers.is_empty() {
+        let mut merged = env
+            .get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
+            .map(|raw| crate::env::parse_rsc_client_specifiers(raw))
+            .unwrap_or_default();
+        merged.extend(
+            args.rsc_client_specifiers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+        let joined: Vec<&str> = merged.iter().map(String::as_str).collect();
+        env.insert(
+            crate::env::ENV_RSC_CLIENT_SPECIFIERS.to_owned(),
+            joined.join("\n"),
+        );
+    }
+
     let request = DaemonRequest::RunManifest {
         manifest_path,
         cwd,
         test_main: args.test_main.clone(),
         assert_zero_witness_failures: args.assert_zero_witness_failures,
-        env: collect_forwarded_env(),
+        env,
     };
 
     match transport::send_link_request(socket_path, &request) {
@@ -5819,6 +5897,8 @@ mod tests {
             manifest: dir.join("missing.manifest"),
             test_main: None,
             assert_zero_witness_failures: None,
+            rsc_split: None,
+            rsc_client_specifiers: Vec::new(),
         };
         assert_eq!(
             try_run_manifest_via_daemon(&sock, &dummy_args),
@@ -5915,6 +5995,8 @@ mod tests {
             manifest: manifest_path.clone(),
             test_main: None,
             assert_zero_witness_failures: None,
+            rsc_split: None,
+            rsc_client_specifiers: Vec::new(),
         };
         let attempt = try_run_manifest_via_daemon(&sock, &cli_args);
         assert_eq!(
@@ -5965,6 +6047,8 @@ mod tests {
                     manifest: stdout_manifest_path,
                     test_main: None,
                     assert_zero_witness_failures: None,
+                    rsc_split: None,
+                    rsc_client_specifiers: Vec::new(),
                 }
             ),
             DaemonAttempt::Fallback
@@ -6065,6 +6149,148 @@ mod tests {
                 matches!(resp, DaemonResponse::FallbackRequired { .. }),
                 "sticky mismatch on {knob} must return FallbackRequired, got {resp:?}"
             );
+        }
+    }
+
+    #[test]
+    fn daemon_processor_forwards_rsc_split_per_request_without_protocol_bump() {
+        let dir = temp_dir("rsc_split_daemon");
+        let obj_path = dir.join("mixed.o");
+        let out_path = dir.join("mixed.mjs");
+        let manifest_path = dir.join("mixed.manifest");
+
+        let react_imp = mires_object::item::JsItem {
+            name: JsName::new("$__ext_jsx".to_owned()),
+            kind: ItemKind::Import,
+            payload: mires_object::item::JsItemPayload::Synthesized(
+                mires_object::item::SynthesizedItem::ExternImport {
+                    exported_name: "jsx".to_owned(),
+                    module: "react/jsx-runtime".to_owned(),
+                },
+            ),
+            refs: std::collections::BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::fixed(JsName::new("$__ext_jsx".to_owned())),
+            debug_path: "react/jsx-runtime".to_owned(),
+            dts: None,
+            allocator_provider: Default::default(),
+        };
+        let (mut jir_items, interns) = test_jir_i32_object_items(&[
+            TestJirFnSpec {
+                name: "computeTax",
+                kind: TestJirFnKind::Const(42),
+                linkage: Linkage::exported(JsName::new("computeTax".to_owned())),
+                debug_path: "mixed::compute_tax",
+                dts: None,
+            },
+            TestJirFnSpec {
+                name: "CounterPanel",
+                kind: TestJirFnKind::Const(7),
+                linkage: Linkage::exported(JsName::new("CounterPanel".to_owned())),
+                debug_path: "mixed::CounterPanel",
+                dts: None,
+            },
+        ]);
+        jir_items
+            .iter_mut()
+            .find(|it| it.name.as_str() == "CounterPanel")
+            .unwrap()
+            .refs
+            .insert(JsName::new("$__ext_jsx".to_owned()));
+        jir_items.insert(0, react_imp);
+
+        let obj_bytes = write_object(
+            &jir_items,
+            "mixed",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        fs::write(&obj_path, obj_bytes).expect("write mixed.o");
+
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            opts: Opts::default()
+                .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None),
+            crate_name: "mixed".to_owned(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_path.clone()),
+            rlibs: Vec::new(),
+            objects: vec![obj_path],
+            sources: Vec::new(),
+        };
+        fs::write(
+            &manifest_path,
+            postcard::to_allocvec(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let processor = DaemonProcessor::new(Arc::new(LinkCaches::new()));
+        let mut env = processor.startup_sticky_env.clone();
+        env.insert(crate::env::ENV_RSC_SPLIT.to_owned(), "1".to_owned());
+
+        let (resp, should_shutdown) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path,
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env,
+        });
+        assert!(!should_shutdown);
+        assert_eq!(
+            resp,
+            DaemonResponse::LinkResult {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: String::new(),
+            }
+        );
+
+        let barrel = fs::read_to_string(&out_path).expect("read barrel");
+        assert!(!barrel.starts_with("\"use client\""));
+        assert!(
+            barrel.contains("export { CounterPanel } from \"./mixed.client.mjs\";"),
+            "expected RSC re-export from daemon link:\n{barrel}"
+        );
+        let client = fs::read_to_string(dir.join("mixed.client.mjs")).expect("read client chunk");
+        assert!(
+            client.starts_with("\"use client\";\n"),
+            "expected use client directive on client chunk:\n{client}"
+        );
+
+        // Also verify file-backed `MIRES_RSC_CLIENT_SPECIFIERS_FILE` with 500 entries works via daemon.
+        let spec_file = dir.join("rsc-specifiers-500.txt");
+        let mut lines: Vec<String> = (0..500)
+            .map(|i| format!("./components/c_{i:03}.tsx"))
+            .collect();
+        lines.push("./local/store.tsx".to_owned());
+        fs::write(&spec_file, lines.join("\n")).expect("write spec file");
+
+        let mut env_file = processor.startup_sticky_env.clone();
+        env_file.insert(crate::env::ENV_RSC_SPLIT.to_owned(), "1".to_owned());
+        env_file.insert(
+            crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE.to_owned(),
+            spec_file.to_string_lossy().into_owned(),
+        );
+        let (resp2, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path: dir.join("mixed.manifest"),
+            cwd: Some(dir.clone()),
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: env_file,
+        });
+        assert_eq!(
+            resp2,
+            DaemonResponse::LinkResult {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: String::new(),
+            }
+        );
+
+        if fs::remove_dir_all(&dir).is_err() {
+            // Best-effort cleanup.
         }
     }
 

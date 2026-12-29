@@ -5,7 +5,7 @@ mod js_lexer;
 mod js_patch;
 mod js_project;
 mod ordered_json;
-mod toml_doc;
+pub(crate) mod toml_doc;
 
 #[cfg(test)]
 mod tests;
@@ -21,8 +21,8 @@ use crate::scaffold::DependencySpecs;
 
 use cargo_toml::{
     has_toml_table, parse_package_name, patch_cargo_toml, plan_gitignore_update,
-    validate_cargo_toml, workspace_excludes_rel_path, CargoJsDirPatch, CargoPatchOptions,
-    GitignoreRequirements,
+    validate_cargo_toml, workspace_excludes_rel_path, workspace_relation_for_rel_path,
+    CargoJsDirPatch, CargoPatchOptions, GitignoreRequirements, WorkspaceRelation,
 };
 use js_project::{
     find_existing_esbuild_config, find_existing_next_config, find_existing_vite_config,
@@ -145,7 +145,6 @@ pub fn run(opts: &AddCliOptions) -> Result<()> {
         println!();
         println!("Export a Rust function or React component to get started:");
         if opts.react {
-            println!("  use mires::prelude::*;");
             println!("  use mires_react::prelude::*;");
             println!();
             println!("  #[component(export)]");
@@ -180,27 +179,65 @@ pub(super) fn next_steps_lines(report: &AddReport, opts: &AddCliOptions) -> Vec<
     } else {
         None
     };
-    if let Some(run_cmd) = js_run_cmd {
+    let mut lines = if let Some(run_cmd) = js_run_cmd {
         let install_cmd = report.js_package_manager.install_cmd().to_owned();
         if let Some(js_dir) = report
             .js_root
             .as_deref()
             .filter(|dir| !is_current_dir_path(dir))
         {
-            return vec![
+            vec![
                 format!("cargo mires types{target}"),
                 format!("cd {}", format_shell_path(js_dir)),
                 install_cmd,
                 run_cmd,
-            ];
+            ]
+        } else {
+            vec![install_cmd, format!("cargo mires types{target}"), run_cmd]
         }
-        return vec![install_cmd, format!("cargo mires types{target}"), run_cmd];
+    } else {
+        vec![
+            format!("cargo test{target}"),
+            format!("cargo mires test{target}"),
+            format!("cargo mires build{target} --release --npm"),
+        ]
+    };
+
+    if let Some(symbol) = scaffolded_init_rust_symbol(report, opts) {
+        if opts.vite || opts.nextjs || opts.esbuild {
+            lines.push(format!(
+                "Import in JS/TS: import {{ {symbol} }} from \"virtual:mires\";"
+            ));
+        } else {
+            let crate_stem = report
+                .package_name
+                .as_deref()
+                .unwrap_or("app")
+                .replace('-', "_");
+            lines.push(format!(
+                "Import in JS/TS: import {{ {symbol} }} from \"./target/mires/{crate_stem}.mjs\";"
+            ));
+        }
     }
-    vec![
-        format!("cargo test{target}"),
-        format!("cargo mires test{target}"),
-        format!("cargo mires build{target} --release --npm"),
-    ]
+
+    lines
+}
+
+fn scaffolded_init_rust_symbol(report: &AddReport, opts: &AddCliOptions) -> Option<&'static str> {
+    let init = opts.init_rust.as_ref()?;
+    let lib_rel = Path::new("src").join("lib.rs");
+    let created_lib = report
+        .actions
+        .iter()
+        .any(|action| action.status == ActionStatus::Created && action.path.ends_with(&lib_rel));
+    if !created_lib {
+        return None;
+    }
+    Some(match (opts.react, init.example) {
+        (true, false) => "Counter",
+        (true, true) => "CounterCard",
+        (false, _) => "greet",
+    })
 }
 
 fn cargo_target_flag(report: &AddReport) -> String {
@@ -251,13 +288,24 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
 }
 
 pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Result<AddReport> {
-    let display_root = if opts.path.as_os_str().is_empty() {
-        PathBuf::from(".")
+    let (display_root, defaulted_to_rust) = if opts.path.as_os_str().is_empty() {
+        if opts.init_rust.is_some() && is_js_only_dir(cwd) {
+            (PathBuf::from("rust"), true)
+        } else {
+            (PathBuf::from("."), false)
+        }
     } else {
-        opts.path.clone()
+        (opts.path.clone(), false)
     };
     let fs_root = resolve_lexical_abs_with_cwd(&display_root, cwd);
-    if !fs_root.is_dir() {
+    if opts.init_rust.is_some() {
+        if fs_root.exists() && !fs_root.is_dir() {
+            return Err(MiresError::Cli(format!(
+                "destination `{}` already exists and is not a directory",
+                display_root.display()
+            )));
+        }
+    } else if !fs_root.is_dir() {
         return Err(MiresError::Cli(format!(
             "directory `{}` does not exist (use `cargo mires new` to create a new project)",
             display_root.display()
@@ -265,10 +313,10 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
     }
 
     let cargo_toml_path = fs_root.join("Cargo.toml");
-    if !cargo_toml_path.is_file() {
+    if cargo_toml_path.exists() && !cargo_toml_path.is_file() {
         return Err(MiresError::Config(format!(
-            "no `Cargo.toml` found in `{}` (run `cargo init --lib` or `cargo mires new` first)",
-            display_root.display()
+            "`{}` exists and is not a file (no files were modified)",
+            cargo_toml_path.display()
         )));
     }
 
@@ -276,33 +324,15 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
     let mut actions = Vec::new();
     let mut planned_writes = Vec::new();
 
-    // 1. Plan `Cargo.toml` update with Mires dependencies, `[lib]`, `[lints.rust]`, and metadata.
-    let old_cargo = fs::read_to_string(&cargo_toml_path).map_err(|err| {
-        io_err(
-            format!("failed to read `{}`", cargo_toml_path.display()),
-            err,
-        )
-    })?;
-    validate_cargo_toml(&old_cargo)?;
-    if has_toml_table(&old_cargo, &["workspace"]) && !has_toml_table(&old_cargo, &["package"]) {
-        let members = crate::metadata::workspace_member_dirs(&cargo_toml_path);
-        let paths = members
-            .iter()
-            .map(|m| format!("`{}`", display_root.join(m).display()))
-            .collect::<Vec<_>>();
-        let hint = match members.first() {
-            Some(first) => format!(
-                "For example, run `cargo mires add \"{}\"`. Members: {}",
-                display_root.join(first).display(),
-                paths.join(", ")
-            ),
-            None => "Pass the path to a member crate, for example `cargo mires add crates/client`."
-                .to_owned(),
-        };
-        return Err(MiresError::Config(format!(
-            "`Cargo.toml` is a virtual workspace root without `[package]`. {hint}"
-        )));
-    }
+    // 1. Load or initialize `Cargo.toml` before locating any JS project and patching metadata.
+    let (old_cargo, creating_cargo_toml) = load_or_init_cargo_toml(
+        &cargo_toml_path,
+        &fs_root,
+        &display_root,
+        cwd,
+        defaulted_to_rust,
+        opts,
+    )?;
 
     let package_name = parse_package_name(&old_cargo);
     let workspace_membership = inspect_workspace_membership(&fs_root, &old_cargo, cwd);
@@ -332,12 +362,20 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
         .as_ref()
         .and_then(|loc| compute_js_dir_posix(&fs_root, &loc.js_root));
     let js_dir_patch = match (&js_location, js_dir_rel.as_deref()) {
+        (None, _) if creating_cargo_toml && defaulted_to_rust => CargoJsDirPatch::Set(".."),
         (None, _) => CargoJsDirPatch::Keep,
         (Some(_), None) => CargoJsDirPatch::Colocated,
         (Some(_), Some(rel)) => CargoJsDirPatch::Set(rel),
     };
 
-    let has_src_lib = fs_root.join("src").join("lib.rs").is_file();
+    let has_src_lib = plan_init_rust_lib_rs(
+        &fs_root,
+        creating_cargo_toml,
+        opts,
+        &mut actions,
+        &mut planned_writes,
+    )?;
+
     let (new_cargo, cargo_notes) = patch_cargo_toml(
         &old_cargo,
         &deps,
@@ -348,22 +386,42 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
             js_dir: js_dir_patch,
         },
     )?;
-    if new_cargo != old_cargo {
+    if creating_cargo_toml {
+        let pkg_label = package_name.as_deref().unwrap_or("crate");
         planned_writes.push(PlannedWrite {
             path: cargo_toml_path.clone(),
             content: new_cargo,
         });
-        actions.push(AddAction {
-            path: cargo_toml_path,
-            status: ActionStatus::Modified,
-            summary: cargo_notes.join(", "),
+        actions.insert(
+            0,
+            AddAction {
+                path: cargo_toml_path,
+                status: ActionStatus::Created,
+                summary: format!("created crate `{pkg_label}` ({})", cargo_notes.join(", ")),
+            },
+        );
+    } else if new_cargo != old_cargo {
+        planned_writes.push(PlannedWrite {
+            path: cargo_toml_path.clone(),
+            content: new_cargo,
         });
+        actions.insert(
+            0,
+            AddAction {
+                path: cargo_toml_path,
+                status: ActionStatus::Modified,
+                summary: cargo_notes.join(", "),
+            },
+        );
     } else {
-        actions.push(AddAction {
-            path: cargo_toml_path,
-            status: ActionStatus::Unchanged,
-            summary: "already configured".to_owned(),
-        });
+        actions.insert(
+            0,
+            AddAction {
+                path: cargo_toml_path,
+                status: ActionStatus::Unchanged,
+                summary: "already configured".to_owned(),
+            },
+        );
     }
 
     // 2. Plan JS bundler integration (using explicit `--js-dir`, walking up parent directories
@@ -430,7 +488,7 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
             &fs_root,
             GitignoreRequirements {
                 mires_env_dts: true,
-                target_dir: false,
+                target_dir: creating_cargo_toml,
             },
             &mut actions,
             &mut planned_writes,
@@ -463,7 +521,11 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
         }
     }
 
-    let has_existing_exports = crate_has_mires_exports(&fs_root);
+    let planned_rs_exports = planned_writes.iter().any(|edit| {
+        edit.path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && (edit.content.contains("js_export") || edit.content.contains("component(export"))
+    });
+    let has_existing_exports = planned_rs_exports || crate_has_mires_exports(&fs_root);
     let js_package_manager = js_location.as_ref().map_or(JsPackageManager::Npm, |loc| {
         detect_js_package_manager(&loc.js_root)
     });
@@ -518,10 +580,10 @@ fn find_enclosing_workspace_root(
                         .ok()
                         .map(path_to_posix_rel)
                         .unwrap_or_default();
-                    if workspace_excludes_rel_path(&text, &rel_posix) {
-                        return None;
-                    }
-                    return Some((ancestor.to_path_buf(), text));
+                    return match workspace_relation_for_rel_path(&text, &rel_posix) {
+                        WorkspaceRelation::Member => Some((ancestor.to_path_buf(), text)),
+                        WorkspaceRelation::Excluded | WorkspaceRelation::NotInMembers => None,
+                    };
                 }
             }
         }
@@ -530,6 +592,31 @@ fn find_enclosing_workspace_root(
         }
     }
     None
+}
+
+/// Returns `true` if the nearest ancestor Cargo `[workspace]` does not include `abs_crate` in its
+/// `members` (or explicitly excludes it), meaning a newly initialized `Cargo.toml` at `abs_crate`
+/// must emit an empty `[workspace]` table so Cargo treats it as a valid standalone root.
+fn has_enclosing_non_member_workspace(abs_crate: &Path) -> bool {
+    for ancestor in abs_crate.ancestors().skip(1) {
+        let candidate = ancestor.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                if has_toml_table(&text, &["workspace"]) {
+                    let rel_posix = abs_crate
+                        .strip_prefix(ancestor)
+                        .ok()
+                        .map(path_to_posix_rel)
+                        .unwrap_or_default();
+                    return !matches!(
+                        workspace_relation_for_rel_path(&text, &rel_posix),
+                        WorkspaceRelation::Member
+                    );
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_cwd_in_workspace(cwd: &Path, ws_root: &Path, ws_cargo_toml: &str) -> bool {
@@ -562,8 +649,444 @@ fn is_cwd_in_workspace(cwd: &Path, ws_root: &Path, ws_cargo_toml: &str) -> bool 
     true
 }
 
+fn load_or_init_cargo_toml(
+    cargo_toml_path: &Path,
+    fs_root: &Path,
+    display_root: &Path,
+    cwd: &Path,
+    defaulted_to_rust: bool,
+    opts: &AddCliOptions,
+) -> Result<(String, bool)> {
+    if !cargo_toml_path.is_file() {
+        let Some(init_opts) = &opts.init_rust else {
+            return Err(missing_cargo_toml_error(display_root, opts));
+        };
+        let pkg =
+            derive_init_crate_name(fs_root, cwd, defaulted_to_rust, init_opts.name.as_deref())?;
+        let standalone_workspace = has_enclosing_non_member_workspace(fs_root);
+        return Ok((build_minimal_cargo_toml(&pkg, standalone_workspace), true));
+    }
+
+    let raw = fs::read_to_string(cargo_toml_path).map_err(|err| {
+        io_err(
+            format!("failed to read `{}`", cargo_toml_path.display()),
+            err,
+        )
+    })?;
+    validate_cargo_toml(&raw)?;
+    if has_toml_table(&raw, &["workspace"]) && !has_toml_table(&raw, &["package"]) {
+        return Err(virtual_workspace_error(cargo_toml_path, display_root));
+    }
+    if let Some(explicit_name) = opts
+        .init_rust
+        .as_ref()
+        .and_then(|init| init.name.as_deref())
+    {
+        let validated = crate::scaffold::validate_package_name(explicit_name)?;
+        if let Some(existing_name) = parse_package_name(&raw) {
+            if existing_name != validated {
+                return Err(MiresError::Config(format!(
+                    "existing `Cargo.toml` already defines package `{existing_name}`, which conflicts with `--name {validated}` (no files were modified)"
+                )));
+            }
+        }
+    }
+    Ok((raw, false))
+}
+
+fn plan_init_rust_lib_rs(
+    fs_root: &Path,
+    creating_cargo_toml: bool,
+    opts: &AddCliOptions,
+    actions: &mut Vec<AddAction>,
+    planned_writes: &mut Vec<PlannedWrite>,
+) -> Result<bool> {
+    let lib_rs_path = fs_root.join("src").join("lib.rs");
+    let Some(init_opts) = &opts.init_rust else {
+        return Ok(lib_rs_path.is_file());
+    };
+    if lib_rs_path.exists() && !lib_rs_path.is_file() {
+        return Err(MiresError::Config(format!(
+            "`{}` exists and is not a file (no files were modified)",
+            lib_rs_path.display()
+        )));
+    }
+    if lib_rs_path.is_file() {
+        actions.push(AddAction {
+            path: lib_rs_path,
+            status: ActionStatus::Unchanged,
+            summary: "already exists (preserved)".to_owned(),
+        });
+        return Ok(true);
+    }
+    if creating_cargo_toml || !fs_root.join("src").join("main.rs").is_file() {
+        let (content, summary) = build_init_rust_lib_rs(opts.react, init_opts.example);
+        planned_writes.push(PlannedWrite {
+            path: lib_rs_path.clone(),
+            content,
+        });
+        actions.push(AddAction {
+            path: lib_rs_path,
+            status: ActionStatus::Created,
+            summary: summary.to_owned(),
+        });
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn is_js_only_dir(dir: &Path) -> bool {
+    dir.join("package.json").is_file() && !dir.join("Cargo.toml").is_file()
+}
+
+fn missing_cargo_toml_error(display_root: &Path, opts: &AddCliOptions) -> MiresError {
+    let mut init_cmd = String::from("cargo mires add");
+    if !opts.path.as_os_str().is_empty() && !is_current_dir_path(display_root) {
+        init_cmd.push(' ');
+        init_cmd.push_str(&format_shell_path(display_root));
+    }
+    init_cmd.push_str(" --init-rust");
+    if opts.react {
+        init_cmd.push_str(" --react");
+    }
+    if opts.vite {
+        init_cmd.push_str(" --vite");
+    }
+    if opts.nextjs {
+        init_cmd.push_str(" --nextjs");
+    }
+    if opts.esbuild {
+        init_cmd.push_str(" --esbuild");
+    }
+    MiresError::Config(format!(
+        "no `Cargo.toml` found in `{}` (run `{init_cmd}`, `cargo init --lib`, or `cargo mires new` first)",
+        display_root.display()
+    ))
+}
+
+fn virtual_workspace_error(cargo_toml_path: &Path, display_root: &Path) -> MiresError {
+    let members = crate::metadata::workspace_member_dirs(cargo_toml_path);
+    let paths = members
+        .iter()
+        .map(|m| format!("`{}`", display_root.join(m).display()))
+        .collect::<Vec<_>>();
+    let hint = match members.first() {
+        Some(first) => format!(
+            "For example, run `cargo mires add \"{}\"`. Members: {}",
+            display_root.join(first).display(),
+            paths.join(", ")
+        ),
+        None => "Pass the path to a member crate, for example `cargo mires add crates/client`."
+            .to_owned(),
+    };
+    MiresError::Config(format!(
+        "`Cargo.toml` is a virtual workspace root without `[package]`. {hint}"
+    ))
+}
+
+fn build_minimal_cargo_toml(pkg: &str, standalone_workspace: bool) -> String {
+    if standalone_workspace {
+        format!(
+            "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"
+        )
+    } else {
+        format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    }
+}
+
+fn derive_init_crate_name(
+    fs_root: &Path,
+    cwd: &Path,
+    defaulted_to_rust: bool,
+    explicit_name: Option<&str>,
+) -> Result<String> {
+    if let Some(name) = explicit_name {
+        return crate::scaffold::validate_package_name(name);
+    }
+
+    let pkg_json_dir = if fs_root.join("package.json").is_file() {
+        Some(fs_root)
+    } else if defaulted_to_rust && cwd.join("package.json").is_file() {
+        Some(cwd)
+    } else {
+        None
+    };
+
+    if let Some(dir) = pkg_json_dir {
+        if let Some(npm_name) = read_package_json_name(&dir.join("package.json"))? {
+            return sanitize_npm_package_name(&npm_name);
+        }
+    }
+
+    let name_source_dir = if defaulted_to_rust { cwd } else { fs_root };
+    let raw_dir_name = name_source_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            MiresError::Cli(format!(
+                "could not derive a package name from `{}` (pass `--name <PKG>`)",
+                name_source_dir.display()
+            ))
+        })?;
+    crate::scaffold::validate_package_name(raw_dir_name)
+}
+
+fn read_package_json_name(pkg_json_path: &Path) -> Result<Option<String>> {
+    let raw = fs::read_to_string(pkg_json_path)
+        .map_err(|err| io_err(format!("failed to read `{}`", pkg_json_path.display()), err))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        MiresError::Config(format!(
+            "failed to parse `{}`: {err}",
+            pkg_json_path.display()
+        ))
+    })?;
+    let Some(name) = parsed.get("name") else {
+        return Ok(None);
+    };
+    if name.is_null() {
+        return Ok(None);
+    }
+    let Some(name_str) = name.as_str() else {
+        return Err(MiresError::Config(format!(
+            "`{}` field `name` must be a string (override with `--name <PKG>`)",
+            pkg_json_path.display()
+        )));
+    };
+    Ok(Some(name_str.to_owned()))
+}
+
+fn sanitize_npm_package_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let unscoped = if let Some(rest) = trimmed.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((scope, pkg)) if !scope.is_empty() => pkg,
+            _ => {
+                return Err(MiresError::Cli(format!(
+                    "invalid package name `{trimmed}` from `package.json` (override with `--name <PKG>`)"
+                )));
+            }
+        }
+    } else {
+        trimmed
+    };
+    let normalized = unscoped.replace(['.', '~'], "-");
+    crate::scaffold::validate_package_name(&normalized)
+}
+
+fn build_init_rust_lib_rs(react: bool, example: bool) -> (String, &'static str) {
+    match (react, example) {
+        (true, false) => (
+            r#"#![forbid(unsafe_code)]
+
+use mires_react::prelude::*;
+
+pub fn format_count(count: i32) -> String {
+    format!("Count: {count}")
+}
+
+#[component(export)]
+pub fn Counter(initial: i32, on_change: Callback<i32>) -> Element {
+    let (count, set_count) = use_state(move || initial);
+
+    rsx! {
+        <button
+            type="button"
+            on_click={move |_| {
+                let next = count.get() + 1;
+                set_count.set(next);
+                on_change.emit(next);
+            }}
+        >
+            {format_count(count.get())}
+        </button>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_count_label() {
+        assert_eq!(format_count(0), "Count: 0");
+        assert_eq!(format_count(3), "Count: 3");
+    }
+}
+"#
+            .to_owned(),
+            "created starter React `Counter` component",
+        ),
+        (true, true) => (
+            r#"#![forbid(unsafe_code)]
+
+use mires_react::prelude::*;
+
+pub fn format_count(count: i32) -> String {
+    if count == 1 {
+        "Clicked 1 time".to_owned()
+    } else {
+        format!("Clicked {count} times")
+    }
+}
+
+#[component(export)]
+pub fn CounterCard(
+    title: String,
+    initial: i32,
+    on_change: Callback<i32>,
+    children: ReactNode,
+) -> Element {
+    let (count, set_count) = use_state(move || initial);
+    let card_style = Style::new()
+        .set("padding", "1.25rem")
+        .set("borderRadius", "12px")
+        .set("border", "1px solid #d0d7de")
+        .set("maxWidth", "440px");
+
+    rsx! {
+        <section class="counter-card" style={card_style}>
+            <h2>{title}</h2>
+            <div class="card-body">{children}</div>
+            <div class="card-actions">
+                <button
+                    type="button"
+                    on_click={move |_| {
+                        let next = count.get() + 1;
+                        set_count.set(next);
+                        on_change.emit(next);
+                    }}
+                >
+                    {format_count(count.get())}
+                </button>
+                <button
+                    type="button"
+                    on_click={move |_| {
+                        set_count.set(initial);
+                        on_change.emit(initial);
+                    }}
+                >
+                    "Reset"
+                </button>
+            </div>
+        </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_count_summary() {
+        assert_eq!(format_count(0), "Clicked 0 times");
+        assert_eq!(format_count(1), "Clicked 1 time");
+        assert_eq!(format_count(4), "Clicked 4 times");
+    }
+}
+"#
+            .to_owned(),
+            "created starter React `CounterCard` example",
+        ),
+        (false, false) => (
+            r#"#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+
+#[js_export]
+pub fn greet(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "Hello from Rust!".to_owned()
+    } else {
+        format!("Hello, {trimmed}!")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greets_user() {
+        assert_eq!(greet("Mires"), "Hello, Mires!");
+        assert_eq!(greet("   "), "Hello from Rust!");
+    }
+}
+"#
+            .to_owned(),
+            "created starter `greet` export",
+        ),
+        (false, true) => (
+            r#"#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+
+#[js_export]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Greeting {
+    pub message: String,
+    pub length: usize,
+}
+
+#[js_export]
+pub fn greet(name: &str) -> Result<Greeting, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("name must not be empty".to_owned());
+    }
+    let message = format!("Hello, {trimmed}!");
+    let length = message.chars().count();
+    Ok(Greeting { message, length })
+}
+
+#[js_export(name = "mapNames")]
+pub fn map_names(names: Vec<String>, format_name: JsCallback<(String,), String>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(|name| format_name.call((name,)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greets_valid_name() {
+        let greeting = greet("Mires").expect("valid name should succeed");
+        assert_eq!(greeting.message, "Hello, Mires!");
+        assert_eq!(greeting.length, 13);
+        assert!(greet("   ").is_err());
+    }
+}
+"#
+            .to_owned(),
+            "created starter `greet` and `mapNames` example",
+        ),
+    }
+}
+
 fn canonicalize_or_lexical(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+    let norm = normalize_lexical(path);
+    if let Ok(canon) = fs::canonicalize(&norm) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return norm;
+        };
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    norm
 }
 
 fn resolve_lexical_abs_with_cwd(path: &Path, cwd: &Path) -> PathBuf {

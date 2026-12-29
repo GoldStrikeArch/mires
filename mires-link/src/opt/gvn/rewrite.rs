@@ -12,10 +12,11 @@ use crate::analysis::heap::{is_direct_global_vec_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    BlockTarget, Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
-    ValueDef, ValueId,
+    BlockTarget, Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RAssertMessage, RBlockId,
+    RCallee, RTerm, Root, ValueDef, ValueId,
 };
-use crate::jir::semantic::{CallSemantic, ConstTree, StandardOperation, TypeId, UnaryOp};
+use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, StandardOperation, TypeId, UnaryOp};
+use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
 
 use crate::opt::dynamic_witness::{self, ActualSource, GvnShadowSite, WitnessPass};
@@ -23,8 +24,9 @@ use crate::opt::witness::{ClosedWitness, IntBytes};
 
 use super::key::{
     canonical_scalar_bits, is_bool_ty, is_cse_result_ty, is_move_to_copy_safe,
-    is_tagged_object_enum_ty, ExprKey, LoadKey, NativeMapKeyKey, OperandKey, PlaceRoot, ProjKey,
-    PureBinOp, PureCastKind, PureUnaryOp, RecvKey, StdReadOp,
+    is_tagged_object_enum_ty, peeled_desc, AssertKey, DiamondKey, ExprKey, LoadKey,
+    NativeMapKeyKey, OperandKey, PlaceRoot, ProjKey, PureBinOp, PureCastKind, PureUnaryOp, RecvKey,
+    StdReadOp,
 };
 use super::memory::{
     is_safe_ref_place, is_thin_indirect_borrow_ty, may_mutate_memory, normalize_place_path,
@@ -82,9 +84,12 @@ pub(super) struct PromotedVecSlice {
 pub(super) struct GvnScopeMark {
     exprs: usize,
     loads: usize,
+    diamond_exprs: usize,
+    diamond_loads: usize,
     thin_borrows: usize,
     vec_slices: usize,
     deref_alias: usize,
+    known_asserts: usize,
     known_val: usize,
     known_host_obj: usize,
     subst: usize,
@@ -103,6 +108,10 @@ pub(super) struct GvnState<'a> {
     pub(super) addr_taken_cells: IndexVec<CellId, bool>,
     pub(super) exprs: ScopedMap<ExprKey, ValueId>,
     pub(super) loads: ScopedMap<LoadKey, ValueId>,
+    /// Pure (no-memory-read) 2-arm diamond merges surviving calls and stores in the dominator scope.
+    pub(super) diamond_exprs: ScopedMap<DiamondKey, ValueId>,
+    /// Memory-reading 2-arm diamond merges `(canon_param, cells_read)` invalidated on memory writes.
+    pub(super) diamond_loads: ScopedMap<DiamondKey, (ValueId, Vec<CellId>)>,
     /// Live dominating thin indirect borrows `(root, path) -> (val, is_mutable)` for prefix
     /// re-rooting of deeper `BorrowView`s (e.g. `f.f5[c].variant.field` -> `v_kind.variant.field`).
     pub(super) thin_borrows: ScopedMap<(PlaceRoot, Vec<ProjKey>), (ValueId, bool)>,
@@ -112,6 +121,8 @@ pub(super) struct GvnState<'a> {
     /// Live snapshot aliases `val -> (root, path)` for unmutated `val = Deref(ptr)` / `CellLoad(c)`
     /// aggregates while `(root, path)` has not been mutated since the snapshot.
     pub(super) deref_alias: ScopedMap<ValueId, (PlaceRoot, Vec<ProjKey>)>,
+    /// Dominating assertions (`AssertKey`) already verified on every path to the current point.
+    pub(super) known_asserts: ScopedMap<AssertKey, ()>,
     pub(super) known_val: ScopedDenseMap<(u128, IntBytes)>,
     /// Values proven to satisfy `HostIntrinsic::IsObject(v) == true` (`typeof v === "object" &&
     /// v !== null`) along the dominating path.
@@ -224,9 +235,12 @@ impl GvnState<'_> {
         GvnScopeMark {
             exprs: self.exprs.mark(),
             loads: self.loads.mark(),
+            diamond_exprs: self.diamond_exprs.mark(),
+            diamond_loads: self.diamond_loads.mark(),
             thin_borrows: self.thin_borrows.mark(),
             vec_slices: self.vec_slices.mark(),
             deref_alias: self.deref_alias.mark(),
+            known_asserts: self.known_asserts.mark(),
             known_val: self.known_val.mark(),
             known_host_obj: self.known_host_obj.mark(),
             subst: self.subst.mark(),
@@ -236,9 +250,12 @@ impl GvnState<'_> {
     pub(super) fn rollback(&mut self, mark: GvnScopeMark) {
         self.exprs.rollback(mark.exprs);
         self.loads.rollback(mark.loads);
+        self.diamond_exprs.rollback(mark.diamond_exprs);
+        self.diamond_loads.rollback(mark.diamond_loads);
         self.thin_borrows.rollback(mark.thin_borrows);
         self.vec_slices.rollback(mark.vec_slices);
         self.deref_alias.rollback(mark.deref_alias);
+        self.known_asserts.rollback(mark.known_asserts);
         self.known_val.rollback(mark.known_val);
         self.known_host_obj.rollback(mark.known_host_obj);
         self.subst.rollback(mark.subst);
@@ -246,6 +263,7 @@ impl GvnState<'_> {
 
     pub(super) fn clear_loads(&mut self) {
         self.loads.clear();
+        self.diamond_loads.clear();
         self.thin_borrows.clear();
         self.vec_slices.clear();
         self.deref_alias.clear();
@@ -284,10 +302,12 @@ impl GvnState<'_> {
             };
             let cur_def = func.values[cur];
             let src_def = func.values[*src];
-            if cur_def.carrier != Carrier::Baseline
-                || src_def.carrier != Carrier::Baseline
+            let carrier_ok = (cur_def.carrier == Carrier::Baseline
+                && src_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(self.table, cur_def))
+                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap);
+            if !carrier_ok
                 || cur_def.ty != src_def.ty
-                || !is_cse_result_ty(self.table, cur_def)
                 || self.is_mutated(cur)
                 || self.is_mutated(*src)
             {
@@ -430,6 +450,7 @@ impl GvnState<'_> {
         }
         if let Some(invoke_op) = func.blocks[bb].invoke_op() {
             if (!self.loads.is_empty()
+                || !self.diamond_loads.is_empty()
                 || !self.deref_alias.is_empty()
                 || !self.thin_borrows.is_empty()
                 || !self.vec_slices.is_empty())
@@ -503,6 +524,7 @@ impl GvnState<'_> {
         self.update_pending_dead_stores_for_other_op(func, op, pending_dead_stores);
 
         let has_cached_loads = !self.loads.is_empty()
+            || !self.diamond_loads.is_empty()
             || !self.deref_alias.is_empty()
             || !self.thin_borrows.is_empty()
             || !self.vec_slices.is_empty();
@@ -606,17 +628,37 @@ impl GvnState<'_> {
         pending_dead_stores: &mut PendingStores,
     ) -> bool {
         enum SpecialOp {
-            Assert { cond: ValueId, expected: bool },
-            StoreThrough { ptr: ValueId, v: ValueId },
+            Assert {
+                cond: ValueId,
+                expected: bool,
+                bounds: Option<(ValueId, ValueId)>,
+            },
+            StoreThrough {
+                ptr: ValueId,
+                v: ValueId,
+            },
             Deref(ValueId),
             CellLoad(CellId),
-            BorrowView { mutable: bool },
+            BorrowView {
+                mutable: bool,
+            },
             Other,
         }
         let special = match &func.blocks[bb].plain_ops[idx].kind {
-            OpKind::Assert { cond, expected, .. } => SpecialOp::Assert {
+            OpKind::Assert {
+                cond,
+                expected,
+                msg,
+                ..
+            } => SpecialOp::Assert {
                 cond: *cond,
                 expected: *expected,
+                bounds: match msg {
+                    RAssertMessage::BoundsCheck { index, length } if *expected => {
+                        Some((*index, *length))
+                    }
+                    _ => None,
+                },
             },
             OpKind::StoreThrough { ptr, v } => SpecialOp::StoreThrough { ptr: *ptr, v: *v },
             OpKind::Deref(ptr) => SpecialOp::Deref(*ptr),
@@ -625,13 +667,65 @@ impl GvnState<'_> {
             _ => SpecialOp::Other,
         };
         match special {
-            // Record dominating facts from plain `Assert` guards without mutating the `Assert` so
-            // `opt::range` still removes `BoundsCheck` asserts with valid witnesses.
-            SpecialOp::Assert { cond, expected } => {
-                pending_dead_stores.clear();
+            // Eliminate dominated duplicate `Assert`s whose exact `(cond, expected)` or canonical
+            // `(index, length)` bounds check was already enforced by a dominating `Assert`, while
+            // leaving `Switch`-guarded first bounds checks for `opt::range`'s witnessed BCE.
+            SpecialOp::Assert {
+                cond,
+                expected,
+                bounds,
+            } => {
+                let mut bounds_key: Option<AssertKey> = None;
+                if let Some((b_idx, b_len)) = bounds {
+                    let b_idx_k = self.operand_key(func, b_idx);
+                    let b_len_k = self.operand_key(func, b_len);
+                    let cond_matches_bounds = match self.def_kind(func, self.key_val(func, cond)) {
+                        Some(OpKind::Binary {
+                            op: BinaryOp::Lt,
+                            l,
+                            r,
+                            ty,
+                        }) if matches!(self.table.int_info(*ty), Some((false, _))) => {
+                            self.operand_key(func, *l) == b_idx_k
+                                && self.operand_key(func, *r) == b_len_k
+                        }
+                        Some(OpKind::Binary {
+                            op: BinaryOp::Gt,
+                            l,
+                            r,
+                            ty,
+                        }) if matches!(self.table.int_info(*ty), Some((false, _))) => {
+                            self.operand_key(func, *r) == b_idx_k
+                                && self.operand_key(func, *l) == b_len_k
+                        }
+                        _ => false,
+                    };
+                    if cond_matches_bounds {
+                        bounds_key = Some(AssertKey::BoundsCheck {
+                            index: b_idx_k,
+                            length: b_len_k,
+                        });
+                    }
+                }
                 if is_bool_ty(self.table, func.values[cond].ty) {
                     let k = self.key_val(func, cond);
+                    let cond_key = AssertKey::Cond { cond: k, expected };
+                    let already_asserted = !self.emit_dynamic_witness
+                        && !self.shadow_blocks.contains(&bb)
+                        && (self.known_asserts.get(&cond_key).is_some()
+                            || bounds_key.is_some_and(|bk| self.known_asserts.get(&bk).is_some()));
+                    if already_asserted {
+                        self.dead_stores.entry(bb).or_default().push(idx);
+                        return true;
+                    }
+                    pending_dead_stores.clear();
+                    self.known_asserts.insert(cond_key, ());
+                    if let Some(bk) = bounds_key {
+                        self.known_asserts.insert(bk, ());
+                    }
                     self.record_known_value(func, k, u128::from(expected), IntBytes::B1);
+                } else {
+                    pending_dead_stores.clear();
                 }
                 true
             }
@@ -778,16 +872,20 @@ impl GvnState<'_> {
         let thin_ref_mut = if res_def.carrier == Carrier::Baseline
             && !self.is_excluded(res)
             && !self.is_mutated(res)
-            && matches!(resolved_path.last(), Some(ProjKey::Field { .. }))
-        {
+            && (matches!(resolved_path.last(), Some(ProjKey::Field { .. }))
+                || (!mutable
+                    && matches!(
+                        resolved_path.last(),
+                        Some(ProjKey::Index(_) | ProjKey::ConstIndex { .. })
+                    ))) {
             is_thin_indirect_borrow_ty(self.table, res_def.ty)
         } else {
             None
         };
 
         // 1. Exact-type `ThinBorrow` CSE: strictly real `TypeKind::Reference` with
-        //    `PointerForm::Thin` to an indirect pointee, ending in `ProjKey::Field` (never
-        //    `Index`, preserving `SoaVec` column fusion).
+        //    `PointerForm::Thin` to an indirect pointee, ending in `ProjKey::Field` (or a shared
+        //    immutable `ProjKey::Index` / `ConstIndex` element borrow, never mutable `SoaElem`).
         if thin_ref_mut.is_some() && can_share_res {
             let load_key = LoadKey::ThinBorrow {
                 root: resolved_root,
@@ -997,6 +1095,7 @@ impl GvnState<'_> {
                     | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
                     | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
                     | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { mutable: false, .. }
                     | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
             ),
             _ => false,
@@ -1046,14 +1145,23 @@ impl GvnState<'_> {
         name: crate::jir::interns::StrId,
         args: &[ValueId],
     ) {
-        let Some((arity, commutative)) = self
-            .interns
-            .and_then(|i| i.str(name))
-            .and_then(pure_cse_intrinsic_info)
-        else {
+        let Some(name_str) = self.interns.and_then(|i| i.str(name)) else {
+            return;
+        };
+        let Some((arity, commutative)) = pure_cse_intrinsic_info(name_str) else {
             return;
         };
         if args.len() != usize::from(arity) {
+            return;
+        }
+        // Never share `&mut T` results of pointer-indexing intrinsics (`slice_get_unchecked`,
+        // `offset`, `arith_offset`) across dominated uses.
+        if matches!(name_str, "slice_get_unchecked" | "offset" | "arith_offset")
+            && matches!(
+                peeled_desc(self.table, res_ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: true, .. })
+            )
+        {
             return;
         }
         let op_args = if arity == 1 {
@@ -1088,6 +1196,44 @@ impl GvnState<'_> {
     ) {
         let base_k = self.key_val(func, base);
         let base_ty = func.values[base_k].ty;
+        // Forward projections from an unmutated, non-union SSA `Aggregate` (such as a closure
+        // capture tuple `[dir, slice, limit]`) directly to the constructing field operand,
+        // unifying identical captures across distinct closure values before PEA runs.
+        if !self.is_mutated(base_k) && !self.is_written(base_k) {
+            if let Some(OpKind::Aggregate {
+                ty: agg_ty,
+                variant: agg_var,
+                active_field: None,
+                fields,
+            }) = self.def_kind(func, base_k)
+            {
+                let not_union = !self.table.crosses_transparent_union(*agg_ty)
+                    && !matches!(
+                        peeled_desc(self.table, *agg_ty).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }) | None
+                    );
+                if not_union && variant.unwrap_or(0) == *agg_var {
+                    if let Some(&src) = fields.get(field as usize) {
+                        let src_def = func.values[src];
+                        let res_def = func.values[site.res];
+                        if src_def.ty == res_def.ty
+                            && src_def.carrier == res_def.carrier
+                            && self.can_share_val(func, src)
+                            && is_cse_result_ty(self.table, src_def)
+                        {
+                            let target = self.resolve_subst(src);
+                            if target != site.res {
+                                self.record_subst(func, site.res, target);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Projecting a field from a direct, non-indirect, unmutated SSA value (e.g. `NonZeroU32`
         // newtype unwrap or `AddWithOverflow` result tuple) is purely functional and survives
         // calls and merges in `self.exprs`.
@@ -1258,9 +1404,30 @@ impl GvnState<'_> {
                 a_bool,
                 b_bool,
             },
-            K::StrRef { val } => NativeMapKeyKey::StrRef {
-                val: self.operand_key(func, val),
-            },
+            K::StrRef { val } => {
+                let vk = self.key_val(func, val);
+                if let Some(OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr,
+                        ),
+                    args,
+                    ..
+                }) = self.def_kind(func, vk)
+                {
+                    if let [s] = args.as_slice() {
+                        let sk = self.key_val(func, *s);
+                        if !self.is_mutated(sk) && !self.is_written(sk) {
+                            return NativeMapKeyKey::OwnedString {
+                                val: self.operand_key(func, sk),
+                            };
+                        }
+                    }
+                }
+                NativeMapKeyKey::StrRef {
+                    val: self.operand_key(func, val),
+                }
+            }
             K::OwnedString { val, .. } => NativeMapKeyKey::OwnedString {
                 val: self.operand_key(func, val),
             },
@@ -1332,6 +1499,18 @@ impl GvnState<'_> {
             }
             A::SlotReadVal { map, slot } => {
                 let key = LoadKey::NativeMapSlotReadVal {
+                    recv: recv_of(*map),
+                    slot: self.key_val(func, *slot),
+                    ty: site.res_ty,
+                };
+                self.record_or_subst_load(func, site.bb, site.idx, key, site.res);
+            }
+            A::SlotReadRef {
+                map,
+                slot,
+                mutable: false,
+            } => {
+                let key = LoadKey::NativeMapSlotReadRef {
                     recv: recv_of(*map),
                     slot: self.key_val(func, *slot),
                     ty: site.res_ty,
@@ -1731,16 +1910,23 @@ impl GvnState<'_> {
         };
         let same_operand_ty = func.values[l].ty == func.values[r].ty;
         let (raw_lk, raw_rk) = (self.operand_key(func, l), self.operand_key(func, r));
-        let canonical_pair = |op: PureBinOp| {
-            if op.is_commutative() && same_operand_ty && raw_lk > raw_rk {
-                (raw_rk, raw_lk)
-            } else {
-                (raw_lk, raw_rk)
+        // Canonicalize both commutative ops (`a + b` == `b + a`) and mirrored orderings
+        // (`a > b` == `b < a`, `a >= b` == `b <= a`, sound for both integers and IEEE-754 floats
+        // including NaN and ±0.0).
+        let canonical_expr = |op: PureBinOp| -> (PureBinOp, OperandKey, OperandKey) {
+            if same_operand_ty {
+                match op {
+                    PureBinOp::Gt => return (PureBinOp::Lt, raw_rk, raw_lk),
+                    PureBinOp::Ge => return (PureBinOp::Le, raw_rk, raw_lk),
+                    _ if op.is_commutative() && raw_lk > raw_rk => return (op, raw_rk, raw_lk),
+                    _ => {}
+                }
             }
+            (op, raw_lk, raw_rk)
         };
-        let (lk, rk) = canonical_pair(pure_op);
+        let (canon_op, lk, rk) = canonical_expr(pure_op);
         let key = ExprKey::Binary {
-            op: pure_op,
+            op: canon_op,
             l: lk,
             r: rk,
             op_ty,
@@ -1756,9 +1942,9 @@ impl GvnState<'_> {
             && self.table.int_info(op_ty).is_some()
         {
             if let Some(neg_op) = pure_op.negated_int_cmp() {
-                let (nlk, nrk) = canonical_pair(neg_op);
+                let (canon_neg_op, nlk, nrk) = canonical_expr(neg_op);
                 let neg_key = ExprKey::Binary {
-                    op: neg_op,
+                    op: canon_neg_op,
                     l: nlk,
                     r: nrk,
                     op_ty,

@@ -249,7 +249,7 @@ pub struct HashMap<K, V, S = RandomState> {
     ctrl: Vec<u8>,
     slots: Vec<u32>,
     hashes: Vec<u32>,
-    keys: Vec<K>,
+    pub(crate) keys: Vec<K>,
     vals: Vec<V>,
     tombstones: usize,
     hash_builder: S,
@@ -601,7 +601,24 @@ impl<K, V, S> HashMap<K, V, S> {
         }
     }
 
+    #[inline]
+    pub(crate) fn remove_dense_entry_at(&mut self, entry_idx: usize) {
+        let slot_idx =
+            find_slot_for_entry(&self.ctrl, &self.slots, self.hashes[entry_idx], entry_idx);
+        drop(remove_at(
+            &mut self.ctrl,
+            &mut self.slots,
+            &mut self.hashes,
+            &mut self.keys,
+            &mut self.vals,
+            &mut self.tombstones,
+            slot_idx,
+            entry_idx,
+        ));
+    }
+
     /// Retains only the elements specified by the predicate.
+    #[inline(never)]
     pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&K, &mut V) -> bool,
@@ -611,17 +628,7 @@ impl<K, V, S> HashMap<K, V, S> {
             if f(&self.keys[i], &mut self.vals[i]) {
                 i += 1;
             } else {
-                let slot_idx = find_slot_for_entry(&self.ctrl, &self.slots, self.hashes[i], i);
-                let _ = remove_at(
-                    &mut self.ctrl,
-                    &mut self.slots,
-                    &mut self.hashes,
-                    &mut self.keys,
-                    &mut self.vals,
-                    &mut self.tombstones,
-                    slot_idx,
-                    i,
-                );
+                self.remove_dense_entry_at(i);
             }
         }
     }

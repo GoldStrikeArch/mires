@@ -42,7 +42,7 @@ use prov::{
     callee_is_raw_dealloc_or_realloc, check_prov_at_sink, compute_func_ptr_prov,
     is_intercepted_tier_a_call, FnProvInfo,
 };
-use refine::{refine_dealloc_prov_at_block, RefineCx};
+use refine::{const_folded_live_blocks, refine_dealloc_prov_at_block, RefineCx};
 use vec_from_raw::{verify_vec_from_raw_parts_tier_a_only, VecFromRawAudit};
 
 struct SinkDemandState {
@@ -203,6 +203,7 @@ fn collect_direct_sink_demands<F: std::borrow::Borrow<Func>>(
         };
         let func: &Func = func.borrow();
         let caller_ext = is_external(name);
+        let mut live_blocks: Option<BTreeSet<mires_jir_ssa::repr::RBlockId>> = None;
         for &b_id in &prov_info.rpo_blocks {
             let Some(block) = func.blocks.get(b_id) else {
                 continue;
@@ -220,6 +221,12 @@ fn collect_direct_sink_demands<F: std::borrow::Borrow<Func>>(
                         && !is_intercepted_tier_a_call(semantic, callee, interns, table, policy)
                         && callee_is_raw_dealloc_or_realloc(callee, interns)
                     {
+                        let live = live_blocks.get_or_insert_with(|| {
+                            const_folded_live_blocks(refine_cx, func, interns, prov_info)
+                        });
+                        if !live.contains(&b_id) {
+                            continue;
+                        }
                         if let Some(&ptr_arg) = args.first() {
                             let mask = demands
                                 .param_reaches_dealloc
@@ -258,6 +265,12 @@ fn collect_direct_sink_demands<F: std::borrow::Borrow<Func>>(
                             *to,
                         )
                     {
+                        let live = live_blocks.get_or_insert_with(|| {
+                            const_folded_live_blocks(refine_cx, func, interns, prov_info)
+                        });
+                        if !live.contains(&b_id) {
+                            continue;
+                        }
                         let mask = demands
                             .param_reaches_retype
                             .entry(name.clone())
@@ -315,6 +328,7 @@ fn propagate_caller_sink_demands<F: std::borrow::Borrow<Func>>(
             };
             let func: &Func = func.borrow();
             let caller_ext = is_external(name);
+            let mut live_blocks: Option<BTreeSet<mires_jir_ssa::repr::RBlockId>> = None;
             for &b_id in &prov_info.rpo_blocks {
                 let Some(block) = func.blocks.get(b_id) else {
                     continue;
@@ -340,6 +354,12 @@ fn propagate_caller_sink_demands<F: std::borrow::Borrow<Func>>(
                     };
                     if !demands.eff_non_rc_raw_alloc {
                         if let Some(&dmask) = snapshot_dealloc.get(cname) {
+                            let live = live_blocks.get_or_insert_with(|| {
+                                const_folded_live_blocks(refine_cx, func, interns, prov_info)
+                            });
+                            if !live.contains(&b_id) {
+                                continue;
+                            }
                             let mut m = dmask;
                             while m != 0 {
                                 let idx = m.trailing_zeros() as usize;
@@ -381,6 +401,12 @@ fn propagate_caller_sink_demands<F: std::borrow::Borrow<Func>>(
                     }
                     if !demands.byte_buf_retyped {
                         if let Some(&rmask) = snapshot_retype.get(cname) {
+                            let live = live_blocks.get_or_insert_with(|| {
+                                const_folded_live_blocks(refine_cx, func, interns, prov_info)
+                            });
+                            if !live.contains(&b_id) {
+                                continue;
+                            }
                             let mut m = rmask;
                             while m != 0 {
                                 let idx = m.trailing_zeros() as usize;

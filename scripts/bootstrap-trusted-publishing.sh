@@ -82,6 +82,16 @@ CRATE_SPECS=(
 NPM_SPECS=(
 	"packages/unplugin-mires:unplugin-mires"
 	"packages/vite-plugin-mires:vite-plugin-mires"
+	"packages/mires-cli:@mires/cli"
+)
+
+NPM_PLATFORM_PACKAGES=(
+	"cli-darwin-arm64:@mires/cli-darwin-arm64"
+	"cli-darwin-x64:@mires/cli-darwin-x64"
+	"cli-linux-arm64-gnu:@mires/cli-linux-arm64-gnu"
+	"cli-linux-x64-gnu:@mires/cli-linux-x64-gnu"
+	"cli-win32-arm64-msvc:@mires/cli-win32-arm64-msvc"
+	"cli-win32-x64-msvc:@mires/cli-win32-x64-msvc"
 )
 
 crate_exists() {
@@ -139,6 +149,10 @@ EOF
 		local name="${spec#*:}"
 		echo "  - https://www.npmjs.com/package/${name}/access"
 	done
+	for spec in "${NPM_PLATFORM_PACKAGES[@]}"; do
+		local name="${spec#*:}"
+		echo "  - https://www.npmjs.com/package/${name}/access"
+	done
 
 	cat <<EOF
 
@@ -166,6 +180,7 @@ if [ "${DO_CRATES}" -eq 1 ]; then
 fi
 
 unclaimed_npm=()
+unclaimed_npm_platforms=()
 if [ "${DO_NPM}" -eq 1 ]; then
 	for spec in "${NPM_SPECS[@]}"; do
 		name="${spec#*:}"
@@ -174,6 +189,15 @@ if [ "${DO_NPM}" -eq 1 ]; then
 		else
 			echo "  [unclaimed] npmjs.org: ${name}"
 			unclaimed_npm+=("${spec}")
+		fi
+	done
+	for spec in "${NPM_PLATFORM_PACKAGES[@]}"; do
+		name="${spec#*:}"
+		if npm_exists "${name}"; then
+			echo "  [exists]    npmjs.org: ${name}"
+		else
+			echo "  [unclaimed] npmjs.org: ${name}"
+			unclaimed_npm_platforms+=("${spec}")
 		fi
 	done
 fi
@@ -185,14 +209,15 @@ if [ "${APPLY}" -eq 0 ]; then
 	exit 0
 fi
 
-if [ "${#unclaimed_crates[@]}" -eq 0 ] && [ "${#unclaimed_npm[@]}" -eq 0 ]; then
+if [ "${#unclaimed_crates[@]}" -eq 0 ] && [ "${#unclaimed_npm[@]}" -eq 0 ] && [ "${#unclaimed_npm_platforms[@]}" -eq 0 ]; then
 	echo ""
 	echo "All targeted crates and npm packages already exist on their registries!"
 	print_trusted_publishing_instructions
 	exit 0
 fi
 
-tmp=$(mktemp -d)
+# Resolve physical path so Node ESM `isMain` checks (`realpath` on macOS `/var` -> `/private/var`) match.
+tmp=$(cd -- "$(mktemp -d)" && pwd -P)
 cleanup() {
 	rm -rf "$tmp"
 }
@@ -254,12 +279,22 @@ for rel in crate_manifests:
         )
     p.write_text(text, encoding="utf-8")
 
-for rel in ["packages/unplugin-mires/package.json", "packages/vite-plugin-mires/package.json"]:
+for rel in [
+    "packages/unplugin-mires/package.json",
+    "packages/vite-plugin-mires/package.json",
+    "packages/mires-cli/package.json",
+]:
     p = repo / rel
+    if not p.is_file():
+        continue
     data = json.loads(p.read_text(encoding="utf-8"))
     data["version"] = ver
     if "dependencies" in data and "unplugin-mires" in data["dependencies"]:
         data["dependencies"]["unplugin-mires"] = ver
+    if "optionalDependencies" in data:
+        for opt_name in list(data["optionalDependencies"].keys()):
+            if opt_name.startswith("@mires/cli-"):
+                data["optionalDependencies"][opt_name] = ver
     p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 
@@ -314,27 +349,76 @@ if [ "${#unclaimed_crates[@]}" -gt 0 ]; then
 	done
 fi
 
-if [ "${#unclaimed_npm[@]}" -gt 0 ]; then
+if [ "${#unclaimed_npm[@]}" -gt 0 ] || [ "${#unclaimed_npm_platforms[@]}" -gt 0 ]; then
+	total_npm=$(( ${#unclaimed_npm[@]} + ${#unclaimed_npm_platforms[@]} ))
 	echo ""
-	echo "Publishing ${#unclaimed_npm[@]} unclaimed npm package(s) at ${BOOTSTRAP_VERSION}..."
-	for spec in "${NPM_SPECS[@]}"; do
-		dir="${spec%%:*}"
-		name="${spec#*:}"
+	echo "Publishing ${total_npm} unclaimed npm package(s) at ${BOOTSTRAP_VERSION}..."
+
+	publish_bootstrap_npm() {
+		local dir="$1"
+		local name="$2"
 		if npm_exists "${name}"; then
 			echo "Skipping ${name} (already registered on npmjs.org)"
-			continue
+			return 0
 		fi
 		echo "Publishing ${name}@${BOOTSTRAP_VERSION}..."
-		(cd "${tmp}/repo/${dir}" && npm publish --access public --tag bootstrap)
-		if [ "${name}" = "unplugin-mires" ]; then
-			for _ in $(seq 1 12); do
-				if npm_exists "${name}"; then
-					break
-				fi
-				sleep 5
-			done
-		fi
-	done
+		(cd "${dir}" && npm publish --access public --tag bootstrap < /dev/null)
+	}
+
+	wait_bootstrap_npm() {
+		local name="$1"
+		for _ in $(seq 1 12); do
+			if npm_exists "${name}"; then
+				break
+			fi
+			sleep 5
+		done
+	}
+
+	# 1. Publish unplugin-mires and vite-plugin-mires first.
+	publish_bootstrap_npm "${tmp}/repo/packages/unplugin-mires" "unplugin-mires"
+	wait_bootstrap_npm "unplugin-mires"
+	publish_bootstrap_npm "${tmp}/repo/packages/vite-plugin-mires" "vite-plugin-mires"
+
+	# 2. Stage and publish all unclaimed @mires/cli-* platform packages BEFORE @mires/cli.
+	if [ "${#unclaimed_npm_platforms[@]}" -gt 0 ]; then
+		mkdir -p "${tmp}/bootstrap-assets"
+		node --input-type=module - "${tmp}/repo/packages/mires-cli/index.mjs" "${tmp}/bootstrap-assets" <<'NODE'
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [indexPath, assetsDir] = process.argv.slice(2);
+const { PLATFORM_TARGETS } = await import(pathToFileURL(indexPath).href);
+for (const target of PLATFORM_TARGETS) {
+  const dir = path.join(assetsDir, target.rustTarget);
+  fs.mkdirSync(dir, { recursive: true });
+  const binPath = path.join(dir, target.binaryName);
+  fs.writeFileSync(binPath, "#!/bin/sh\necho 'mires bootstrap placeholder' >&2\nexit 1\n", "utf8");
+  if (target.platform !== "win32") {
+    fs.chmodSync(binPath, 0o755);
+  }
+}
+NODE
+		node "${tmp}/repo/packages/mires-cli/stage-platform-packages.mjs" \
+			--version "${BOOTSTRAP_VERSION}" \
+			--assets-dir "${tmp}/bootstrap-assets" \
+			--out-dir "${tmp}/staged-cli-packages" \
+			--check
+
+		for spec in "${NPM_PLATFORM_PACKAGES[@]}"; do
+			dir_name="${spec%%:*}"
+			name="${spec#*:}"
+			publish_bootstrap_npm "${tmp}/staged-cli-packages/${dir_name}" "${name}"
+		done
+		for spec in "${NPM_PLATFORM_PACKAGES[@]}"; do
+			name="${spec#*:}"
+			wait_bootstrap_npm "${name}"
+		done
+	fi
+
+	# 3. Publish @mires/cli last so all optionalDependencies already exist on npmjs.org.
+	publish_bootstrap_npm "${tmp}/repo/packages/mires-cli" "@mires/cli"
 fi
 
 print_trusted_publishing_instructions

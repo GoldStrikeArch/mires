@@ -45,6 +45,16 @@ impl ParsedDtsFile {
         &self.file.warnings
     }
 
+    pub(crate) fn push_decl_warnings(
+        &mut self,
+        warnings: impl IntoIterator<Item = (Option<String>, String)>,
+    ) {
+        for (owner, msg) in warnings {
+            self.file.warnings.push(msg.clone());
+            self.file.decl_warnings.push((owner, msg));
+        }
+    }
+
     pub(crate) fn into_inner(self) -> DtsFile {
         self.file
     }
@@ -71,12 +81,18 @@ pub fn parse_with_directives(
     let mut parser = Parser::new(tokens);
     let mut items = parser.parse_items(ItemScope::FileTop)?;
     normalize_react_import_aliases(&parser.imports, &mut items);
+    let warnings = parser
+        .decl_warnings
+        .iter()
+        .map(|(_, m)| m.clone())
+        .collect();
     Ok(DtsFile {
         items,
         imports: parser.imports,
         exports: parser.exports,
         references,
-        warnings: parser.warnings,
+        warnings,
+        decl_warnings: parser.decl_warnings,
     })
 }
 
@@ -85,17 +101,24 @@ pub fn parse_with_directives(
 enum ItemScope {
     /// Top level of a `.d.ts` file: stops at EOF and records `import`/`export` directives.
     FileTop,
-    /// Inside `declare global { ... }`, `declare module "..." { ... }`, or `namespace ... { ... }`.
-    NestedBlock,
+    /// Inside `declare global { ... }` or `declare module "..." { ... }`: tags each child
+    /// declaration's parser warnings with its own name.
+    AmbientBlock,
+    /// Inside `namespace ... { ... }`: warnings roll up to the enclosing namespace declaration.
+    NamespaceBlock,
 }
 
 impl ItemScope {
     const fn stops_at_rbrace(self) -> bool {
-        matches!(self, Self::NestedBlock)
+        matches!(self, Self::AmbientBlock | Self::NamespaceBlock)
     }
 
     const fn records_directives(self) -> bool {
         matches!(self, Self::FileTop)
+    }
+
+    const fn tags_decl_warnings(self) -> bool {
+        matches!(self, Self::FileTop | Self::AmbientBlock)
     }
 }
 
@@ -189,7 +212,7 @@ struct Parser {
     pos: usize,
     imports: Vec<TsImport>,
     exports: Vec<TsExportDirective>,
-    warnings: Vec<String>,
+    decl_warnings: Vec<(Option<String>, String)>,
 }
 
 impl Parser {
@@ -199,7 +222,7 @@ impl Parser {
             pos: 0,
             imports: Vec::new(),
             exports: Vec::new(),
-            warnings: Vec::new(),
+            decl_warnings: Vec::new(),
         }
     }
 
@@ -288,11 +311,9 @@ impl Parser {
     }
 
     fn warn(&mut self, span: Span, msg: impl Into<String>) {
-        self.warnings.push(format!(
-            "line {}:{}: {}",
-            span.line,
-            span.column,
-            msg.into()
+        self.decl_warnings.push((
+            None,
+            format!("line {}:{}: {}", span.line, span.column, msg.into()),
         ));
     }
 
@@ -306,7 +327,17 @@ impl Parser {
                 continue;
             }
             let start_pos = self.pos;
+            let warn_start = self.decl_warnings.len();
             if let Some(parsed) = self.parse_top_item(scope)? {
+                if scope.tags_decl_warnings() {
+                    if let Some(owner) = parsed.first().and_then(DtsItem::name).map(str::to_owned) {
+                        for (slot, _) in &mut self.decl_warnings[warn_start..] {
+                            if slot.is_none() {
+                                *slot = Some(owner.clone());
+                            }
+                        }
+                    }
+                }
                 items.extend(parsed);
             }
             if self.pos == start_pos {
@@ -427,7 +458,7 @@ impl Parser {
         if self.is_ident("global") && self.peek(1).kind == TokenKind::LBrace {
             self.bump(); // global
             self.expect(&TokenKind::LBrace)?;
-            let inner = self.parse_items(ItemScope::NestedBlock)?;
+            let inner = self.parse_items(ItemScope::AmbientBlock)?;
             self.expect(&TokenKind::RBrace)?;
             return Ok(Some(vec![DtsItem::Global(inner)]));
         }
@@ -1513,7 +1544,7 @@ impl Parser {
                 return Ok(None);
             }
             self.expect(&TokenKind::LBrace)?;
-            let items = self.parse_items(ItemScope::NestedBlock)?;
+            let items = self.parse_items(ItemScope::AmbientBlock)?;
             self.expect(&TokenKind::RBrace)?;
             let _ = self.eat(&TokenKind::Semi);
             return Ok(Some(vec![DtsItem::Module(TsModule { specifier, items })]));
@@ -1526,7 +1557,7 @@ impl Parser {
             name.push_str(&self.expect_ident()?);
         }
         self.expect(&TokenKind::LBrace)?;
-        let items = self.parse_items(ItemScope::NestedBlock)?;
+        let items = self.parse_items(ItemScope::NamespaceBlock)?;
         self.expect(&TokenKind::RBrace)?;
         let _ = self.eat(&TokenKind::Semi);
 
@@ -1851,14 +1882,14 @@ impl Parser {
         if self.is_ident("unique") && self.peek_is_ident(1, "symbol") {
             self.bump();
             self.bump();
-            return Ok(TsType::Primitive(TsPrimitive::Symbol));
+            return Ok(TsType::Primitive(TsPrimitive::UniqueSymbol));
         }
         if self.is_ident("keyof") {
             self.bump();
             let inner = self.parse_prefix_type()?;
             return Ok(TsType::KeyOf(Box::new(inner)));
         }
-        if self.is_ident("infer") {
+        if self.is_ident("infer") && matches!(self.peek(1).kind, TokenKind::Ident(_)) {
             let span = self.current().span;
             self.bump();
             let name = self.expect_ident().unwrap_or_else(|_| "R".to_owned());

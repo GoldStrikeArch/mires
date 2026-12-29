@@ -9,15 +9,15 @@ use crate::analysis::effects::{
     classify_pure_js_string_op, Purity as EffectsPurity, Summaries as EffectsSummaries,
 };
 use crate::analysis::field_effects::{FnEffectSummary, VecResizeEffect};
-use crate::analysis::heap::is_global_vec_ty;
+use crate::analysis::heap::{is_global_vec_ty, is_unsafe_cell_descriptor};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CallSemantic, DropGlue, StandardOperation, TypeId};
+use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, TypeId};
 use crate::jir::types::{
-    AdtKind, EnumRepr, FieldIdx, JsShape, PointerForm, SpecializedEnumRepr, TypeKind, VariantIdx,
-    WireEnumRepr,
+    AdtKind, BoundaryKind, EnumRepr, FieldIdx, JsShape, PointerForm, RepresentationCandidate,
+    SpecializedEnumRepr, TypeDescriptor, TypeKind, VariantIdx, WireEnumRepr,
 };
 use crate::jir::TypeTable;
 use crate::lower::semantic_ops;
@@ -25,8 +25,8 @@ use crate::lower::semantic_ops;
 use crate::opt::dynamic_witness::{ActualSource, EmitReadSpec, GvnShadowSite, WitnessPass};
 
 use super::key::{
-    is_cse_result_ty, peeled_desc, LoadKey, PlaceRoot, ProjKey, PureBinOp, PureCastKind, RecvKey,
-    StdReadOp,
+    is_cse_result_ty, is_pure_str_to_bytes_cast, peeled_desc, LoadKey, NativeMapKeyKey, OperandKey,
+    PlaceRoot, ProjKey, PureBinOp, PureCastKind, RecvKey, StdReadOp,
 };
 use super::rewrite::GvnState;
 
@@ -336,6 +336,532 @@ pub(in crate::opt) fn is_safe_ref_place(
     safe_place_target_ty(func, table, root, path).is_some()
 }
 
+fn def_kind_in<'f>(func: &'f Func, defs: &DefsTable, v: ValueId) -> Option<&'f OpKind> {
+    let (block, idx) = defs.get(v).copied().flatten()?;
+    func.blocks.get(block)?.op(idx as usize).map(|op| &op.kind)
+}
+
+fn proj_to_key(proj: Proj) -> ProjKey {
+    match proj {
+        Proj::Deref => ProjKey::Deref,
+        Proj::Field { field, ty } => ProjKey::Field { field, ty },
+        Proj::Index(idx) => ProjKey::Index(OperandKey::Val(idx)),
+        Proj::ConstantIndex {
+            offset, from_end, ..
+        } => ProjKey::ConstIndex { offset, from_end },
+        Proj::Subslice { from, to, from_end } => ProjKey::Subslice { from, to, from_end },
+        Proj::Downcast { variant } => ProjKey::Downcast { variant },
+    }
+}
+
+fn is_freeze_and_non_union_leaf(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    desc.js.is_freeze
+        && !table.crosses_transparent_union(ty)
+        && !matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            } | TypeKind::Opaque
+                | TypeKind::Foreign(_)
+        )
+}
+
+/// Fail-closed check for whether a `!Freeze` struct `desc` may itself be an `UnsafeCell` or
+/// interior-mutability wrapper (as opposed to an ordinary multi-field struct containing a sibling
+/// `!Freeze` field such as `RefCell`).
+fn is_unsafe_cell_like_struct(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    desc: &TypeDescriptor,
+    field_ty: TypeId,
+    field_count: usize,
+) -> bool {
+    if desc.js.is_freeze {
+        return false;
+    }
+    if desc.js.transparent.is_some()
+        || desc.boundary_kind() == BoundaryKind::Opaque
+        || matches!(
+            desc.candidate(),
+            RepresentationCandidate::RefCell
+                | RepresentationCandidate::Mutex
+                | RepresentationCandidate::RwLock
+        )
+        || interns.is_some_and(|i| is_unsafe_cell_descriptor(desc, i))
+    {
+        return true;
+    }
+    // A 1-field `!Freeze` struct whose sole field is `Freeze` can only be `UnsafeCell` (or a
+    // synthetic descriptor missing `is_freeze`); without `interns`, fail closed on any 1-field
+    // `!Freeze` struct so synthetic `UnsafeCell<NonFreeze>` descriptors without `transparent`
+    // are also rejected.
+    field_count <= 1 && (interns.is_none() || table.is_freeze(field_ty))
+}
+
+fn shared_ref_pointee_unpeeled(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    if table.crosses_transparent_union(ty) {
+        return None;
+    }
+    let desc = table.get(ty)?;
+    let ref_desc = if desc.js.transparent.is_some() {
+        if !desc.js.is_freeze {
+            return None;
+        }
+        peeled_desc(table, ty)?
+    } else {
+        desc
+    };
+    match ref_desc.kind {
+        TypeKind::Reference {
+            mutable: false,
+            pointee,
+        } => Some(pointee),
+        _ => None,
+    }
+}
+
+fn is_shared_array_to_slice_coercion(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let (Some(from_pt), Some(to_pt)) = (
+        shared_ref_pointee_unpeeled(table, from),
+        shared_ref_pointee_unpeeled(table, to),
+    ) else {
+        return false;
+    };
+    if table.crosses_transparent_union(from_pt) || table.crosses_transparent_union(to_pt) {
+        return false;
+    }
+    match (
+        table.get(from_pt).map(|d| &d.kind),
+        table.get(to_pt).map(|d| &d.kind),
+    ) {
+        (Some(TypeKind::Array { element: a, .. }), Some(TypeKind::Slice(b))) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FreezeReadCx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    defs: &'a DefsTable,
+    val_flags: &'a IndexVec<ValueId, u8>,
+}
+
+/// Resolves `Copy`/`Move`, uncollapsed `BorrowView`, safe shared-ref casts, and indirect
+/// aggregate `Deref`/`Field` bases back to the underlying shared-reference SSA value and
+/// canonical path starting with `ProjKey::Deref`.
+fn resolve_freeze_shared_root(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+) -> Option<(ValueId, Option<Vec<ProjKey>>)> {
+    let PlaceRoot::Value(mut cur_v) = root else {
+        return None;
+    };
+    let mut owned_path: Option<Vec<ProjKey>> = None;
+
+    for _ in 0..16 {
+        if (cx.val_flags[cur_v] & FLAG_MUTATED) != 0 {
+            return None;
+        }
+        let cur_path = owned_path.as_deref().unwrap_or(path);
+        let starts_with_deref = cur_path.first() == Some(&ProjKey::Deref);
+        match def_kind_in(cx.func, cx.defs, cur_v) {
+            Some(OpKind::Copy(src) | OpKind::Move(src))
+                if cx.func.values[*src].ty == cx.func.values[cur_v].ty =>
+            {
+                cur_v = *src;
+            }
+            Some(OpKind::RawView { .. }) => return None,
+            Some(OpKind::BorrowView {
+                root: br, path: bp, ..
+            }) => {
+                if !starts_with_deref {
+                    return None;
+                }
+                let Root::Value(inner) = *br else {
+                    return None;
+                };
+                let mut merged = Vec::with_capacity(bp.len() + cur_path.len() - 1);
+                merged.extend(bp.iter().copied().map(proj_to_key));
+                merged.extend_from_slice(&cur_path[1..]);
+                cur_v = inner;
+                owned_path = Some(merged);
+            }
+            Some(OpKind::Cast {
+                kind,
+                v: src,
+                from,
+                to,
+            }) if starts_with_deref => {
+                if (*kind == CastKind::Subtype
+                    && shared_ref_pointee_unpeeled(cx.table, *from).is_some())
+                    || (*kind == CastKind::PointerCoercion
+                        && is_shared_array_to_slice_coercion(cx.table, *from, *to))
+                {
+                    cur_v = *src;
+                } else if is_pure_str_to_bytes_cast(cx.table, *kind, *from, *to)
+                    && shared_ref_pointee_unpeeled(cx.table, *to).is_some()
+                    && (cx.val_flags[*src] & FLAG_MUTATED) == 0
+                    && !matches!(
+                        def_kind_in(cx.func, cx.defs, *src),
+                        Some(OpKind::RawView { .. } | OpKind::BorrowView { .. })
+                    )
+                {
+                    break;
+                } else {
+                    return None;
+                }
+            }
+            Some(OpKind::Deref(ptr)) if !starts_with_deref => {
+                let mut merged = Vec::with_capacity(cur_path.len() + 1);
+                merged.push(ProjKey::Deref);
+                merged.extend_from_slice(cur_path);
+                cur_v = *ptr;
+                owned_path = Some(merged);
+            }
+            Some(OpKind::Field {
+                base,
+                variant,
+                field,
+            }) if !starts_with_deref => {
+                let extra = if variant.is_some() { 2 } else { 1 };
+                let mut merged = Vec::with_capacity(cur_path.len() + extra);
+                if let Some(v) = variant {
+                    merged.push(ProjKey::Downcast { variant: *v });
+                }
+                merged.push(ProjKey::Field {
+                    field: *field,
+                    ty: cx.func.values[cur_v].ty,
+                });
+                merged.extend_from_slice(cur_path);
+                cur_v = *base;
+                owned_path = Some(merged);
+            }
+            _ => break,
+        }
+    }
+    if (cx.val_flags[cur_v] & FLAG_MUTATED) != 0
+        || matches!(
+            def_kind_in(cx.func, cx.defs, cur_v),
+            Some(OpKind::BorrowView { .. } | OpKind::RawView { .. })
+        )
+    {
+        return None;
+    }
+    Some((cur_v, owned_path))
+}
+
+/// Returns `true` iff reading `(root, path)` of type `loaded_ty` traverses ONLY safe shared Rust
+/// references (`&T`, `mutable: false`, never `&mut`, never raw pointers, never local `Cell`
+/// roots, never `Union`s, and never crossing an `UnsafeCell` / `!Freeze`-transparent wrapper)
+/// and loads a `Freeze` type (`table.is_freeze(loaded_ty) == true`).
+///
+/// Soundness: under Rust's aliasing and `core::marker::Freeze` rules, while a shared `&T` SSA
+/// value remains live across two reads (GVN) or across a loop body (LICM), no byte reachable
+/// from `&T` outside an `UnsafeCell` may be mutated by any call, store, or unrelated `&mut`
+/// reference — including `Freeze` fields of `!Freeze` structs that carry sibling `RefCell`/`Cell`
+/// fields.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared GVN/LICM Freeze + shared-reference soundness proof over a canonical place"
+)]
+pub(in crate::opt) fn is_freeze_shared_read_place(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    defs: &DefsTable,
+    val_flags: &IndexVec<ValueId, u8>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    loaded_ty: TypeId,
+) -> bool {
+    if !is_freeze_and_non_union_leaf(table, loaded_ty) {
+        return false;
+    }
+    is_shared_read_place_path(
+        FreezeReadCx {
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+        },
+        root,
+        path,
+        loaded_ty,
+    )
+}
+
+/// Returns `true` iff `(root, path)` reaches a `RepresentationCandidate::Rc` slot strictly
+/// through live shared references without crossing any `UnsafeCell` or union. While the shared
+/// borrow is live, the `Rc` pointer slot itself cannot be overwritten (even if `Rc<T>` is marked
+/// `!Freeze` due to its interior refcount cell), so `Rc::deref` returns a stable `&T`.
+fn is_shared_rc_slot_place(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    rc_ty: TypeId,
+) -> bool {
+    let Some(desc) = cx.table.get(cx.table.peeled(rc_ty)) else {
+        return false;
+    };
+    desc.candidate() == RepresentationCandidate::Rc
+        && !cx.table.crosses_transparent_union(rc_ty)
+        && is_shared_read_place_path(cx, root, path, rc_ty)
+}
+
+fn is_shared_read_place_path(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    loaded_ty: TypeId,
+) -> bool {
+    let table = cx.table;
+    let interns = cx.interns;
+    let func = cx.func;
+    let Some((cur_v, owned_path)) = resolve_freeze_shared_root(cx, root, path) else {
+        return false;
+    };
+    let final_path = owned_path.as_deref().unwrap_or(path);
+    if final_path.first() != Some(&ProjKey::Deref) {
+        return false;
+    }
+
+    let mut cur_ty = func.values[cur_v].ty;
+    let mut pending_variant: Option<u32> = None;
+    let mut saw_shared_deref = false;
+    for &step in final_path {
+        let Some(desc) = table.get(cur_ty) else {
+            return false;
+        };
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        match step {
+            ProjKey::Deref => {
+                if pending_variant.is_some() {
+                    return false;
+                }
+                let Some(pointee) = shared_ref_pointee_unpeeled(table, cur_ty) else {
+                    return false;
+                };
+                saw_shared_deref = true;
+                cur_ty = pointee;
+            }
+            ProjKey::Downcast { variant } => {
+                if pending_variant.is_some()
+                    || desc.js.transparent.is_some()
+                    || !matches!(
+                        desc.kind,
+                        TypeKind::Adt {
+                            kind: AdtKind::Enum { .. },
+                            ..
+                        }
+                    )
+                {
+                    return false;
+                }
+                pending_variant = Some(variant);
+            }
+            ProjKey::Field { field, ty } => {
+                match &desc.kind {
+                    TypeKind::Tuple(_) => {
+                        if pending_variant.is_some() {
+                            return false;
+                        }
+                    }
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { fields, .. },
+                        ..
+                    } => {
+                        if pending_variant.is_some()
+                            || is_unsafe_cell_like_struct(table, interns, desc, ty, fields.len())
+                        {
+                            return false;
+                        }
+                    }
+                    TypeKind::Adt {
+                        kind: AdtKind::Enum { .. },
+                        ..
+                    } => {
+                        if pending_variant.is_none() {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                let Some(fdesc) =
+                    table.field(cur_ty, pending_variant.map(VariantIdx), FieldIdx(field))
+                else {
+                    return false;
+                };
+                if fdesc.ty != ty {
+                    return false;
+                }
+                cur_ty = ty;
+                pending_variant = None;
+            }
+            ProjKey::Index(_) | ProjKey::ConstIndex { .. } => {
+                if pending_variant.is_some() {
+                    return false;
+                }
+                let seq_desc = if desc.js.transparent.is_some() {
+                    if !desc.js.is_freeze {
+                        return false;
+                    }
+                    let Some(peeled) = peeled_desc(table, cur_ty) else {
+                        return false;
+                    };
+                    peeled
+                } else {
+                    desc
+                };
+                let (TypeKind::Array { element, .. } | TypeKind::Slice(element)) = seq_desc.kind
+                else {
+                    return false;
+                };
+                cur_ty = element;
+            }
+            ProjKey::Subslice { .. } => return false,
+        }
+    }
+    saw_shared_deref && pending_variant.is_none() && cur_ty == loaded_ty
+}
+
+fn recv_is_freeze_shared_read(cx: FreezeReadCx<'_>, std_op: StdReadOp, recv: &RecvKey) -> bool {
+    if !std_op.is_shared_ref_read() {
+        return false;
+    }
+    match recv {
+        RecvKey::Val(v) => {
+            let Some(pointee) = shared_ref_pointee_unpeeled(cx.table, cx.func.values[*v].ty) else {
+                return false;
+            };
+            is_freeze_shared_read_place(
+                cx.func,
+                cx.table,
+                cx.interns,
+                cx.defs,
+                cx.val_flags,
+                PlaceRoot::Value(*v),
+                &[ProjKey::Deref],
+                pointee,
+            ) || (std_op == StdReadOp::RcDeref
+                && is_shared_rc_slot_place(cx, PlaceRoot::Value(*v), &[ProjKey::Deref], pointee))
+        }
+        RecvKey::Place { root, path } => {
+            let Some(target_ty) = safe_place_target_ty(cx.func, cx.table, *root, path) else {
+                return false;
+            };
+            is_freeze_shared_read_place(
+                cx.func,
+                cx.table,
+                cx.interns,
+                cx.defs,
+                cx.val_flags,
+                *root,
+                path,
+                target_ty,
+            ) || (std_op == StdReadOp::RcDeref
+                && is_shared_rc_slot_place(cx, *root, path, target_ty))
+        }
+    }
+}
+
+fn native_map_recv_is_freeze_shared(cx: FreezeReadCx<'_>, recv: &RecvKey) -> bool {
+    match recv {
+        RecvKey::Val(v) => {
+            let Some(pointee) = shared_ref_pointee_unpeeled(cx.table, cx.func.values[*v].ty) else {
+                return false;
+            };
+            is_freeze_shared_read_place(
+                cx.func,
+                cx.table,
+                cx.interns,
+                cx.defs,
+                cx.val_flags,
+                PlaceRoot::Value(*v),
+                &[ProjKey::Deref],
+                pointee,
+            )
+        }
+        RecvKey::Place { root, path } => {
+            let Some(target_ty) = safe_place_target_ty(cx.func, cx.table, *root, path) else {
+                return false;
+            };
+            is_freeze_shared_read_place(
+                cx.func,
+                cx.table,
+                cx.interns,
+                cx.defs,
+                cx.val_flags,
+                *root,
+                path,
+                target_ty,
+            )
+        }
+    }
+}
+
+/// Returns `true` iff a `NativeMap` lookup key is either a pure scalar SSA value or a live shared
+/// `Freeze` reference (`&str`, `&String`, `&[u8]`, `&[u16]`, `&Vec<u8>`, `&Vec<u16>`) whose
+/// pointed-to bytes cannot be mutated while the reference is live.
+fn native_map_key_is_freeze_or_scalar(cx: FreezeReadCx<'_>, key: NativeMapKeyKey) -> bool {
+    match key {
+        NativeMapKeyKey::Direct { .. } | NativeMapKeyKey::PackedPair { .. } => true,
+        NativeMapKeyKey::StrRef { val }
+        | NativeMapKeyKey::OwnedString { val }
+        | NativeMapKeyKey::U16SliceRef { val }
+        | NativeMapKeyKey::OwnedU16Vec { val }
+        | NativeMapKeyKey::U8SliceRef { val }
+        | NativeMapKeyKey::OwnedU8Vec { val } => match val {
+            OperandKey::Const { .. } => true,
+            OperandKey::Val(v) => {
+                let Some(pointee) = shared_ref_pointee_unpeeled(cx.table, cx.func.values[v].ty)
+                else {
+                    return false;
+                };
+                is_freeze_shared_read_place(
+                    cx.func,
+                    cx.table,
+                    cx.interns,
+                    cx.defs,
+                    cx.val_flags,
+                    PlaceRoot::Value(v),
+                    &[ProjKey::Deref],
+                    pointee,
+                )
+            }
+        },
+    }
+}
+
+fn thin_borrow_is_freeze_shared(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    ref_ty: TypeId,
+) -> bool {
+    shared_ref_pointee_unpeeled(cx.table, ref_ty).is_some_and(|pointee| {
+        is_freeze_shared_read_place(
+            cx.func,
+            cx.table,
+            cx.interns,
+            cx.defs,
+            cx.val_flags,
+            root,
+            path,
+            pointee,
+        ) || is_shared_rc_slot_place(cx, root, path, pointee)
+    })
+}
+
 fn is_dse_const_path(path: &[ProjKey]) -> bool {
     path.iter().all(|step| {
         matches!(
@@ -520,6 +1046,8 @@ pub(in crate::opt) fn may_mutate_memory(
                         | StandardOperation::NativeStrLen
                         | StandardOperation::NativeStrCapacity
                         | StandardOperation::NativeStrAsStr
+                        | StandardOperation::RcDeref
+                        | StandardOperation::NativeRcDeref
                 ) || std_op.is_type_id_cmp()
                 {
                     return false;
@@ -590,6 +1118,24 @@ fn is_readonly_intrinsic(name: &str) -> bool {
             | "fabsf64"
             | "sqrtf32"
             | "sqrtf64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
             | "floorf32"
             | "floorf64"
             | "ceilf32"
@@ -644,6 +1190,24 @@ fn is_pure_total_intrinsic(name: &str) -> bool {
             | "fabsf64"
             | "sqrtf32"
             | "sqrtf64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
             | "floorf32"
             | "floorf64"
             | "ceilf32"
@@ -667,15 +1231,29 @@ fn is_pure_total_intrinsic(name: &str) -> bool {
     )
 }
 
-/// Pure 1- or 2-argument arithmetic/bit/float compiler intrinsics eligible for SSA expression GVN.
-/// Returns `Some((arity, is_commutative))`.
+/// Pure 1- or 2-argument arithmetic/bit/float/pointer compiler intrinsics eligible for SSA
+/// expression GVN. Returns `Some((arity, is_commutative))`.
 pub(super) fn pure_cse_intrinsic_info(name: &str) -> Option<(u8, bool)> {
     Some(match name {
         "wrapping_add" | "wrapping_mul" | "saturating_add" | "unchecked_add" | "unchecked_mul"
         | "disjoint_bitor" | "integer_min" | "integer_max" | "minimumf32" | "maximumf32"
         | "minimumf64" | "maximumf64" => (2, true),
-        "wrapping_sub" | "saturating_sub" | "unchecked_sub" | "unchecked_shl" | "unchecked_shr"
-        | "rotate_left" | "rotate_right" | "copysignf32" | "copysignf64" => (2, false),
+        "wrapping_sub"
+        | "saturating_sub"
+        | "unchecked_sub"
+        | "unchecked_shl"
+        | "unchecked_shr"
+        | "rotate_left"
+        | "rotate_right"
+        | "copysignf32"
+        | "copysignf64"
+        | "powf32"
+        | "powf64"
+        | "powif32"
+        | "powif64"
+        | "offset"
+        | "arith_offset"
+        | "slice_get_unchecked" => (2, false),
         "ctlz"
         | "ctlz_nonzero"
         | "cttz"
@@ -687,6 +1265,20 @@ pub(super) fn pure_cse_intrinsic_info(name: &str) -> Option<(u8, bool)> {
         | "fabsf64"
         | "sqrtf32"
         | "sqrtf64"
+        | "sinf32"
+        | "sinf64"
+        | "cosf32"
+        | "cosf64"
+        | "expf32"
+        | "expf64"
+        | "exp2f32"
+        | "exp2f64"
+        | "logf32"
+        | "logf64"
+        | "log2f32"
+        | "log2f64"
+        | "log10f32"
+        | "log10f64"
         | "floorf32"
         | "floorf64"
         | "ceilf32"
@@ -877,10 +1469,12 @@ impl GvnDiscrCtx<'_> {
             };
             let cur_def = func.values[cur];
             let src_def = func.values[*src];
-            if cur_def.carrier != Carrier::Baseline
-                || src_def.carrier != Carrier::Baseline
+            let carrier_ok = (cur_def.carrier == Carrier::Baseline
+                && src_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(self.table, cur_def))
+                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap);
+            if !carrier_ok
                 || cur_def.ty != src_def.ty
-                || !is_cse_result_ty(self.table, cur_def)
                 || (self.val_flags[cur] & FLAG_MUTATED) != 0
                 || (self.val_flags[*src] & FLAG_MUTATED) != 0
             {
@@ -1280,9 +1874,12 @@ impl GvnState<'_> {
             | LoadKey::NativeMapHas { recv, .. }
             | LoadKey::NativeMapProbe { recv, .. }
             | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
             | LoadKey::NativeMapTier1Field { recv, .. } => !is_written_recv(recv),
             LoadKey::Discriminant { .. } => true,
         });
+        self.diamond_loads
+            .retain(|_, (_, cells)| !cells.iter().any(|&c| is_written_cell(c)));
         self.thin_borrows
             .retain(|(root, _), _| !is_written_root(*root));
         self.vec_slices.retain(|recv, _| !is_written_recv(recv));
@@ -1305,25 +1902,30 @@ impl GvnState<'_> {
     /// Selectively clears mutable loads at a multi-predecessor merge block (never used on
     /// `Invoke` unwind edges, which always wipe everything with [`Self::clear_loads`]).
     ///
-    /// When `region_effects` is provided (computed over the CFG subgraph strictly between `idom`
-    /// and the merge block), `Vec` reads survive whenever that region cannot resize the `Vec` even
-    /// if some unrelated block elsewhere in `func` does.
+    /// Preserves provably `Freeze` reads through live shared references (`&T` / `&Rc<T>`) even
+    /// without closed-world [`FieldEffects`]. When `region_effects` is provided (computed over
+    /// the CFG subgraph strictly between `idom` and the merge block), `Vec` reads survive
+    /// whenever that region cannot resize the `Vec` even if some unrelated block elsewhere in
+    /// `func` does.
     pub(super) fn clear_mutable_loads_at_merge(
         &mut self,
         func: &Func,
         region_effects: Option<&FnEffectSummary>,
     ) {
-        self.deref_alias.clear();
-        let Some(fe) = self.field_effects else {
-            self.loads.clear();
-            self.thin_borrows.clear();
-            self.vec_slices.clear();
-            return;
-        };
         let table = self.table;
+        let interns = self.interns;
+        let defs = &self.defs;
         let val_flags = &self.val_flags;
+        let fe = self.field_effects;
         let active_effects = region_effects.or(self.func_effects.as_ref());
+        let is_slot_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            fe.is_some_and(|fe| path_is_slot_immutable(func, table, val_flags, fe, root, path))
+        };
+        let is_val_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            fe.is_some_and(|fe| path_is_value_immutable(func, table, val_flags, fe, root, path))
+        };
         let stable_vec_ty = |op: StdReadOp, recv: &RecvKey| -> Option<TypeId> {
+            let fe = fe?;
             if !op.is_vec_read() {
                 return None;
             }
@@ -1355,50 +1957,117 @@ impl GvnState<'_> {
             };
             is_global_vec_ty(table, target_ty).then(|| table.peeled(target_ty))
         };
+        let freeze_cx = FreezeReadCx {
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+        };
+        let discr_ctx = GvnDiscrCtx {
+            table,
+            defs,
+            val_flags,
+            deref_alias: &self.deref_alias,
+            subst: &self.subst,
+        };
         self.loads.retain(|load_key, _| match load_key {
-            LoadKey::ThinBorrow { root, path, .. }
-            | LoadKey::IndirectObjectField { root, path, .. } => {
-                path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+            LoadKey::ThinBorrow { root, path, ty } => {
+                is_slot_immut(*root, path)
+                    || thin_borrow_is_freeze_shared(freeze_cx, *root, path, *ty)
             }
-            LoadKey::Place { root, path, .. } => {
-                path_is_value_immutable(func, table, val_flags, fe, *root, path)
+            LoadKey::IndirectObjectField { root, path, ty } => {
+                is_slot_immut(*root, path)
+                    || is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, *root, path, *ty,
+                    )
             }
-            LoadKey::StdRead { op, recv, .. } => stable_vec_ty(*op, recv).is_some_and(|vty| {
-                active_effects
-                    .is_some_and(|f| !f.may_call_external && f.vec_resize.is_disjoint_from(vty))
-            }),
+            LoadKey::Place { root, path, ty } => {
+                is_val_immut(*root, path)
+                    || is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, *root, path, *ty,
+                    )
+            }
+            LoadKey::StdRead { op, recv, .. } => {
+                stable_vec_ty(*op, recv).is_some_and(|vty| {
+                    active_effects
+                        .is_some_and(|f| !f.may_call_external && f.vec_resize.is_disjoint_from(vty))
+                }) || recv_is_freeze_shared_read(freeze_cx, *op, recv)
+            }
+            LoadKey::Discriminant { base, .. } => discr_ctx
+                .resolve_discriminant_place(func, *base)
+                .is_some_and(|(dr, dp)| {
+                    is_freeze_shared_read_place(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        dr,
+                        &dp,
+                        func.values[*base].ty,
+                    )
+                }),
+            LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+            }
+            LoadKey::NativeMapHas { recv, key, .. } | LoadKey::NativeMapProbe { recv, key, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
             _ => false,
         });
-        self.thin_borrows.retain(|(root, path), _| {
-            path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+        self.diamond_loads.clear();
+        self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
+            is_slot_immut(*root, path)
+                || (!is_mut
+                    && safe_place_target_ty(func, table, *root, path).is_some_and(|target_ty| {
+                        is_freeze_shared_read_place(
+                            func, table, interns, defs, val_flags, *root, path, target_ty,
+                        )
+                    }))
         });
-        self.vec_slices.retain(|recv, _| {
-            stable_vec_ty(StdReadOp::VecAsSlice, recv).is_some_and(|vty| {
-                active_effects
-                    .is_some_and(|f| !f.may_call_external && f.vec_resize.is_disjoint_from(vty))
-            })
-        });
+        if fe.is_some() {
+            self.vec_slices.retain(|recv, _| {
+                stable_vec_ty(StdReadOp::VecAsSlice, recv).is_some_and(|vty| {
+                    active_effects
+                        .is_some_and(|f| !f.may_call_external && f.vec_resize.is_disjoint_from(vty))
+                })
+            });
+        } else {
+            self.vec_slices.clear();
+        }
+        self.deref_alias.clear();
     }
 
     /// Selectively invalidates cached loads on a mutating op (call, invoke, drop, set-field,
-    /// cell-store, intrinsic, etc.), preserving closed-world immutable fields and unaffected
-    /// `Vec` headers when [`FieldEffects`] proves the op cannot invalidate them.
+    /// cell-store, intrinsic, etc.), preserving `Freeze` reads through live shared references
+    /// (`&T` / `&Rc<T>`), closed-world immutable fields, and unaffected `Vec` headers.
     pub(super) fn invalidate_for_op(&mut self, func: &Func, op: &Op) {
-        self.deref_alias.clear();
-        let Some(fe) = self.field_effects else {
-            self.loads.clear();
-            self.thin_borrows.clear();
-            self.vec_slices.clear();
-            return;
-        };
-        let op_summary = fe.op_effect_summary(func, self.table, self.interns, op);
+        let table = self.table;
+        let interns = self.interns;
+        let defs = &self.defs;
+        let val_flags = &self.val_flags;
+        let fe = self.field_effects;
+        let op_summary = fe.map(|fe| fe.op_effect_summary(func, table, interns, op));
         let written_cell = match &op.kind {
             OpKind::CellStore { cell, .. } => Some(*cell),
             _ => None,
         };
-        let table = self.table;
-        let val_flags = &self.val_flags;
+        let is_slot_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            fe.is_some_and(|fe| path_is_slot_immutable(func, table, val_flags, fe, root, path))
+        };
+        let is_val_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            fe.is_some_and(|fe| path_is_value_immutable(func, table, val_flags, fe, root, path))
+        };
         let vec_preserved = |std_op: StdReadOp, recv: &RecvKey| -> bool {
+            let (Some(fe), Some(op_summary)) = (fe, op_summary.as_ref()) else {
+                return false;
+            };
             if !std_op.is_vec_read() || op_summary.may_call_external {
                 return false;
             }
@@ -1441,29 +2110,92 @@ impl GvnState<'_> {
                     .is_disjoint_from(table.peeled(target_ty))
         };
 
+        let freeze_cx = FreezeReadCx {
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+        };
+        let discr_ctx = GvnDiscrCtx {
+            table,
+            defs,
+            val_flags,
+            deref_alias: &self.deref_alias,
+            subst: &self.subst,
+        };
         self.loads.retain(|load_key, _| match load_key {
-            LoadKey::ThinBorrow { root, path, .. }
-            | LoadKey::IndirectObjectField { root, path, .. } => {
-                path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+            LoadKey::ThinBorrow { root, path, ty } => {
+                is_slot_immut(*root, path)
+                    || thin_borrow_is_freeze_shared(freeze_cx, *root, path, *ty)
             }
-            LoadKey::Place { root, path, .. } => {
-                path_is_value_immutable(func, table, val_flags, fe, *root, path)
+            LoadKey::IndirectObjectField { root, path, ty } => {
+                is_slot_immut(*root, path)
+                    || is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, *root, path, *ty,
+                    )
+            }
+            LoadKey::Place { root, path, ty } => {
+                is_val_immut(*root, path)
+                    || is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, *root, path, *ty,
+                    )
             }
             LoadKey::StdRead {
                 op: std_op, recv, ..
-            } => vec_preserved(*std_op, recv),
+            } => {
+                vec_preserved(*std_op, recv) || recv_is_freeze_shared_read(freeze_cx, *std_op, recv)
+            }
+            LoadKey::Discriminant { base, .. } => discr_ctx
+                .resolve_discriminant_place(func, *base)
+                .is_some_and(|(dr, dp)| {
+                    is_freeze_shared_read_place(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        dr,
+                        &dp,
+                        func.values[*base].ty,
+                    )
+                }),
+            LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+            }
+            LoadKey::NativeMapHas { recv, key, .. } | LoadKey::NativeMapProbe { recv, key, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
             _ => false,
         });
-        self.thin_borrows.retain(|(root, path), _| {
-            path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+        self.diamond_loads.clear();
+        self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
+            is_slot_immut(*root, path)
+                || (!is_mut
+                    && safe_place_target_ty(func, table, *root, path).is_some_and(|target_ty| {
+                        is_freeze_shared_read_place(
+                            func, table, interns, defs, val_flags, *root, path, target_ty,
+                        )
+                    }))
         });
-        self.vec_slices
-            .retain(|recv, _| vec_preserved(StdReadOp::VecAsSlice, recv));
+        if fe.is_some() {
+            self.vec_slices
+                .retain(|recv, _| vec_preserved(StdReadOp::VecAsSlice, recv));
+        } else {
+            self.vec_slices.clear();
+        }
+        self.deref_alias.clear();
     }
 
     /// Invalidates cached loads and snapshot aliases on `OpKind::StoreThrough { ptr, .. }`,
-    /// preserving provably disjoint places, strictly deeper stores under a cached `ThinBorrow`,
-    /// closed-world immutable fields, and `Vec` headers unaffected by the stored type.
+    /// preserving provably disjoint places, `Freeze` reads through live shared references,
+    /// strictly deeper stores under a cached `ThinBorrow`, closed-world immutable fields, and
+    /// `Vec` headers unaffected by the stored type.
     fn invalidate_store_through_resolved(
         &mut self,
         func: &Func,
@@ -1482,32 +2214,9 @@ impl GvnState<'_> {
                     .iter()
                     .any(|step| matches!(step, ProjKey::Field { .. } | ProjKey::ConstIndex { .. }))
         });
-        if safe_resolved.is_none() && self.field_effects.is_none() {
-            if let Some((store_root, store_path)) = resolved {
-                if is_safe_ref_place(func, self.table, store_root, store_path) {
-                    let allow_deeper = |root: PlaceRoot, path: &[ProjKey]| -> bool {
-                        store_root == root
-                            && store_path.len() > path.len()
-                            && store_path.starts_with(path)
-                    };
-                    self.loads.retain(|load_key, _| match load_key {
-                        LoadKey::ThinBorrow { root, path, .. }
-                        | LoadKey::IndirectObjectField { root, path, .. } => {
-                            allow_deeper(*root, path)
-                        }
-                        _ => false,
-                    });
-                    self.thin_borrows
-                        .retain(|(root, path), _| allow_deeper(*root, path));
-                    self.vec_slices.clear();
-                    self.deref_alias.clear();
-                    return;
-                }
-            }
-            self.clear_loads();
-            return;
-        }
         let table = self.table;
+        let interns = self.interns;
+        let defs = &self.defs;
         let fe = self.field_effects;
         let val_flags = &self.val_flags;
         let is_slot_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
@@ -1529,7 +2238,17 @@ impl GvnState<'_> {
                 places_provably_disjoint(func, table, store_root, store_path, root, path)
             })
         };
+        let freeze_cx = FreezeReadCx {
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+        };
         let keep_std_read = |std_op: StdReadOp, recv: &RecvKey| -> bool {
+            if recv_is_freeze_shared_read(freeze_cx, std_op, recv) {
+                return true;
+            }
             if !std_op.is_vec_read() {
                 return false;
             }
@@ -1580,7 +2299,7 @@ impl GvnState<'_> {
         };
         let discr_ctx = GvnDiscrCtx {
             table,
-            defs: &self.defs,
+            defs,
             val_flags,
             deref_alias: &self.deref_alias,
             subst: &self.subst,
@@ -1592,34 +2311,78 @@ impl GvnState<'_> {
                     is_disjoint(dr, &dp)
                         || is_deeper_variant_payload(dr, &dp)
                         || is_val_immut(dr, &dp)
+                        || is_freeze_shared_read_place(
+                            func,
+                            table,
+                            interns,
+                            defs,
+                            val_flags,
+                            dr,
+                            &dp,
+                            func.values[base].ty,
+                        )
                 })
         };
 
         self.loads.retain(|load_key, _| match load_key {
-            LoadKey::Place { root, path, .. } => {
-                is_disjoint(*root, path) || is_val_immut(*root, path)
+            LoadKey::Place { root, path, ty } => {
+                is_disjoint(*root, path)
+                    || is_val_immut(*root, path)
+                    || is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, *root, path, *ty,
+                    )
             }
-            LoadKey::ThinBorrow { root, path, .. }
-            | LoadKey::IndirectObjectField { root, path, .. } => {
-                is_disjoint(*root, path) || allow_deeper(*root, path) || is_slot_immut(*root, path)
+            LoadKey::ThinBorrow { root, path, ty } => {
+                is_disjoint(*root, path)
+                    || allow_deeper(*root, path)
+                    || is_slot_immut(*root, path)
+                    || thin_borrow_is_freeze_shared(freeze_cx, *root, path, *ty)
+            }
+            LoadKey::IndirectObjectField { root, path, ty } => {
+                is_disjoint(*root, path)
+                    || allow_deeper(*root, path)
+                    || is_slot_immut(*root, path)
+                    || is_freeze_shared_read_place(
+                        func, table, interns, defs, val_flags, *root, path, *ty,
+                    )
             }
             LoadKey::StdRead {
                 op: std_op, recv, ..
             } => keep_std_read(*std_op, recv),
             LoadKey::Discriminant { base, .. } => keep_discriminant(*base),
-            LoadKey::RawPlace { .. }
-            | LoadKey::NativeMapLen { .. }
-            | LoadKey::NativeMapIsEmpty { .. }
-            | LoadKey::NativeMapHas { .. }
-            | LoadKey::NativeMapProbe { .. }
-            | LoadKey::NativeMapSlotReadVal { .. }
-            | LoadKey::NativeMapTier1Field { .. } => false,
+            LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapSlotReadRef { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => {
+                native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    || matches!(recv, RecvKey::Place { root, path } if is_disjoint(*root, path))
+            }
+            LoadKey::NativeMapHas { recv, key, .. } | LoadKey::NativeMapProbe { recv, key, .. } => {
+                (native_map_recv_is_freeze_shared(freeze_cx, recv)
+                    || matches!(recv, RecvKey::Place { root, path } if is_disjoint(*root, path)))
+                    && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
+            LoadKey::RawPlace { .. } => false,
         });
-        self.thin_borrows.retain(|(root, path), _| {
-            is_disjoint(*root, path) || allow_deeper(*root, path) || is_slot_immut(*root, path)
+        self.diamond_loads.clear();
+        self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
+            is_disjoint(*root, path)
+                || allow_deeper(*root, path)
+                || is_slot_immut(*root, path)
+                || (!is_mut
+                    && safe_place_target_ty(func, table, *root, path).is_some_and(|target_ty| {
+                        is_freeze_shared_read_place(
+                            func, table, interns, defs, val_flags, *root, path, target_ty,
+                        )
+                    }))
         });
-        self.vec_slices
-            .retain(|recv, _| keep_std_read(StdReadOp::VecAsSlice, recv));
+        if fe.is_some() || safe_resolved.is_some() {
+            self.vec_slices
+                .retain(|recv, _| keep_std_read(StdReadOp::VecAsSlice, recv));
+        } else {
+            self.vec_slices.clear();
+        }
         if let Some((store_root, store_path)) = safe_resolved {
             self.deref_alias.retain(|_, (alias_root, alias_path)| {
                 places_provably_disjoint(
@@ -1670,6 +2433,7 @@ impl GvnState<'_> {
     ) {
         let resolved = self.resolve_borrow_place(func, ptr);
         if !self.loads.is_empty()
+            || !self.diamond_loads.is_empty()
             || !self.deref_alias.is_empty()
             || !self.thin_borrows.is_empty()
             || !self.vec_slices.is_empty()

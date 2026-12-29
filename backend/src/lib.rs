@@ -156,6 +156,9 @@ fn known_type_prevents_mir_inline(known: jir::classify::KnownType, method: &str)
         jir::classify::KnownType::Rc | jir::classify::KnownType::Arc => matches!(
             method,
             "new"
+                | "new_in"
+                | "new_cyclic"
+                | "new_cyclic_in"
                 | "clone"
                 | "deref"
                 | "as_ref"
@@ -169,9 +172,39 @@ fn known_type_prevents_mir_inline(known: jir::classify::KnownType, method: &str)
                 | "eq"
                 | "ne"
                 | "strong_count"
+                | "weak_count"
+                | "downgrade"
+                | "is_unique"
                 | "get_mut"
+                | "get_mut_unchecked"
                 | "make_mut"
                 | "try_unwrap"
+                | "as_ptr"
+                | "into_raw"
+                | "into_raw_with_allocator"
+                | "from_raw"
+                | "from_raw_in"
+                | "increment_strong_count"
+                | "increment_strong_count_in"
+                | "decrement_strong_count"
+                | "decrement_strong_count_in"
+        ),
+        jir::classify::KnownType::Weak => matches!(
+            method,
+            "new"
+                | "new_in"
+                | "default"
+                | "clone"
+                | "drop"
+                | "upgrade"
+                | "strong_count"
+                | "weak_count"
+                | "ptr_eq"
+                | "as_ptr"
+                | "into_raw"
+                | "into_raw_with_allocator"
+                | "from_raw"
+                | "from_raw_in"
         ),
         jir::classify::KnownType::StdRandomState => matches!(method, "new" | "default"),
         jir::classify::KnownType::RefCell => matches!(

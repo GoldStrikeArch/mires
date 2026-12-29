@@ -349,6 +349,150 @@ impl JsValue {
     }
 }
 
+impl JsValue {
+    /// Whether this value is `null` or `undefined`.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_nullish(self) -> bool {
+        self.is_null() || self.is_undefined()
+    }
+
+    /// Encodes any Rust value `&T` into a native JavaScript [`JsValue`] via compiler-driven
+    /// [`marshal_to_js`](crate::marshal_to_js), without requiring `#[derive(ToJs)]` or `serde`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    pub fn encode<T: ?Sized>(value: &T) -> Self {
+        crate::marshal_to_js(value)
+    }
+
+    /// Decodes this JavaScript value into any Rust type `T` via compiler-driven
+    /// [`marshal_from_js`](crate::marshal_from_js), without requiring `#[derive(FromJs)]` or
+    /// `serde`.
+    ///
+    /// Synchronous JavaScript exceptions raised during marshaling (such as `TypeError` on an
+    /// unexpected host shape) are caught and returned as [`JsDecodeError`](crate::JsDecodeError).
+    /// For explicit `#[derive(FromJs)]` custom field attributes, use
+    /// [`FromJs::from_js`](crate::FromJs::from_js).
+    ///
+    /// ```no_run
+    /// use mires::prelude::*;
+    ///
+    /// #[derive(Default)]
+    /// struct User {
+    ///     id: u32,
+    ///     name: String,
+    /// }
+    ///
+    /// fn round_trip(user: &User) -> Result<User, JsError> {
+    ///     let raw = JsValue::encode(user);
+    ///     let name: String = raw.get_as("name")?;
+    ///     let _ = name;
+    ///     let _fallback: User = raw.get_prop("missing").decode_or_default();
+    ///     raw.decode()
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsDecodeError`](crate::JsDecodeError) if JavaScript throws while decoding `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    pub fn decode<T>(self) -> Result<T, crate::JsDecodeError> {
+        crate::marshal_from_js(self)
+    }
+
+    /// Decodes a JSON-parsed JavaScript value (for example from `JSON.parse` or Fetch
+    /// `response.json()`) into any Rust type `T` via compiler-driven
+    /// [`marshal_from_js_json`](crate::marshal_from_js_json), without requiring
+    /// `#[derive(FromJs)]` or `serde`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsDecodeError`](crate::JsDecodeError) if JavaScript throws while decoding `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    pub fn decode_json<T>(self) -> Result<T, crate::JsDecodeError> {
+        crate::marshal_from_js_json(self)
+    }
+
+    /// Decodes this JavaScript value directly into `T` via
+    /// [`marshal_from_js_unchecked`](crate::marshal_from_js_unchecked) without a `try`/`catch`
+    /// boundary.
+    ///
+    /// Prefer [`decode`](Self::decode) for untrusted JavaScript inputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    pub fn decode_unchecked<T>(self) -> T {
+        crate::marshal_from_js_unchecked(self)
+    }
+
+    /// Decodes this JavaScript value into `T` via [`decode`](Self::decode), returning
+    /// `T::default()` if `self` is `null` or `undefined`, or if decoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    pub fn decode_or_default<T: Default>(self) -> T {
+        if self.is_nullish() {
+            T::default()
+        } else {
+            self.decode::<T>().unwrap_or_default()
+        }
+    }
+
+    /// Reads property `key` using JavaScript optional-chaining semantics (`self?.[key]`),
+    /// returning [`JsValue::undefined`] when `self` is `null` or `undefined`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline(always)]
+    #[must_use]
+    pub fn get_prop(self, key: &str) -> Self {
+        if self.is_nullish() {
+            Self::undefined()
+        } else {
+            js_prop_get(self, key)
+        }
+    }
+
+    /// Reads property `key` via [`get_prop`](Self::get_prop) and decodes it into `T` via
+    /// [`decode`](Self::decode), without requiring `#[derive(FromJs)]` or `serde`.
+    ///
+    /// Matches [`JsObject::get_as`](crate::JsObject::get_as) by prefixing any decode error with
+    /// `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsDecodeError`](crate::JsDecodeError) prefixed with `key` if decoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    pub fn get_as<T>(self, key: &str) -> Result<T, crate::JsDecodeError> {
+        self.get_prop(key)
+            .decode::<T>()
+            .map_err(|err| crate::JsDecodeError::with_field(key, err))
+    }
+}
+
 /// A Rust return type accepted by [`callback`]: either `()` (returning JavaScript `undefined`) or
 /// any [`HostValue`] (erased via [`JsValue::erase`]).
 ///
@@ -617,7 +761,16 @@ macro_rules! impl_into_scoped_js_callback {
                     |$($arg: JsValue),*| self($($arg.read()),*).into_js_value(),
                     |raw: JsValue| match scope_slot.take() {
                         Some(run) => run(JsFn::from_callback_value(raw)),
-                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                        None => {
+                            #[cfg(mires)]
+                            {
+                                abort("mires scoped callback scope invoked more than once")
+                            }
+                            #[cfg(not(mires))]
+                            {
+                                unreachable!("mires scoped callback scope invoked more than once")
+                            }
+                        }
                     },
                 )
             }
@@ -668,7 +821,16 @@ macro_rules! impl_into_scoped_js_mut_callback {
                     |$($arg: JsValue),*| self($($arg.read()),*).into_js_value(),
                     |raw: JsValue| match scope_slot.take() {
                         Some(run) => run(JsFn::from_callback_value(raw)),
-                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                        None => {
+                            #[cfg(mires)]
+                            {
+                                abort("mires scoped callback scope invoked more than once")
+                            }
+                            #[cfg(not(mires))]
+                            {
+                                unreachable!("mires scoped callback scope invoked more than once")
+                            }
+                        }
                     },
                 )
             }
@@ -723,7 +885,16 @@ macro_rules! impl_into_scoped_js_once_callback {
                     },
                     |raw: JsValue| match scope_slot.take() {
                         Some(run) => run(JsFn::from_callback_value(raw)),
-                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                        None => {
+                            #[cfg(mires)]
+                            {
+                                abort("mires scoped callback scope invoked more than once")
+                            }
+                            #[cfg(not(mires))]
+                            {
+                                unreachable!("mires scoped callback scope invoked more than once")
+                            }
+                        }
                     },
                 )
             }
@@ -1058,6 +1229,378 @@ impl<Args, Ret> TryFrom<JsValue> for JsFn<Args, Ret> {
     #[inline(always)]
     fn try_from(value: JsValue) -> Result<Self, Self::Error> {
         value.try_read()
+    }
+}
+
+/// Marker type for direct [`IntoJsArg`] implementations (`String`, `&String`, `&JsValue`,
+/// `&JsString`, `&JsObject`, `&JsArray<T>`).
+#[doc(hidden)]
+pub struct JsArgDirect;
+
+/// Marker type for blanket [`IntoJsArg`] implementations derived from `Into<JsValue>`.
+#[doc(hidden)]
+pub struct JsArgFrom;
+
+/// Converts Rust primitives, strings (`&str`, `String`, `&String`, [`JsString`](crate::JsString)),
+/// host handles (`JsValue`, `JsObject`, `JsArray<T>`, `JsFn`, `#[js_interface]`, `#[js_opaque]`),
+/// and borrowed handle references into a [`JsValue`] argument for JavaScript bindings.
+///
+/// Arbitrary Rust structs without `Into<JsValue>` are rejected at compile time:
+///
+/// ```compile_fail
+/// use mires::prelude::*;
+///
+/// struct Unsupported;
+///
+/// fn take_arg<M>(v: impl IntoJsArg<M>) -> JsValue {
+///     v.into_js_arg()
+/// }
+///
+/// let _ = take_arg(Unsupported);
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a JavaScript `JsValue` argument",
+    label = "`{Self}` does not implement `IntoJsArg`",
+    note = "supported values include booleans, numbers, strings (`&str`, `String`, `&String`, `JsString`), `JsValue`, `JsObject`, `JsArray<T>`, `JsFn`, `#[js_interface]` / `#[js_opaque]` handles, and types implementing `Into<JsValue>`"
+)]
+pub trait IntoJsArg<M = JsArgDirect> {
+    /// Converts `self` into a JavaScript [`JsValue`].
+    fn into_js_arg(self) -> JsValue;
+}
+
+impl<T: Into<JsValue>> IntoJsArg<JsArgFrom> for T {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        self.into()
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for alloc::string::String {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &alloc::string::String {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &JsValue {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        *self
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &crate::JsString {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &crate::JsObject {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
+impl<T> IntoJsArg<JsArgDirect> for &crate::JsArray<T> {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
+/// Marker type for [`Option<JsValue>`] passed to [`IntoOptionalJsArg`].
+#[doc(hidden)]
+pub struct OptJsArgDirect;
+
+/// Marker type for a bare [`IntoJsArg`] leaf value passed to [`IntoOptionalJsArg`].
+#[doc(hidden)]
+pub struct OptJsArgSome<M>(core::marker::PhantomData<M>);
+
+/// Converts any [`IntoJsArg`] value, `Option<JsValue>`, or bare `None` into `Option<JsValue>`
+/// for optional JavaScript `unknown`/`any` parameters.
+///
+/// Because `Option<JsValue>` is the unique `Option` implementation, bare `None` compiles without
+/// turbofish while double-wrapped `Option<Option<T>>` is rejected at compile time:
+///
+/// ```compile_fail
+/// use mires::prelude::*;
+///
+/// fn take_opt<M>(v: impl IntoOptionalJsArg<M>) -> Option<JsValue> {
+///     v.into_optional_js_arg()
+/// }
+///
+/// let _ = take_opt(Some(Some(false)));
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as an optional JavaScript `JsValue` argument",
+    label = "expected a JS-convertible value (`bool`, number, `&str`/`String`, `JsValue`, `JsObject`, `JsArray<T>`, ...), `Option<JsValue>`, or `None`",
+    note = "for typed `Option<T>` values, pass `opt.map(IntoJsArg::into_js_arg)` or `Some(val.into())`; nested `Option<Option<T>>` is not accepted"
+)]
+pub trait IntoOptionalJsArg<M = OptJsArgDirect> {
+    /// Converts `self` into an optional [`JsValue`].
+    fn into_optional_js_arg(self) -> Option<JsValue>;
+}
+
+impl IntoOptionalJsArg<OptJsArgDirect> for Option<JsValue> {
+    #[inline(always)]
+    fn into_optional_js_arg(self) -> Option<JsValue> {
+        self
+    }
+}
+
+impl<M, T: IntoJsArg<M>> IntoOptionalJsArg<OptJsArgSome<M>> for T {
+    #[inline(always)]
+    fn into_optional_js_arg(self) -> Option<JsValue> {
+        Some(self.into_js_arg())
+    }
+}
+
+/// Return-type adapter for closures converted via [`IntoJsFn`]: allows either returning the exact
+/// expected [`HostReturn`] type, or returning `()` when the JavaScript callback expects an
+/// untyped [`JsValue`] (producing JavaScript `undefined`).
+///
+/// This trait is sealed.
+pub trait IntoJsFnReturn<ExpectedRet>: sealed::Sealed {
+    /// Converts this closure return value into a host [`JsValue`].
+    #[doc(hidden)]
+    fn into_js_fn_return(self) -> JsValue;
+}
+
+impl IntoJsFnReturn<()> for () {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::undefined()
+    }
+}
+
+impl<T: HostValue> IntoJsFnReturn<T> for T {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::erase(self)
+    }
+}
+
+impl IntoJsFnReturn<JsValue> for () {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::undefined()
+    }
+}
+
+impl sealed::Sealed for alloc::string::String {}
+
+impl IntoJsFnReturn<JsValue> for alloc::string::String {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+macro_rules! impl_into_js_fn_return_to_js_value {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoJsFnReturn<JsValue> for $ty {
+                #[inline(always)]
+                fn into_js_fn_return(self) -> JsValue {
+                    JsValue::erase(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_into_js_fn_return_to_js_value!(
+    bool,
+    char,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f32,
+    f64,
+    &str,
+    crate::JsString,
+    crate::JsObject,
+    crate::Promise,
+);
+
+impl<T> IntoJsFnReturn<JsValue> for crate::TypedPromise<T> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<T> IntoJsFnReturn<crate::Promise> for crate::TypedPromise<T> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<T> IntoJsFnReturn<JsValue> for crate::JsArray<T> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<Args, Ret> IntoJsFnReturn<JsValue> for JsFn<Args, Ret> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+/// Marker type for a concrete [`JsFn`] passed to [`IntoJsFn`].
+#[doc(hidden)]
+pub struct JsFnDirect;
+
+/// Marker type for a closure passed to [`IntoJsFn`].
+#[doc(hidden)]
+pub struct JsFnClosure;
+
+/// Marker types for prefix-arity closures passed to [`IntoJsFn`].
+#[doc(hidden)]
+pub struct JsFnPrefix0;
+#[doc(hidden)]
+pub struct JsFnPrefix1;
+#[doc(hidden)]
+pub struct JsFnPrefix2;
+#[doc(hidden)]
+pub struct JsFnPrefix3;
+
+/// Converts either a concrete [`JsFn<Args, Ret>`] handle or a Rust closure into [`JsFn<Args, Ret>`].
+///
+/// When `Ret` is [`JsValue`], void-returning closures (`-> ()`) are also accepted and return
+/// JavaScript `undefined`. Closures taking a prefix of `Args` (for example `|data|` for a 2-arg
+/// callback `(data, event?)`) are also accepted.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a JavaScript callback `JsFn<{Args}, {Ret}>`",
+    label = "expected a `JsFn<{Args}, {Ret}>` handle or a `'static` closure accepting `{Args}` and returning `{Ret}`",
+    note = "when `Ret` is `JsValue`, closures returning `()` are also accepted and return JavaScript `undefined`"
+)]
+pub trait IntoJsFn<Args, Ret, M = JsFnDirect> {
+    /// Converts `self` into a typed [`JsFn<Args, Ret>`].
+    fn into_js_fn(self) -> JsFn<Args, Ret>;
+}
+
+impl<Args, Ret> IntoJsFn<Args, Ret, JsFnDirect> for JsFn<Args, Ret> {
+    #[inline(always)]
+    fn into_js_fn(self) -> JsFn<Args, Ret> {
+        self
+    }
+}
+
+macro_rules! impl_into_js_fn_exact {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* ActualRet, ExpectedRet> IntoJsFn<($($ty,)*), ExpectedRet, JsFnClosure>
+            for F
+        where
+            F: Fn($($ty),*) -> ActualRet + 'static,
+            $($ty: HostValue,)*
+            ActualRet: IntoJsFnReturn<ExpectedRet>,
+        {
+            #[inline]
+            fn into_js_fn(self) -> JsFn<($($ty,)*), ExpectedRet> {
+                JsFn::from_callback_value($cb(move |$($arg: JsValue),*| {
+                    self($($arg.read()),*).into_js_fn_return()
+                }))
+            }
+        }
+    };
+}
+
+impl_into_js_fn_exact!(callback0);
+impl_into_js_fn_exact!(callback1, a0: A0);
+impl_into_js_fn_exact!(callback2, a0: A0, a1: A1);
+impl_into_js_fn_exact!(callback3, a0: A0, a1: A1, a2: A2);
+impl_into_js_fn_exact!(callback4, a0: A0, a1: A1, a2: A2, a3: A3);
+
+macro_rules! impl_into_js_fn_prefix {
+    (
+        $marker:ident,
+        $cb:ident,
+        [$($used_arg:ident: $used_ty:ident),*],
+        [$($ign_arg:ident: $ign_ty:ident),+]
+    ) => {
+        impl<F, $($used_ty,)* $($ign_ty,)+ ActualRet, ExpectedRet>
+            IntoJsFn<($($used_ty,)* $($ign_ty,)+), ExpectedRet, $marker> for F
+        where
+            F: Fn($($used_ty),*) -> ActualRet + 'static,
+            $($used_ty: HostValue,)*
+            ActualRet: IntoJsFnReturn<ExpectedRet>,
+        {
+            #[inline]
+            fn into_js_fn(self) -> JsFn<($($used_ty,)* $($ign_ty,)+), ExpectedRet> {
+                JsFn::from_callback_value($cb(move |$($used_arg: JsValue),*| {
+                    self($($used_arg.read()),*).into_js_fn_return()
+                }))
+            }
+        }
+    };
+}
+
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0]);
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0, _a1: A1]);
+impl_into_js_fn_prefix!(JsFnPrefix1, callback1, [a0: A0], [_a1: A1]);
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0, _a1: A1, _a2: A2]);
+impl_into_js_fn_prefix!(JsFnPrefix1, callback1, [a0: A0], [_a1: A1, _a2: A2]);
+impl_into_js_fn_prefix!(JsFnPrefix2, callback2, [a0: A0, a1: A1], [_a2: A2]);
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0, _a1: A1, _a2: A2, _a3: A3]);
+impl_into_js_fn_prefix!(JsFnPrefix1, callback1, [a0: A0], [_a1: A1, _a2: A2, _a3: A3]);
+impl_into_js_fn_prefix!(JsFnPrefix2, callback2, [a0: A0, a1: A1], [_a2: A2, _a3: A3]);
+impl_into_js_fn_prefix!(JsFnPrefix3, callback3, [a0: A0, a1: A1, a2: A2], [_a3: A3]);
+
+/// Marker type for [`Option<JsFn<Args, Ret>>`] passed to [`IntoOptionalJsFn`].
+#[doc(hidden)]
+pub struct OptJsFnDirect;
+
+/// Marker type for a bare [`IntoJsFn`] value (concrete [`JsFn`] or closure) passed to
+/// [`IntoOptionalJsFn`].
+#[doc(hidden)]
+pub struct OptJsFnSome<M>(core::marker::PhantomData<M>);
+
+/// Converts a [`JsFn<Args, Ret>`], a compatible closure, `Option<JsFn<Args, Ret>>`, or bare
+/// `None` into `Option<JsFn<Args, Ret>>`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as an optional JavaScript callback `Option<JsFn<{Args}, {Ret}>>`",
+    label = "expected a closure matching `{Args} -> {Ret}`, a `JsFn<{Args}, {Ret}>`, `Option<JsFn<{Args}, {Ret}>>`, or `None`"
+)]
+pub trait IntoOptionalJsFn<Args, Ret, M = OptJsFnDirect> {
+    /// Converts `self` into an optional [`JsFn<Args, Ret>`].
+    fn into_optional_js_fn(self) -> Option<JsFn<Args, Ret>>;
+}
+
+impl<Args, Ret> IntoOptionalJsFn<Args, Ret, OptJsFnDirect> for Option<JsFn<Args, Ret>> {
+    #[inline(always)]
+    fn into_optional_js_fn(self) -> Option<JsFn<Args, Ret>> {
+        self
+    }
+}
+
+impl<Args, Ret, M, F> IntoOptionalJsFn<Args, Ret, OptJsFnSome<M>> for F
+where
+    F: IntoJsFn<Args, Ret, M>,
+{
+    #[inline(always)]
+    fn into_optional_js_fn(self) -> Option<JsFn<Args, Ret>> {
+        Some(self.into_js_fn())
     }
 }
 
@@ -2261,6 +2804,63 @@ mod js_fn_mut_tests {
         #[should_panic(expected = "only available on the mires JS target")]
         fn js_obj0_panics_cleanly_on_host() {
             let _ = super::super::js_obj0();
+        }
+
+        #[test]
+        fn js_value_zero_derive_decode_encode_and_prop_helpers_compile_under_forbid_unsafe() {
+            use super::super::JsValue;
+            use crate::JsDecodeError;
+
+            #[derive(Default)]
+            struct PlainDto {
+                #[expect(dead_code, reason = "zero-derive compile-time DTO fixture")]
+                id: u32,
+                #[expect(dead_code, reason = "zero-derive compile-time DTO fixture")]
+                tags: Vec<String>,
+            }
+
+            fn check_value_helpers(raw: JsValue, dto: &PlainDto) {
+                let _nullish: bool = raw.is_nullish();
+                let _encoded: JsValue = JsValue::encode(dto);
+                let _encoded_str: JsValue = JsValue::encode("unsized");
+                let _decoded: Result<PlainDto, JsDecodeError> = raw.decode();
+                let _decoded_json: Result<PlainDto, JsDecodeError> = raw.decode_json();
+                let _decoded_unchecked: PlainDto = raw.decode_unchecked();
+                let _decoded_default: PlainDto = raw.decode_or_default();
+                let _prop: JsValue = raw.get_prop("user").get_prop("name");
+                let _typed_prop: Result<PlainDto, JsDecodeError> = raw.get_as("user");
+            }
+            let _keep: fn(JsValue, &PlainDto) = check_value_helpers;
+        }
+
+        #[test]
+        #[should_panic(expected = "mires::marshal_to_js is only available on the mires JS target")]
+        fn js_value_encode_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::encode(&42_i32);
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires::marshal_from_js is only available on the mires JS target"
+        )]
+        fn js_value_decode_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::from_raw(0).decode::<i32>();
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires::marshal_from_js_json is only available on the mires JS target"
+        )]
+        fn js_value_decode_json_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::from_raw(0).decode_json::<i32>();
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires::marshal_from_js_unchecked is only available on the mires JS target"
+        )]
+        fn js_value_decode_unchecked_panics_cleanly_on_host() {
+            let _ = super::super::JsValue::from_raw(0).decode_unchecked::<i32>();
         }
     }
 }

@@ -6,16 +6,16 @@ use crate::jir::interns::Interns;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntWidth, NominalAbi,
-    PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind,
-    TypeTable, WireEnumRepr,
+    PinnedBoundary, PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor,
+    TypeId, TypeKind, TypeTable, WireEnumRepr,
 };
 use crate::jsast::{self, Expr};
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
 
 use super::{
     EntryKeyEncoding, EntryValLayout, MapEntryMeta, MapLowerConfig, MapOp, MapProofs, MapStorage,
-    NativeCollectionKind, NewtypeKeyLayout, Tier1KeyKind, Tier1Layout, Tier1ValKind,
-    TypedArrayKind,
+    NativeCollectionKind, NewtypeKeyLayout, ObjIdRawPtrMode, Tier1KeyKind, Tier1Layout,
+    Tier1ValKind, TypedArrayKind, ValueClonePlan,
 };
 
 fn direct_collection_kind(desc: &TypeDescriptor) -> Option<NativeCollectionKind> {
@@ -175,6 +175,19 @@ pub(crate) fn value_is_provably_non_undefined(
     value_is_provably_non_undefined_rec(table, raw_ty, 8, false)
 }
 
+/// Variant of [`value_is_provably_non_undefined`] that optionally permits indirect (`is_indirect`)
+/// non-host, non-union Rust aggregates (`String`, `Struct`, `Tuple`, `Array`, indirect `Enum`)
+/// whose JS runtime representation is always an object/array and never `undefined`.
+pub(crate) fn value_is_provably_non_undefined_with_indirect(
+    table: &TypeTable,
+    raw_ty: TypeId,
+    str_repr: crate::lower::StrWireRepr,
+    allow_indirect: bool,
+) -> bool {
+    let _ = str_repr;
+    value_is_provably_non_undefined_rec(table, raw_ty, 8, allow_indirect)
+}
+
 fn value_is_provably_non_undefined_rec(
     table: &TypeTable,
     raw_ty: TypeId,
@@ -226,11 +239,22 @@ fn value_is_provably_non_undefined_rec(
     let Some(desc) = table.get(peeled) else {
         return false;
     };
-    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.js.transparent.is_some() {
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.js.transparent.is_some()
+        || desc.boundary() == PinnedBoundary::Host
+    {
         return false;
     }
     if allow_indirect && desc.js.is_indirect {
-        return true;
+        return matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                ..
+            } | TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+        );
     }
     match desc.kind {
         TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_) => true,
@@ -307,15 +331,6 @@ pub(crate) fn collection_value_ty(
 /// on each stored value, `Ok(None)` when element drops are trivially nonthrowing, or `Err` when
 /// the value type cannot be dropped soundly in JS `Map` insertion order (e.g. `BTreeMap` with
 /// custom `Drop`).
-pub(crate) fn required_value_drop_ty(
-    table: &TypeTable,
-    interns: &Interns,
-    kind: NativeCollectionKind,
-    map_ty: TypeId,
-) -> Result<Option<TypeId>, SemanticDecline> {
-    required_value_drop_ty_with_rcfree(table, interns, kind, map_ty, &BTreeSet::new())
-}
-
 pub(crate) fn required_value_drop_ty_with_rcfree(
     table: &TypeTable,
     interns: &Interns,
@@ -539,12 +554,25 @@ pub(super) enum StrPairElem {
     StrRef,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CowStrLayout {
+    pub(super) tag_key: String,
+    pub(super) borrowed_is_int: bool,
+    pub(super) borrowed_idx: u32,
+    pub(super) borrowed_field: String,
+    pub(super) owned_field: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum KeyKind {
     /// Primitive key (`bool`, `char`, integer <= 64 bits).
     Primitive,
     /// Packed 2-tuple of integers/`char`/`bool` with total width <= 52 bits (e.g. `(usize, u16)`).
     PackedIntTuple(PackedTupleSpec),
+    /// 2-tuple of <=32-bit integers/`char`/`bool` with total width in 53..=64 bits (e.g.
+    /// `(u32, u32)`, `(i32, i32)`, `(usize, usize)`), lowered to the 2-column `(kl, kh)`
+    /// `Uint32Array`×2 Tier-1 flat SoA hash table with zero `BigInt` and zero f64 packing loss.
+    IntPair64(PackedTupleSpec),
     /// 2-tuple of string keys `(String, String)` / `(&str, &str)` / `(String, &str)` /
     /// `(&str, String)`, lowered to a 2-level nested JS `Map<string, Map<string, V>>`.
     StrPair {
@@ -552,8 +580,23 @@ pub(super) enum KeyKind {
         b: StrPairElem,
     },
     StrRef,
+    /// Native JavaScript string handle (`mires::JsString`): bare JS string directly.
+    JsString,
     /// Canonical global `String` key (`{ s, cap }` when `native_string_enabled`, else baseline).
     OwnedString,
+    /// Global `Rc<str>` or `Arc<str>` key (`native_rc` or `rcfree`, non-fat `&str`).
+    RcStr,
+    /// `alloc::borrow::Cow<'_, str>` key (`Borrowed(&str)` | `Owned(String)` under `NativeString`).
+    CowStr,
+    /// Thin raw pointer (`*const T` / `*mut T` to `Sized` pointee `T`), keyed by canonical
+    /// `__rt.addr(p, size, 0)` address identity (never fat pointers).
+    ThinRawPtr {
+        pointee_size: u64,
+    },
+    /// Proven canonical JS object-identity thin raw pointer (`*const T` / `*mut T` to sized,
+    /// non-ZST, indirect JS object `T`), keyed directly in Tier-2 JS `Map`/`Set` without
+    /// `__rt.addr` or `FinalizationRegistry`.
+    ObjIdRawPtr(ObjIdRawPtrMode),
     /// `&[u16]` slice key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
     U16SliceRef,
     /// Canonical global `Vec<u16>` key bijected losslessly to a JS UTF-16 string via `__rt.u16_key`.
@@ -580,7 +623,7 @@ pub(super) enum IterReceiver {
     MutableOrValue,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum CloneValKind {
     /// Zero-sized value (`()`, `SetValZST`): stored as sentinel `0`.
     Zst,
@@ -588,6 +631,9 @@ pub(super) enum CloneValKind {
     DirectCopy,
     /// Universal native `{ s, cap }` `String` (`native_string_enabled && bstr && !fat_str`).
     NativeString,
+    /// General value cloning plan resolved by `plan::native_types` (live `<V as Clone>::clone`,
+    /// universal `NativeRc`, `rcfree`, or `rc_counted`).
+    Plan(ValueClonePlan),
 }
 
 pub(super) enum KeyLowering {
@@ -597,6 +643,24 @@ pub(super) enum KeyLowering {
     SlotDeref,
     /// Argument is a 2-tuple `(A, B)` or `&(A, B)` (indirect JS array `[a, b]`) packed into an exact integer.
     PackedTuple(PackedTupleSpec),
+    /// Argument is a 2-tuple `(A, B)` or `&(A, B)` split directly into `(lo, hi)` `Uint32Array` columns.
+    IntPair64,
+    /// Argument is a global `Rc<str>` / `Arc<str>` (or `&Rc<str>` / `&Arc<str>`) under `native_rc` or `rcfree`.
+    RcStr {
+        ptr_field: Option<String>,
+        is_slot_ref: bool,
+    },
+    /// Argument is a `Cow<'_, str>` (or `&Cow<'_, str>`) under `NativeString` + non-fat `&str`.
+    CowStr(CowStrLayout),
+    /// Argument is an owned thin `*const T` / `*mut T` keyed by `__rt.addr(p, pointee_size, 0)`.
+    ThinRawPtr { pointee_size: u64 },
+    /// Argument is a `{ $b, $o }` slot holding a thin `*const T` / `*mut T` (`&*const T`).
+    ThinRawPtrSlotDeref { pointee_size: u64 },
+    /// Argument is an owned `*const T` / `*mut T` keyed by canonical JS object identity.
+    ObjIdRawPtr(ObjIdRawPtrMode),
+    /// Argument is a `{ $b, $o }` slot holding a `*const T` / `*mut T` (`&*const T`) keyed by
+    /// canonical JS object identity.
+    ObjIdRawPtrSlotDeref(ObjIdRawPtrMode),
     /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) converted to a JS byte string via `__rt.bstr_of`.
     FatStrRef,
     /// Argument is a `{ $b, $o }` slot holding a fat-slice `&str` (`&&str` under `fat_str`).
@@ -681,23 +745,62 @@ pub(crate) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
-    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.has_own_drop() {
+    classify_key_with_rcfree(table, desc, &BTreeSet::new())
+}
+
+/// Classifies a leaf map/set key type, additionally admitting global `Rc<str>` / `Arc<str>` as
+/// [`KeyKind::RcStr`] ONLY when `committed_rcfree` proves the handle lowered to a plain JS string
+/// (zero refcount/drop/custom-drop observability). Fails closed otherwise.
+pub(super) fn classify_key_with_rcfree(
+    table: &TypeTable,
+    desc: &TypeDescriptor,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Option<KeyKind> {
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
         return None;
     }
-    match desc.kind {
-        TypeKind::Bool | TypeKind::Char => Some(KeyKind::Primitive),
-        TypeKind::Integer { width, .. } if width.bits() <= 64 => Some(KeyKind::Primitive),
-        TypeKind::Reference {
-            pointee,
-            mutable: false,
-        } if table.get(pointee).is_some_and(|p| p.kind == TypeKind::Str) => Some(KeyKind::StrRef),
-        _ if desc.candidate() == RepresentationCandidate::String
-            && desc.allocator() == AllocatorIdentity::Global =>
-        {
-            Some(KeyKind::OwnedString)
+    if !desc.layout.has_own_drop() {
+        match desc.kind {
+            TypeKind::Bool | TypeKind::Char => return Some(KeyKind::Primitive),
+            TypeKind::Integer { width, .. } if width.bits() <= 64 => {
+                return Some(KeyKind::Primitive);
+            }
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } if table.get(pointee).is_some_and(|p| p.kind == TypeKind::Str) => {
+                return Some(KeyKind::StrRef);
+            }
+            _ if desc.candidate() == RepresentationCandidate::String
+                && desc.allocator() == AllocatorIdentity::Global =>
+            {
+                return Some(KeyKind::OwnedString);
+            }
+            _ => {}
         }
-        _ => None,
     }
+    if !desc.js.is_indirect
+        && matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        )
+        && desc.allocator() == AllocatorIdentity::Global
+        && desc.abi() == NominalAbi::Rust
+        && desc.boundary() == PinnedBoundary::None
+        && (committed_rcfree.contains(&desc.id)
+            || committed_rcfree.contains(&table.peeled(desc.id)))
+    {
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            if args
+                .first()
+                .and_then(|&t| table.get(table.peeled(t)))
+                .is_some_and(|p| p.kind == TypeKind::Str)
+            {
+                return Some(KeyKind::RcStr);
+            }
+        }
+    }
+    None
 }
 
 fn classify_packed_elem(table: &TypeTable, ty: TypeId) -> Option<PackedElemSpec> {
@@ -768,19 +871,29 @@ pub(crate) fn classify_newtype_key_shape(
         return None;
     }
     let TypeKind::Adt {
-        kind: AdtKind::Struct { .. },
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = &desc.kind
     else {
         return None;
     };
-    let (prop_name, inner_ty) = single_real_field(table, interns, k_ty)?;
+    let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
+    let only = non_zst.next()?;
+    if non_zst.next().is_some() {
+        return None;
+    }
+    let inner_ty = only.ty;
     let inner_desc = table.get(inner_ty)?;
     classify_key(table, inner_desc)?;
     let wrapper_prop =
         if desc.js.transparent.is_some() && table.peeled(k_ty) == table.peeled(inner_ty) {
             None
         } else if desc.js.is_indirect {
+            let prop_name = match only.key {
+                FieldKey::Name(id) => interns.str(id)?.to_owned(),
+                FieldKey::Index(i) => format!("_{i}"),
+                FieldKey::Transparent => return None,
+            };
             Some(prop_name)
         } else {
             return None;
@@ -801,8 +914,105 @@ fn classify_str_pair_elem(table: &TypeTable, ty: TypeId) -> Option<StrPairElem> 
     }
 }
 
+pub(super) fn cow_str_layout(
+    table: &TypeTable,
+    interns: &Interns,
+    desc: &TypeDescriptor,
+) -> Option<CowStrLayout> {
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.has_own_drop()
+        || !desc.js.is_indirect
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+        || desc.tag_key().is_some()
+    {
+        return None;
+    }
+    let borrowed_is_int = match table.enum_repr(desc.id)? {
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => false,
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => true,
+        _ => return None,
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut borrowed: Option<(u32, String)> = None;
+    let mut owned: Option<String> = None;
+    for (idx, variant) in variants.iter().enumerate() {
+        let [field] = variant.fields.as_slice() else {
+            return None;
+        };
+        let fname = match field.key {
+            FieldKey::Name(id) => interns.str(id)?.to_owned(),
+            FieldKey::Index(i) => format!("_{i}"),
+            FieldKey::Transparent => return None,
+        };
+        let fty = table.peeled(field.ty);
+        let fdesc = table.get(fty)?;
+        match interns.str(variant.name) {
+            Some("Borrowed") => {
+                let TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } = fdesc.kind
+                else {
+                    return None;
+                };
+                if table.get(table.peeled(pointee)).map(|d| &d.kind) != Some(&TypeKind::Str) {
+                    return None;
+                }
+                borrowed = Some((idx as u32, fname));
+            }
+            Some("Owned") => {
+                if fdesc.candidate() != RepresentationCandidate::String
+                    || fdesc.allocator() != AllocatorIdentity::Global
+                    || fdesc.layout.has_own_drop()
+                {
+                    return None;
+                }
+                owned = Some(fname);
+            }
+            _ => return None,
+        }
+    }
+    let ((borrowed_idx, borrowed_field), owned_field) = (borrowed?, owned?);
+    Some(CowStrLayout {
+        tag_key: crate::lower::js::value::TAG.to_owned(),
+        borrowed_is_int,
+        borrowed_idx,
+        borrowed_field,
+        owned_field,
+    })
+}
+
+pub(super) fn rc_str_ptr_field(
+    table: &TypeTable,
+    interns: &Interns,
+    desc: &TypeDescriptor,
+) -> Option<Option<String>> {
+    if !desc.js.is_indirect {
+        Some(None)
+    } else if table
+        .struct_fields(desc.id)
+        .is_some_and(|fields| fields.is_empty())
+    {
+        Some(Some("ptr".to_owned()))
+    } else {
+        single_real_field(table, interns, desc.id).map(|(field, _)| Some(field))
+    }
+}
+
 pub(super) fn classify_key_for(
     table: &TypeTable,
+    interns: &Interns,
     kind: NativeCollectionKind,
     desc: &TypeDescriptor,
 ) -> Option<KeyKind> {
@@ -818,7 +1028,47 @@ pub(super) fn classify_key_for(
     if !desc.layout.is_sized() || desc.layout.is_zst() {
         return None;
     }
+    if desc.boundary_kind() == BoundaryKind::JsString
+        && !desc.js.is_indirect
+        && !desc.layout.has_own_drop()
+    {
+        return Some(KeyKind::JsString);
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) && desc.allocator() == AllocatorIdentity::Global
+        && desc.abi() == NominalAbi::Rust
+        && desc.boundary() == PinnedBoundary::None
+    {
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            if args
+                .first()
+                .and_then(|&t| table.get(table.peeled(t)))
+                .is_some_and(|p| p.kind == TypeKind::Str)
+            {
+                return Some(KeyKind::RcStr);
+            }
+        }
+    }
+    if cow_str_layout(table, interns, desc).is_some() {
+        return Some(KeyKind::CowStr);
+    }
     match &desc.kind {
+        TypeKind::RawPointer { pointee, .. } => {
+            if !matches!(
+                table.pointer_form(desc.id),
+                Some(PointerForm::Thin | PointerForm::Slot)
+            ) {
+                return None;
+            }
+            let p_desc = table.get(table.peeled(*pointee))?;
+            if !p_desc.layout.is_sized() {
+                return None;
+            }
+            let pointee_size = p_desc.layout.size()?;
+            Some(KeyKind::ThinRawPtr { pointee_size })
+        }
         TypeKind::Tuple(elems) if elems.len() == 2 => {
             if let (Some(a), Some(b)) = (
                 classify_str_pair_elem(table, elems[0]),
@@ -832,7 +1082,7 @@ pub(super) fn classify_key_for(
             if spec.total_bits() <= 52 {
                 Some(KeyKind::PackedIntTuple(spec))
             } else {
-                None
+                Some(KeyKind::IntPair64(spec))
             }
         }
         TypeKind::Reference {
@@ -883,8 +1133,11 @@ pub(crate) fn is_str_pair_key_map(
         return false;
     };
     matches!(
-        classify_key_for(table, kind, k_desc),
-        Some(KeyKind::StrPair { .. })
+        &k_desc.kind,
+        TypeKind::Tuple(elems)
+            if elems.len() == 2
+                && classify_str_pair_elem(table, elems[0]).is_some()
+                && classify_str_pair_elem(table, elems[1]).is_some()
     )
 }
 
@@ -943,6 +1196,79 @@ pub(crate) fn classify_tier1_layout(
     )
 }
 
+/// Returns `Some(peeled_pointee_ty)` iff `k_desc` is a thin raw pointer (`*const T` / `*mut T`)
+/// whose pointee `T` is a sized, non-ZST, indirect JS object whose runtime representation is
+/// guaranteed to be a distinct JS object per instance (never a primitive, `null`, sentinel, or
+/// shared fieldless enum constant).
+pub(crate) fn ty_is_obj_id_raw_ptr_eligible(
+    table: &TypeTable,
+    k_desc: &TypeDescriptor,
+) -> Option<TypeId> {
+    let TypeKind::RawPointer { pointee, .. } = k_desc.kind else {
+        return None;
+    };
+    if !matches!(
+        table.pointer_form(k_desc.id),
+        Some(PointerForm::Thin | PointerForm::Slot)
+    ) {
+        return None;
+    }
+    let p_peeled = table.peeled(pointee);
+    let p_desc = table.get(p_peeled)?;
+    if !p_desc.layout.is_sized() || p_desc.layout.is_zst() || !p_desc.js.is_indirect {
+        return None;
+    }
+    if matches!(
+        p_desc.candidate(),
+        RepresentationCandidate::Box
+            | RepresentationCandidate::Rc
+            | RepresentationCandidate::Arc
+            | RepresentationCandidate::String
+    ) {
+        return None;
+    }
+    match &p_desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } if !fields.is_empty() => Some(p_peeled),
+        // Only admit >=3-variant enums where EVERY variant carries at least one non-ZST field,
+        // ruling out NullNiche, SentinelNiche, ErrBox, TypeofUnion, and fieldless-const sharing.
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } if variants.len() >= 3
+            && variants
+                .iter()
+                .all(|v| v.fields.iter().any(|f| !table.is_zst(f.ty))) =>
+        {
+            Some(p_peeled)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` iff a leaf key `TypeId` (`NativeMapMeta::key_ty` or unwrapped `k_desc.id`) uses
+/// JS string keys eligible for [`MapStorage::AdaptiveStrMap`] on `StdHashMap` / `StdHashSet`.
+pub(crate) fn key_ty_is_adaptive_str(table: &TypeTable, interns: &Interns, key_ty: TypeId) -> bool {
+    let Some(k_desc) = table.get(table.peeled(key_ty)) else {
+        return false;
+    };
+    matches!(
+        classify_key_for(table, interns, NativeCollectionKind::StdHashMap, k_desc),
+        Some(
+            KeyKind::OwnedString
+                | KeyKind::StrRef
+                | KeyKind::JsString
+                | KeyKind::RcStr
+                | KeyKind::OwnedU16Vec
+                | KeyKind::U16SliceRef
+                | KeyKind::OwnedU8Vec
+                | KeyKind::U8SliceRef
+        )
+    )
+}
+
 pub(crate) fn classify_tier1_layout_with_proofs(
     table: &TypeTable,
     interns: &Interns,
@@ -964,7 +1290,16 @@ pub(crate) fn classify_tier1_layout_with_proofs(
         return None;
     };
     let k_desc = resolve_key_desc_with_proofs(table, *args.first()?, proofs)?;
-    let k_kind = classify_key_for(table, kind, k_desc)?;
+    if proofs.obj_id_raw_ptr.is_some()
+        && matches!(
+            kind,
+            NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+        )
+        && ty_is_obj_id_raw_ptr_eligible(table, k_desc).is_some()
+    {
+        return None;
+    }
+    let k_kind = classify_key_for(table, interns, kind, k_desc)?;
     let (key, key_is_bool) = match k_kind {
         KeyKind::Primitive => match k_desc.kind {
             TypeKind::Bool => (Tier1KeyKind::U32, true),
@@ -986,6 +1321,7 @@ pub(crate) fn classify_tier1_layout_with_proofs(
                 (Tier1KeyKind::F64, false)
             }
         }
+        KeyKind::ThinRawPtr { .. } => (Tier1KeyKind::U32, false),
         _ => return None,
     };
     let val = classify_tier1_val_kind(table, interns, kind, args)?;
@@ -997,7 +1333,8 @@ pub(crate) fn classify_tier1_layout_with_proofs(
 }
 
 /// Determines whether a committed `u64`/`i64`-keyed collection (including proven newtypes like
-/// `ClientId(u64)`) is eligible for the split `(lo, hi)` `Uint32Array`×2 Tier-1 table.
+/// `ClientId(u64)`) or 64-bit `(u32, u32)`/`(i32, i32)` tuple-keyed collection is eligible for
+/// the split `(kl, kh)` `Uint32Array`×2 Tier-1 flat SoA hash table.
 pub(crate) fn classify_tier1_i64_layout(
     table: &TypeTable,
     interns: &Interns,
@@ -1017,15 +1354,299 @@ pub(crate) fn classify_tier1_i64_layout(
         return None;
     };
     let k_desc = resolve_key_desc_with_proofs(table, *args.first()?, proofs)?;
-    let TypeKind::Integer {
-        signed,
-        width: IntWidth::W64,
-    } = k_desc.kind
-    else {
-        return None;
+    let signed = match k_desc.kind {
+        TypeKind::Integer {
+            signed,
+            width: IntWidth::W64,
+        } => signed,
+        _ => match classify_key_for(table, interns, kind, k_desc) {
+            Some(KeyKind::IntPair64(_)) => false,
+            _ => return None,
+        },
     };
     let val = classify_tier1_val_kind(table, interns, kind, args)?;
     Some((val, signed))
+}
+
+/// Classifies an indirect, drop-free, `Freeze` composite type `ty` (struct, tuple, or fixed array)
+/// whose transitive leaves are all direct immutable JS primitives, returning the exact
+/// [`super::ShallowCopyPlan`] to clone a value without aliasing.
+///
+/// Callers MUST pair this with a MIR bitwise-copy proof from `plan::native_types` (to rule out
+/// non-`Copy` structs with custom `impl Clone` side effects). Always fails closed (`None`) on
+/// `needs_drop()`, `!is_freeze` (`UnsafeCell`/`Cell`/`RefCell`), unions, payload enums, `Rc`/`Vec`/
+/// `String`/host boundaries, `"__proto__"` keys, or mixed 64-bit + nested indirect structs.
+pub(crate) fn classify_shallow_copy_plan(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    fat_str: bool,
+) -> Option<super::ShallowCopyPlan> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if !desc.js.is_indirect {
+        return None;
+    }
+    let (plan, _) = classify_shallow_copy_inner(table, interns, peeled, fat_str, 0)?;
+    if matches!(plan, super::ShallowCopyPlan::Leaf) {
+        None
+    } else {
+        Some(plan)
+    }
+}
+
+/// Returns `(plan, has_i64_or_u64_leaf)`.
+fn classify_shallow_copy_inner(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    fat_str: bool,
+    depth: u8,
+) -> Option<(super::ShallowCopyPlan, bool)> {
+    if depth >= 8 {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if !desc.layout.is_sized()
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || !desc.js.is_freeze
+        || desc.js.crosses_transparent_union
+        || !matches!(
+            desc.candidate(),
+            RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum
+        )
+        || !matches!(
+            desc.boundary_kind(),
+            BoundaryKind::None | BoundaryKind::Option | BoundaryKind::Result
+        )
+        || desc.boundary() != PinnedBoundary::None
+    {
+        return None;
+    }
+    if desc.layout.is_zst() {
+        return Some((super::ShallowCopyPlan::Leaf, false));
+    }
+    if let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    {
+        let repr = table.enum_repr(peeled)?;
+        if repr.tagged_int().is_some()
+            || matches!(
+                repr,
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                    | EnumRepr::Specialized(
+                        SpecializedEnumRepr::IntTag { fieldless: true }
+                            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    )
+            )
+        {
+            // Direct immutable primitive enum representation: verify every variant's non-ZST
+            // fields are immutable leaves.
+            let mut any_wide_int = false;
+            for variant in variants {
+                for f in &variant.fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let (sub_plan, sub_wide) =
+                        classify_shallow_copy_inner(table, interns, f.ty, fat_str, depth + 1)?;
+                    if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                        return None;
+                    }
+                    any_wide_int |= sub_wide;
+                }
+            }
+            return Some((super::ShallowCopyPlan::Leaf, any_wide_int));
+        }
+        if let EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche { some_variant, .. }) = repr
+        {
+            let var = variants.get(some_variant)?;
+            let mut non_zst = var.fields.iter().filter(|f| !table.is_zst(f.ty));
+            let payload = non_zst.next()?;
+            if non_zst.next().is_some() {
+                return None;
+            }
+            let (sub_plan, sub_wide) =
+                classify_shallow_copy_inner(table, interns, payload.ty, fat_str, depth + 1)?;
+            return matches!(sub_plan, super::ShallowCopyPlan::Leaf)
+                .then_some((super::ShallowCopyPlan::Leaf, sub_wide));
+        }
+        if let EnumRepr::Specialized(SpecializedEnumRepr::NullNiche { some_variant, .. }) = repr {
+            let var = variants.get(some_variant)?;
+            let mut non_zst = var.fields.iter().filter(|f| !table.is_zst(f.ty));
+            let payload = non_zst.next()?;
+            if non_zst.next().is_some() {
+                return None;
+            }
+            let (sub_plan, sub_wide) =
+                classify_shallow_copy_inner(table, interns, payload.ty, fat_str, depth + 1)?;
+            if matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                return Some((super::ShallowCopyPlan::Leaf, sub_wide));
+            }
+            return Some((
+                super::ShallowCopyPlan::NullNiche(Box::new(sub_plan)),
+                sub_wide,
+            ));
+        }
+        if matches!(
+            repr,
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+        ) {
+            // Indirect flat `Copy` enum (`{ TAG, ... }`): `Object.assign({}, v)` clones every
+            // variant without aliasing when every non-ZST variant field is an immutable `Leaf`
+            // and no field key is `"__proto__"`.
+            let mut any_wide_int = false;
+            for variant in variants {
+                for f in &variant.fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    match f.key {
+                        FieldKey::Name(sym) => {
+                            let name = interns.str(sym)?;
+                            if name == "__proto__" || name.is_empty() {
+                                return None;
+                            }
+                        }
+                        FieldKey::Index(_) => {}
+                        FieldKey::Transparent => return None,
+                    }
+                    let (sub_plan, sub_wide) =
+                        classify_shallow_copy_inner(table, interns, f.ty, fat_str, depth + 1)?;
+                    if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                        return None;
+                    }
+                    any_wide_int |= sub_wide;
+                }
+            }
+            return Some((super::ShallowCopyPlan::FlatObjectAssign, any_wide_int));
+        }
+        return None;
+    }
+    if !desc.js.is_indirect {
+        match &desc.kind {
+            TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) => {
+                return Some((super::ShallowCopyPlan::Leaf, false));
+            }
+            TypeKind::Integer { width, .. } => {
+                let is_wide_int = matches!(width, IntWidth::W64 | IntWidth::W128);
+                return Some((super::ShallowCopyPlan::Leaf, is_wide_int));
+            }
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            } if !fat_str
+                && table
+                    .get(table.peeled(*pointee))
+                    .is_some_and(|p| p.kind == TypeKind::Str) =>
+            {
+                return Some((super::ShallowCopyPlan::Leaf, false));
+            }
+            _ => return None,
+        }
+    }
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            if fields.is_empty() || fields.len() > 24 {
+                return None;
+            }
+            let omit_zst =
+                crate::lower::js::value::can_omit_zst_struct_fields(table, interns, peeled);
+            let mut out_fields = Vec::with_capacity(fields.len());
+            let mut any_nested_indirect = false;
+            let mut any_wide_int = false;
+            let mut any_indexed_key = false;
+            for f in fields {
+                if table.is_zst(f.ty) {
+                    if !omit_zst {
+                        // Fail closed when a non-omitted ZST field exists in an indirect struct.
+                        return None;
+                    }
+                    continue;
+                }
+                let key = match f.key {
+                    crate::jir::types::FieldKey::Name(sym) => {
+                        let name = interns.str(sym)?;
+                        if name == "__proto__" || name.is_empty() {
+                            return None;
+                        }
+                        super::ShallowFieldKey::Name(name.to_owned())
+                    }
+                    crate::jir::types::FieldKey::Index(i) => {
+                        any_indexed_key = true;
+                        super::ShallowFieldKey::Index(i)
+                    }
+                    crate::jir::types::FieldKey::Transparent => return None,
+                };
+                let (sub_plan, sub_wide) =
+                    classify_shallow_copy_inner(table, interns, f.ty, fat_str, depth + 1)?;
+                if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                    any_nested_indirect = true;
+                }
+                any_wide_int |= sub_wide;
+                out_fields.push((key, sub_plan));
+            }
+            if out_fields.is_empty() {
+                return None;
+            }
+            if any_wide_int {
+                // `smi_fields` may split `i64`/`u64` fields on plain structs into `f$lo`/`f$hi`.
+                // `Object.assign({}, v)` copies every own enumerable primitive property accurately
+                // ONLY when there are zero nested indirect aggregates (which would alias) and no
+                // `__proto__` keys (already rejected above).
+                if any_nested_indirect || any_indexed_key {
+                    return None;
+                }
+                Some((super::ShallowCopyPlan::FlatObjectAssign, true))
+            } else {
+                Some((super::ShallowCopyPlan::Struct(out_fields), false))
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            if elems.is_empty() || elems.len() > 24 {
+                return None;
+            }
+            let mut sub_plans = Vec::with_capacity(elems.len());
+            let mut any_nested_indirect = false;
+            let mut any_wide_int = false;
+            for &elem_ty in elems {
+                let (sub_plan, sub_wide) =
+                    classify_shallow_copy_inner(table, interns, elem_ty, fat_str, depth + 1)?;
+                if !matches!(sub_plan, super::ShallowCopyPlan::Leaf) {
+                    any_nested_indirect = true;
+                }
+                any_wide_int |= sub_wide;
+                sub_plans.push(sub_plan);
+            }
+            if !any_nested_indirect {
+                Some((super::ShallowCopyPlan::ArraySlice, any_wide_int))
+            } else {
+                Some((super::ShallowCopyPlan::Tuple(sub_plans), any_wide_int))
+            }
+        }
+        TypeKind::Array { element, length } => {
+            if *length == 0 {
+                return None;
+            }
+            let (elem_plan, elem_wide) =
+                classify_shallow_copy_inner(table, interns, *element, fat_str, depth + 1)?;
+            if matches!(elem_plan, super::ShallowCopyPlan::Leaf) {
+                // Works identically across `Array`, `TypedArray`, and `i64_pair` flat `Int32Array`.
+                Some((super::ShallowCopyPlan::ArraySlice, elem_wide))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Builds Phase C non-escaping `entry()` scalarization metadata for a committed `StdHashMap`,
@@ -1039,7 +1660,225 @@ pub(crate) fn classify_entry_meta(
     storage: MapStorage,
     cfg: MapLowerConfig,
 ) -> Option<MapEntryMeta> {
-    classify_entry_meta_with_proofs(cx, kind, map_ty, storage, cfg, &MapProofs::default())
+    classify_entry_meta_with_proofs(
+        cx,
+        kind,
+        map_ty,
+        storage,
+        cfg,
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct EntryKeyEnv {
+    cfg: MapLowerConfig,
+    native_string_enabled: bool,
+    native_vec_enabled: bool,
+    utf16_str_enabled: bool,
+}
+
+fn classify_entry_key_encoding(
+    k_kind: KeyKind,
+    k_desc: &TypeDescriptor,
+    env: EntryKeyEnv,
+) -> Option<EntryKeyEncoding> {
+    match k_kind {
+        KeyKind::Primitive => Some(EntryKeyEncoding::Direct {
+            is_bool: k_desc.kind == TypeKind::Bool,
+        }),
+        KeyKind::JsString => Some(EntryKeyEncoding::Direct { is_bool: false }),
+        KeyKind::PackedIntTuple(spec) => Some(EntryKeyEncoding::PackedTuple(spec)),
+        KeyKind::StrRef if !env.cfg.str_repr.is_fat() => {
+            Some(EntryKeyEncoding::Direct { is_bool: false })
+        }
+        KeyKind::RcStr
+            if !env.cfg.str_repr.is_fat() && !env.cfg.preserve_key && !k_desc.js.is_indirect =>
+        {
+            Some(EntryKeyEncoding::Direct { is_bool: false })
+        }
+        KeyKind::OwnedString if env.native_string_enabled => Some(EntryKeyEncoding::NativeString),
+        KeyKind::OwnedU16Vec if env.utf16_str_enabled && env.native_vec_enabled => {
+            Some(EntryKeyEncoding::NativeUtf16StrVec)
+        }
+        KeyKind::OwnedU16Vec if env.native_vec_enabled => Some(EntryKeyEncoding::NativeVecU16),
+        KeyKind::OwnedU8Vec if env.native_vec_enabled => Some(EntryKeyEncoding::NativeVecU8),
+        KeyKind::U16SliceRef if env.utf16_str_enabled => {
+            Some(EntryKeyEncoding::Direct { is_bool: false })
+        }
+        KeyKind::U16SliceRef => Some(EntryKeyEncoding::U16SliceRef),
+        KeyKind::U8SliceRef => Some(EntryKeyEncoding::U8SliceRef),
+        KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
+            Some(EntryKeyEncoding::Direct { is_bool: false })
+        }
+        KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => {
+            Some(EntryKeyEncoding::ObjIdUnwrapSlot)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when a direct non-ZST value type `raw_v_ty` can be read/written directly through
+/// a single JS scalar `$esN` local in Phase-C scalarized `EntryValLayout::UnboxedDirect` `&mut V`
+/// (excluding `BigInt`/`I64Pair`/`I128Limbs` and `{ $b, $o }` slot pointers).
+pub(crate) fn val_ty_supports_unboxed_mut_ref(table: &TypeTable, raw_v_ty: TypeId) -> bool {
+    let peeled = table.peeled(raw_v_ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if desc.js.is_indirect
+        || desc.layout.is_zst()
+        || crate::lower::js::value::is_slot(table, peeled)
+    {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) => true,
+        TypeKind::Integer { .. } => {
+            matches!(
+                table.int_repr(peeled),
+                mires_object::jir::types::IntRepr::Number
+            )
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } => matches!(
+            desc.js.shape,
+            mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+                fieldless: true
+            })
+        ),
+        _ => false,
+    }
+}
+
+fn resolve_key_kind_for_audit<'a>(
+    table: &'a TypeTable,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
+    proofs: &MapProofs,
+) -> Option<(&'a TypeDescriptor, KeyKind)> {
+    let desc = table.get(map_ty)?;
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    let &k_ty = args.first()?;
+    let k_outer_desc = table.get(k_ty)?;
+    if let Some(nt) = proofs.newtype_key.as_ref().filter(|nt| nt.outer_ty == k_ty) {
+        let verified = classify_newtype_key_shape(table, interns, kind, k_ty)?;
+        if verified != *nt {
+            return None;
+        }
+        let inner_desc = table.get(nt.inner_ty)?;
+        let inner_kind = classify_key_with_rcfree(table, inner_desc, committed_rcfree)?;
+        Some((inner_desc, inner_kind))
+    } else {
+        let mut k_kind = classify_key_for(table, interns, kind, k_outer_desc)?;
+        if let Some(mode) = proofs.obj_id_raw_ptr {
+            if matches!(k_kind, KeyKind::ThinRawPtr { .. })
+                && matches!(
+                    kind,
+                    NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+                )
+                && ty_is_obj_id_raw_ptr_eligible(table, k_outer_desc).is_some()
+            {
+                k_kind = KeyKind::ObjIdRawPtr(mode);
+            }
+        }
+        Some((k_outer_desc, k_kind))
+    }
+}
+
+/// Returns `true` when `map_ty`'s key/config/proofs are supported by Phase-C zero-alloc
+/// `HashMap::entry` scalarization (`classify_entry_meta_with_proofs`) under `UnboxedDirect`,
+/// preventing fallback to `Object.defineProperty` accessor objects.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure key/config predicate mirroring classify_entry_meta_with_proofs without constructing a full LowerCx"
+)]
+pub(crate) fn entry_unboxed_scalarization_supported(
+    table: &TypeTable,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    cfg: MapLowerConfig,
+    native_string_enabled: bool,
+    native_vec_enabled: bool,
+    utf16_str_enabled: bool,
+    committed_rcfree: &BTreeSet<TypeId>,
+    proofs: &MapProofs,
+) -> bool {
+    if !matches!(
+        kind,
+        NativeCollectionKind::StdHashMap | NativeCollectionKind::HostHashMap
+    ) || cfg.preserve_key
+        || proofs
+            .newtype_key
+            .as_ref()
+            .is_some_and(|nt| nt.wrapper_prop.is_some())
+    {
+        return false;
+    }
+    let Some((k_desc, k_kind)) =
+        resolve_key_kind_for_audit(table, interns, kind, map_ty, committed_rcfree, proofs)
+    else {
+        return false;
+    };
+    classify_entry_key_encoding(
+        k_kind,
+        k_desc,
+        EntryKeyEnv {
+            cfg,
+            native_string_enabled,
+            native_vec_enabled,
+            utf16_str_enabled,
+        },
+    )
+    .is_some()
+}
+
+/// Returns `true` when `map_ty`'s `MapOp::GetMut` lifts to SSA `OpKind::NativeMap` (so
+/// `opt::native_map_fold` can fold local `SlotReadRef` without falling back to
+/// `Object.defineProperty` accessor objects).
+pub(crate) fn get_mut_unboxed_ssa_supported(
+    table: &TypeTable,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
+    proofs: &MapProofs,
+) -> bool {
+    if !matches!(
+        kind,
+        NativeCollectionKind::StdHashMap
+            | NativeCollectionKind::HostHashMap
+            | NativeCollectionKind::BTreeMap
+    ) || cfg.preserve_key
+        || proofs
+            .newtype_key
+            .as_ref()
+            .is_some_and(|nt| nt.wrapper_prop.is_some())
+    {
+        return false;
+    }
+    let Some((_, k_kind)) =
+        resolve_key_kind_for_audit(table, interns, kind, map_ty, committed_rcfree, proofs)
+    else {
+        return false;
+    };
+    !matches!(
+        k_kind,
+        KeyKind::StrPair { .. }
+            | KeyKind::IntPair64(_)
+            | KeyKind::CowStr
+            | KeyKind::ThinRawPtr { .. }
+            | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj)
+    )
 }
 
 pub(crate) fn classify_entry_meta_with_proofs(
@@ -1048,6 +1887,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
     map_ty: TypeId,
     storage: MapStorage,
     cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
     proofs: &MapProofs,
 ) -> Option<MapEntryMeta> {
     if !matches!(
@@ -1075,37 +1915,42 @@ pub(crate) fn classify_entry_meta_with_proofs(
         return None;
     }
     let validated =
-        validate_collection_desc_with_proofs(cx, kind, map_ty, &BTreeSet::new(), proofs).ok()?;
-    let (_, v_desc) = validated.val?;
-    if storage.js_map_value_mode().is_unboxed() && !v_desc.layout.is_zst() && !v_desc.js.is_indirect
+        validate_collection_desc_with_proofs(cx, kind, map_ty, committed_rcfree, proofs).ok()?;
+    let (raw_v_ty, v_desc) = validated.val?;
+    let is_unboxed_direct = storage.js_map_value_mode().is_unboxed()
+        && !v_desc.layout.is_zst()
+        && !v_desc.js.is_indirect;
+    if is_unboxed_direct
+        && (kind == NativeCollectionKind::BTreeMap
+            || cfg.preserve_key
+            || storage.tier1_layout().is_some()
+            || !value_is_provably_non_undefined(cx.table, raw_v_ty, cx.str_repr))
     {
         return None;
     }
     let (occ_variant, _, _, vac_variant, _, _) =
         super::key_layout::entry_enum_layout(cx, cx.sig.result).ok()?;
-    let key_encoding = match validated.k_kind {
-        KeyKind::Primitive => EntryKeyEncoding::Direct {
-            is_bool: validated.k_desc.kind == TypeKind::Bool,
+    let key_encoding = classify_entry_key_encoding(
+        validated.k_kind,
+        validated.k_desc,
+        EntryKeyEnv {
+            cfg: MapLowerConfig {
+                str_repr: cx.str_repr,
+                preserve_key: cfg.preserve_key,
+            },
+            native_string_enabled: cx.native_string_enabled,
+            native_vec_enabled: cx.native_vec_enabled,
+            utf16_str_enabled: cx.utf16_str_enabled,
         },
-        KeyKind::PackedIntTuple(spec) => EntryKeyEncoding::PackedTuple(spec),
-        KeyKind::StrRef if !cx.str_repr.is_fat() => EntryKeyEncoding::Direct { is_bool: false },
-        KeyKind::OwnedString if cx.native_string_enabled => EntryKeyEncoding::NativeString,
-        KeyKind::OwnedU16Vec if cx.utf16_str_enabled && cx.native_vec_enabled => {
-            EntryKeyEncoding::NativeUtf16StrVec
-        }
-        KeyKind::OwnedU16Vec if cx.native_vec_enabled => EntryKeyEncoding::NativeVecU16,
-        KeyKind::OwnedU8Vec if cx.native_vec_enabled => EntryKeyEncoding::NativeVecU8,
-        KeyKind::U16SliceRef if cx.utf16_str_enabled => EntryKeyEncoding::Direct { is_bool: false },
-        KeyKind::U16SliceRef => EntryKeyEncoding::U16SliceRef,
-        KeyKind::U8SliceRef => EntryKeyEncoding::U8SliceRef,
-        _ => return None,
-    };
+    )?;
     let val_layout = if v_desc.layout.is_zst() {
         EntryValLayout::Zst {
             align: v_desc.layout.align().unwrap_or(1).max(1),
         }
     } else if v_desc.js.is_indirect {
         EntryValLayout::Indirect
+    } else if is_unboxed_direct {
+        EntryValLayout::UnboxedDirect
     } else {
         EntryValLayout::Direct
     };
@@ -1118,6 +1963,7 @@ pub(crate) fn classify_entry_meta_with_proofs(
         preserve_key: cfg.preserve_key,
         key_encoding,
         tier1: storage.tier1_layout(),
+        adaptive_str: storage.is_adaptive_str(),
     })
 }
 
@@ -1133,6 +1979,9 @@ pub(super) struct ValidatedCollection<'a> {
     pub(super) val: Option<(TypeId, &'a TypeDescriptor)>,
     /// True when dropping `V` has no custom destructor anywhere inside it (always true for sets).
     pub(super) trivially_nonthrowing_drop: bool,
+    /// True when `OwnedString` keys stored in a `NativeString` `StdHashSet` have unobserved
+    /// `String::capacity` (and unobserved `&String` identity when `SetIter` is live).
+    pub(super) string_key_cap_unobserved: bool,
 }
 
 impl ValidatedCollection<'_> {
@@ -1217,24 +2066,37 @@ pub(super) fn validate_collection_desc_with_proofs<'a>(
     // `Reverse<u32>`) can have custom `Drop`, `Eq`, `Hash`, or `Ord` semantics. Only peel when
     // `plan::native_types::audit` attached a verified `NewtypeKeyLayout` proof for `k_ty`.
     let k_outer_desc = type_get(cx.table, k_ty)?;
-    let (k_desc, newtype, k_kind) =
-        if let Some(nt) = proofs.newtype_key.as_ref().filter(|nt| nt.outer_ty == k_ty) {
-            let verified_shape = classify_newtype_key_shape(cx.table, cx.interns, kind, k_ty)
-                .ok_or(SemanticDecline::WrongArgumentType(1))?;
-            if verified_shape != *nt {
-                return Err(SemanticDecline::WrongArgumentType(1));
-            }
-            let inner_desc = type_get(cx.table, nt.inner_ty)?;
-            let Some(inner_kind) = classify_key(cx.table, inner_desc) else {
-                return Err(SemanticDecline::WrongArgumentType(1));
-            };
-            (inner_desc, Some(nt.clone()), inner_kind)
-        } else {
-            let Some(k_kind) = classify_key_for(cx.table, kind, k_outer_desc) else {
-                return Err(SemanticDecline::WrongArgumentType(1));
-            };
-            (k_outer_desc, None, k_kind)
+    let (k_desc, newtype, k_kind) = if let Some(nt) =
+        proofs.newtype_key.as_ref().filter(|nt| nt.outer_ty == k_ty)
+    {
+        let verified_shape = classify_newtype_key_shape(cx.table, cx.interns, kind, k_ty)
+            .ok_or(SemanticDecline::WrongArgumentType(1))?;
+        if verified_shape != *nt {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        }
+        let inner_desc = type_get(cx.table, nt.inner_ty)?;
+        let Some(inner_kind) = classify_key_with_rcfree(cx.table, inner_desc, committed_rcfree)
+        else {
+            return Err(SemanticDecline::WrongArgumentType(1));
         };
+        (inner_desc, Some(nt.clone()), inner_kind)
+    } else {
+        let Some(mut k_kind) = classify_key_for(cx.table, cx.interns, kind, k_outer_desc) else {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        };
+        if let Some(mode) = proofs.obj_id_raw_ptr {
+            if matches!(k_kind, KeyKind::ThinRawPtr { .. })
+                && matches!(
+                    kind,
+                    NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
+                )
+                && ty_is_obj_id_raw_ptr_eligible(cx.table, k_outer_desc).is_some()
+            {
+                k_kind = KeyKind::ObjIdRawPtr(mode);
+            }
+        }
+        (k_outer_desc, None, k_kind)
+    };
     if kind == NativeCollectionKind::StdHashSet {
         return Ok(ValidatedCollection {
             k_desc,
@@ -1243,6 +2105,7 @@ pub(super) fn validate_collection_desc_with_proofs<'a>(
             k_kind,
             val: None,
             trivially_nonthrowing_drop: true,
+            string_key_cap_unobserved: proofs.string_key_cap_unobserved,
         });
     }
     let Some(&raw_v_ty) = args.get(1) else {
@@ -1264,6 +2127,7 @@ pub(super) fn validate_collection_desc_with_proofs<'a>(
         k_kind,
         val: Some((raw_v_ty, v_desc)),
         trivially_nonthrowing_drop: drop_ty.is_none() && cx.element_glue.is_none(),
+        string_key_cap_unobserved: false,
     })
 }
 
@@ -1272,9 +2136,11 @@ pub(super) fn collection_ty_from_sig(
     op: MapOp,
 ) -> Result<(TypeId, Option<bool>), SemanticDecline> {
     let raw = match op {
-        MapOp::New | MapOp::WithCapacity | MapOp::WithHasher | MapOp::WithCapacityAndHasher => {
-            cx.sig.result
-        }
+        MapOp::New
+        | MapOp::WithCapacity
+        | MapOp::WithHasher
+        | MapOp::WithCapacityAndHasher
+        | MapOp::FromIter => cx.sig.result,
         MapOp::Drop => {
             if let BodySemantic::DropGlue { ty: dropped, .. } = cx.semantic {
                 dropped
@@ -1647,7 +2513,21 @@ mod w9b_tests {
             "HostHashMap entry must fail closed when preserve_key is true"
         );
 
-        // 4. Fail closed: `UnboxedDirect` on direct primitive `V` (`u32`) must not classify for entry.
+        // 4. Positive: `UnboxedDirect` on direct provably-non-undefined primitive `V` (`u32`)
+        //    classifies as `EntryValLayout::UnboxedDirect` for Phase-C scalarization (zero
+        //    `Object.defineProperty`), while `BTreeMap` and `preserve_key` still fail closed.
+        let unboxed_meta = classify_entry_meta(
+            &cx_u32,
+            NativeCollectionKind::HostHashMap,
+            hm_u32_ty,
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: super::super::JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+        )
+        .expect("UnboxedDirect on provably-non-undefined direct primitive V must classify");
+        assert_eq!(unboxed_meta.val_layout, EntryValLayout::UnboxedDirect);
         assert!(
             classify_entry_meta(
                 &cx_u32,
@@ -1657,10 +2537,187 @@ mod w9b_tests {
                     values: JsMapValueMode::UnboxedDirect,
                     iter: super::super::JsMapIterMode::Live,
                 },
-                MapLowerConfig::default(),
+                MapLowerConfig {
+                    preserve_key: true,
+                    ..MapLowerConfig::default()
+                },
             )
             .is_none(),
-            "UnboxedDirect on direct primitive V must fail closed in classify_entry_meta"
+            "UnboxedDirect with preserve_key must fail closed in classify_entry_meta"
+        );
+
+        // 4b. Transparent newtype struct with `FieldKey::Transparent` (e.g. `core::mem::Discriminant<T>`)
+        //     must classify as a wrapper-free newtype key shape!
+        let s_disc = interns.intern_str("Discriminant");
+        let disc_ty = TypeId(15);
+        let mut disc_desc = mk_desc(
+            15,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_disc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            false,
+        );
+        disc_desc.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: u32_ty,
+        });
+        disc_desc.js.peeled = u32_ty;
+        interns.types.insert(disc_desc);
+        assert_eq!(
+            classify_newtype_key_shape(
+                &interns.types,
+                &interns,
+                NativeCollectionKind::StdHashMap,
+                disc_ty,
+            ),
+            Some(NewtypeKeyLayout {
+                outer_ty: disc_ty,
+                inner_ty: u32_ty,
+                wrapper_prop: None,
+            }),
+            "FieldKey::Transparent single-field newtype (core::mem::Discriminant) must classify"
+        );
+
+        // 5. Positive: `StdHashMap<*const IndirectVal, IndirectVal>` with `ObjIdRawPtrMode`.
+        let s_rs = interns.intern_str("RandomState");
+        let ptr_val_ty = TypeId(11);
+        let std_hm_ptr_ty = TypeId(12);
+        let std_hm_ptr_ref = TypeId(13);
+        let rs_ty = TypeId(14);
+        let mut ptr_val_desc = mk_desc(
+            11,
+            TypeKind::RawPointer {
+                pointee: indirect_val_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ptr_val_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(ptr_val_desc);
+        interns.types.insert(mk_desc(
+            14,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rs,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 21,
+                },
+                args: vec![ptr_val_ty, indirect_val_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+            true,
+        ));
+        let mut std_hm_ptr_ref_desc = mk_desc(
+            13,
+            TypeKind::Reference {
+                pointee: std_hm_ptr_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        std_hm_ptr_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(std_hm_ptr_ref_desc);
+        let sig_ptr = Signature {
+            arguments: vec![std_hm_ptr_ref, ptr_val_ty],
+            result: entry_ty,
+            abi: AbiSignature::default(),
+        };
+        let cx_ptr = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig_ptr,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: false,
+            native_vec_enabled: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        let meta_unwrap = classify_entry_meta_with_proofs(
+            &cx_ptr,
+            NativeCollectionKind::StdHashMap,
+            std_hm_ptr_ty,
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: super::super::JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs {
+                obj_id_raw_ptr: Some(ObjIdRawPtrMode::UnwrapSlotToObj),
+                ..MapProofs::default()
+            },
+        )
+        .expect(
+            "StdHashMap<*const IndirectVal, IndirectVal> entry with UnwrapSlotToObj must classify",
+        );
+        assert_eq!(meta_unwrap.key_encoding, EntryKeyEncoding::ObjIdUnwrapSlot);
+
+        let meta_direct = classify_entry_meta_with_proofs(
+            &cx_ptr,
+            NativeCollectionKind::StdHashMap,
+            std_hm_ptr_ty,
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: super::super::JsMapIterMode::Live,
+            },
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs {
+                obj_id_raw_ptr: Some(ObjIdRawPtrMode::DirectObj),
+                ..MapProofs::default()
+            },
+        )
+        .expect("StdHashMap<*const IndirectVal, IndirectVal> entry with DirectObj must classify");
+        assert_eq!(
+            meta_direct.key_encoding,
+            EntryKeyEncoding::Direct { is_bool: false }
         );
     }
 }

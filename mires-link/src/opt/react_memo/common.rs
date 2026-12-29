@@ -1840,6 +1840,7 @@ pub(super) fn can_reach_return(func: &Func) -> Vec<bool> {
 pub(super) fn calls_hook_unconditionally(
     func: &Func,
     interns: &Interns,
+    items: &ItemIndex,
     must_call_react_hook: &BTreeSet<JsName>,
     may_throw_host: &BTreeSet<JsName>,
 ) -> bool {
@@ -1850,6 +1851,25 @@ pub(super) fn calls_hook_unconditionally(
     let op_is_hook = |op: &Op| -> bool {
         if is_direct_react_hook_call(op, interns) {
             return true;
+        }
+        if matches!(
+            call_host_intrinsic(op, interns),
+            Some(
+                HostIntrinsic::CallbackScoped
+                    | HostIntrinsic::CallbackScopedMut
+                    | HostIntrinsic::CallbackScopedOnce
+            )
+        ) {
+            if let OpKind::Call { args, .. } = &op.kind {
+                if let Some(&scope_arg) = args.get(1) {
+                    if let Some(scope_fn) =
+                        resolve_closure_fn_name(func.values[scope_arg].ty, interns, items)
+                    {
+                        return must_call_react_hook.contains(&scope_fn);
+                    }
+                }
+            }
+            return false;
         }
         if let OpKind::Call {
             callee: RCallee::Direct { link_name, .. },
@@ -1864,8 +1884,47 @@ pub(super) fn calls_hook_unconditionally(
         false
     };
     let op_throws_host = |op: &Op| -> bool {
-        if call_host_intrinsic(op, interns) == Some(HostIntrinsic::Throw) {
-            return true;
+        if let Some(intr) = call_host_intrinsic(op, interns) {
+            if intr == HostIntrinsic::Throw {
+                return true;
+            }
+            if matches!(
+                intr,
+                HostIntrinsic::CallbackScoped
+                    | HostIntrinsic::CallbackScopedMut
+                    | HostIntrinsic::CallbackScopedOnce
+            ) {
+                // Fail closed if either closure is unresolved or may throw a host value before the
+                // hook is entered.
+                if let OpKind::Call { args, .. } = &op.kind {
+                    if args.len() < 2 {
+                        return true;
+                    }
+                    for &arg in args.iter().take(2) {
+                        let Some(cfn) =
+                            resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                        else {
+                            return true;
+                        };
+                        if may_throw_host.contains(&cfn) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if matches!(intr, HostIntrinsic::BoxRef | HostIntrinsic::BoxMut) {
+                if let OpKind::Call { args, .. } = &op.kind {
+                    if let Some(&clos) = args.get(1) {
+                        if let Some(cfn) =
+                            resolve_closure_fn_name(func.values[clos].ty, interns, items)
+                        {
+                            return may_throw_host.contains(&cfn);
+                        }
+                    }
+                }
+            }
+            return false;
         }
         if let OpKind::Call {
             callee: RCallee::Direct { link_name, .. },
@@ -2443,9 +2502,11 @@ pub(super) fn host_closure_arg_specs(
         | HostIntrinsic::Callback2
         | HostIntrinsic::Callback3
         | HostIntrinsic::Callback4
-        | HostIntrinsic::CallbackOnce
-        | HostIntrinsic::CallbackDisposable
-        | HostIntrinsic::Try
+            if matches!(n_args, 1 | 2) =>
+        {
+            SINGLE_JS_DROP
+        }
+        HostIntrinsic::CallbackOnce | HostIntrinsic::CallbackDisposable | HostIntrinsic::Try
             if n_args == 1 =>
         {
             SINGLE_JS_DROP
@@ -2550,7 +2611,12 @@ pub(super) fn classify_call_host_mutation(
                 | MapIntrinsic::Del
                 | MapIntrinsic::TryGetMut,
             ) => HostMutationTarget::Arg(0),
-            HostIntrinsic::BoxNew => {
+            HostIntrinsic::BoxNew
+            | HostIntrinsic::Callback0
+            | HostIntrinsic::Callback1
+            | HostIntrinsic::Callback2
+            | HostIntrinsic::Callback3
+            | HostIntrinsic::Callback4 => {
                 if args.len() >= 2 {
                     HostMutationTarget::Arg(1)
                 } else {
@@ -2603,11 +2669,6 @@ pub(super) fn classify_call_host_mutation(
             | HostIntrinsic::Init
             | HostIntrinsic::Once
             | HostIntrinsic::NoMemo
-            | HostIntrinsic::Callback0
-            | HostIntrinsic::Callback1
-            | HostIntrinsic::Callback2
-            | HostIntrinsic::Callback3
-            | HostIntrinsic::Callback4
             | HostIntrinsic::CallbackMut
             | HostIntrinsic::CallbackOnce
             | HostIntrinsic::CallbackDisposable

@@ -86,6 +86,7 @@ export interface MiresBuildReport {
   readonly chunks: readonly MiresChunkArtifact[];
   readonly external_imports: readonly string[];
   readonly dep_files: readonly string[];
+  readonly js_dir?: string | null;
   readonly elapsed_secs: number;
 }
 
@@ -180,6 +181,11 @@ export interface MiresBundlerOptions {
    */
   useClient?: MiresUseClientMode;
   /**
+   * Lower-priority fallback `"use client";` mode (`--use-client-default=<mode>`) used when
+   * neither `useClient` nor `Cargo.toml` `[package.metadata.mires].use-client` is set.
+   */
+  useClientDefault?: MiresUseClientMode;
+  /**
    * Enable or disable the persistent `mires-link --daemon` process during dev/watch sessions
    * (defaults to enabled in watch/dev sessions when `mires-link` is available; pass `false` to disable).
    */
@@ -237,7 +243,7 @@ export interface MiresVirtualDtsShimOptions {
 export interface MiresEmittedEntry {
   readonly path: string;
   readonly sourceMap: string | null;
-  readonly kind: "entry" | "chunk" | "runtime" | "local-asset";
+  readonly kind: "entry" | "chunk" | "shared" | "runtime" | "local-asset";
   readonly isLocalAsset: boolean;
   readonly refreshEligible: boolean;
 }
@@ -263,6 +269,15 @@ export interface MiresBuildSession {
   readonly hasPinnedProfile: boolean;
   setProjectRoot(rootDir: string): void;
   getProjectRoot(): string | null;
+  getCrateDir(): string;
+  getResolveAnchorPath(): string | null;
+  shouldReanchorBareImport(
+    source: string,
+    importer?: string,
+    options?: { readonly onlyOutOfRoot?: boolean }
+  ): boolean;
+  canResolveBareInCrate(source: string, importer?: string): boolean;
+  canResolveBareFromDir(source: string, fromDir: string): boolean;
   setProfile(profile: MiresBuildProfile): void;
   getProfile(): MiresBuildProfile;
   build(): Promise<{ report: MiresBuildReport; prevEmitted: Set<string> }>;
@@ -298,8 +313,30 @@ export interface MiresBuildSession {
 export const DEFAULT_VIRTUAL_ID: "virtual:mires";
 export const DEFAULT_DTS_SHIM_FILENAME: "mires-env.d.ts";
 export const DTS_SHIM_HEADER: string;
+export const MIRES_RESOLVE_ANCHOR_FILENAME: "__mires_resolve_anchor__.mjs";
 
 export function stripQuery(id: string): string;
+export function resolveCrateDir(options?: MiresBundlerOptions, projectRoot?: string | null): string;
+export function canResolveBareInCrate(
+  source: string,
+  importer?: string,
+  crateDir?: string | null
+): boolean;
+export function canResolveBareFromDir(source: string, fromDir: string): boolean;
+export function extractBuildWarnings(stderr: string): string[];
+export function isReanchorableBareSpecifier(source: string): boolean;
+export function shouldReanchorBareImport(
+  source: string,
+  importer?: string,
+  context?: {
+    readonly projectRoot?: string | null;
+    readonly crateDir?: string | null;
+    readonly outDir?: string | null;
+    readonly emittedFiles?: ReadonlyMap<string, unknown> | ReadonlySet<string> | null;
+    readonly virtualId?: string;
+    readonly onlyOutOfRoot?: boolean;
+  }
+): boolean;
 export function normalizeVirtualId(raw?: string, label?: string): string;
 export function defaultDtsShimFilename(virtualId?: string): string;
 export function extractModuleImportSpecifiers(code: string): Set<string>;

@@ -723,6 +723,9 @@ pub(super) fn classify<'a>(
         {
             match &plan {
                 MarshalPlan::Array { .. } if mode.dir() == Dir::RustToJs => true,
+                MarshalPlan::Tuple(elems) if !elems.is_empty() && mode.dir() == Dir::RustToJs => {
+                    true
+                }
                 MarshalPlan::Struct { ty, fields }
                     if has_export_schema(cx, *ty) || is_tuple_fields(cx, *ty, 0, fields) =>
                 {
@@ -803,9 +806,12 @@ fn needs_conversion_inner(
         | MarshalPlan::F32Narrow
         | MarshalPlan::CodecChar
         | MarshalPlan::CodecHostCheck(_) => true,
-        MarshalPlan::Tuple(elems) => elems
-            .iter()
-            .any(|&elem| needs_conversion_inner(cx, elem, mode, visited)),
+        MarshalPlan::Tuple(elems) => {
+            (!elems.is_empty() && mode.dir() == Dir::RustToJs)
+                || elems
+                    .iter()
+                    .any(|&elem| needs_conversion_inner(cx, elem, mode, visited))
+        }
         MarshalPlan::Array { elem_ty, .. } => {
             mode.dir() == Dir::RustToJs || needs_conversion_inner(cx, elem_ty, mode, visited)
         }

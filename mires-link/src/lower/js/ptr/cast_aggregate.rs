@@ -3191,6 +3191,7 @@ mod tests {
                 } else {
                     mires_object::jir::types::JsShape::Plain
                 },
+                is_freeze: false,
             },
         }
     }
@@ -4316,6 +4317,7 @@ mod tests {
                     } else {
                         mires_object::jir::types::JsShape::Plain
                     },
+                    is_freeze: false,
                 },
             }
         };

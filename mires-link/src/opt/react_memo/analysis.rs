@@ -1175,18 +1175,48 @@ fn collect_sync_and_boxref_callees(
             }
             for op in block.all_ops() {
                 let sync_intr = call_host_intrinsic(op, interns);
-                if matches!(sync_intr, Some(HostIntrinsic::BoxRef | HostIntrinsic::Try)) {
-                    let clos_idx = usize::from(sync_intr == Some(HostIntrinsic::BoxRef));
+                if matches!(
+                    sync_intr,
+                    Some(
+                        HostIntrinsic::BoxRef
+                            | HostIntrinsic::Try
+                            | HostIntrinsic::CallbackScoped
+                            | HostIntrinsic::CallbackScopedMut
+                            | HostIntrinsic::CallbackScopedOnce
+                    )
+                ) {
                     if let OpKind::Call { args, .. } = &op.kind {
-                        if let Some(&clos) = args.get(clos_idx) {
-                            if let Some(cfn) = super::common::resolve_closure_fn_name(
-                                func.values[clos].ty,
-                                interns,
-                                items,
-                            ) {
-                                sync_c.push(cfn.clone());
-                                if sync_intr == Some(HostIntrinsic::BoxRef) {
+                        let is_scoped = matches!(
+                            sync_intr,
+                            Some(
+                                HostIntrinsic::CallbackScoped
+                                    | HostIntrinsic::CallbackScopedMut
+                                    | HostIntrinsic::CallbackScopedOnce
+                            )
+                        );
+                        if is_scoped {
+                            for &clos in args.iter().take(2) {
+                                if let Some(cfn) = super::common::resolve_closure_fn_name(
+                                    func.values[clos].ty,
+                                    interns,
+                                    items,
+                                ) {
+                                    sync_c.push(cfn.clone());
                                     extra.push(cfn);
+                                }
+                            }
+                        } else {
+                            let clos_idx = usize::from(sync_intr == Some(HostIntrinsic::BoxRef));
+                            if let Some(&clos) = args.get(clos_idx) {
+                                if let Some(cfn) = super::common::resolve_closure_fn_name(
+                                    func.values[clos].ty,
+                                    interns,
+                                    items,
+                                ) {
+                                    sync_c.push(cfn.clone());
+                                    if sync_intr == Some(HostIntrinsic::BoxRef) {
+                                        extra.push(cfn);
+                                    }
                                 }
                             }
                         }
@@ -1290,29 +1320,47 @@ fn compute_must_call_react_hook(
     graph: &Callgraph,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
+    items: &ItemIndex,
     calls_react_hook: &BTreeSet<JsName>,
     may_throw_host: &BTreeSet<JsName>,
 ) -> BTreeSet<JsName> {
-    // Propagate bottom-up on non-recursive singleton SCCs: a function enters
-    // `must_call_react_hook` only when every normal-return path AND every pre-hook JS
-    // throw/bailout path executes a direct React hook or a callee already in
+    // Propagate bottom-up on non-recursive singleton SCCs (iterating to fixpoint so implicit
+    // `CallbackScoped*` scope closures not represented in direct-call `graph.sccs` propagate to
+    // their callers): a function enters `must_call_react_hook` only when every normal-return path
+    // AND every pre-hook JS throw/bailout path executes a direct React hook or a callee already in
     // `must_call_react_hook`. Callers of conditionally-hooked wrappers (such as `use_state` or
     // `use_id` while `SSR_ACTIVE` is live) fail closed rather than hoisting `c(N)` ahead of the
     // SSR check and crashing outside React render.
     let mut must_call_react_hook: BTreeSet<JsName> = BTreeSet::new();
-    for scc in &graph.sccs {
-        if scc.len() != 1 {
-            continue;
+    for _ in 0..8 {
+        let mut progress = false;
+        for scc in &graph.sccs {
+            if scc.len() != 1 {
+                continue;
+            }
+            let name = &scc[0];
+            if graph.recursive(name)
+                || !calls_react_hook.contains(name)
+                || must_call_react_hook.contains(name)
+            {
+                continue;
+            }
+            let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+                continue;
+            };
+            if calls_hook_unconditionally(
+                func,
+                interns,
+                items,
+                &must_call_react_hook,
+                may_throw_host,
+            ) && must_call_react_hook.insert(name.clone())
+            {
+                progress = true;
+            }
         }
-        let name = &scc[0];
-        if graph.recursive(name) || !calls_react_hook.contains(name) {
-            continue;
-        }
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        if calls_hook_unconditionally(func, interns, &must_call_react_hook, may_throw_host) {
-            must_call_react_hook.insert(name.clone());
+        if !progress {
+            break;
         }
     }
     must_call_react_hook
@@ -1893,6 +1941,7 @@ pub(super) fn analyze_program_with_rcfree_graph_and_cache(
         &graph,
         funcs,
         &interns_map,
+        items,
         &calls_react_hook,
         &may_throw_host,
     );

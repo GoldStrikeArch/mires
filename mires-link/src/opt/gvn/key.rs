@@ -321,6 +321,20 @@ pub(super) enum ExprKey {
     },
 }
 
+/// Key identifying a condition or bounds check already established by a dominating
+/// `OpKind::Assert`, used to eliminate dominated redundant assertions.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum AssertKey {
+    /// Exact boolean SSA value and expected truth value from a dominating `OpKind::Assert`.
+    Cond { cond: ValueId, expected: bool },
+    /// Canonical `(index, length)` bounds check (`index < length` expected true) established by a
+    /// dominating `RAssertMessage::BoundsCheck` assert.
+    BoundsCheck {
+        index: OperandKey,
+        length: OperandKey,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(in crate::opt) enum PlaceRoot {
     Value(ValueId),
@@ -367,6 +381,7 @@ pub(in crate::opt) enum StdReadOp {
     StrIsAscii,
     BTreeMapLen,
     BTreeMapIsEmpty,
+    RcDeref,
 }
 
 impl StdReadOp {
@@ -392,6 +407,7 @@ impl StdReadOp {
             StandardOperation::StrIsAscii => Self::StrIsAscii,
             StandardOperation::BTreeMapLen => Self::BTreeMapLen,
             StandardOperation::BTreeMapIsEmpty => Self::BTreeMapIsEmpty,
+            StandardOperation::RcDeref | StandardOperation::NativeRcDeref => Self::RcDeref,
             _ => return None,
         })
     }
@@ -408,6 +424,15 @@ impl StdReadOp {
                 | Self::VecAsPtr
                 | Self::VecAsMutPtr
         )
+    }
+
+    /// Returns `true` iff this read-only standard container query takes a shared `&Container`
+    /// receiver (never `&mut Container`) and reads strictly metadata/pointers owned by the
+    /// container header itself (which cannot mutate while `&Container` is live when
+    /// `Container: Freeze`).
+    #[inline]
+    pub(in crate::opt) const fn is_shared_ref_read(self) -> bool {
+        !matches!(self, Self::VecAsMutSlice | Self::VecAsMutPtr)
     }
 }
 
@@ -496,6 +521,11 @@ pub(super) enum LoadKey {
         slot: ValueId,
         ty: TypeId,
     },
+    NativeMapSlotReadRef {
+        recv: RecvKey,
+        slot: ValueId,
+        ty: TypeId,
+    },
     /// Canonical thin reference borrow to an indirect field/container (e.g. `a.graph.nodes.slots`
     /// or SoA column object `f.f5[c]`).
     ThinBorrow {
@@ -517,6 +547,112 @@ pub(super) enum LoadKey {
         field: mires_jir_ssa::repr::Tier1ArrayField,
         ty: TypeId,
     },
+}
+
+/// Canonical projection step inside a pure/read-only diamond-arm `BorrowView`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum DiamondProj {
+    Deref,
+    Field { field: u32, ty: TypeId },
+    Downcast { variant: u32 },
+    ConstIndex { offset: u64, from_end: bool },
+    Index(Box<DiamondArmExpr>),
+}
+
+/// Bounded recursive canonical expression computed inside a clean 2-arm diamond branch.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum DiamondArmExpr {
+    Operand(OperandKey),
+    UnitConst(TypeId),
+    StrConst(StrId, TypeId),
+    AddrConst(u64, TypeId),
+    Binary {
+        op: PureBinOp,
+        l: Box<DiamondArmExpr>,
+        r: Box<DiamondArmExpr>,
+        op_ty: TypeId,
+        res_ty: TypeId,
+    },
+    Unary {
+        op: PureUnaryOp,
+        v: Box<DiamondArmExpr>,
+        op_ty: TypeId,
+        res_ty: TypeId,
+    },
+    Cast {
+        kind: PureCastKind,
+        v: Box<DiamondArmExpr>,
+        from: TypeId,
+        to: TypeId,
+    },
+    VtableEq {
+        fat: Box<DiamondArmExpr>,
+        vtable: StrId,
+        res_ty: TypeId,
+    },
+    Field {
+        base: Box<DiamondArmExpr>,
+        variant: Option<u32>,
+        field: u32,
+        ty: TypeId,
+    },
+    Discriminant {
+        base: Box<DiamondArmExpr>,
+        ty: TypeId,
+    },
+    Deref {
+        ptr: Box<DiamondArmExpr>,
+        ty: TypeId,
+    },
+    BorrowVal {
+        base: Box<DiamondArmExpr>,
+        path: Vec<DiamondProj>,
+        ty: TypeId,
+    },
+    BorrowCell {
+        cell: CellId,
+        path: Vec<DiamondProj>,
+        ty: TypeId,
+    },
+    CellLoad {
+        cell: CellId,
+        ty: TypeId,
+    },
+    NativeMapRead {
+        op: DiamondNativeMapRead,
+        ty: TypeId,
+    },
+}
+
+/// Canonical read-only `OpKind::NativeMap` op inside a diamond arm.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum DiamondNativeMapRead {
+    Len(Box<DiamondArmExpr>),
+    IsEmpty(Box<DiamondArmExpr>),
+    SlotIsHit(Box<DiamondArmExpr>),
+    SlotReadVal {
+        map: Box<DiamondArmExpr>,
+        slot: Box<DiamondArmExpr>,
+    },
+    SlotReadRef {
+        map: Box<DiamondArmExpr>,
+        slot: Box<DiamondArmExpr>,
+    },
+    Tier1Field {
+        map: Box<DiamondArmExpr>,
+        field: mires_jir_ssa::repr::Tier1ArrayField,
+    },
+}
+
+/// Canonical key for a pure/read-only 2-arm diamond merge parameter (`Switch(scrut) -> arm_a | arm_b -> join(phi)`).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DiamondKey {
+    pub(super) scrut: ValueId,
+    pub(super) scrut_ty: TypeId,
+    pub(super) case_val: u128,
+    pub(super) then_expr: DiamondArmExpr,
+    pub(super) else_expr: DiamondArmExpr,
+    pub(super) res_ty: TypeId,
 }
 
 /// Whether a value of `def` is a direct, non-cloned, non-ZST `Baseline` value safe to share across

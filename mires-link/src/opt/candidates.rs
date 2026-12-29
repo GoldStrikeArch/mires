@@ -28,15 +28,14 @@ use crate::jir::types::{
 /// merge cost more than the object they replace.
 const MAX_FIELDS: usize = 12;
 
-/// One variant of a multi-variant `EnumRepr::Tag { fieldless: false }` enum eligible for
-/// scalarization.
+/// One variant of a multi-variant scalarizable enum eligible for PEA scalarization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumVariantShape {
     pub logical_discr: i128,
     pub fields: Vec<TypeId>,
 }
 
-/// Shape of a multi-variant `EnumRepr::Tag { fieldless: false }` enum eligible for scalarization.
+/// Shape of a multi-variant scalarizable enum eligible for PEA scalarization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumShape {
     pub variants: Vec<EnumVariantShape>,
@@ -160,7 +159,11 @@ fn variant_shape_inner(
                 table.enum_repr(ty),
                 Some(
                     EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
-                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+                        | EnumRepr::Specialized(
+                            SpecializedEnumRepr::IntTag { fieldless: false }
+                                | SpecializedEnumRepr::NullNiche { .. }
+                                | SpecializedEnumRepr::SentinelNiche { .. }
+                        )
                 )
             ) || variants.iter().any(|v| v.fields.len() > MAX_FIELDS)
             {
@@ -181,8 +184,9 @@ fn variant_shape_inner(
     Some(fields)
 }
 
-/// The variant shapes of a multi-variant `EnumRepr::Tag { fieldless: false }` enum, when every
-/// variant has at most [`MAX_FIELDS`] copy-safe fields and may be scalarized into `(tag, slots...)`.
+/// The variant shapes of a multi-variant scalarizable enum (`Tag { fieldless: false }`,
+/// `IntTag { fieldless: false }`, `NullNiche`, or `SentinelNiche`), when every variant has at most
+/// [`MAX_FIELDS`] copy-safe fields and may be scalarized into `(tag, slots...)`.
 pub fn enum_shape(table: &TypeTable, ty: TypeId) -> Option<EnumShape> {
     let descriptor = table.get(ty)?;
     let layout = descriptor.layout;
@@ -203,7 +207,11 @@ pub fn enum_shape(table: &TypeTable, ty: TypeId) -> Option<EnumShape> {
         table.enum_repr(ty),
         Some(
             EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
-                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+                | EnumRepr::Specialized(
+                    SpecializedEnumRepr::IntTag { fieldless: false }
+                        | SpecializedEnumRepr::NullNiche { .. }
+                        | SpecializedEnumRepr::SentinelNiche { .. }
+                )
         )
     ) {
         return None;
@@ -457,5 +465,177 @@ mod tests {
         assert!(is_inhabited_zst(&table, arr_never_0));
         assert!(!is_inhabited_zst(&table, arr_never_1));
         assert!(!is_inhabited_zst(&table, wrap_never));
+    }
+
+    #[test]
+    fn null_and_sentinel_niche_enums_admitted_in_candidates_and_fail_closed_on_boundary_or_drop() {
+        use crate::jir::types::{
+            DropKind, EnumBoundaryKind, IntFacts, IntWidth, JsShape, PointerForm,
+        };
+
+        let mut table = TypeTable::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let u32_ty = TypeId(10);
+        let ref_ty = TypeId(11);
+        let opt_null = TypeId(12);
+        let opt_sentinel = TypeId(13);
+        let opt_result_boundary = TypeId(14);
+        let opt_drop = TypeId(15);
+
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        table.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        let mut ref_js = JsFacts::plain(ref_ty);
+        ref_js.shape = JsShape::Pointer(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: ref_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_js,
+        });
+
+        let make_opt =
+            |id: TypeId, hash: u64, payload: TypeId, layout: LayoutFacts, meta: EnumMeta| {
+                let mut js = JsFacts::plain(id);
+                js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 1,
+                            local_hash: hash,
+                        },
+                        args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Enum {
+                            variants: IndexVec::from(vec![
+                                VariantDescriptor {
+                                    name: StrId(0),
+                                    logical_discr: 0,
+                                    fields: IndexVec::new(),
+                                },
+                                VariantDescriptor {
+                                    name: StrId(1),
+                                    logical_discr: 1,
+                                    fields: IndexVec::from(vec![FieldDescriptor {
+                                        key: FieldKey::Index(0),
+                                        ty: payload,
+                                        offset: 0,
+                                    }]),
+                                },
+                            ]),
+                            tag_layout: EnumTagLayout::None,
+                            result_ok_variant: None,
+                            tag_key: None,
+                            meta,
+                        },
+                    },
+                    layout,
+                    js,
+                }
+            };
+
+        table.insert(make_opt(
+            opt_null,
+            10,
+            ref_ty,
+            LayoutFacts::sized(4, align4),
+            EnumMeta::default(),
+        ));
+        table.set_specialized_enum_repr(
+            opt_null,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        table.insert(make_opt(
+            opt_sentinel,
+            11,
+            u32_ty,
+            LayoutFacts::sized(8, align4),
+            EnumMeta::default(),
+        ));
+        table.set_specialized_enum_repr(
+            opt_sentinel,
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            },
+        );
+
+        let res_meta = EnumMeta {
+            boundary_kind: EnumBoundaryKind::Result,
+            ..EnumMeta::default()
+        };
+        table.insert(make_opt(
+            opt_result_boundary,
+            12,
+            ref_ty,
+            LayoutFacts::sized(4, align4),
+            res_meta,
+        ));
+        table.set_specialized_enum_repr(
+            opt_result_boundary,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        let mut drop_layout = LayoutFacts::sized(4, align4);
+        drop_layout.drop = DropKind::Structural;
+        table.insert(make_opt(
+            opt_drop,
+            13,
+            ref_ty,
+            drop_layout,
+            EnumMeta::default(),
+        ));
+        table.set_specialized_enum_repr(
+            opt_drop,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        assert_eq!(variant_shape(&table, opt_null, 1), Some(vec![ref_ty]));
+        assert_eq!(variant_shape(&table, opt_null, 0), None);
+        assert!(enum_shape(&table, opt_null).is_some());
+        assert!(scalar_shape(&table, opt_null).is_none());
+
+        assert_eq!(variant_shape(&table, opt_sentinel, 1), Some(vec![u32_ty]));
+        assert!(enum_shape(&table, opt_sentinel).is_some());
+
+        // Fail closed on non-None BoundaryKind and needs_drop.
+        assert!(variant_shape(&table, opt_result_boundary, 1).is_none());
+        assert!(enum_shape(&table, opt_result_boundary).is_none());
+        assert!(variant_shape(&table, opt_drop, 1).is_none());
+        assert!(enum_shape(&table, opt_drop).is_none());
+        assert_eq!(
+            variant_shape_allow_drop(&table, opt_drop, 1),
+            Some(vec![ref_ty])
+        );
     }
 }

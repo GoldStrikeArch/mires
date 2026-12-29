@@ -1,16 +1,60 @@
 //! Typed React 19 synthetic events, reusable [`Callback`] handles, and [`IntoEventHandler`].
 
-#[cfg(mires)]
-use alloc::boxed::Box;
 #[cfg(not(mires))]
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::fmt;
 use core::marker::PhantomData;
 
-#[cfg(mires)]
-use mires::HostBox;
 use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsCallback, JsFn, JsValue};
+
+/// Whether `T` is passed straight through as a raw JS argument without boundary marshaling
+/// (`()`, `JsValue`, `HostHandle`, or any React synthetic event handle).
+///
+/// For these types, `Callback<T>::new`'s underlying JS function already accepts raw JS values
+/// directly (`opaque_from_js` is identity, and `()` ignores its argument), so `to_js_fn_value`
+/// and `IntoEventHandler::into_event_handler` return `self.0.as_value()` directly with zero
+/// wrapper allocation and zero hidden-class-transitioning property writes on the JS `Function`.
+#[cfg(any(mires, test))]
+#[inline(always)]
+pub(crate) fn is_passthrough_js_callback_arg<T: 'static>() -> bool {
+    let id = core::any::TypeId::of::<T>();
+    id == core::any::TypeId::of::<()>()
+        || id == core::any::TypeId::of::<JsValue>()
+        || id == core::any::TypeId::of::<HostHandle>()
+        || id == core::any::TypeId::of::<SyntheticEvent>()
+        || id == core::any::TypeId::of::<MouseEvent>()
+        || id == core::any::TypeId::of::<ChangeEvent>()
+        || id == core::any::TypeId::of::<TextAreaChangeEvent>()
+        || id == core::any::TypeId::of::<SelectChangeEvent>()
+        || id == core::any::TypeId::of::<FormEvent>()
+        || id == core::any::TypeId::of::<KeyboardEvent>()
+        || id == core::any::TypeId::of::<FocusEvent>()
+}
+
+#[cfg(mires)]
+js_bindings! {
+    #[js(new = "WeakMap", global)]
+    fn cb_weakmap_new() -> JsValue;
+
+    #[js(method = "get")]
+    fn cb_weakmap_get(map: JsValue, key: JsValue) -> JsValue;
+
+    #[js(method = "set")]
+    fn cb_weakmap_set(map: JsValue, key: JsValue, val: JsValue) -> JsValue;
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn js_fn_wrapper_cache() -> JsValue {
+    mires::js_once(cb_weakmap_new)
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn event_handler_wrapper_cache() -> JsValue {
+    mires::js_once(cb_weakmap_new)
+}
 
 /// Base React synthetic event handle (`React.SyntheticEvent`).
 #[js_opaque(ts = "React.SyntheticEvent", ts_import = "* as React from \"react\"")]
@@ -110,9 +154,23 @@ pub struct KeyboardEvent(HostHandle);
 #[derive(Clone, Copy)]
 pub struct FocusEvent(HostHandle);
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed marker trait implemented by all React synthetic event handles in `mires-react`.
+///
+/// Allows [`IntoEventHandler`] and [`IntoCallback`] to accept untyped JavaScript event callbacks
+/// such as `JsFn<(JsValue,), Ret>` (for example `react-hook-form`'s `form.handle_submit(...)`)
+/// for any typed React event without overlapping `E = JsValue`.
+pub trait ReactEvent: sealed::Sealed + HostValue + Copy + 'static {}
+
 macro_rules! impl_synthetic_event_methods {
     ($($ty:ty),* $(,)?) => {
         $(
+            impl sealed::Sealed for $ty {}
+            impl ReactEvent for $ty {}
+
             impl $ty {
                 /// Calls `event.preventDefault()`.
                 pub fn prevent_default(&self) {
@@ -351,13 +409,21 @@ impl<T> fmt::Debug for Callback<T> {
 
 impl<T: 'static> Callback<T> {
     /// Creates a new [`Callback`] wrapping a `'static` closure.
+    ///
+    /// On the `mires` JS target (`cfg(mires)`), wraps the concrete closure `F` directly via
+    /// [`mires::callback`] instead of erasing into `HostBox<Box<dyn Fn(T)>>`, so closures without
+    /// observable `Drop` emit a bare JS arrow with zero `FinalizationRegistry` registration while
+    /// droppable closures retain automatic `FinalizationRegistry` cleanup.
     #[inline(always)]
     #[must_use]
     pub fn new(f: impl Fn(T) + 'static) -> Self {
         #[cfg(mires)]
         {
-            let boxed: HostBox<Box<dyn Fn(T)>> = HostBox::new(Box::new(f));
-            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
+            let fn_val = mires::callback(move |raw: JsValue| {
+                let value: T = core::mem::ManuallyDrop::into_inner(mires::opaque_from_js::<T>(raw));
+                f(value);
+            });
+            Self(HostHandle::from_value(fn_val), PhantomData)
         }
         #[cfg(not(mires))]
         {
@@ -371,8 +437,8 @@ impl<T: 'static> Callback<T> {
     pub fn emit(&self, value: T) {
         #[cfg(mires)]
         {
-            HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(self.0.as_value())
-                .with_ref(|f| f(value));
+            let raw = mires::opaque_into_js(value);
+            let _ = mires::invoke(self.0.as_value(), JsValue::undefined(), &[raw]);
         }
         #[cfg(not(mires))]
         {
@@ -406,7 +472,11 @@ impl<T: 'static> Callback<T> {
         #[cfg(mires)]
         {
             let raw = self.0.as_value();
-            let cached = mires::js_prop_get(raw, "__js");
+            if is_passthrough_js_callback_arg::<T>() {
+                return raw;
+            }
+            let cache = js_fn_wrapper_cache();
+            let cached = cb_weakmap_get(cache, raw);
             if !cached.is_undefined() {
                 return cached;
             }
@@ -415,7 +485,7 @@ impl<T: 'static> Callback<T> {
                 self.emit(value);
             })
             .as_value();
-            mires::js_prop_set(raw, "__js", fn_val);
+            let _ = cb_weakmap_set(cache, raw, fn_val);
             fn_val
         }
         #[cfg(not(mires))]
@@ -429,6 +499,43 @@ impl<T: 'static> Callback<T> {
     #[inline(always)]
     pub(crate) fn from_raw_value(raw: JsValue) -> Self {
         Self(HostHandle::from_value(raw), PhantomData)
+    }
+
+    pub(crate) fn from_raw_js_fn_1(raw_fn: JsValue) -> Self
+    where
+        T: HostValue + Copy + 'static,
+    {
+        #[cfg(mires)]
+        {
+            if !is_passthrough_js_callback_arg::<T>() {
+                let _ = cb_weakmap_set(js_fn_wrapper_cache(), raw_fn, raw_fn);
+                let _ = cb_weakmap_set(event_handler_wrapper_cache(), raw_fn, raw_fn);
+            }
+            Self::from_raw_value(raw_fn)
+        }
+        #[cfg(not(mires))]
+        {
+            Self::new(move |value: T| {
+                let _ = mires::invoke(raw_fn, JsValue::undefined(), &[JsValue::erase(value)]);
+            })
+        }
+    }
+
+    pub(crate) fn from_raw_js_fn_0(raw_fn: JsValue) -> Self {
+        #[cfg(mires)]
+        {
+            if !is_passthrough_js_callback_arg::<T>() {
+                let _ = cb_weakmap_set(js_fn_wrapper_cache(), raw_fn, raw_fn);
+                let _ = cb_weakmap_set(event_handler_wrapper_cache(), raw_fn, raw_fn);
+            }
+            Self::from_raw_value(raw_fn)
+        }
+        #[cfg(not(mires))]
+        {
+            Self::new(move |_: T| {
+                let _ = mires::invoke(raw_fn, JsValue::undefined(), &[]);
+            })
+        }
     }
 }
 
@@ -447,6 +554,12 @@ impl Callback<()> {
 }
 
 impl<T> Callback<T> {
+    /// Hidden marker read by `backend/src/dts.rs` (`EXPORT_AS_CALLBACK_CONST_NAME`) so exported
+    /// props typed as `Callback`, `Callback<T>`, `Option<Callback<T>>`, or type aliases thereof
+    /// synthesize TypeScript function signatures without syntactic name matching.
+    #[doc(hidden)]
+    pub const __MIRES_EXPORT_AS_CALLBACK: &'static str = "1";
+
     /// Returns the underlying JS handle identity for O(1) memoization dependency comparison.
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
@@ -479,27 +592,124 @@ impl From<JsCallback<(), ()>> for Callback<()> {
     }
 }
 
+impl<T: 'static> From<Callback<T>> for JsValue {
+    #[inline(always)]
+    fn from(cb: Callback<T>) -> Self {
+        cb.to_js_fn_value()
+    }
+}
+
+impl<T: 'static> From<&Callback<T>> for JsValue {
+    #[inline(always)]
+    fn from(cb: &Callback<T>) -> Self {
+        (*cb).to_js_fn_value()
+    }
+}
+
+impl<T: 'static> crate::element::IntoPropValue for Callback<T> {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        self.to_js_fn_value()
+    }
+}
+
+impl<T: 'static> crate::element::IntoPropValue for &Callback<T> {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        (*self).to_js_fn_value()
+    }
+}
+
 #[doc(hidden)]
-pub struct OptCbSome;
+pub struct CbInto;
+
+#[doc(hidden)]
+pub struct CbFn0;
+
+#[doc(hidden)]
+pub struct CbJsFn;
+
+#[doc(hidden)]
+pub struct CbJsFnAny;
+
+#[doc(hidden)]
+pub struct CbJsFn0;
+
+/// Converts a closure, [`Callback<T>`], [`JsCallback`], or [`JsFn`] into a [`Callback<T>`] prop.
+///
+/// For `Callback<()>`, both 0-argument closures (`move || ...`) and 1-argument closures
+/// (`move |_| ...`) are accepted. For typed [`ReactEvent`] callbacks (such as
+/// `Callback<FormEvent>`), `JsFn<(JsValue,), Ret>`, `JsFn<(E,), Ret>`, and `JsFn<(), Ret>`
+/// forward the underlying JS function directly without adding a JS wrapper.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a `{Cb}` prop",
+    label = "expected a closure or `{Cb}`",
+    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |v| ...`, `move || ...` for `Callback<()>`, or `Callback::new(...)`)"
+)]
+pub trait IntoCallback<Cb, M> {
+    /// Converts `self` into `Cb`.
+    fn into_callback(self) -> Cb;
+}
+
+impl<T, V: Into<Callback<T>>> IntoCallback<Callback<T>, CbInto> for V {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<T> {
+        self.into()
+    }
+}
+
+impl<F: Fn() + 'static> IntoCallback<Callback<()>, CbFn0> for F {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<()> {
+        Callback::new(move |()| self())
+    }
+}
+
+impl<T: HostValue + Copy + 'static, Ret> IntoCallback<Callback<T>, CbJsFn> for JsFn<(T,), Ret> {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<T> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<E: ReactEvent, Ret> IntoCallback<Callback<E>, CbJsFnAny> for JsFn<(JsValue,), Ret> {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<E> {
+        Callback::from_raw_js_fn_1(self.as_value())
+    }
+}
+
+impl<T: 'static, Ret> IntoCallback<Callback<T>, CbJsFn0> for JsFn<(), Ret> {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<T> {
+        Callback::from_raw_js_fn_0(self.as_value())
+    }
+}
+
+#[doc(hidden)]
+pub struct OptCbSome<M = CbInto>(PhantomData<M>);
 
 #[doc(hidden)]
 pub struct OptCbOption;
 
 /// Converts a closure, [`Callback<T>`], or `Option<Callback<T>>` into an optional callback prop.
+///
+/// For `Option<Callback<()>>`, both 0-argument closures (`move || ...`) and 1-argument closures
+/// (`move |_| ...`) are accepted alongside `Callback<()>`, `Some(cb)`, and `None`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be passed as an optional callback prop (`Option<{Cb}>`)",
     label = "expected a closure, `{Cb}`, `Option<{Cb}>`, or `None`",
-    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |ev| ...` or `Callback::new(...)`)"
+    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |ev| ...`, `move || ...` for `Callback<()>`, or `Callback::new(...)`)"
 )]
 pub trait IntoOptionalCallback<Cb, M> {
     /// Converts `self` into `Option<Cb>`.
     fn into_optional_callback(self) -> Option<Cb>;
 }
 
-impl<T, V: Into<Callback<T>>> IntoOptionalCallback<Callback<T>, OptCbSome> for V {
+impl<T, M, V: IntoCallback<Callback<T>, M>> IntoOptionalCallback<Callback<T>, OptCbSome<M>> for V {
     #[inline(always)]
     fn into_optional_callback(self) -> Option<Callback<T>> {
-        Some(self.into())
+        Some(self.into_callback())
     }
 }
 
@@ -514,7 +724,7 @@ impl<T> IntoOptionalCallback<Callback<T>, OptCbOption> for Option<Callback<T>> {
 /// handler prop value.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid React event handler for `{E}`",
-    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, `Option<Callback<{E}>>`, or `JsFn<({E},), ()>`",
+    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, `Option<Callback<{E}>>`, or `JsFn<({E},), Ret>` / `JsFn<(JsValue,), Ret>`",
     note = "captured `State<T>`, `Ref<T>`, `Memo<T>`, and `Callback<T>` handles are `Copy`; clone owned values before moving them into the closure"
 )]
 pub trait IntoEventHandler<E> {
@@ -529,17 +739,22 @@ impl<E: HostValue + Copy + 'static, F: Fn(E) + 'static> IntoEventHandler<E> for 
 }
 
 impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Callback<E> {
+    #[inline(always)]
     fn into_event_handler(self) -> JsValue {
         #[cfg(mires)]
         {
             let raw = self.0.as_value();
-            let cached = mires::js_prop_get(raw, "__ev");
+            if is_passthrough_js_callback_arg::<E>() {
+                return raw;
+            }
+            let cache = event_handler_wrapper_cache();
+            let cached = cb_weakmap_get(cache, raw);
             if !cached.is_undefined() {
                 return cached;
             }
             let cb = self;
             let fn_val: JsValue = JsFn::new(move |e: E| cb.emit(e)).into();
-            mires::js_prop_set(raw, "__ev", fn_val);
+            let _ = cb_weakmap_set(cache, raw, fn_val);
             fn_val
         }
         #[cfg(not(mires))]
@@ -576,17 +791,52 @@ impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<&Callback<E>>
     }
 }
 
-impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for JsFn<(E,), ()> {
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for JsFn<(E,), Ret> {
+    #[inline(always)]
     fn into_event_handler(self) -> JsValue {
-        self.into()
+        self.as_value()
     }
 }
 
-impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<JsFn<(E,), ()>> {
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for Option<JsFn<(E,), Ret>> {
     #[inline(always)]
     fn into_event_handler(self) -> JsValue {
         match self {
-            Some(f) => f.into_event_handler(),
+            Some(f) => f.as_value(),
+            None => JsValue::undefined(),
+        }
+    }
+}
+
+impl<E: ReactEvent, Ret> IntoEventHandler<E> for JsFn<(JsValue,), Ret> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<E: ReactEvent, Ret> IntoEventHandler<E> for Option<JsFn<(JsValue,), Ret>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(f) => f.as_value(),
+            None => JsValue::undefined(),
+        }
+    }
+}
+
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for JsFn<(), Ret> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<E: HostValue + Copy + 'static, Ret> IntoEventHandler<E> for Option<JsFn<(), Ret>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(f) => f.as_value(),
             None => JsValue::undefined(),
         }
     }
@@ -637,4 +887,30 @@ js_bindings! {
 
     #[js(get = "shiftKey")]
     fn ev_shift_key(ev: JsValue) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_js_callback_args_cover_events_and_reject_marshaled_types() {
+        assert!(is_passthrough_js_callback_arg::<()>());
+        assert!(is_passthrough_js_callback_arg::<JsValue>());
+        assert!(is_passthrough_js_callback_arg::<HostHandle>());
+        assert!(is_passthrough_js_callback_arg::<SyntheticEvent>());
+        assert!(is_passthrough_js_callback_arg::<MouseEvent>());
+        assert!(is_passthrough_js_callback_arg::<ChangeEvent>());
+        assert!(is_passthrough_js_callback_arg::<TextAreaChangeEvent>());
+        assert!(is_passthrough_js_callback_arg::<SelectChangeEvent>());
+        assert!(is_passthrough_js_callback_arg::<FormEvent>());
+        assert!(is_passthrough_js_callback_arg::<KeyboardEvent>());
+        assert!(is_passthrough_js_callback_arg::<FocusEvent>());
+
+        // Non-transparent Rust types require boundary unmarshaling and must NOT pass through.
+        assert!(!is_passthrough_js_callback_arg::<String>());
+        assert!(!is_passthrough_js_callback_arg::<i32>());
+        assert!(!is_passthrough_js_callback_arg::<bool>());
+        assert!(!is_passthrough_js_callback_arg::<Option<String>>());
+    }
 }

@@ -64,6 +64,10 @@ fn zero_arg_internal_component_skips_host_box_and_emits_marker_struct() {
     assert!(out.contains("obj0 ()"), "{out}");
     assert!(out.contains("jsx_component_unkeyed"), "{out}");
     assert!(out.contains("jsx_component_keyed"), "{out}");
+    assert!(
+        out.contains(r#"warn_dropped_props_dev (__mires_raw , "Counter" ,)"#),
+        "zero-param component must invoke dev-mode dropped-props check with display name:\n{out}"
+    );
     assert!(!out.contains("props_new"), "{out}");
     assert!(!out.contains("pack_rust_props"), "{out}");
     assert!(!out.contains("unpack_rust_props"), "{out}");
@@ -290,6 +294,10 @@ fn multi_arg_component_supports_typestate_required_and_optional_props_and_mut() 
     );
     assert!(out.contains("unpack_rust_props :: < __MiresP"), "{out}");
     assert!(
+        out.contains(r#"__mires_raw , "TodoRow" ,"#),
+        "non-rest component unpack must pass component display name for dev-mode check:\n{out}"
+    );
+    assert!(
         out.contains(":: core :: clone :: Clone :: clone (__mires_p)"),
         "{out}"
     );
@@ -354,10 +362,13 @@ fn prop_doc_comments_into_default_spread_ssr_and_hook_sig_expand_cleanly() {
     );
     // #[prop(into)] on required & optional props, plus __mires_spread and From<ProfileCardProps>.
     assert!(
-        out.contains("impl :: core :: convert :: Into < String >"),
+        out.contains("__mires_value : impl :: core :: convert :: Into < String >"),
         "{out}"
     );
-    assert!(out.contains("IntoOptionalPropInto < String"), "{out}");
+    assert!(
+        out.contains("IntoOptionalPropInto < String , __MiresM >"),
+        "{out}"
+    );
     assert!(out.contains("pub fn __mires_spread"), "{out}");
     assert!(
         out.contains(
@@ -417,7 +428,11 @@ fn export_variants_emit_js_export_with_name_default_chunk_and_role() {
     assert!(renamed.contains("pub struct CustomAppProps"), "{renamed}");
     assert!(renamed.contains(r#"rename_all = "camelCase""#), "{renamed}");
     assert!(
-        renamed.contains("JsCallback < (String ,) , () >"),
+        renamed.contains("pub on_click : :: core :: option :: Option < Callback < String > >"),
+        "{renamed}"
+    );
+    assert!(
+        renamed.contains("ExportDecodeProbe :: < Callback < String > > :: NEW . decode_opt"),
         "{renamed}"
     );
     assert!(renamed.contains("pub fn __mires_export_App"), "{renamed}");
@@ -446,11 +461,11 @@ fn export_variants_emit_js_export_with_name_default_chunk_and_role() {
         "{flat_default}"
     );
     assert!(
-        flat_default.contains("JsCallback < () , () >"),
+        flat_default.contains("pub on_close : Callback < () >"),
         "{flat_default}"
     );
     assert!(
-        flat_default.contains("js_callback0_to_callback"),
+        flat_default.contains("ExportDecodeProbe :: < Callback < () > > :: NEW . decode_req"),
         "{flat_default}"
     );
 
@@ -1056,6 +1071,10 @@ fn exported_component_prop_validation_includes_component_and_js_prop_context() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers internal, exported, rest-only, and default-prop rest component expansions"
+)]
 fn rest_props_internal_and_exported_components_expand_cleanly() {
     // Internal component with HTML button mixin + declared prop collision (`disabled`).
     let internal = expand_ok(
@@ -1072,29 +1091,54 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
     );
     // Parameter attribute stripped from inner fn signature; only `label` is a required slot.
     assert!(
-        internal.contains("pub fn ActionButton (label : String , disabled : Option < bool > , rest : RestProps ,)"),
+        internal.contains("pub fn ActionButton (label : String , disabled : Option < bool > , rest : RestProps ,)")
+            && internal.contains("pub struct __MiresBuilder_ActionButton < __MiresReq0 >")
+            && internal.contains("pub trait __MiresSpread_ActionButton"),
         "{internal}"
     );
     assert!(
-        internal.contains("pub struct __MiresBuilder_ActionButton < __MiresReq0 >"),
-        "{internal}"
+        internal.contains("pub fn __mires_attr")
+            && internal.contains("pub fn aria_label")
+            && internal.contains("pub fn on_click")
+            && internal.contains("pub fn class")
+            && internal.contains("pub fn rest")
+            && internal.matches("pub fn disabled").count() == 4
+            && !internal.contains("__mires_lit_disabled")
+            && !internal.contains("__mires_lit_label"),
+        "rest-prop button builder must expose mixins and 4 `disabled` views without __mires_lit_*:\n{internal}"
     );
     assert!(
-        internal.contains("pub trait __MiresSpread_ActionButton"),
-        "{internal}"
-    );
-    assert!(internal.contains("pub fn __mires_attr"), "{internal}");
-    assert!(internal.contains("pub fn aria_label"), "{internal}");
-    assert!(internal.contains("pub fn on_click"), "{internal}");
-    assert!(internal.contains("pub fn class"), "{internal}");
-    assert!(internal.contains("pub fn rest"), "{internal}");
-    assert!(
-        internal.matches("pub fn disabled").count() == 1,
-        "declared `disabled` prop must not collide with button mixin `disabled`:\n{internal}"
+        internal.contains("match props . 1")
+            && internal.contains("pack_rust_props (props . 0)")
+            && internal.contains("jsx_component_unkeyed")
+            && internal.contains("jsx_component_keyed")
+            && internal.contains("pack_rust_props_with_rest_some (props . 0 , __mires_rest ,)"),
+        "rest-prop component must branch None -> pack_rust_props + jsx_component_* and Some -> pack_rust_props_with_rest_some + jsx_component_with_ref_*:\n{internal}"
     );
     assert!(
-        internal.contains("unwrap_or_else (:: mires_react :: __private :: RestProps :: new)"),
-        "{internal}"
+        internal.contains("jsx_component_with_ref_unkeyed")
+            && internal.contains("jsx_component_with_ref_keyed"),
+        "rest-prop component Some branch must use ref-preserving jsx_component_with_ref_* helpers:\n{internal}"
+    );
+    assert!(
+        internal.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#),
+        "rest-prop component must extract hoisted rest props from __mires_raw:\n{internal}"
+    );
+    assert!(
+        internal.contains("unpack_rust_props_declared :: < __MiresP"),
+        "declared + rest component must unpack declared props via unpack_rust_props_declared:\n{internal}"
+    );
+    assert!(
+        !internal.contains("set_fresh_element_key") && !internal.contains("clone_element_with_key"),
+        "rest-prop components must disable can_flatten:\n{internal}"
+    );
+    assert!(
+        internal.contains("props_assign_obj_val"),
+        "RestProps/JsObject spreads must use by-value guard-free props_assign_obj_val:\n{internal}"
+    );
+    assert!(
+        internal.contains("props_set_rest"),
+        "__mires_attr must use by-value props_set_rest:\n{internal}"
     );
     assert!(
         !internal.contains("register_component_with_ssr"),
@@ -1172,8 +1216,8 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         "{all_opt}"
     );
     assert!(
-        all_opt.contains("if __mires_has_props { :: mires_react :: __private :: extract_rest_props (__mires_raw_props , & [\"label\"] ,)"),
-        "{all_opt}"
+        all_opt.contains("if __mires_has_props { :: mires_react :: __private :: extract_rest_props (__mires_raw_props , & [\"label\"] ,) } else { :: mires_react :: __private :: empty_rest_props () }"),
+        "all-optional exported component must use stable empty_rest_props() when props is None:\n{all_opt}"
     );
 
     // Exported rest-only component (zero declared props) omits public Rust `pub struct NativeBtnProps`
@@ -1619,4 +1663,566 @@ fn ssr_companions_and_render_wrappers_emit_mark_no_memo_while_client_keeps_memo_
             "zero-param root SSR closure must call mark_no_memo():\n{reg_slice}"
         );
     }
+}
+
+#[test]
+fn rest_props_hoisting_disables_flattening_and_omits_rest_from_packed_carrier() {
+    // 1. RestProps-only internal component: ZST carrier, no unpack_rust_props, no flattening,
+    //    packs with pack_rust_props_with_rest, unpacks with extract_rest_props(__mires_raw, &["__p"]).
+    let rest_only = expand_ok(
+        "",
+        r#"pub fn IconButton(#[props(html = "button")] rest: RestProps) -> Element {
+            rsx! { <button class="icon-btn" {...rest} /> }
+        }"#,
+    );
+    assert!(
+        rest_only.contains("pub struct __MiresProps_IconButton { }"),
+        "rest-only carrier must be zero-sized without a rest field:\n{rest_only}"
+    );
+    assert!(
+        rest_only.contains(
+            "pub fn build (self) -> (__MiresProps_IconButton , :: core :: option :: Option < :: mires_react :: __private :: RestProps >)"
+        ),
+        "rest-only builder must return (carrier, Option<RestProps>):\n{rest_only}"
+    );
+    assert!(
+        rest_only.contains("match props . 1")
+            && rest_only.contains("pack_rust_props (props . 0)")
+            && rest_only.contains("jsx_component_unkeyed")
+            && rest_only.contains("jsx_component_keyed")
+            && rest_only.contains("pack_rust_props_with_rest_some (props . 0 , __mires_rest ,)"),
+        "{rest_only}"
+    );
+    assert!(
+        rest_only.contains("jsx_component_with_ref_unkeyed")
+            && rest_only.contains("jsx_component_with_ref_keyed"),
+        "{rest_only}"
+    );
+    assert!(
+        rest_only.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#),
+        "{rest_only}"
+    );
+    assert!(
+        !rest_only.contains("unpack_rust_props"),
+        "rest-only component must not call unpack_rust_props:\n{rest_only}"
+    );
+    assert!(
+        !rest_only.contains("warn_dropped_props_dev"),
+        "rest-only component must not emit dropped-props warning:\n{rest_only}"
+    );
+    assert!(
+        !rest_only.contains("set_fresh_element_key")
+            && !rest_only.contains("clone_element_with_key"),
+        "rest-only component must not flatten:\n{rest_only}"
+    );
+    let fn_end = rest_only
+        .find("struct __MiresProps_IconButton")
+        .expect("props carrier follows fn");
+    assert!(
+        rest_only[..fn_end].contains("MemoCache :: new (0_u32)"),
+        "non-flattened rest-only component fn must keep MemoCache::new(0_u32):\n{rest_only}"
+    );
+
+    // 2. Declared + RestProps component (with rest placed FIRST): omits rest from __MiresProps_*,
+    //    preserves argument order in __mires_component, disables flattening.
+    let declared_and_rest = expand_ok(
+        "",
+        r#"pub fn PrefixButton(
+            #[props(html = "button")]
+            rest: RestProps,
+            label: String,
+            active: Option<bool>,
+        ) -> Element {
+            rsx! { <button data-active={active} {...rest}>{label}</button> }
+        }"#,
+    );
+    let carrier_start = declared_and_rest
+        .find("pub struct __MiresProps_PrefixButton")
+        .expect("emits __MiresProps_PrefixButton");
+    let carrier_end = declared_and_rest[carrier_start..]
+        .find('}')
+        .expect("closes __MiresProps_PrefixButton");
+    let carrier_def = &declared_and_rest[carrier_start..carrier_start + carrier_end];
+    assert!(
+        carrier_def.contains("pub label") && carrier_def.contains("pub active"),
+        "{carrier_def}"
+    );
+    assert!(
+        !carrier_def.contains("rest"),
+        "packed __MiresProps_* struct must omit the rest field:\n{carrier_def}"
+    );
+    assert!(
+        declared_and_rest.contains("PrefixButton (__mires_rest , __mires_owned . label , __mires_owned . active)"),
+        "__mires_component must forward __mires_rest in its original parameter slot:\n{declared_and_rest}"
+    );
+    assert!(
+        declared_and_rest.contains("unpack_rust_props_declared :: < __MiresP")
+            && !declared_and_rest.contains("warn_dropped_props_dev"),
+        "declared + rest component must use unpack_rust_props_declared without dropped-props warning:\n{declared_and_rest}"
+    );
+    assert!(
+        !declared_and_rest.contains("set_fresh_element_key")
+            && !declared_and_rest.contains("clone_element_with_key"),
+        "declared + rest component must disable can_flatten:\n{declared_and_rest}"
+    );
+
+    // 3. Exported component with declared + RestProps:
+    //    - Rust rsx! path (`__mires_component` + `__mires_render_*`) hoists rest and extracts via &["__p"]
+    //    - JS `.tsx` path (`__mires_export_*`) extracts via declared JS prop names &["title"]
+    //    - `From<CardProps> for __MiresProps_Card` omits `rest`.
+    let exported = expand_ok(
+        "export",
+        r#"pub fn Card(title: String, #[props(html)] rest: RestProps) -> Element {
+            rsx! { <section {...rest}><h1>{title}</h1></section> }
+        }"#,
+    );
+    let export_start = exported
+        .find("pub struct CardProps")
+        .expect("emits CardProps");
+    let rust_path = &exported[..export_start];
+    let js_export_path = &exported[export_start..];
+    assert!(
+        rust_path.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#)
+            && rust_path.contains("pack_rust_props (props . 0)")
+            && rust_path.contains("pack_rust_props_with_rest_some (props . 0 , __mires_rest ,)")
+            && rust_path.contains("unpack_rust_props_declared"),
+        "exported rest component Rust rsx! path must hoist & extract rest props:\n{rust_path}"
+    );
+    assert!(
+        js_export_path.contains(r#"extract_rest_props (__mires_raw_props , & ["title"] ,)"#),
+        "exported rest component JS path must keep flat declared-key exclusion:\n{js_export_path}"
+    );
+    let from_start = js_export_path
+        .find("impl :: core :: convert :: From < CardProps > for __MiresProps_Card")
+        .expect("emits From<CardProps>");
+    let from_end = js_export_path[from_start..]
+        .find("fn __mires_export_Card")
+        .expect("host wrapper follows From");
+    let from_slice = &js_export_path[from_start..from_start + from_end];
+    assert!(
+        !from_slice.contains("rest"),
+        "From<CardProps> for __MiresProps_Card must not construct a rest field:\n{from_slice}"
+    );
+
+    // 4. Generic RestProps-only component: ZST carrier with PhantomData, no T: Clone requirement.
+    let generic_rest_only = expand_ok(
+        "",
+        r#"pub fn GenericSlot<T>(#[props(html)] rest: RestProps) -> Element {
+            let _ = core::marker::PhantomData::<T>;
+            rsx! { <div {...rest} /> }
+        }"#,
+    );
+    assert!(
+        generic_rest_only.contains("pub struct __MiresProps_GenericSlot < T >")
+            && !generic_rest_only.contains("T : :: core :: clone :: Clone")
+            && generic_rest_only.contains(r#"extract_rest_props (__mires_raw , & ["__p"])"#)
+            && !generic_rest_only.contains("unpack_rust_props"),
+        "generic rest-only component must not require T: Clone or unpack __p:\n{generic_rest_only}"
+    );
+}
+
+#[test]
+fn non_rest_components_pass_display_name_for_dev_mode_dropped_props_check() {
+    let renamed_zero = expand_ok(
+        r#"export = "RenamedBadge""#,
+        "pub fn Badge() -> Element { rsx! { <span /> } }",
+    );
+    assert!(
+        renamed_zero.contains(r#"warn_dropped_props_dev (__mires_raw , "RenamedBadge" ,)"#),
+        "zero-param component must pass custom display name to warn_dropped_props_dev:\n{renamed_zero}"
+    );
+
+    let renamed_props = expand_ok(
+        r#"export = "RenamedCard""#,
+        "pub fn Card(label: String) -> Element { rsx! { <span>{label}</span> } }",
+    );
+    assert!(
+        renamed_props.contains(r#"unpack_rust_props :: < __MiresP , :: mires_react :: __private :: Element , > (__mires_raw , "RenamedCard" ,"#),
+        "props component must pass custom display name to unpack_rust_props:\n{renamed_props}"
+    );
+
+    let generic_props = expand_ok(
+        "",
+        "pub fn Boxed<T: Clone + 'static>(val: T) -> Element { let _ = val; rsx! { <div /> } }",
+    );
+    assert!(
+        generic_props.contains(r#"unpack_rust_props :: < __MiresProps_Boxed < T > , :: mires_react :: __private :: Element , > (__mires_raw , "Boxed" ,"#),
+        "generic non-rest component must pass display name to unpack_rust_props:\n{generic_props}"
+    );
+}
+
+#[test]
+fn prop_callback_arg_names_plumb_into_export_props_and_validate_arity_and_idents() {
+    let expanded = expand_ok(
+        "export",
+        r#"pub fn RangeSlider(
+            #[prop(arg = "nextCount")]
+            on_change: Callback<i32>,
+            #[prop(args("min", "max"))]
+            on_range: Option<Callback<(i32, i32)>>,
+            on_tuple_default: Callback<(i32, i32)>,
+            on_opt_tuple_default: Option<Callback<(String, bool)>>,
+            #[prop(args())]
+            on_reset: Callback<()>,
+            #[prop(args("key", "val"))]
+            on_pair: JsCallback<(String, i32), ()>,
+        ) -> Element {
+            let _ = (on_change, on_range, on_tuple_default, on_opt_tuple_default, on_reset, on_pair);
+            rsx! { <div /> }
+        }"#,
+    );
+
+    assert!(
+        expanded.contains(r#"# [js_export (args ("nextCount"))]"#),
+        "single arg name must be emitted on generated RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(r#"# [js_export (args ("min" , "max"))]"#),
+        "tuple Callback<(i32, i32)> arg names must be emitted on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_range : :: core :: option :: Option < Callback < (i32 , i32) > >"),
+        "RangeSliderProps must keep actual Callback<(i32, i32)> field type for MIR DTS synthesis:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(
+            "decode_spread_callback_opt :: < Callback < (i32 , i32) > , 2usize , _ > (__mires_raw_on_range , \"RangeSlider\" , \"onRange\" ,)"
+        ),
+        "Callback<(i32, i32)> WITH #[prop(args(...))] must decode via 2-arg DecodeSpreadCallbackProp:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("assert_export_callback_arity :: < Callback < (i32 , i32) > , 2usize , _ > ()"),
+        "Callback<(i32, i32)> WITH #[prop(args(...))] must validate type/arity at compile time:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_tuple_default : Callback < (i32 , i32) >"),
+        "plain Callback<(i32, i32)> must preserve its type on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("ExportDecodeProbe :: < Callback < (i32 , i32) > > :: NEW . decode_req"),
+        "plain Callback<(i32, i32)> WITHOUT #[prop(args(...))] must decode via ExportDecodeProbe:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_opt_tuple_default : :: core :: option :: Option < Callback < (String , bool) > >"),
+        "plain Option<Callback<(String, bool)>> must preserve its type on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("ExportDecodeProbe :: < Callback < (String , bool) > > :: NEW . decode_opt"),
+        "plain Option<Callback<(String, bool)>> WITHOUT #[prop(args(...))] must decode via ExportDecodeProbe:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(r#"# [js_export (args ("key" , "val"))]"#),
+        "JsCallback arg names must be emitted on RangeSliderProps:\n{expanded}"
+    );
+    assert!(
+        expanded.contains(
+            "decode_spread_callback_req :: < JsCallback < (String , i32) , () > , 2usize , _ > (__mires_raw_on_pair , \"RangeSlider\" , \"onPair\" ,)"
+        ),
+        "JsCallback with #[prop(args(...))] must decode via DecodeSpreadCallbackProp:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("assert_export_callback_arity :: < Callback < () > , 0usize , _ > ()"),
+        "0-arg #[prop(args())] must still assert arity 0 at compile time:\n{expanded}"
+    );
+    // 0-arg `args()` validates without emitting an empty `#[js_export(args())]`.
+    assert!(
+        !expanded.contains("args ()"),
+        "empty 0-arg args() must not emit an empty js_export attribute:\n{expanded}"
+    );
+
+    for (src, expected_err) in [
+        (
+            r#"pub fn C(#[prop(arg = "123bad")] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "not a valid JavaScript parameter identifier",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "class")] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "JavaScript reserved word",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "arguments")] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "JavaScript reserved word",
+        ),
+        (
+            r#"pub fn C(#[prop(args("a", "a"))] on_pick: Callback<(i32, i32)>) -> Element { rsx! { <div /> } }"#,
+            "duplicate callback parameter name `a`",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "x")] label: String) -> Element { rsx! { <div /> } }"#,
+            "can only be used on callback parameters",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "x")] on_close: Callback<()>) -> Element { rsx! { <div /> } }"#,
+            "callback takes 0 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "x")] on_close: Callback) -> Element { rsx! { <div /> } }"#,
+            "callback takes 0 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub fn C(#[prop(args("a", "b"))] on_pick: Callback<i32>) -> Element { rsx! { <div /> } }"#,
+            "callback takes 1 argument, but 2 parameter names",
+        ),
+        (
+            r#"pub fn C(#[prop(arg = "only")] on_range: Callback<(i32, i32)>) -> Element { rsx! { <div /> } }"#,
+            "callback takes 2 arguments, but 1 parameter name",
+        ),
+        (
+            r#"pub fn C(#[prop(rest, arg = "x")] rest: RestProps) -> Element { rsx! { <div /> } }"#,
+            "cannot combine rest props",
+        ),
+    ] {
+        let err = expand_err("export", src);
+        assert!(
+            err.contains(expected_err),
+            "expected `{expected_err}` for `{src}`, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn component_lit_children_handles_into_custom_node_and_ssr_compile_time_escaping() {
+    let custom_into = expand_ok(
+        "",
+        r#"pub fn Wrap(#[prop(into)] children: MyNode) -> Element {
+            rsx! { <div>{children.0}</div> }
+        }"#,
+    );
+    assert!(
+        custom_into.contains("pub fn __mires_lit_children_probe (& self) -> :: mires_react :: __private :: LitChildProbe < MyNode >"),
+        "required `#[prop(into)] children: MyNode` must expose 2-tier LitChildProbe<MyNode>:\n{custom_into}"
+    );
+    assert!(
+        custom_into.contains("pub fn __mires_lit_children (self , __mires_value : MyNode ,)"),
+        "required `#[prop(into)] children: MyNode` must accept resolved MyNode:\n{custom_into}"
+    );
+
+    let opt_custom_into = expand_ok(
+        "",
+        r#"pub fn OptWrap(#[prop(into)] children: Option<MyNode>) -> Element {
+            rsx! { <div>{children}</div> }
+        }"#,
+    );
+    assert!(
+        opt_custom_into.contains("pub fn __mires_lit_children_probe (& self) -> :: mires_react :: __private :: LitChildProbe < MyNode >"),
+        "optional `#[prop(into)] children: Option<MyNode>` must expose 2-tier LitChildProbe<MyNode>:\n{opt_custom_into}"
+    );
+
+    let cow_into = expand_ok(
+        "",
+        r#"pub fn CowWrap(#[prop(into)] children: Cow<'static, str>) -> Element {
+            rsx! { <p>{children.as_ref()}</p> }
+        }"#,
+    );
+    assert!(
+        cow_into.contains("LitChildProbe < Cow < 'static , str > >"),
+        "`#[prop(into)] children: Cow<'static, str>` must expose LitChildProbe:\n{cow_into}"
+    );
+
+    let plain_str = expand_ok(
+        "",
+        r#"pub fn PlainStrWrap(children: String) -> Element {
+            rsx! { <p>{children}</p> }
+        }"#,
+    );
+    assert!(
+        plain_str.contains("LitChildStrFallback < String >"),
+        "non-`into` `children: String` must expose LitChildStrFallback<String>:\n{plain_str}"
+    );
+
+    let react_node_comp = expand_ok(
+        "",
+        r#"pub fn Card(children: ReactNode) -> Element {
+            rsx! { <article>{children}</article> }
+        }"#,
+    );
+    assert!(
+        react_node_comp.contains("LitChildProbe < ReactNode >"),
+        "ReactNode component builder must expose LitChildProbe<ReactNode>:\n{react_node_comp}"
+    );
+
+    #[cfg(feature = "ssr")]
+    {
+        let caller = expand_ok(
+            "",
+            r#"pub fn Page() -> Element {
+                rsx! { <Card>"a < b & \"c\" 'd'"</Card> }
+            }"#,
+        );
+        assert!(
+            caller.contains(
+                r#"__mires_lit_children_probe () . into_ssr_lit_child ("a < b & \"c\" 'd'" , "a &lt; b &amp; &quot;c&quot; &#x27;d&#x27;")"#
+            ),
+            "compiled SSR caller must pre-escape literal text child at compile time:\n{caller}"
+        );
+    }
+}
+
+#[test]
+fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
+    let out = expand_ok(
+        "",
+        r#"pub fn Controls(
+            title: String,
+            count: i32,
+            on_change: Callback<i32>,
+            on_click: Callback<()>,
+            #[prop(default = Callback::noop())]
+            on_reset: Callback<()>,
+            on_hover: Option<Callback<String>>,
+            #[prop(into)]
+            on_submit: Callback<String>,
+        ) -> Element {
+            let _ = (title, count, on_change, on_click, on_reset, on_hover, on_submit);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        out.contains("pub struct __MiresLitBuilder_Controls"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub struct __MiresClosureBuilder_Controls"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub struct __MiresClosure0Builder_Controls"),
+        "{out}"
+    );
+    assert!(out.contains("IntoLitBuilder"), "{out}");
+    assert!(out.contains("IntoClosureBuilder"), "{out}");
+    assert!(out.contains("IntoClosure0Builder"), "{out}");
+    // Main setters take concrete declared types (or `Into<T>` ONLY when `#[prop(into)]` is set)
+    // so Rust expected-type inference (`"x".into()`, `.collect()`, `Default::default()`, etc.) works.
+    assert!(
+        out.contains("pub fn title (self , __mires_value : String ,)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn on_change (self , __mires_value : Callback < i32 > ,)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn on_click (self , __mires_value : Callback < () > ,)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn on_reset (mut self , __mires_value : Callback < () >)"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub fn on_hover < __MiresV : :: core :: convert :: Into < :: core :: option :: Option < Callback < String > >> , >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub fn on_submit (self , __mires_value : impl :: core :: convert :: Into < Callback < String > > ,)"
+        ),
+        "{out}"
+    );
+    assert!(
+        !out.contains("IntoComponentProp"),
+        "main setters must never use generic IntoComponentProp:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "Callback < i32 > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "Callback < () > : :: mires_react :: __private :: ComponentClosure0Target < __MiresF >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("Callback < String > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn count (self , __mires_value : i32 ,)"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("__mires_lit_"),
+        "non-children component must emit zero __mires_lit_* methods:\n{out}"
+    );
+
+    // Generic Callback<T> resolves closure bounds via ComponentClosureTarget<__MiresF> without
+    // syntactic `Callback` name matching or eager `where T: 'static` on the builder impl.
+    let generic = expand_ok(
+        "",
+        r#"pub fn Picker<T: Clone>(
+            on_select: Callback<T>,
+            on_clear: Callback<()>,
+        ) -> Element {
+            let _ = (on_select, on_clear);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        generic.contains(
+            "Callback < T > : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >"
+        ),
+        "{generic}"
+    );
+    assert!(
+        generic.contains(
+            "Callback < () > : :: mires_react :: __private :: ComponentClosure0Target < __MiresF >"
+        ),
+        "{generic}"
+    );
+    assert!(!generic.contains("where () : 'static"), "{generic}");
+    assert!(!generic.contains("__mires_lit_"), "{generic}");
+
+    // Component macro emits concrete main setters and closure-only trait bounds for bare
+    // `Callback`, generic `Callback<T>`, qualified `mires_react::Callback`, and type aliases —
+    // zero syntactic `Callback` name matching or `JsCallback` rewrites.
+    let user_cb = expand_ok(
+        "",
+        r#"pub fn UserComp(cb: Callback, gen_cb: Callback<i32>, opt: Option<Callback>) -> Element {
+            let _ = (cb, gen_cb, opt);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        user_cb.contains("pub fn cb (self , __mires_value : Callback ,)")
+            && user_cb.contains("pub fn gen_cb (self , __mires_value : Callback < i32 > ,)")
+            && user_cb.contains("Callback : :: mires_react :: __private :: ComponentClosureTarget < __MiresF >")
+            && user_cb.contains("Callback : :: mires_react :: __private :: ComponentClosure0Target < __MiresF >")
+            && !user_cb.contains("IntoComponentProp")
+            && !user_cb.contains("IntoCallback")
+            && !user_cb.contains("IntoOptionalCallback"),
+        "component props must keep concrete main setters and closure-only trait dispatch:\n{user_cb}"
+    );
+    let user_cb_export = expand_ok(
+        "export",
+        r#"pub fn UserExportComp(cb: Callback, opt: Option<Callback>) -> Element {
+            let _ = (cb, opt);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        !user_cb_export.contains("JsCallback")
+            && user_cb_export.contains("pub cb : Callback")
+            && user_cb_export.contains("ExportDecodeProbe :: < Callback > :: NEW . decode_req")
+            && user_cb_export.contains("ExportDecodeProbe :: < Callback > :: NEW . decode_opt"),
+        "exported props must preserve declared field types and decode via ExportDecodeProbe:\n{user_cb_export}"
+    );
+    let fn_prop = expand_ok(
+        "",
+        r#"pub fn FnPropComp(f: fn(i32) -> i32, opt_f: Option<fn(i32) -> i32>) -> Element {
+            let _ = (f, opt_f);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        fn_prop.contains("pub fn f (self , __mires_value : fn (i32) -> i32 ,)")
+            && !fn_prop.contains("ComponentClosureTarget")
+            && !fn_prop.contains("ComponentClosure0Target"),
+        "bare fn pointer props must keep direct coercion parameter types:\n{fn_prop}"
+    );
 }

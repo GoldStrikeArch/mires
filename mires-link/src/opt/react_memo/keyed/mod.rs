@@ -198,6 +198,7 @@ enum NestedVecSrc {
     Value(ValueId),
     Cell(CellId),
     RefDeref(ValueId),
+    ExitParam(usize),
 }
 
 enum NestedListKind {

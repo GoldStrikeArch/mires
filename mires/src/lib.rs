@@ -265,9 +265,12 @@ pub mod __export {
     pub use crate::codec::{FromJs, IsNoneCheck, JsObject, ToJs};
     pub use crate::error::JsDecodeError;
     pub use crate::host::sealed::Sealed as HostSealed;
-    pub use crate::host::{HostValue, IntoJsCallback, JsFn, JsValue};
+    pub use crate::host::{
+        HostValue, IntoJsArg, IntoJsCallback, IntoJsFn, IntoOptionalJsArg, IntoOptionalJsFn, JsFn,
+        JsValue,
+    };
     pub use crate::host_box::HostBox;
-    pub use crate::host_value::JsArray;
+    pub use crate::host_value::{JsArray, JsInterfaceExt};
     pub use crate::js_bindings;
     pub use crate::map_entries::{
         JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetEntries,

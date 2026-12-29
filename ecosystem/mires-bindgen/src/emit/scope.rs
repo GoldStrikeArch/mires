@@ -40,19 +40,59 @@ impl<'a> ScopeId<'a> {
             Self::Namespace(parent) => format!("{parent}.{child_name}"),
         }
     }
+
+    /// Walks from the current namespace upward through enclosing namespaces (e.g. `"a.b.c"`,
+    /// `"a.b"`, `"a"`), yielding each ancestor namespace key before `Root`.
+    pub(super) fn ancestor_namespaces(self) -> impl Iterator<Item = &'a str> {
+        let mut next = self.as_option();
+        std::iter::from_fn(move || {
+            let cur = next?;
+            next = cur.rfind('.').map(|dot| &cur[..dot]);
+            Some(cur)
+        })
+    }
+}
+
+/// Template for inlining a `pub type` alias inside `#[js_interface]` fields and React props
+/// (including generic aliases such as `type List<T> = T[]` or `type Maybe<T> = T | null`) so
+/// `#[js_interface]` syntactically recognizes `JsArray<...>`, `Option<...>`, `TypedPromise<...>`,
+/// and `JsFn<...>` without hitting E0277.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct InlineAliasTemplate {
+    /// `(ts_param_index, rust_param_name)` pairs for every generic parameter referenced in `rhs`.
+    pub(super) params: Vec<(usize, String)>,
+    /// Mapped Rust RHS type containing `RustType::GenericParam(rust_param_name)` placeholders.
+    pub(super) rhs: RustType,
+}
+
+/// Semantic target classification of a plain `SymbolShape::TypeAlias`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum TypeAliasTarget {
+    /// Standard alias with no special field inlining or `extends` rewriting.
+    Other,
+    /// Resolves to `JsValue` (inlined in fields, promoted to `ReactNode` for `children`, skipped in `extends`).
+    JsValue,
+    /// Resolves to `JsObject` (rewritten to `JsObject` in `extends` to prevent duplicate `From<T> for JsObject`).
+    JsObject,
+    /// Resolves to a container/callback (`JsArray<...>`, `Option<...>`, `TypedPromise<...>`, `JsFn<...>`)
+    /// inlined in `#[js_interface]` fields and React props.
+    InlineTemplate(InlineAliasTemplate),
 }
 
 /// Variant-specific metadata for an indexed TypeScript symbol.
 #[derive(Clone, Debug)]
 pub(super) enum SymbolShape {
     Class {
-        param_arity: usize,
+        /// Positional indices of TS type params that remain live after whole-graph pruning.
+        kept_param_indices: Vec<usize>,
     },
     Interface {
-        param_arity: usize,
+        /// Positional indices of TS type params that remain live after whole-graph pruning.
+        kept_param_indices: Vec<usize>,
     },
     TypeAliasObject {
-        param_arity: usize,
+        /// Positional indices of TS type params that remain live after whole-graph pruning.
+        kept_param_indices: Vec<usize>,
     },
     StringUnionEnum {
         /// True when the string union includes `null` or `undefined`.
@@ -61,11 +101,9 @@ pub(super) enum SymbolShape {
     TypeAlias {
         /// Positional indices of TS type params that remain on the emitted Rust declaration.
         kept_param_indices: Vec<usize>,
-        /// For a non-generic `TypeAlias` that resolves to a non-`HostValue` container
-        /// (`JsArray<...>` / `TypedPromise<...>` / `Option<...>`), holds the inline expansion so
-        /// `#[js_interface]` fields stay valid.
-        inline_for_field: Option<RustType>,
-        /// True when a non-generic `TypeAlias` represents a nullable (`| null | undefined`) type.
+        /// Semantic target for field inlining, `children` promotion, and `extends` resolution.
+        target: TypeAliasTarget,
+        /// True when the alias represents a nullable (`| null | undefined`) type.
         nullable: bool,
     },
     Enum,
@@ -78,6 +116,22 @@ impl SymbolShape {
             self,
             Self::Class { .. } | Self::Interface { .. } | Self::TypeAliasObject { .. }
         )
+    }
+
+    pub(super) fn is_struct_backed(&self) -> bool {
+        self.is_extendable()
+    }
+
+    pub(super) fn kept_param_indices(&self) -> &[usize] {
+        match self {
+            Self::Class { kept_param_indices }
+            | Self::Interface { kept_param_indices }
+            | Self::TypeAliasObject { kept_param_indices }
+            | Self::TypeAlias {
+                kept_param_indices, ..
+            } => kept_param_indices.as_slice(),
+            Self::StringUnionEnum { .. } | Self::Enum | Self::Namespace => &[],
+        }
     }
 
     pub(super) fn string_union_nullable(&self) -> Option<bool> {
@@ -94,25 +148,15 @@ impl SymbolShape {
         }
     }
 
-    pub(super) fn inline_for_field(&self) -> Option<&RustType> {
+    pub(super) fn alias_target(&self) -> Option<&TypeAliasTarget> {
         match self {
-            Self::TypeAlias {
-                inline_for_field, ..
-            } => inline_for_field.as_ref(),
+            Self::TypeAlias { target, .. } => Some(target),
             _ => None,
         }
     }
 
     pub(super) fn has_no_kept_params(&self) -> bool {
-        match self {
-            Self::Class { param_arity }
-            | Self::Interface { param_arity }
-            | Self::TypeAliasObject { param_arity } => *param_arity == 0,
-            Self::TypeAlias {
-                kept_param_indices, ..
-            } => kept_param_indices.is_empty(),
-            Self::StringUnionEnum { .. } | Self::Enum | Self::Namespace => true,
-        }
+        self.kept_param_indices().is_empty()
     }
 }
 

@@ -74,6 +74,7 @@ fn mk_plain_desc(
             peeled: id,
             byte_element: false,
             shape,
+            is_freeze: false,
         },
     }
 }
@@ -292,6 +293,7 @@ fn register_per_callee_base_types(interns: &mut Interns) {
             peeled: t_ptr_unit,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 }
@@ -450,6 +452,7 @@ fn build_per_callee_fixture() -> PerCalleeFixture {
             peeled: t_carrier,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            is_freeze: false,
         },
     });
 

@@ -432,3 +432,310 @@ pub(super) fn propagated_alloc_term(
         lexical_term
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemKind, LinkJir};
+    use mires_object::jir::interns::{Interns, StrId};
+    use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+        Signature, Terminator, TypeId,
+    };
+    use mires_object::jir::summary::{self, ItemClass, ItemSummary};
+    use mires_object::jir::types::{
+        FieldDescriptor, FieldKey, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor,
+        TypeKind,
+    };
+
+    use super::*;
+    use crate::jir::repr::{FuncBuilder, OpKind, RTerm};
+    use crate::plan::abi_flat::{AbiDecision, AbiReason, FlatParam, FlatReturnMode, FlatSig};
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end screening test with shared-caller economic group and partial-group isolation"
+    )]
+    fn wave9a_abi_screen_with_pruned_plan_preserves_healthy_peer_in_shared_caller_group() {
+        const U32: TypeId = TypeId(1);
+        const PAIR: TypeId = TypeId(2);
+        const NO_ORIGIN: OriginId = OriginId(0);
+
+        let mut interns = Interns::new();
+        interns.types.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(U32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, U32]),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::PositionalFields(IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ])),
+                ..JsFacts::plain(PAIR)
+            },
+        });
+        let interns = Arc::new(interns);
+
+        let mk_id = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: u128::from(n),
+        };
+        let mk_sig = |arguments: Vec<TypeId>, result: TypeId| Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments,
+            result,
+        };
+        let mk_pair_fn = |id: ItemId| -> Func {
+            let mut b = FuncBuilder::new(id, mk_sig(vec![PAIR], PAIR));
+            let p = b.param(PAIR, NO_ORIGIN);
+            let f0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                NO_ORIGIN,
+            );
+            let f1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                NO_ORIGIN,
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![f1, f0],
+                },
+                PAIR,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+        let mk_item = |name: &str, id: ItemId, signature: Signature, refs: &[&str]| -> LinkItem {
+            let body = Body::Function(FnBody {
+                item: id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature,
+            });
+            let hash = summary::semantic_hash(&body, &interns);
+            let physical = summary::PhysicalSummary::of(&body, &interns.types, hash);
+            let sum = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+                .with_hashes(hash, hash)
+                .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+                .with_physical(physical)
+                .with_class(ItemClass::AGGREGATE);
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    sum,
+                    body,
+                    OriginTable::empty(StrId(0)),
+                    Arc::clone(&interns),
+                ),
+            }
+        };
+
+        let good_id = mk_id(901);
+        let bad_id = mk_id(902);
+        let caller_id = mk_id(903);
+        let good_name = JsName::new("screen_good".to_owned());
+        let bad_name = JsName::new("screen_bad".to_owned());
+        let caller_name = JsName::new("screen_caller".to_owned());
+
+        let good_fn = mk_pair_fn(good_id);
+        let bad_fn = mk_pair_fn(bad_id);
+        let mut cb = FuncBuilder::new(caller_id, mk_sig(vec![U32, U32], U32));
+        let a = cb.param(U32, NO_ORIGIN);
+        let b = cb.param(U32, NO_ORIGIN);
+        let pv = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![a, b],
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let rg = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: good_id,
+                    link_name: StrId(0),
+                },
+                args: vec![pv],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let rb = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: bad_id,
+                    link_name: StrId(0),
+                },
+                args: vec![rg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let out = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: rb,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        let caller_fn = cb.finish();
+
+        let table = BTreeMap::from([
+            (
+                good_name.clone(),
+                mk_item("screen_good", good_id, good_fn.sig.clone(), &[]),
+            ),
+            (
+                bad_name.clone(),
+                mk_item("screen_bad", bad_id, bad_fn.sig.clone(), &[]),
+            ),
+            (
+                caller_name.clone(),
+                mk_item(
+                    "screen_caller",
+                    caller_id,
+                    caller_fn.sig.clone(),
+                    &["screen_good", "screen_bad"],
+                ),
+            ),
+        ]);
+        let pre_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::from([
+            (
+                good_name,
+                Ok(good_fn
+                    .into_verified_with_interns::<PreAbi>(&interns)
+                    .expect("good verifies")),
+            ),
+            (
+                bad_name.clone(),
+                Ok(bad_fn
+                    .into_verified_with_interns::<PreAbi>(&interns)
+                    .expect("bad verifies")),
+            ),
+            (
+                caller_name,
+                Ok(caller_fn
+                    .into_verified_with_interns::<PreAbi>(&interns)
+                    .expect("caller verifies")),
+            ),
+        ]);
+
+        let opts = Opts::default().with_optimized().with_flat_abi(true);
+        let mut plan = AbiPlan::plan_with_effects(AbiPlan::input(
+            &table,
+            &pre_funcs,
+            &opts,
+            &BTreeSet::new(),
+            crate::analysis::reach::InterceptedOpPolicy::baseline(),
+        ));
+        // Inject a broken ABI signature into `bad_id` while keeping `good_id` valid.
+        let broken_sig = FlatSig::from_parts(
+            vec![Some(FlatParam::scalar_ref(U32, false, false))],
+            FlatReturnMode::Canonical,
+        );
+        plan.insert_test_target(bad_id, bad_name.clone(), broken_sig);
+
+        // 1. Unpruned screening stays fail-closed (returns None when any touched func declines).
+        let unpruned_screener = LocalAbiScreener::new(&table, &pre_funcs, &opts, &plan);
+        assert!(
+            unpruned_screener.screen_local(&plan).is_none(),
+            "LocalAbiScreener must stay fail-closed when an unpruned touched function fails rewrite"
+        );
+
+        // 2. Pruning isolates ONLY `bad_id` so `LocalAbiScreener::screen_local` succeeds for `good_id`!
+        let pruned = plan.prune_unverifiable_items(&table, &pre_funcs);
+        assert!(pruned.call_signature(good_id).is_some());
+        assert!(pruned.call_signature(bad_id).is_none());
+        assert_eq!(
+            pruned.decision(&bad_name).and_then(AbiDecision::reason),
+            Some(&AbiReason::PhysicalMeasurement)
+        );
+        let pruned_screener = LocalAbiScreener::new(&table, &pre_funcs, &opts, &pruned);
+        let delta = pruned_screener
+            .screen_local(&pruned)
+            .expect("pruned plan with healthy peer must screen cleanly with Some(LocalDelta)");
+        assert!(
+            delta.delta_alloc < 0,
+            "healthy PAIR peer should eliminate aggregate allocations: {delta:?}"
+        );
+    }
+}

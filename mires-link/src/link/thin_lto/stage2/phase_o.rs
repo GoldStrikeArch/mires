@@ -1434,6 +1434,80 @@ impl PartitionPhaseOState {
         })
     }
 
+    fn part_scope_uses_type_id(&self, table: &BTreeMap<JsName, LinkItem>) -> bool {
+        self.part_scope.iter().any(|name| {
+            let thin_has_tid = table
+                .get(name)
+                .and_then(|it| it.jir.summary())
+                .and_then(|s| s.thin())
+                .is_some_and(|t| {
+                    t.flags
+                        .contains(crate::jir::summary::ThinFlags::HAS_TYPE_ID)
+                });
+            thin_has_tid
+                || self
+                    .funcs
+                    .get(name)
+                    .and_then(|r| r.as_ref().ok())
+                    .zip(
+                        self.interns
+                            .get(name)
+                            .map(Arc::as_ref)
+                            .or_else(|| table.get(name).and_then(|it| it.jir.interns())),
+                    )
+                    .is_some_and(|(func, interns)| partition::func_uses_type_id(func, interns))
+        })
+    }
+
+    /// Runs `type_id_fold` with whole-program live vtable metadata and copy-on-write `self.interns`
+    /// so cross-CGU `dyn core::any::Any::type_id == TypeId::of::<T>()` comparisons fold to
+    /// `OpKind::VtableEq` even when `vt_T` is an undecoded `ThinSummaryKind::Vtable` or not yet
+    /// interned in the caller's string table.
+    ///
+    /// Runs strictly AFTER `prune_drops` (which verifies against immutable `table` interns).
+    fn run_partition_type_id_vtable_fold(
+        &mut self,
+        cfg: &PhaseOConfig<'_>,
+        record_pre_inline: bool,
+    ) -> BTreeSet<JsName> {
+        if !self.part_scope_uses_type_id(cfg.table) {
+            return BTreeSet::new();
+        }
+        let live_vtables: BTreeSet<JsName> = cfg
+            .env
+            .vtables
+            .values()
+            .map(|name| JsName::new(name.clone()))
+            .collect();
+        let may_split_fstr_vtables = cfg.plan.fat_str()
+            || cfg.plan.b1_plan.passes().is_some_and(
+                crate::link::thin_lto::stage1::WholeProgramB1Passes::may_run_fat_region,
+            )
+            || cfg.plan.str_prov.is_fat_decoupled();
+        let touched = crate::opt::type_id_fold::fold_const_type_id_branches_with_interns(
+            cfg.table,
+            &self.part_scope,
+            &mut self.interns,
+            &mut self.funcs,
+            crate::opt::type_id_fold::AnyVtableFoldConfig {
+                may_split_fstr_vtables,
+                live_vtables: Some(&live_vtables),
+                items: Some(cfg.env.items),
+            },
+        );
+        let mut own_changed = BTreeSet::new();
+        for name in touched {
+            if record_pre_inline {
+                self.pre_inline_mutated.insert(name.clone());
+            }
+            if self.own_fn_set.contains(&name) {
+                self.dce_items.insert(name.clone());
+                own_changed.insert(name);
+            }
+        }
+        own_changed
+    }
+
     fn any_invoke_in(&self, scope: &BTreeSet<JsName>) -> bool {
         scope.iter().any(|n| {
             self.funcs
@@ -1466,33 +1540,13 @@ impl PartitionPhaseOState {
         let run_dce = mode.passes.ssa_dce();
 
         // 1. Partition-local `type_id_fold` (always-on soundness floor, scoped strictly to `part_scope`).
+        //    Runs without mutating `self.interns` before `prune_drops` (which verifies against `table` interns).
         {
             let _prof = crate::profile::scope("phase_o.pre.type_id");
             let (any_type_id, force_type_id_fold) = match known_any_type_id {
                 Some(false) => (false, false),
                 Some(true) => (true, true),
-                None => {
-                    let found = self.part_scope.iter().any(|name| {
-                        let thin_has_tid = table
-                            .get(name)
-                            .and_then(|it| it.jir.summary())
-                            .and_then(|s| s.thin())
-                            .is_some_and(|t| {
-                                t.flags
-                                    .contains(crate::jir::summary::ThinFlags::HAS_TYPE_ID)
-                            });
-                        thin_has_tid
-                            || self
-                                .funcs
-                                .get(name)
-                                .and_then(|r| r.as_ref().ok())
-                                .zip(table.get(name).and_then(|it| it.jir.interns()))
-                                .is_some_and(|(func, interns)| {
-                                    partition::func_uses_type_id(func, interns)
-                                })
-                    });
-                    (found, false)
-                }
+                None => (self.part_scope_uses_type_id(table), false),
             };
             if any_type_id {
                 let folded = crate::opt::type_id_fold::fold_const_type_id_branches_tracking(
@@ -1510,8 +1564,8 @@ impl PartitionPhaseOState {
         //    When Stage 1 needed exact Tier-A isolation (`plan.heap_iso_override.is_some()`), Stage 1
         //    facts do not record per-type `vec_from_raw_disqualified_types`; fail closed here and let
         //    whole-program `run_whole_program_post_o_refresh` prune with the exact post-O `HeapPlan`.
-        let invoke_check_scope = drop_inline_targets.unwrap_or(&self.own_fn_set);
-        let will_run_pre_prune_invoke = run_dce && self.any_invoke_in(invoke_check_scope);
+        let will_run_pre_prune_invoke =
+            run_dce && self.any_invoke_in(drop_inline_targets.unwrap_or(&self.own_fn_set));
         if run_dce {
             let _prof = crate::profile::scope("phase_o.pre.prune_drops");
             let prune_heap = if plan.heap_iso_override.is_some()
@@ -1563,11 +1617,18 @@ impl PartitionPhaseOState {
             }
         }
 
+        // 2b. Cross-CGU `Any::type_id` -> `OpKind::VtableEq` folding with whole-program live
+        //     vtable summaries and copy-on-write `self.interns` (every subsequent pass reads
+        //     `self.interns`).
+        if env.opts.is_optimized() && known_any_type_id != Some(false) {
+            let _ = self.run_partition_type_id_vtable_fold(cfg, true);
+        }
+
         // 3. Pre-inline `prune_invoke` and single-threaded atomic `Ordering` switch collapse on
         //    `part_scope` (matching monolithic `o_group.rs` so imported `Arc`/`Weak` helpers shrink
         //    before inlining into `own_fn_set`).
         if run_dce {
-            if self.any_invoke_in(invoke_check_scope) {
+            if self.any_invoke_in(drop_inline_targets.unwrap_or(&self.own_fn_set)) {
                 let _prof = crate::profile::scope("phase_o.pre.prune_invoke");
                 self.ran_pre_inline_prune_invoke = true;
                 if let Some(cap) = capture.as_deref_mut() {
@@ -1603,6 +1664,23 @@ impl PartitionPhaseOState {
                     self.pre_inline_mutated.insert(name.clone());
                     if self.own_fn_set.contains(&name) {
                         self.dce_items.insert(name);
+                    }
+                }
+                if run_inline {
+                    let (simplified, rec, fail) =
+                        run_partition_pre_simplify_compact_inline_always_wrappers(
+                            collapse_scope,
+                            table,
+                            &self.interns,
+                            &mut self.funcs,
+                        );
+                    self.witnesses_recorded += rec;
+                    self.witnesses_failed += fail;
+                    for name in simplified {
+                        self.pre_inline_mutated.insert(name.clone());
+                        if self.own_fn_set.contains(&name) {
+                            self.dce_items.insert(name);
+                        }
                     }
                 }
             }
@@ -1884,8 +1962,43 @@ impl PartitionPhaseOState {
                 PhaseOBoundary::PreR1P7
             };
 
-            let mut pruned_post_inline = false;
             let track_next_cg = round + 1 < max_rounds;
+
+            // Fold any `Any::type_id == TypeId::of::<T>()` pairs exposed by inlining
+            // `Any::is` / `Any::downcast_ref` / `TypeId::of`.
+            let post_inline_tid_folded = if env.opts.is_optimized() && round_inline_applied > 0 {
+                let tid_cands = capture.as_ref().and_then(|_| {
+                    self.part_scope_uses_type_id(table)
+                        .then(|| snapshot_matching_own_items(self, |_, _| true))
+                });
+                let touched = self.run_partition_type_id_vtable_fold(cfg, false);
+                if !touched.is_empty() {
+                    if track_next_cg {
+                        cg_dirty.extend(touched.iter().cloned());
+                    }
+                    if let (Some(cap), Some(cands)) = (capture.as_mut(), tid_cands) {
+                        let mutated = commit_candidates_to_boundary(
+                            cap,
+                            p6a_boundary,
+                            self,
+                            cands,
+                            Some(&touched),
+                        );
+                        if round == 0 {
+                            cap.r0_trigger_items.extend(mutated);
+                        } else {
+                            cap.r1_modified_items.extend(mutated);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let mut pruned_post_inline = post_inline_tid_folded;
             if run_dce
                 && (eff_inline_applied || (round == 0 && eff_pre_devirt))
                 && self.any_own_invoke()
@@ -1939,12 +2052,13 @@ impl PartitionPhaseOState {
                 );
                 self.witnesses_recorded += pruned.witnesses_recorded;
                 self.witnesses_failed += pruned.witnesses_failed;
-                pruned_post_inline = pruned.modified > 0;
-                if pruned_post_inline && track_next_cg {
+                let p6a_modified = pruned.modified > 0;
+                pruned_post_inline |= p6a_modified;
+                if p6a_modified && track_next_cg {
                     cg_dirty.extend(pre_invoke_fns);
                 }
                 if let (Some(cap), Some(cands)) = (capture.as_mut(), p6a_cands) {
-                    if pruned_post_inline {
+                    if p6a_modified {
                         let mutated =
                             commit_candidates_to_boundary(cap, p6a_boundary, self, cands, None);
                         if round == 0 {
@@ -2954,9 +3068,10 @@ fn compute_phase_o_keys(
     // Hash ONLY environment inputs actually consulted by Phase O passes 1–9 (full_key separately
     // mixes `slice.narrow_key`, which covers SSA-build / Stage-1 heap & repr slices).
     let mut env_hasher = Hasher128::new();
-    env_hasher.write(b"mires.daemon.phase_o.env.v2\0");
+    env_hasher.write(b"mires.daemon.phase_o.env.v3\0");
     env_hasher.write(&exe_fingerprint().to_bytes());
     env_hasher.write(&cache_ctx.opts_digest.to_bytes());
+    env_hasher.write(&[env.devirt_policy.cache_tag()]);
     hash_str_lp(&mut env_hasher, &slice.partition.crate_name);
     env_hasher.write(&slice.partition.bucket.to_le_bytes());
 
@@ -2974,6 +3089,29 @@ fn compute_phase_o_keys(
         u8::from(load_origins),
         u8::from(any_type_id),
     ]);
+    if any_type_id && env.opts.is_optimized() {
+        let may_split_fstr_vtables = plan.fat_str()
+            || plan.b1_plan.passes().is_some_and(
+                crate::link::thin_lto::stage1::WholeProgramB1Passes::may_run_fat_region,
+            )
+            || plan.str_prov.is_fat_decoupled();
+        env_hasher.write(&[1, u8::from(may_split_fstr_vtables)]);
+        env_hasher.write(&(env.vtables.len() as u64).to_le_bytes());
+        for ((ty, trait_def), vt_name) in env.vtables {
+            env_hasher.write(&ty.0.to_le_bytes());
+            match trait_def {
+                Some(def) => {
+                    env_hasher.write(&[1]);
+                    env_hasher.write(&def.crate_id.to_le_bytes());
+                    env_hasher.write(&def.local_hash.to_le_bytes());
+                }
+                None => env_hasher.write(&[0]),
+            }
+            hash_str_lp(&mut env_hasher, vt_name);
+        }
+    } else {
+        env_hasher.write(&[0]);
+    }
 
     // Pass 2 (`prune_drops`) is the ONLY Phase-O pass consulting `env.heap`, and reads strictly
     // these 6 flags plus `(vec_internally_accessed, vec_from_raw_disqualified)` when
@@ -4729,27 +4867,41 @@ fn compute_dirty_closure_plan(
         }
 
         // Transitive forward callees strictly inside `keep_set` needed read-only during Phase O
-        // (closed over pre-O callees, `reaching_imports` JIR deps, post-inline refs, and devirt
-        // callees so every callee referenced by `work_set`, dynamically woken `reaching_imports`,
+        // (closed over pre-O callees, `inline_imports` JIR deps, post-inline refs, and devirt
+        // callees so every callee referenced by `work_set`, pre-inlined/woken `inline_imports`,
         // or cached post-Pass-7 `keep_set` bodies is present in `work_state`).
         let mut read_only_callees: BTreeSet<JsName> = BTreeSet::new();
         let mut fwd_queue: VecDeque<JsName> = work_set.iter().cloned().collect();
+        let mut seen_fwd_imports: BTreeSet<JsName> = BTreeSet::new();
         for imp in &reaching_imports {
-            if let Some(deps) = cur_import_jir_deps.get(imp) {
-                for dep in deps.iter() {
-                    if keep_lookup.contains(dep.as_str()) && read_only_callees.insert(dep.clone()) {
-                        fwd_queue.push_back(dep.clone());
-                    }
-                }
+            if seen_fwd_imports.insert(imp.clone()) {
+                fwd_queue.push_back(imp.clone());
             }
         }
         while let Some(cur) = fwd_queue.pop_front() {
             if let Some(callees) = cur_pre_o_callees.get(&cur) {
                 for callee in callees.iter() {
-                    if keep_lookup.contains(callee.as_str())
-                        && read_only_callees.insert(callee.clone())
+                    if keep_lookup.contains(callee.as_str()) {
+                        if read_only_callees.insert(callee.clone()) {
+                            fwd_queue.push_back(callee.clone());
+                        }
+                    } else if cur_import_jir_deps.contains_key(callee)
+                        && seen_fwd_imports.insert(callee.clone())
                     {
                         fwd_queue.push_back(callee.clone());
+                    }
+                }
+            }
+            if let Some(deps) = cur_import_jir_deps.get(&cur) {
+                for dep in deps.iter() {
+                    if keep_lookup.contains(dep.as_str()) {
+                        if read_only_callees.insert(dep.clone()) {
+                            fwd_queue.push_back(dep.clone());
+                        }
+                    } else if cur_import_jir_deps.contains_key(dep)
+                        && seen_fwd_imports.insert(dep.clone())
+                    {
+                        fwd_queue.push_back(dep.clone());
                     }
                 }
             }
@@ -6640,7 +6792,7 @@ fn run_one_partition_phase_o(
     let mode = PhaseORunMode {
         passes,
         devirt_config: DevirtConfig {
-            ssa_pic: speed_profile,
+            ssa_pic: speed_profile && cfg.env.devirt_policy.allows_whole_program(),
         },
         speed_profile,
     };
@@ -7103,6 +7255,86 @@ pub(super) fn run_partition_pre_atomic_switch_collapse(
     (modified, witnesses_recorded, witnesses_failed)
 }
 
+/// Simplifies compact multi-block `#[inline(always)]` wrappers across `part_scope` (including
+/// read-only `inline_imports` clones) before inlining, collapsing redundant MIR `Goto` chains so
+/// ThinLTO inliner cost probes match monolithic post-DCE sizes (e.g. straight-line host-extern
+/// forwarding wrappers such as `Object.assign(b, a); return b`).
+pub(super) fn run_partition_pre_simplify_compact_inline_always_wrappers(
+    part_scope: &BTreeSet<JsName>,
+    table: &BTreeMap<JsName, LinkItem>,
+    part_interns: &BTreeMap<JsName, Arc<Interns>>,
+    part_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+) -> (BTreeSet<JsName>, u32, u32) {
+    const MAX_BLOCKS: usize = 16;
+    const MAX_OPS: usize = 64;
+
+    let no_constant_params = !crate::opt::pass_config::JirPassMask::from_env()
+        .contains(crate::opt::pass_config::JirPass::Constprop);
+    let check_witnesses = crate::opt::witness::enabled();
+    let dce_options = crate::opt::dce::Options {
+        no_constant_params,
+        no_deletions: false,
+        pure_call: None,
+    };
+    let mut modified = BTreeSet::new();
+    let mut witnesses_recorded = 0u32;
+    let mut witnesses_failed = 0u32;
+    for name in part_scope {
+        let Some(Ok(func)) = part_funcs.get(name) else {
+            continue;
+        };
+        let raw = func.as_func();
+        if !raw.sig.abi.inline.is_always()
+            || raw.blocks.len() <= 1
+            || raw.blocks.len() > MAX_BLOCKS
+            || raw.has_invoke()
+            || raw.blocks.iter().map(|b| b.op_count()).sum::<usize>() > MAX_OPS
+        {
+            continue;
+        }
+        let Some(interns) = part_interns
+            .get(name)
+            .map(Arc::as_ref)
+            .or_else(|| table.get(name).and_then(|it| it.jir.interns()))
+        else {
+            continue;
+        };
+        let mut witnesses = Vec::new();
+        let blocks_before = raw.blocks.len();
+        let Ok((verified, changed, _)) =
+            func.clone().try_pass_tracked_with_interns(interns, |fm| {
+                crate::opt::cfg::collapse_forwarders(fm.raw_mut());
+                let dce_changed = crate::opt::dce::run_tracked_with_interns(
+                    fm,
+                    &interns.types,
+                    interns,
+                    &dce_options,
+                    &mut witnesses,
+                );
+                dce_changed || fm.as_func().blocks.len() != blocks_before
+            })
+        else {
+            continue;
+        };
+        if !changed {
+            continue;
+        }
+        witnesses_recorded += witnesses.len() as u32;
+        if check_witnesses && !witnesses.is_empty() {
+            if let Err(err) = crate::opt::witness::check_closed(&witnesses, &interns.types) {
+                if crate::opt::witness::strict_zero_failures() {
+                    eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                }
+                witnesses_failed += 1;
+                continue;
+            }
+        }
+        modified.insert(name.clone());
+        part_funcs.insert(name.clone(), Ok(verified));
+    }
+    (modified, witnesses_recorded, witnesses_failed)
+}
+
 fn func_has_devirt_site(func: &Func) -> bool {
     func.blocks.iter().any(|b| {
         b.all_ops().any(|op| {
@@ -7360,7 +7592,11 @@ fn run_partition_devirt(
         }
     }
 
-    let world = WorldClosure::from_cha_targets(slice.relevant_cha.clone());
+    let world = if cfg.env.devirt_policy.allows_whole_program() {
+        WorldClosure::from_cha_targets(slice.relevant_cha.clone())
+    } else {
+        WorldClosure::Open
+    };
     let stats = crate::opt::devirtualize::run_with_world_and_config(
         part_funcs,
         &mut devirt_items,
@@ -9396,6 +9632,7 @@ fn run_partition_inline(
                         eligible_callers: Some(std::mem::take(&mut eligible)),
                         dirty_work_set: round_replay_work_set.as_ref(),
                         read_only_post_sizes: read_only_post_sizes.as_ref(),
+                        read_only_callees: inc_ctx.as_deref().map(|ctx| ctx.read_only_callees),
                         prev_item_levels,
                         record_budget_trace: outer_round < 2
                             && round < 3
@@ -9922,6 +10159,215 @@ fn run_partition_inline(
     }
 
     total_stats
+}
+
+#[cfg(test)]
+mod pre_simplify_tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm};
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{CallSemantic, HostPayload, InlineHint};
+    use mires_object::jir::types::{IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+
+    #[test]
+    fn wave8_pre_simplify_compact_inline_always_wrappers_collapses_goto_chains() {
+        let mut interns = Interns::new();
+        let nz4 = NonZeroU64::new(4).expect("non-zero");
+        let t_obj = TypeId(1);
+        interns.types.insert(TypeDescriptor {
+            id: t_obj,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_obj),
+        });
+        let s_marker_fn = interns.intern_str("mires$host$marker$h0123456789abcdef");
+        let s_marker_sec = interns.intern_str("mires.host.rawfromjs");
+        let s_assign_fn = interns.intern_str("mires_react$__private$assign$h0123456789abcdef");
+        let b_assign = interns.intern_bytes(b"3.c-.-.0,13.Object.assign");
+
+        let mk_wrapper = |hint: InlineHint, with_invoke: bool, extra_blocks: usize| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 42,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: hint,
+                    },
+                    arguments: vec![t_obj, t_obj],
+                    result: t_obj,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_src = b.param(t_obj, OriginId(0));
+            let p_dst = b.param(t_obj, OriginId(0));
+            let mut cur_bb = e;
+            let mut cur_src = p_src;
+            for step in 0..extra_blocks {
+                let next_bb = b.block();
+                if step == 0 && with_invoke {
+                    let uw_bb = b.block();
+                    b.terminate(uw_bb, RTerm::Unreachable);
+                    cur_src = b.invoke_op(
+                        cur_bb,
+                        mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 100 + step as u64,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_marker_fn,
+                            },
+                            args: vec![cur_src],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Marker {
+                                section: s_marker_sec,
+                                def: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 100,
+                                },
+                                helpers: Vec::new(),
+                            }),
+                        },
+                        t_obj,
+                        OriginId(0),
+                        BlockTarget::bare(next_bb),
+                        BlockTarget::bare(uw_bb),
+                    );
+                } else {
+                    cur_src = b.op(
+                        cur_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 100 + step as u64,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_marker_fn,
+                            },
+                            args: vec![cur_src],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Marker {
+                                section: s_marker_sec,
+                                def: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 100,
+                                },
+                                helpers: Vec::new(),
+                            }),
+                        },
+                        t_obj,
+                        OriginId(0),
+                    );
+                    b.terminate(cur_bb, RTerm::Goto(BlockTarget::bare(next_bb)));
+                }
+                cur_bb = next_bb;
+            }
+            let _ = b.op(
+                cur_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_assign_fn,
+                    },
+                    args: vec![p_dst, cur_src],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_assign)),
+                },
+                t_obj,
+                OriginId(0),
+            );
+            b.terminate(cur_bb, RTerm::Return(Some(p_dst)));
+            b.finish()
+        };
+
+        let shared = Arc::new(interns);
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let empty_renames = BTreeMap::new();
+        let table = BTreeMap::new();
+
+        let n_ok = JsName::from("spread_always");
+        let n_hint = JsName::from("spread_hint");
+        let n_invoke = JsName::from("spread_invoke");
+        let n_huge = JsName::from("spread_many_blocks");
+
+        let f_ok = mk_wrapper(InlineHint::Always, false, 4);
+        let f_hint = mk_wrapper(InlineHint::Hint, false, 4);
+        let f_invoke = mk_wrapper(InlineHint::Always, true, 4);
+        let f_huge = mk_wrapper(InlineHint::Always, false, 18);
+
+        let before_bytes = estimate_inline_cost(&f_ok, &shared, &empty_renames, &opts).0;
+        let mut part_funcs = BTreeMap::new();
+        let mut part_interns = BTreeMap::new();
+        let mut part_scope = BTreeSet::new();
+        for (name, func) in [
+            (n_ok.clone(), f_ok),
+            (n_hint.clone(), f_hint),
+            (n_invoke.clone(), f_invoke),
+            (n_huge.clone(), f_huge),
+        ] {
+            let vf = func
+                .into_verified::<PreAbi>(&shared.types)
+                .expect("verifies");
+            part_scope.insert(name.clone());
+            part_interns.insert(name.clone(), Arc::clone(&shared));
+            part_funcs.insert(name, Ok(vf));
+        }
+
+        let (modified, _, failed) = run_partition_pre_simplify_compact_inline_always_wrappers(
+            &part_scope,
+            &table,
+            &part_interns,
+            &mut part_funcs,
+        );
+        assert_eq!(failed, 0);
+        assert!(
+            modified.contains(&n_ok),
+            "compact 5-block #[inline(always)] wrapper must be pre-simplified"
+        );
+        assert!(
+            !modified.contains(&n_hint)
+                && !modified.contains(&n_invoke)
+                && !modified.contains(&n_huge),
+            "non-#[inline(always)], invoke-bearing, and >16-block functions MUST be skipped"
+        );
+        let after_fn = part_funcs[&n_ok].as_ref().expect("ok").as_func();
+        assert_eq!(
+            after_fn.blocks.len(),
+            1,
+            "straight-line Goto chain must collapse to 1 block"
+        );
+        let after_bytes = estimate_inline_cost(after_fn, &shared, &empty_renames, &opts).0;
+        assert!(
+            after_bytes < before_bytes,
+            "collapsed wrapper must have strictly smaller inline cost ({after_bytes} < {before_bytes})"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -11958,7 +12404,7 @@ mod tests {
                 ];
                 let mut dead_stmts = Vec::new();
                 let mut cur = 1u32;
-                for s in 0..40u32 {
+                for s in 0..80u32 {
                     let dst = locals.len() as u32;
                     locals.push(Local {
                         role: LocalRole::Temporary,
@@ -12560,6 +13006,7 @@ mod tests {
             let compute = |heap: &HeapPlan, bv: ByteViewPlan, snap: &HeapSnapshot| -> Hash128 {
                 let env = ThinLtoLowerEnv {
                     opts: &opts,
+                    devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                     items: &items,
                     drop_glue: &drop_glue,
                     vec_oob_asserts: &vec_oob,
@@ -14109,6 +14556,7 @@ mod tests {
             let enum_repr = EnumReprPlan::default();
             let env = ThinLtoLowerEnv {
                 opts: &opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items: &env_items,
                 drop_glue: &drop_glue,
                 vec_oob_asserts: &vec_oob,
@@ -14231,13 +14679,12 @@ mod tests {
                     Linkage::exported(j("keep_leaf")),
                     &mut ins,
                 );
-                let imp_leaf = mk_add_chain_fn(
+                let imp_leaf = mk_caller_fn(
                     11,
                     2,
                     "imp_leaf",
-                    1,
-                    9,
-                    InlineHint::Always,
+                    &[(1, "keep_leaf")],
+                    InlineHint::None,
                     Linkage::internal(),
                     &mut ins,
                 );
@@ -14336,6 +14783,7 @@ mod tests {
                 let enum_repr = EnumReprPlan::default();
                 let env = ThinLtoLowerEnv {
                     opts: &opts,
+                    devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                     items: &env_items,
                     drop_glue: &drop_glue,
                     vec_oob_asserts: &vec_oob,
@@ -14925,6 +15373,7 @@ mod tests {
             let enum_repr = EnumReprPlan::default();
             let env = ThinLtoLowerEnv {
                 opts: &opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items: &env_items,
                 drop_glue: &drop_glue,
                 vec_oob_asserts: &vec_oob,
@@ -15216,13 +15665,12 @@ mod tests {
             // empty even when `prev.inner_round_sole[0][0]` contains `keep_cand: true`!
             let mut ins = Interns::new();
             ins.intern_type(u32_desc());
-            let imp_leaf = mk_add_chain_fn(
+            let imp_leaf = mk_caller_fn(
                 42,
                 1,
                 "imp_leaf",
-                1,
-                9,
-                InlineHint::Always,
+                &[(4, "keep_cand")],
+                InlineHint::None,
                 Linkage::exported(j("imp_leaf")),
                 &mut ins,
             );
@@ -15250,7 +15698,7 @@ mod tests {
                 "keep_cand",
                 2,
                 11,
-                InlineHint::None,
+                InlineHint::Never,
                 Linkage::exported(j("keep_cand")),
                 &mut ins,
             );
@@ -15296,6 +15744,7 @@ mod tests {
             let enum_repr = EnumReprPlan::default();
             let env = ThinLtoLowerEnv {
                 opts: &opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items: &env_items,
                 drop_glue: &drop_glue,
                 vec_oob_asserts: &vec_oob,

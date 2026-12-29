@@ -1278,6 +1278,7 @@ mod tests {
                     signed: false,
                     width: mires_object::jir::types::IntWidth::W32,
                 }),
+                is_freeze: false,
             },
         });
         ty
@@ -1338,6 +1339,7 @@ mod tests {
                 shape: mires_object::jir::types::JsShape::Enum(
                     mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
                 ),
+                is_freeze: false,
             },
         });
         ty
@@ -1400,6 +1402,7 @@ mod tests {
                 shape: mires_object::jir::types::JsShape::Enum(
                     mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
                 ),
+                is_freeze: false,
             },
         });
         ty

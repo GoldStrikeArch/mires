@@ -15,12 +15,15 @@ use crate::item::JsName;
 use super::{
     try_map_vec, CompactBoxScanAcc, CompactBoxedSet, CompactTrackedZsts, HeapCalleeEdge,
     HeapCalleeGuard, ItemHeapFact, PartAddrFreeParamSummary, PartFieldRefCallDep,
-    PartFieldRefParamSummary, PartOffset0ParamSummary, PartPendingFieldSlotBorrow,
-    PartRawAllocCallSite, PartRawAllocSummary, PartitionHeapFacts, ALL_DROP_SKIP_BITS,
-    ALL_VALID_FLAGS, PARTITION_HEAP_FACTS_SCHEMA,
+    PartFieldRefParamSummary, PartNativeRcAudit, PartOffset0ParamSummary,
+    PartPendingFieldSlotBorrow, PartRawAllocCallSite, PartRawAllocSummary, PartRcCallEdge,
+    PartRcHookItem, PartRcHookTarget, PartitionHeapFacts, ALL_DROP_SKIP_BITS, ALL_VALID_FLAGS,
+    PARTITION_HEAP_FACTS_SCHEMA,
 };
 use crate::analysis::heap::addr_free::AddrFreeUnsizeDep;
-use crate::analysis::heap::boxes::FieldSlotKey;
+use crate::analysis::heap::boxes::{FieldSlotKey, SlotArgKey};
+use crate::analysis::heap::containers::{DynDropFuncFacts, DynDropVtableFact, VtableDropDeps};
+use crate::analysis::heap::native_rc::RcFamilyEntry;
 use crate::analysis::heap::{NonAdtBoxKey, NonAdtElemKey, ZstKey};
 
 // -------------------------------------------------------------------------------------------
@@ -30,7 +33,8 @@ use crate::analysis::heap::{NonAdtBoxKey, NonAdtElemKey, ZstKey};
 type WireNonAdtElemKey = (u8, u32, u64);
 type WireNonAdtBoxKey = (u8, u32, Vec<WireNonAdtElemKey>);
 type WireZstKey = (u8, u32);
-type WireFieldSlotKey = (u8, u32, u64);
+type WireSlotArgKey = (u8, u32, u32, u64);
+type WireFieldSlotKey = (u8, u32, u64, Option<WireSlotArgKey>);
 type WireBoxedSet = (
     Vec<u32>,
     Vec<WireNonAdtBoxKey>,
@@ -62,7 +66,23 @@ type WireBoxScanAccPart2 = (
     Vec<u32>,
     WireBoxedSet,
 );
-type WireBoxScanAcc = (WireBoxScanAccPart1, WireBoxScanAccPart2);
+type WireBoxScanAccPart3 = (
+    Vec<(u32, WireBoxedSet)>,
+    Vec<(u32, WireTrackedZsts)>,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    bool,
+    WireBoxedSet,
+    Vec<u32>,
+    WireBoxedSet,
+    Vec<(u32, Vec<u32>)>,
+    Vec<u32>,
+);
+type WireBoxScanAcc = (
+    WireBoxScanAccPart1,
+    WireBoxScanAccPart2,
+    WireBoxScanAccPart3,
+);
 type WireFieldRefCallDep = (u32, u8, bool);
 type WireFieldRefParamSummary = (
     u8,
@@ -358,22 +378,97 @@ fn decode_zst_key(raw: WireZstKey, resolver: &WirePoolsResolver<'_>) -> Option<Z
     }
 }
 
+fn encode_slot_arg_key(arg: SlotArgKey, pools: &mut WirePoolsBuilder) -> WireSlotArgKey {
+    match arg {
+        SlotArgKey::None => (0, 0, 0, 0),
+        SlotArgKey::Int(w, false) => (1, encode_int_width(w), 0, 0),
+        SlotArgKey::Int(w, true) => (2, encode_int_width(w), 0, 0),
+        SlotArgKey::Float(w) => (3, encode_float_width(w), 0, 0),
+        SlotArgKey::Bool => (4, 0, 0, 0),
+        SlotArgKey::Char => (5, 0, 0, 0),
+        SlotArgKey::Str => (6, 0, 0, 0),
+        SlotArgKey::Slice => (7, 0, 0, 0),
+        SlotArgKey::Dyn(None) => (8, 0, 0, 0),
+        SlotArgKey::Dyn(Some(d)) => (9, pools.intern_def(d), 0, 0),
+        SlotArgKey::Adt(d, None) => (10, pools.intern_def(d), 0, 0),
+        SlotArgKey::Adt(d, Some(inner)) => (11, pools.intern_def(d), pools.intern_def(inner), 0),
+        SlotArgKey::Ptr => (12, 0, 0, 0),
+        SlotArgKey::Fn => (13, 0, 0, 0),
+        SlotArgKey::Tuple(n) => (14, 0, 0, n as u64),
+        SlotArgKey::Array(len) => (15, 0, 0, len),
+        SlotArgKey::Closure(d) => (16, pools.intern_def(d), 0, 0),
+        SlotArgKey::Foreign(d) => (17, pools.intern_def(d), 0, 0),
+        SlotArgKey::Opaque => (18, 0, 0, 0),
+    }
+}
+
+fn decode_slot_arg_key(
+    raw: WireSlotArgKey,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<SlotArgKey> {
+    let (tag, a, b, c) = raw;
+    match tag {
+        0 => Some(SlotArgKey::None),
+        1 => Some(SlotArgKey::Int(decode_int_width(a)?, false)),
+        2 => Some(SlotArgKey::Int(decode_int_width(a)?, true)),
+        3 => Some(SlotArgKey::Float(decode_float_width(a)?)),
+        4 => Some(SlotArgKey::Bool),
+        5 => Some(SlotArgKey::Char),
+        6 => Some(SlotArgKey::Str),
+        7 => Some(SlotArgKey::Slice),
+        8 => Some(SlotArgKey::Dyn(None)),
+        9 => Some(SlotArgKey::Dyn(Some(resolver.def(a)?))),
+        10 => Some(SlotArgKey::Adt(resolver.def(a)?, None)),
+        11 => Some(SlotArgKey::Adt(resolver.def(a)?, Some(resolver.def(b)?))),
+        12 => Some(SlotArgKey::Ptr),
+        13 => Some(SlotArgKey::Fn),
+        14 => Some(SlotArgKey::Tuple(usize::try_from(c).ok()?)),
+        15 => Some(SlotArgKey::Array(c)),
+        16 => Some(SlotArgKey::Closure(resolver.def(a)?)),
+        17 => Some(SlotArgKey::Foreign(resolver.def(a)?)),
+        18 => Some(SlotArgKey::Opaque),
+        _ => None,
+    }
+}
+
 fn encode_field_slot_key(key: FieldSlotKey, pools: &mut WirePoolsBuilder) -> WireFieldSlotKey {
     match key {
-        FieldSlotKey::Int(w, false) => (0, encode_int_width(w), 0),
-        FieldSlotKey::Int(w, true) => (1, encode_int_width(w), 0),
-        FieldSlotKey::Float(w) => (2, encode_float_width(w), 0),
-        FieldSlotKey::Bool => (3, 0, 0),
-        FieldSlotKey::Char => (4, 0, 0),
-        FieldSlotKey::Adt(d) => (5, pools.intern_def(d), 0),
-        FieldSlotKey::PtrStr => (6, 0, 0),
-        FieldSlotKey::PtrSlice => (7, 0, 0),
-        FieldSlotKey::PtrDyn => (8, 0, 0),
-        FieldSlotKey::PtrOther => (9, 0, 0),
-        FieldSlotKey::FnPtr => (10, 0, 0),
-        FieldSlotKey::Tuple(n) => (11, 0, n as u64),
-        FieldSlotKey::Array(len) => (12, 0, len),
-        FieldSlotKey::Other => (13, 0, 0),
+        FieldSlotKey::Int(w, false) => (0, encode_int_width(w), 0, None),
+        FieldSlotKey::Int(w, true) => (1, encode_int_width(w), 0, None),
+        FieldSlotKey::Float(w) => (2, encode_float_width(w), 0, None),
+        FieldSlotKey::Bool => (3, 0, 0, None),
+        FieldSlotKey::Char => (4, 0, 0, None),
+        FieldSlotKey::Adt(d, arg) => (
+            5,
+            pools.intern_def(d),
+            0,
+            Some(encode_slot_arg_key(arg, pools)),
+        ),
+        FieldSlotKey::PtrStr => (6, 0, 0, None),
+        FieldSlotKey::PtrSlice => (7, 0, 0, None),
+        FieldSlotKey::PtrDyn => (8, 0, 0, None),
+        FieldSlotKey::PtrAdt(d, arg) => (
+            9,
+            pools.intern_def(d),
+            0,
+            Some(encode_slot_arg_key(arg, pools)),
+        ),
+        FieldSlotKey::FnPtr => (10, 0, 0, None),
+        FieldSlotKey::Tuple(n) => (11, 0, n as u64, None),
+        FieldSlotKey::Array(len) => (12, 0, len, None),
+        FieldSlotKey::Other => (13, 0, 0, None),
+        FieldSlotKey::PtrInt(w, false) => (14, encode_int_width(w), 0, None),
+        FieldSlotKey::PtrInt(w, true) => (15, encode_int_width(w), 0, None),
+        FieldSlotKey::PtrFloat(w) => (16, encode_float_width(w), 0, None),
+        FieldSlotKey::PtrBool => (17, 0, 0, None),
+        FieldSlotKey::PtrChar => (18, 0, 0, None),
+        FieldSlotKey::PtrFn => (19, 0, 0, None),
+        FieldSlotKey::PtrTuple(n) => (20, 0, n as u64, None),
+        FieldSlotKey::PtrArray(len) => (21, 0, len, None),
+        FieldSlotKey::PtrPtr => (22, 0, 0, None),
+        FieldSlotKey::PtrClosure(d) => (23, pools.intern_def(d), 0, None),
+        FieldSlotKey::PtrForeign(d) => (24, pools.intern_def(d), 0, None),
+        FieldSlotKey::PtrOpaque => (25, 0, 0, None),
     }
 }
 
@@ -381,22 +476,40 @@ fn decode_field_slot_key(
     raw: WireFieldSlotKey,
     resolver: &WirePoolsResolver<'_>,
 ) -> Option<FieldSlotKey> {
-    let (tag, a, b) = raw;
+    let (tag, a, b, arg) = raw;
     match tag {
         0 => Some(FieldSlotKey::Int(decode_int_width(a)?, false)),
         1 => Some(FieldSlotKey::Int(decode_int_width(a)?, true)),
         2 => Some(FieldSlotKey::Float(decode_float_width(a)?)),
         3 => Some(FieldSlotKey::Bool),
         4 => Some(FieldSlotKey::Char),
-        5 => Some(FieldSlotKey::Adt(resolver.def(a)?)),
+        5 => Some(FieldSlotKey::Adt(
+            resolver.def(a)?,
+            decode_slot_arg_key(arg?, resolver)?,
+        )),
         6 => Some(FieldSlotKey::PtrStr),
         7 => Some(FieldSlotKey::PtrSlice),
         8 => Some(FieldSlotKey::PtrDyn),
-        9 => Some(FieldSlotKey::PtrOther),
+        9 => Some(FieldSlotKey::PtrAdt(
+            resolver.def(a)?,
+            decode_slot_arg_key(arg?, resolver)?,
+        )),
         10 => Some(FieldSlotKey::FnPtr),
         11 => Some(FieldSlotKey::Tuple(usize::try_from(b).ok()?)),
         12 => Some(FieldSlotKey::Array(b)),
         13 => Some(FieldSlotKey::Other),
+        14 => Some(FieldSlotKey::PtrInt(decode_int_width(a)?, false)),
+        15 => Some(FieldSlotKey::PtrInt(decode_int_width(a)?, true)),
+        16 => Some(FieldSlotKey::PtrFloat(decode_float_width(a)?)),
+        17 => Some(FieldSlotKey::PtrBool),
+        18 => Some(FieldSlotKey::PtrChar),
+        19 => Some(FieldSlotKey::PtrFn),
+        20 => Some(FieldSlotKey::PtrTuple(usize::try_from(b).ok()?)),
+        21 => Some(FieldSlotKey::PtrArray(b)),
+        22 => Some(FieldSlotKey::PtrPtr),
+        23 => Some(FieldSlotKey::PtrClosure(resolver.def(a)?)),
+        24 => Some(FieldSlotKey::PtrForeign(resolver.def(a)?)),
+        25 => Some(FieldSlotKey::PtrOpaque),
         _ => None,
     }
 }
@@ -439,21 +552,39 @@ fn decode_boxed_set(
     })
 }
 
-fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> WireBoxScanAcc {
-    let dyn_zsts: WireTrackedZsts = match &acc.dyn_unsized_zsts {
+fn encode_tracked_zsts(zsts: &CompactTrackedZsts, pools: &mut WirePoolsBuilder) -> WireTrackedZsts {
+    match zsts {
         CompactTrackedZsts::All => (true, Vec::new()),
         CompactTrackedZsts::Specific(set) => (
             false,
             set.iter().map(|&z| encode_zst_key(z, pools)).collect(),
         ),
-    };
+    }
+}
+
+fn decode_tracked_zsts(
+    raw: WireTrackedZsts,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<CompactTrackedZsts> {
+    let (all, vec) = raw;
+    if all {
+        Some(CompactTrackedZsts::All)
+    } else {
+        Some(CompactTrackedZsts::Specific(try_map_vec(vec, |z| {
+            decode_zst_key(z, resolver)
+        })?))
+    }
+}
+
+fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> WireBoxScanAcc {
+    let dyn_zsts = encode_tracked_zsts(&acc.dyn_unsized_zsts, pools);
     let part1: WireBoxScanAccPart1 = (
         encode_boxed_set(&acc.boxed, pools),
         encode_boxed_set(&acc.copy_one_boxed, pools),
         encode_boxed_set(&acc.tail_adts, pools),
         encode_boxed_set(&acc.dyn_unsized, pools),
         dyn_zsts,
-        acc.any_dyn_unref,
+        acc.any_opaque_dyn_unref,
         acc.zst_erased_refs
             .iter()
             .map(|(k, v)| (encode_zst_key(*k, pools), encode_boxed_set(v, pools)))
@@ -507,7 +638,45 @@ fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> Wire
             .collect(),
         encode_boxed_set(&acc.raw_field_projected, pools),
     );
-    (part1, part2)
+    let part3: WireBoxScanAccPart3 = (
+        acc.dyn_unsized_by_principal
+            .iter()
+            .map(|(p, v)| (pools.intern_def(*p), encode_boxed_set(v, pools)))
+            .collect(),
+        acc.dyn_unsized_zsts_by_principal
+            .iter()
+            .map(|(p, z)| (pools.intern_def(*p), encode_tracked_zsts(z, pools)))
+            .collect(),
+        acc.dyn_unref_principals
+            .iter()
+            .map(|&p| pools.intern_def(p))
+            .collect(),
+        acc.dyn_upcast_edges
+            .iter()
+            .map(|&(a, b)| (pools.intern_def(a), pools.intern_def(b)))
+            .collect(),
+        acc.has_identity_only_raw_ptrs,
+        encode_boxed_set(&acc.identity_map_key_ptrs, pools),
+        acc.identity_eq_ptrs
+            .iter()
+            .map(|&d| pools.intern_def(d))
+            .collect(),
+        encode_boxed_set(&acc.slot_mutated, pools),
+        acc.adt_inline_embeds_known
+            .iter()
+            .map(|(d, s)| {
+                (
+                    pools.intern_def(*d),
+                    s.iter().map(|&e| pools.intern_def(e)).collect(),
+                )
+            })
+            .collect(),
+        acc.adt_inline_embeds_opaque
+            .iter()
+            .map(|&d| pools.intern_def(d))
+            .collect(),
+    );
+    (part1, part2, part3)
 }
 
 fn decode_box_acc(
@@ -520,8 +689,8 @@ fn decode_box_acc(
             copy_one_raw,
             tail_raw,
             dyn_raw,
-            (dyn_zst_all, dyn_zst_vec),
-            any_dyn_unref,
+            dyn_zst_raw,
+            any_opaque_dyn_unref,
             zst_erased_raw,
             zst_edges_raw,
             obs_zst_raw,
@@ -537,19 +706,40 @@ fn decode_box_acc(
             weakmap_raw,
             raw_field_proj_raw,
         ),
+        (
+            dyn_by_p_raw,
+            dyn_zsts_by_p_raw,
+            dyn_unref_p_raw,
+            dyn_upcast_raw,
+            has_identity_only_raw_ptrs,
+            identity_map_key_raw,
+            identity_eq_raw,
+            slot_mutated_raw,
+            embeds_known_raw,
+            embeds_opaque_raw,
+        ),
     ) = raw;
-    let dyn_unsized_zsts = if dyn_zst_all {
-        CompactTrackedZsts::All
-    } else {
-        CompactTrackedZsts::Specific(try_map_vec(dyn_zst_vec, |z| decode_zst_key(z, resolver))?)
-    };
     Some(CompactBoxScanAcc {
         boxed: decode_boxed_set(boxed_raw, resolver)?,
         copy_one_boxed: decode_boxed_set(copy_one_raw, resolver)?,
         tail_adts: decode_boxed_set(tail_raw, resolver)?,
         dyn_unsized: decode_boxed_set(dyn_raw, resolver)?,
-        dyn_unsized_zsts,
-        any_dyn_unref,
+        dyn_unsized_zsts: decode_tracked_zsts(dyn_zst_raw, resolver)?,
+        dyn_unsized_by_principal: try_map_vec(dyn_by_p_raw, |(p, v)| {
+            Some((resolver.def(p)?, decode_boxed_set(v, resolver)?))
+        })?,
+        dyn_unsized_zsts_by_principal: try_map_vec(dyn_zsts_by_p_raw, |(p, z)| {
+            Some((resolver.def(p)?, decode_tracked_zsts(z, resolver)?))
+        })?,
+        dyn_unref_principals: try_map_vec(dyn_unref_p_raw, |p| resolver.def(p))?,
+        dyn_upcast_edges: try_map_vec(dyn_upcast_raw, |(a, b)| {
+            Some((resolver.def(a)?, resolver.def(b)?))
+        })?,
+        any_opaque_dyn_unref,
+        has_identity_only_raw_ptrs,
+        identity_map_key_ptrs: decode_boxed_set(identity_map_key_raw, resolver)?,
+        identity_eq_ptrs: try_map_vec(identity_eq_raw, |d| resolver.def(d))?,
+        slot_mutated: decode_boxed_set(slot_mutated_raw, resolver)?,
         zst_erased_refs: try_map_vec(zst_erased_raw, |(k, v)| {
             Some((decode_zst_key(k, resolver)?, decode_boxed_set(v, resolver)?))
         })?,
@@ -585,6 +775,10 @@ fn decode_box_acc(
         })?,
         needs_weakmap_box: try_map_vec(weakmap_raw, |d| resolver.def(d))?,
         raw_field_projected: decode_boxed_set(raw_field_proj_raw, resolver)?,
+        adt_inline_embeds_known: try_map_vec(embeds_known_raw, |(d, s)| {
+            Some((resolver.def(d)?, try_map_vec(s, |e| resolver.def(e))?))
+        })?,
+        adt_inline_embeds_opaque: try_map_vec(embeds_opaque_raw, |d| resolver.def(d))?,
     })
 }
 
@@ -974,17 +1168,267 @@ impl PartitionHeapFacts {
                     )
                 })
                 .collect::<Vec<_>>(),
-            self.bare_arr_disqualified
-                .iter()
-                .map(|(&idx, tys)| {
+            (
+                self.bare_arr_disqualified
+                    .iter()
+                    .map(|(&idx, tys)| {
+                        (
+                            idx,
+                            tys.iter()
+                                .map(|&t| pools.intern_type(t))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                (
+                    self.drop_glues
+                        .iter()
+                        .map(|&(ty, name_idx)| (pools.intern_type(ty), name_idx))
+                        .collect::<Vec<_>>(),
+                    self.rc_tables
+                        .iter()
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|e| {
+                                    (
+                                        pools.intern_type(e.handle_ty),
+                                        pools.intern_type(e.pointee_ty),
+                                        pools.intern_type(e.peeled_pointee_ty),
+                                        e.inner_ty.map(|t| pools.intern_type(t)),
+                                        e.elig_non_fat,
+                                        e.elig_fat,
+                                        e.is_dyn_pointee,
+                                        e.intrusive_payload_elig,
+                                        e.pointee_has_own_drop,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>(),
+                    self.item_rc_table
+                        .iter()
+                        .map(|(&idx, &tbl_idx)| (idx, tbl_idx))
+                        .collect::<Vec<_>>(),
+                    self.item_rc_hooks
+                        .iter()
+                        .map(|(&idx, h)| {
+                            (
+                                idx,
+                                encode_rc_hook_target(h.target, &mut pools),
+                                h.drop_tys
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                                h.is_dyn_pointee,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    self.item_rc_call_edges
+                        .iter()
+                        .map(|(&idx, edges)| {
+                            (
+                                idx,
+                                edges
+                                    .iter()
+                                    .map(|e| {
+                                        (
+                                            e.callee,
+                                            encode_rc_hook_target(e.target, &mut pools),
+                                            e.drop_tys
+                                                .iter()
+                                                .map(|&t| pools.intern_type(t))
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    self.native_rc_audit
+                        .iter()
+                        .map(|(&idx, a)| {
+                            (
+                                idx,
+                                a.all,
+                                a.handles
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                                a.inners
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                                a.equiv_edges
+                                    .iter()
+                                    .map(|&(x, y)| (pools.intern_type(x), pools.intern_type(y)))
+                                    .collect::<Vec<_>>(),
+                                a.from_vec_deps
+                                    .iter()
+                                    .map(|&(v, r)| {
+                                        (v.map(|t| pools.intern_type(t)), pools.intern_type(r))
+                                    })
+                                    .collect::<Vec<_>>(),
+                                a.from_string_deps
+                                    .iter()
+                                    .map(|&t| pools.intern_type(t))
+                                    .collect::<Vec<_>>(),
+                                (
+                                    a.raw_map_all,
+                                    a.raw_map_handles
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                    a.raw_map_pointees
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                    a.raw_ptr_cast_edges
+                                        .iter()
+                                        .map(|&(x, y)| (pools.intern_type(x), pools.intern_type(y)))
+                                        .collect::<Vec<_>>(),
+                                    a.raw_int_to_ptr_pointees
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                    a.count_obs_all,
+                                    a.count_obs_handles
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                    a.count_obs_pointees
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                    (
+                                        a.intrusive_disq_all,
+                                        a.intrusive_disq_handles
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.intrusive_disq_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.intrusive_raw_ptr_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.whole_struct_mutated_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        a.non_zst_raw_ptr_cast_pointees
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                    ),
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
                     (
-                        idx,
-                        tys.iter()
+                        self.referenced_dyn_principals
+                            .iter()
+                            .map(|&d| pools.intern_def(d))
+                            .collect::<Vec<_>>(),
+                        self.referenced_dyn_tys
+                            .iter()
                             .map(|&t| pools.intern_type(t))
                             .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>(),
+                        self.dyn_drop_funcs
+                            .iter()
+                            .map(|(&idx, f)| {
+                                (
+                                    idx,
+                                    f.fail_closed_all,
+                                    f.disqualified
+                                        .iter()
+                                        .map(|&d| pools.intern_def(d))
+                                        .collect::<Vec<_>>(),
+                                    f.upcast_edges
+                                        .iter()
+                                        .map(|&(a, b)| (pools.intern_def(a), pools.intern_def(b)))
+                                        .collect::<Vec<_>>(),
+                                    f.disqualified_dyn_tys
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                    f.unsize_edges
+                                        .iter()
+                                        .map(|&(dt, d, c)| {
+                                            (
+                                                pools.intern_type(dt),
+                                                pools.intern_def(d),
+                                                pools.intern_type(c),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                    f.dyn_ty_upcast_edges
+                                        .iter()
+                                        .map(|&((ft, fd), (tt, td))| {
+                                            (
+                                                pools.intern_type(ft),
+                                                pools.intern_def(fd),
+                                                pools.intern_type(tt),
+                                                pools.intern_def(td),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                    f.opaque_unsize_principals
+                                        .iter()
+                                        .map(|&d| pools.intern_def(d))
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        self.dyn_drop_vtables
+                            .iter()
+                            .map(|(&idx, vt)| {
+                                (
+                                    idx,
+                                    vt.concrete.map(|t| pools.intern_type(t)),
+                                    vt.trait_ref.map(|d| pools.intern_def(d)),
+                                    vt.opaque,
+                                    (
+                                        vt.drop_deps.always_needs_drop,
+                                        vt.drop_deps.needs_native_string,
+                                        vt.drop_deps.needs_unregistered_box,
+                                        vt.drop_deps.needs_non_fat_rc,
+                                        vt.drop_deps
+                                            .req_native_vecs
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        vt.drop_deps
+                                            .req_unobserved_native_rcs
+                                            .iter()
+                                            .map(|&t| pools.intern_type(t))
+                                            .collect::<Vec<_>>(),
+                                        vt.drop_deps
+                                            .req_noop_dyn_principals
+                                            .iter()
+                                            .map(|&d| pools.intern_def(d))
+                                            .collect::<Vec<_>>(),
+                                        vt.drop_deps
+                                            .req_noop_dyn_tys
+                                            .iter()
+                                            .map(|&(t, d)| {
+                                                (pools.intern_type(t), pools.intern_def(d))
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    ),
+                                    vt.super_vtables.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    self.id_free_array_params
+                        .iter()
+                        .map(|(&idx, ps)| (idx, encode_param_summaries(ps)))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
         );
         let v9_extra_bytes = postcard::to_allocvec(&v9_extra_wire)
             .expect("invariant: PartitionHeapFacts v9 extra serialization is infallible");
@@ -1071,7 +1515,7 @@ impl PartitionHeapFacts {
             Vec<u32>,
             WireUnboxedBoxCandRaw,
             Vec<(u32, Vec<u32>)>,
-            Vec<(u32, Vec<u32>)>,
+            (Vec<(u32, Vec<u32>)>, WireNativeRcExtra),
         );
         let (
             (
@@ -1090,7 +1534,7 @@ impl PartitionHeapFacts {
                 ref_unboxed_box_raw,
                 unboxed_box_cand_raw,
                 unboxed_box_disq_raw,
-                bare_arr_disq_raw,
+                (bare_arr_disq_raw, native_rc_extra_raw),
             ),
             v9_rest,
         ) = postcard::take_from_bytes::<WireV9Extra>(&v9_extra_bytes).ok()?;
@@ -1179,6 +1623,20 @@ impl PartitionHeapFacts {
             bare_arr_disqualified.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
         }
 
+        let DecodedNativeRcExtra {
+            drop_glues,
+            rc_tables,
+            item_rc_table,
+            item_rc_hooks,
+            item_rc_call_edges,
+            native_rc_audit,
+            referenced_dyn_principals,
+            referenced_dyn_tys,
+            dyn_drop_funcs,
+            dyn_drop_vtables,
+            id_free_array_params,
+        } = decode_native_rc_wire_extra(native_rc_extra_raw, items.len(), &resolver)?;
+
         Some(Self {
             allocator_provider,
             has_native_type_candidate,
@@ -1206,7 +1664,435 @@ impl PartitionHeapFacts {
             unboxed_box_candidates,
             unboxed_box_disqualified,
             bare_arr_disqualified,
+            drop_glues,
+            rc_tables,
+            item_rc_table,
+            item_rc_hooks,
+            item_rc_call_edges,
+            native_rc_audit,
+            referenced_dyn_principals,
+            referenced_dyn_tys,
+            dyn_drop_funcs,
+            dyn_drop_vtables,
+            id_free_array_params,
         })
+    }
+}
+
+type WireRcHookTarget = (u8, u32, u32, bool, bool);
+type WireRcTableRaw = Vec<Vec<(u32, u32, u32, Option<u32>, bool, bool, bool, bool, bool)>>;
+type WireRcHooksRaw = Vec<(u32, WireRcHookTarget, Vec<u32>, bool)>;
+type WireRcCallEdgesRaw = Vec<(u32, Vec<(u32, WireRcHookTarget, Vec<u32>)>)>;
+type WireIntrusiveRcAuditRaw = (bool, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+type WireNativeRcPlanAuditRaw = (
+    bool,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<u32>,
+    bool,
+    Vec<u32>,
+    Vec<u32>,
+    WireIntrusiveRcAuditRaw,
+);
+type WireNativeRcAuditRaw = Vec<(
+    u32,
+    bool,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<(Option<u32>, u32)>,
+    Vec<u32>,
+    WireNativeRcPlanAuditRaw,
+)>;
+type WireDynDropDepsRaw = (
+    bool,
+    bool,
+    bool,
+    bool,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+);
+type WireDynDropFuncsRaw = Vec<(
+    u32,
+    bool,
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<u32>,
+    Vec<(u32, u32, u32)>,
+    Vec<(u32, u32, u32, u32)>,
+    Vec<u32>,
+)>;
+type WireDynDropVtablesRaw = Vec<(
+    u32,
+    Option<u32>,
+    Option<u32>,
+    bool,
+    WireDynDropDepsRaw,
+    Vec<u32>,
+)>;
+type WireDynDropExtra = (
+    Vec<u32>,
+    Vec<u32>,
+    WireDynDropFuncsRaw,
+    WireDynDropVtablesRaw,
+);
+type WireNativeRcExtra = (
+    Vec<(u32, u32)>,
+    WireRcTableRaw,
+    Vec<(u32, u32)>,
+    WireRcHooksRaw,
+    WireRcCallEdgesRaw,
+    WireNativeRcAuditRaw,
+    WireDynDropExtra,
+    Vec<(u32, Vec<WireFieldRefParamSummary>)>,
+);
+
+struct DecodedNativeRcExtra {
+    drop_glues: Vec<(TypeId, u32)>,
+    rc_tables: Vec<Vec<RcFamilyEntry>>,
+    item_rc_table: BTreeMap<u32, u32>,
+    item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
+    item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
+    native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+    referenced_dyn_principals: Vec<DefinitionId>,
+    referenced_dyn_tys: Vec<TypeId>,
+    dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
+    dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
+    id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes and validates every wire side-table in WireNativeRcExtra into DecodedNativeRcExtra"
+)]
+fn decode_native_rc_wire_extra(
+    raw: WireNativeRcExtra,
+    item_count: usize,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<DecodedNativeRcExtra> {
+    let (
+        drop_glues_raw,
+        rc_tables_raw,
+        item_rc_table_raw,
+        item_rc_hooks_raw,
+        item_rc_call_edges_raw,
+        native_rc_audit_raw,
+        (ref_dyn_raw, ref_dyn_tys_raw, dyn_funcs_raw, dyn_vtables_raw),
+        id_free_raw,
+    ) = raw;
+    let drop_glues = try_map_vec(drop_glues_raw, |(ty_idx, name_idx)| {
+        Some((resolver.ty(ty_idx)?, resolver.check_str(name_idx)?))
+    })?;
+    let rc_tables = try_map_vec(rc_tables_raw, |entries_raw| {
+        try_map_vec(
+            entries_raw,
+            |(
+                h_idx,
+                pt_idx,
+                peeled_pt_idx,
+                inner_opt,
+                elig_non_fat,
+                elig_fat,
+                is_dyn_pointee,
+                intrusive_payload_elig,
+                pointee_has_own_drop,
+            )| {
+                let inner_ty = match inner_opt {
+                    Some(t) => Some(resolver.ty(t)?),
+                    None => None,
+                };
+                Some(RcFamilyEntry {
+                    handle_ty: resolver.ty(h_idx)?,
+                    pointee_ty: resolver.ty(pt_idx)?,
+                    peeled_pointee_ty: resolver.ty(peeled_pt_idx)?,
+                    inner_ty,
+                    elig_non_fat,
+                    elig_fat,
+                    is_dyn_pointee,
+                    intrusive_payload_elig,
+                    pointee_has_own_drop,
+                })
+            },
+        )
+    })?;
+    let mut item_rc_table = BTreeMap::new();
+    for (idx, tbl_idx) in item_rc_table_raw {
+        if (idx as usize) >= item_count || (tbl_idx as usize) >= rc_tables.len() {
+            return None;
+        }
+        item_rc_table.insert(idx, tbl_idx);
+    }
+    let mut item_rc_hooks = BTreeMap::new();
+    for (idx, target_raw, drop_tys_raw, is_dyn_pointee) in item_rc_hooks_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        item_rc_hooks.insert(
+            idx,
+            PartRcHookItem {
+                target: decode_rc_hook_target(target_raw, resolver)?,
+                drop_tys: try_map_vec(drop_tys_raw, |t| resolver.ty(t))?,
+                is_dyn_pointee,
+            },
+        );
+    }
+    let mut item_rc_call_edges = BTreeMap::new();
+    for (idx, edges_raw) in item_rc_call_edges_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        let edges = try_map_vec(edges_raw, |(callee_idx, target_raw, drop_tys_raw)| {
+            Some(PartRcCallEdge {
+                callee: resolver.check_str(callee_idx)?,
+                target: decode_rc_hook_target(target_raw, resolver)?,
+                drop_tys: try_map_vec(drop_tys_raw, |t| resolver.ty(t))?,
+            })
+        })?;
+        item_rc_call_edges.insert(idx, edges);
+    }
+    let mut native_rc_audit = BTreeMap::new();
+    for (
+        idx,
+        all,
+        handles_raw,
+        inners_raw,
+        equiv_raw,
+        from_vec_raw,
+        from_str_raw,
+        (
+            raw_map_all,
+            raw_map_handles_raw,
+            raw_map_pointees_raw,
+            raw_ptr_cast_raw,
+            raw_int_to_ptr_raw,
+            count_obs_all,
+            count_obs_handles_raw,
+            count_obs_pointees_raw,
+            (
+                intrusive_disq_all,
+                intrusive_disq_handles_raw,
+                intrusive_disq_pointees_raw,
+                intrusive_raw_ptr_raw,
+                whole_struct_mut_raw,
+                non_zst_raw_cast_raw,
+            ),
+        ),
+    ) in native_rc_audit_raw
+    {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        let handles = try_map_vec(handles_raw, |t| resolver.ty(t))?;
+        let inners = try_map_vec(inners_raw, |t| resolver.ty(t))?;
+        let equiv_edges =
+            try_map_vec(equiv_raw, |(a, b)| Some((resolver.ty(a)?, resolver.ty(b)?)))?;
+        let from_vec_deps = try_map_vec(from_vec_raw, |(v_opt, r)| {
+            let v = match v_opt {
+                Some(t) => Some(resolver.ty(t)?),
+                None => None,
+            };
+            Some((v, resolver.ty(r)?))
+        })?;
+        let from_string_deps = try_map_vec(from_str_raw, |t| resolver.ty(t))?;
+        let raw_map_handles = try_map_vec(raw_map_handles_raw, |t| resolver.ty(t))?;
+        let raw_map_pointees = try_map_vec(raw_map_pointees_raw, |t| resolver.ty(t))?;
+        let raw_ptr_cast_edges = try_map_vec(raw_ptr_cast_raw, |(a, b)| {
+            Some((resolver.ty(a)?, resolver.ty(b)?))
+        })?;
+        let raw_int_to_ptr_pointees = try_map_vec(raw_int_to_ptr_raw, |t| resolver.ty(t))?;
+        let count_obs_handles = try_map_vec(count_obs_handles_raw, |t| resolver.ty(t))?;
+        let count_obs_pointees = try_map_vec(count_obs_pointees_raw, |t| resolver.ty(t))?;
+        let intrusive_disq_handles = try_map_vec(intrusive_disq_handles_raw, |t| resolver.ty(t))?;
+        let intrusive_disq_pointees = try_map_vec(intrusive_disq_pointees_raw, |t| resolver.ty(t))?;
+        let intrusive_raw_ptr_pointees = try_map_vec(intrusive_raw_ptr_raw, |t| resolver.ty(t))?;
+        let whole_struct_mutated_pointees = try_map_vec(whole_struct_mut_raw, |t| resolver.ty(t))?;
+        let non_zst_raw_ptr_cast_pointees = try_map_vec(non_zst_raw_cast_raw, |t| resolver.ty(t))?;
+        native_rc_audit.insert(
+            idx,
+            PartNativeRcAudit {
+                all,
+                handles,
+                inners,
+                equiv_edges,
+                from_vec_deps,
+                from_string_deps,
+                raw_map_all,
+                raw_map_handles,
+                raw_map_pointees,
+                raw_ptr_cast_edges,
+                raw_int_to_ptr_pointees,
+                count_obs_all,
+                count_obs_handles,
+                count_obs_pointees,
+                intrusive_disq_all,
+                intrusive_disq_handles,
+                intrusive_disq_pointees,
+                intrusive_raw_ptr_pointees,
+                whole_struct_mutated_pointees,
+                non_zst_raw_ptr_cast_pointees,
+            },
+        );
+    }
+    let referenced_dyn_principals = try_map_vec(ref_dyn_raw, |d| resolver.def(d))?;
+    let referenced_dyn_tys = try_map_vec(ref_dyn_tys_raw, |t| resolver.ty(t))?;
+    let mut dyn_drop_funcs = BTreeMap::new();
+    for (
+        idx,
+        fail_closed_all,
+        disq_raw,
+        edges_raw,
+        disq_tys_raw,
+        unsize_raw,
+        dyn_ty_upcast_raw,
+        opaque_unsize_raw,
+    ) in dyn_funcs_raw
+    {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        let disqualified = try_map_vec(disq_raw, |d| resolver.def(d))?;
+        let upcast_edges = try_map_vec(edges_raw, |(a, b)| {
+            Some((resolver.def(a)?, resolver.def(b)?))
+        })?;
+        let disqualified_dyn_tys = try_map_vec(disq_tys_raw, |t| resolver.ty(t))?;
+        let unsize_edges = try_map_vec(unsize_raw, |(dt, d, c)| {
+            Some((resolver.ty(dt)?, resolver.def(d)?, resolver.ty(c)?))
+        })?;
+        let dyn_ty_upcast_edges = try_map_vec(dyn_ty_upcast_raw, |(ft, fd, tt, td)| {
+            Some((
+                (resolver.ty(ft)?, resolver.def(fd)?),
+                (resolver.ty(tt)?, resolver.def(td)?),
+            ))
+        })?;
+        let opaque_unsize_principals = try_map_vec(opaque_unsize_raw, |d| resolver.def(d))?;
+        dyn_drop_funcs.insert(
+            idx,
+            DynDropFuncFacts {
+                fail_closed_all,
+                disqualified,
+                upcast_edges,
+                disqualified_dyn_tys,
+                unsize_edges,
+                dyn_ty_upcast_edges,
+                opaque_unsize_principals,
+            },
+        );
+    }
+    let mut dyn_drop_vtables = BTreeMap::new();
+    for (
+        idx,
+        concrete_raw,
+        trait_ref_raw,
+        opaque,
+        (
+            always_needs_drop,
+            needs_native_string,
+            needs_unregistered_box,
+            needs_non_fat_rc,
+            req_vecs_raw,
+            req_rcs_raw,
+            req_dyns_raw,
+            req_dyn_tys_raw,
+        ),
+        super_vtables_raw,
+    ) in dyn_vtables_raw
+    {
+        if (idx as usize) >= item_count || !resolver.check_strs(&super_vtables_raw) {
+            return None;
+        }
+        let concrete = match concrete_raw {
+            Some(t) => Some(resolver.ty(t)?),
+            None => None,
+        };
+        let trait_ref = match trait_ref_raw {
+            Some(d) => Some(resolver.def(d)?),
+            None => None,
+        };
+        let req_native_vecs = try_map_vec(req_vecs_raw, |t| resolver.ty(t))?;
+        let req_unobserved_native_rcs = try_map_vec(req_rcs_raw, |t| resolver.ty(t))?;
+        let req_noop_dyn_principals = try_map_vec(req_dyns_raw, |d| resolver.def(d))?;
+        let req_noop_dyn_tys = try_map_vec(req_dyn_tys_raw, |(t, d)| {
+            Some((resolver.ty(t)?, resolver.def(d)?))
+        })?;
+        dyn_drop_vtables.insert(
+            idx,
+            DynDropVtableFact {
+                concrete,
+                trait_ref,
+                opaque,
+                drop_deps: VtableDropDeps {
+                    always_needs_drop,
+                    needs_native_string,
+                    needs_unregistered_box,
+                    needs_non_fat_rc,
+                    req_native_vecs,
+                    req_unobserved_native_rcs,
+                    req_noop_dyn_principals,
+                    req_noop_dyn_tys,
+                },
+                super_vtables: super_vtables_raw,
+            },
+        );
+    }
+    let mut id_free_array_params = BTreeMap::new();
+    for (idx, ps_raw) in id_free_raw {
+        if (idx as usize) >= item_count {
+            return None;
+        }
+        id_free_array_params.insert(idx, decode_param_summaries(ps_raw, resolver)?);
+    }
+    Some(DecodedNativeRcExtra {
+        drop_glues,
+        rc_tables,
+        item_rc_table,
+        item_rc_hooks,
+        item_rc_call_edges,
+        native_rc_audit,
+        referenced_dyn_principals,
+        referenced_dyn_tys,
+        dyn_drop_funcs,
+        dyn_drop_vtables,
+        id_free_array_params,
+    })
+}
+
+fn encode_rc_hook_target(
+    target: PartRcHookTarget,
+    pools: &mut WirePoolsBuilder,
+) -> WireRcHookTarget {
+    match target {
+        PartRcHookTarget::Handle(h) => (0, pools.intern_type(h), 0, false, false),
+        PartRcHookTarget::Pointee {
+            pointee_ty,
+            peeled_pointee_ty,
+            elig_non_fat,
+            elig_fat,
+        } => (
+            1,
+            pools.intern_type(pointee_ty),
+            pools.intern_type(peeled_pointee_ty),
+            elig_non_fat,
+            elig_fat,
+        ),
+    }
+}
+
+fn decode_rc_hook_target(
+    raw: WireRcHookTarget,
+    resolver: &WirePoolsResolver<'_>,
+) -> Option<PartRcHookTarget> {
+    match raw {
+        (0, h_idx, 0, false, false) => Some(PartRcHookTarget::Handle(resolver.ty(h_idx)?)),
+        (1, pt_idx, peeled_pt_idx, elig_non_fat, elig_fat) => Some(PartRcHookTarget::Pointee {
+            pointee_ty: resolver.ty(pt_idx)?,
+            peeled_pointee_ty: resolver.ty(peeled_pt_idx)?,
+            elig_non_fat,
+            elig_fat,
+        }),
+        _ => None,
     }
 }
 

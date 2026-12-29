@@ -277,6 +277,10 @@ enum PassBCandidate<K> {
         /// null-inhabiting payload), such untagged `Variants::Single` enums must stay
         /// `WireEnumRepr::Tag` rather than falling back to `IntTag`.
         single_inhabited_untagged: bool,
+        /// True when a `BoundaryKind::Option` enum is pinned solely by compiler-generated
+        /// `FromJs`/`ToJs` codecs (`EXPORTED` without `HOST_BOUNDARY`/`REPR_C`/`UNLOWERED_REF`).
+        /// Eligible ONLY for `ZeroNicheU32` / `NullNiche` (never `SentinelNiche` or `IntTag`).
+        codec_only_option: bool,
     },
     ErrBox {
         depth: u32,
@@ -415,7 +419,13 @@ fn collect_enum_candidates<U: TypeUniverse>(u: &U) -> (Vec<U::Key>, Vec<PassBCan
 
     u.for_each_key(|key| {
         let desc = u.desc_by_key(key);
-        if u.is_enum_pinned(key)
+        let enum_pinned = u.is_enum_pinned(key);
+        let codec_only_option = enum_pinned
+            && desc.boundary_kind() == BoundaryKind::Option
+            && u.is_codec_only_exported_enum(key)
+            && !u.is_vtable_concrete(key)
+            && desc.tag_key().is_none();
+        if (enum_pinned && !codec_only_option)
             || desc.abi() == NominalAbi::C
             || desc.boundary() != PinnedBoundary::None
             || desc.js.transparent.is_some()
@@ -451,6 +461,53 @@ fn collect_enum_candidates<U: TypeUniverse>(u: &U) -> (Vec<U::Key>, Vec<PassBCan
                 inhabited_count += 1;
             }
         }
+        if codec_only_option {
+            if !fieldless && !untagged && variants.len() == 2 && inhabited_count == 2 {
+                let v0_zst = variants[VariantIdx(0)]
+                    .fields
+                    .iter()
+                    .all(|f| u.is_zst(f.ty));
+                let v1_zst = variants[VariantIdx(1)]
+                    .fields
+                    .iter()
+                    .all(|f| u.is_zst(f.ty));
+                let niche = if v0_zst {
+                    u.single_non_zst_field(&variants[VariantIdx(1)].fields).map(
+                        |(some_field, payload_ty)| PassBCandidate::Niche {
+                            depth: u.transparent_enum_depth(payload_ty),
+                            key,
+                            none_variant: VariantIdx(0),
+                            some_variant: VariantIdx(1),
+                            some_field,
+                            payload_ty,
+                            single_inhabited_untagged: false,
+                            codec_only_option: true,
+                        },
+                    )
+                } else if v1_zst {
+                    u.single_non_zst_field(&variants[VariantIdx(0)].fields).map(
+                        |(some_field, payload_ty)| PassBCandidate::Niche {
+                            depth: u.transparent_enum_depth(payload_ty),
+                            key,
+                            none_variant: VariantIdx(1),
+                            some_variant: VariantIdx(0),
+                            some_field,
+                            payload_ty,
+                            single_inhabited_untagged: false,
+                            codec_only_option: true,
+                        },
+                    )
+                } else {
+                    None
+                };
+                if let Some(cand @ PassBCandidate::Niche { payload_ty, .. }) = niche {
+                    if !u.is_zst(payload_ty) && !u.is_uninhabited(payload_ty) {
+                        pass_b_candidates.push(cand);
+                    }
+                }
+            }
+            return;
+        }
         if inhabited_count == 1 {
             // Single-inhabited-variant 2-variant enum (e.g. `ControlFlow<Ordering, Infallible>`,
             // `Result<T, Infallible>`): unbox the sole inhabited single-non-ZST payload via
@@ -470,6 +527,7 @@ fn collect_enum_candidates<U: TypeUniverse>(u: &U) -> (Vec<U::Key>, Vec<PassBCan
                             some_field,
                             payload_ty,
                             single_inhabited_untagged: untagged,
+                            codec_only_option: false,
                         });
                     }
                 }
@@ -544,6 +602,7 @@ fn classify_pass_a_enums<U: TypeUniverse>(
                         some_field,
                         payload_ty,
                         single_inhabited_untagged: false,
+                        codec_only_option: false,
                     },
                 )
             } else if v1_zst {
@@ -556,6 +615,7 @@ fn classify_pass_a_enums<U: TypeUniverse>(
                         some_field,
                         payload_ty,
                         single_inhabited_untagged: false,
+                        codec_only_option: false,
                     },
                 )
             } else {
@@ -684,6 +744,7 @@ fn resolve_pass_b_candidates<U: TypeUniverse>(
                 some_field,
                 payload_ty,
                 single_inhabited_untagged,
+                codec_only_option,
                 ..
             } => {
                 let is_vtable_concrete = u.is_vtable_concrete(key);
@@ -723,6 +784,11 @@ fn resolve_pass_b_candidates<U: TypeUniverse>(
                     && has_sentinel
                     && !may_inhabit_sentinel_none(u, payload_ty, decisions)
                 {
+                    // Sound even for `codec_only_option` (`#[js(nullable)]` externs, compiler
+                    // codecs, marshaled `#[js_export]` / `JsExportOut`): every codec/facade
+                    // converts module-private `$sn` <-> `undefined`/`null` at the JS boundary,
+                    // `nullable_with_guarantee` uses `value::enum_value` (`$sn`), and chunked
+                    // builds fail closed via `has_sentinel == false`.
                     U::set_decision(
                         decisions,
                         key,
@@ -732,7 +798,7 @@ fn resolve_pass_b_candidates<U: TypeUniverse>(
                             some_field,
                         },
                     );
-                } else if !single_inhabited_untagged {
+                } else if !single_inhabited_untagged && !codec_only_option {
                     remaining_tag_enums.push((key, false));
                 }
             }

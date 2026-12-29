@@ -10716,10 +10716,14 @@ fn w7_4_miss_a_loop_acyclic_sole_helper_is_budget_free_under_speed_first() {
             eval(&acyclic_callee, 1_400).is_ok(),
             "1_400 B acyclic loop-nested sole helper (<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT) must be budget-free"
         );
+        assert!(
+            eval(&looping_callee, 1_400).is_ok(),
+            "1_400 B compact (1, 1) single-loop inline leaf (<= SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT) must be budget-free"
+        );
         assert_eq!(
-            eval(&looping_callee, 1_400).err(),
+            eval(&looping_callee, 2_100).err(),
             Some(InlineDecline::CostRejected),
-            "1_400 B looping helper (> SPEED_LOOP_CALLEE_FOOTPRINT) must stay budget-gated"
+            "2_100 B single-loop leaf (> SPEED_SINGLE_LOOP_LEAF_IN_LOOP_FOOTPRINT) must stay budget-gated"
         );
     }
 }
@@ -11549,4 +11553,728 @@ fn w8_3_nonloop_intra_scc_compact_helper_and_inline_always_512_footprint() {
             "397 B #[inline] (non-always) helper must stay capped above SPEED_NON_LOOP_GROWTH_CAP"
         );
     }
+}
+
+#[test]
+fn clean_candidate_scoped_folds_cell_stored_aggregate_discriminant_and_dead_branch() {
+    use super::eligibility::clean_candidate;
+    use crate::jir::repr::CarrierPolicy;
+    use crate::jir::types::{
+        AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, StructMeta, VariantDescriptor,
+        WireEnumRepr,
+    };
+
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let t_i32 = I32;
+    let t_opt = TypeId(640);
+    let t_flatten = TypeId(641);
+    let t_ref_flatten = TypeId(642);
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_val = interns.intern_str("0");
+    let s_iter = interns.intern_str("iter");
+    let s_front = interns.intern_str("frontiter");
+    let s_flatten = interns.intern_str("FlattenCompat");
+    let s_dead_call = interns.intern_str("dead_front_fold");
+    let s_escape_call = interns.intern_str("opaque_mut_escape");
+
+    interns.types.insert(TypeDescriptor {
+        id: t_i32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_i32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_opt,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 640,
+            },
+            args: vec![t_i32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: t_i32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            is_indirect: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(t_opt)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_flatten,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 641,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_flatten,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_iter),
+                        ty: t_i32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_front),
+                        ty: t_opt,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_flatten)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_flatten,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_flatten,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(t_ref_flatten),
+    });
+
+    let build_func = |boxed: bool, escape_cell: bool| {
+        let mut b = FuncBuilder::new(item(940), sig(1));
+        let p = b.param(t_i32, O);
+        let cell = b.cell(t_flatten, boxed, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+        let none_front = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_opt,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_opt,
+            O,
+        );
+        let flat = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_flatten,
+                variant: 0,
+                active_field: None,
+                fields: vec![p, none_front],
+            },
+            t_flatten,
+            O,
+        );
+        b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: flat }, O);
+        if escape_cell {
+            let mut_ref = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_ref_flatten,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(942),
+                        link_name: s_escape_call,
+                    },
+                    args: vec![mut_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+        }
+        let loaded = b.op(FuncBuilder::ENTRY, OpKind::CellLoad(cell), t_flatten, O);
+        let front_val = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: loaded,
+                variant: None,
+                field: 1,
+            },
+            t_opt,
+            O,
+        );
+        let discr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Discriminant(front_val),
+            t_i32,
+            O,
+        );
+        let bb_some = b.block();
+        let bb_none = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: t_i32,
+                cases: vec![SwitchCase::bare(1, bb_some)],
+                default: BlockTarget::bare(bb_none),
+            },
+        );
+        let dead_res = b.op(
+            bb_some,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(941),
+                    link_name: s_dead_call,
+                },
+                args: vec![p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_i32,
+            O,
+        );
+        b.terminate(bb_some, RTerm::Return(Some(dead_res)));
+        let iter_val = b.op(
+            bb_none,
+            OpKind::Field {
+                base: loaded,
+                variant: None,
+                field: 0,
+            },
+            t_i32,
+            O,
+        );
+        b.terminate(bb_none, RTerm::Return(Some(iter_val)));
+        b.finish()
+    };
+
+    let has_call = |f: &Func, target: ItemId| {
+        f.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { item: id, .. },
+                        ..
+                    } if id == target
+                )
+            })
+        })
+    };
+
+    // Positive: both boxed and unboxed non-escaping `Cell`s storing
+    // `FlattenCompat { iter: p, frontiter: None }` fold completely through
+    // `unbox_cells` -> `dce` -> `fold_pure_aggregate_fields` -> `dce`, deleting the dead
+    // `Some` branch and `dead_front_fold` call.
+    for boxed in [false, true] {
+        let cleaned_ok = clean_candidate(
+            build_func(boxed, false),
+            &interns,
+            CarrierPolicy::BASELINE,
+            None,
+        )
+        .expect("clean_candidate succeeds");
+        assert!(
+            !has_call(cleaned_ok.as_func(), item(941)),
+            "dead frontiter=Some branch call must fold away once FlattenCompat cell (boxed={boxed}) unboxes"
+        );
+    }
+
+    // Fail-closed negative: when `&mut cell` escapes to an opaque mutating call before reading
+    // `frontiter`, the `Some` branch must remain intact.
+    let cleaned_esc = clean_candidate(
+        build_func(true, true),
+        &interns,
+        CarrierPolicy::BASELINE,
+        None,
+    )
+    .expect("clean_candidate succeeds on escaped cell");
+    assert!(
+        has_call(cleaned_esc.as_func(), item(941)),
+        "escaped &mut FlattenCompat cell must fail closed and retain frontiter=Some branch"
+    );
+}
+
+#[test]
+fn speed_order_inlines_loop_consumed_agg_ctor_before_in_loop_consumer_to_fold_dead_branch() {
+    use crate::jir::semantic::StandardOperation;
+    use crate::jir::types::{
+        AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, StructMeta, VariantDescriptor,
+        WireEnumRepr,
+    };
+
+    let run_case = |ctor_front_is_const_none: bool| -> (bool, bool, bool) {
+        let mut prog = Prog::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let t_opt = TypeId(650);
+        let t_iter = TypeId(651);
+        let s_none = prog.interns.intern_str("None");
+        let s_some = prog.interns.intern_str("Some");
+        let s_f0 = prog.interns.intern_str("0");
+        let s_val = prog.interns.intern_str("val");
+        let s_front = prog.interns.intern_str("front");
+        let s_iter = prog.interns.intern_str("OverlapsIter");
+        let s_ctor = prog.strid("overlaps_ctor");
+        let s_fold = prog.strid("filter_fold_leaf");
+        let s_rc_deref = prog.strid("native_rc_deref_stub");
+        let s_dead_marker = prog.strid("dead_front_arm_marker");
+
+        prog.interns.types.insert(TypeDescriptor {
+            id: t_opt,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 650,
+                },
+                args: vec![I32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: I32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                is_indirect: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt)
+            },
+        });
+        prog.interns.types.insert(TypeDescriptor {
+            id: t_iter,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 651,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_iter,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: I32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_front),
+                            ty: t_opt,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_iter)
+            },
+        });
+
+        let ctor_sig = Signature {
+            arguments: vec![I32, t_opt],
+            result: t_iter,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let ctor_fn = {
+            let mut b = FuncBuilder::new(item(951), ctor_sig);
+            let x = b.param(I32, O);
+            let dyn_front = b.param(t_opt, O);
+            let front = if ctor_front_is_const_none {
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Aggregate {
+                        ty: t_opt,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                    t_opt,
+                    O,
+                )
+            } else {
+                dyn_front
+            };
+            let agg = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: t_iter,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x, front],
+                },
+                t_iter,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg)));
+            b.finish()
+        };
+
+        // Single-loop leaf (`(1, 1)`) calling inline-lowered `StandardOperation::NativeRcDeref`.
+        let fold_fn = {
+            let mut b = FuncBuilder::new(item(952), sig(1));
+            let p = b.param(I32, O);
+            let hdr = b.block();
+            let body = b.block();
+            let ret = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, ret)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let deref_val = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(959),
+                        link_name: s_rc_deref,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                I32,
+                O,
+            );
+            let _ = deref_val;
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+
+        let host_block = prog.interns.intern_bytes(b"globalThis.__marker = 1;");
+        let dead_marker_fn = {
+            let mut b = FuncBuilder::new(item(953), sig(1));
+            let p = b.param(I32, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Host {
+                    payload: HostPayload::Block(host_block),
+                    args: Vec::new(),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+            b.finish()
+        };
+
+        let caller_sig = Signature {
+            arguments: vec![I32, t_opt],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let caller_fn = {
+            let mut b = FuncBuilder::new(item(950), caller_sig);
+            let x = b.param(I32, O);
+            let dyn_front = b.param(t_opt, O);
+            let it = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(951),
+                        link_name: s_ctor,
+                    },
+                    args: vec![x, dyn_front],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_iter,
+                O,
+            );
+            let front = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: it,
+                    variant: None,
+                    field: 1,
+                },
+                t_opt,
+                O,
+            );
+            let discr = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(front), I32, O);
+            let bb_dead_front = b.block();
+            let bb_loop_hdr = b.block();
+            let bb_loop_body = b.block();
+            let bb_ret = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: discr,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(1, bb_dead_front)],
+                    default: BlockTarget::bare(bb_loop_hdr),
+                },
+            );
+            let dead_val = b.op(
+                bb_dead_front,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(953),
+                        link_name: s_dead_marker,
+                    },
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(bb_dead_front, RTerm::Return(Some(dead_val)));
+            let iter_val = b.op(
+                bb_loop_hdr,
+                OpKind::Field {
+                    base: it,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(
+                bb_loop_hdr,
+                RTerm::Switch {
+                    scrut: iter_val,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, bb_ret)],
+                    default: BlockTarget::bare(bb_loop_body),
+                },
+            );
+            let _folded = b.op(
+                bb_loop_body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(952),
+                        link_name: s_fold,
+                    },
+                    args: vec![iter_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(bb_loop_body, RTerm::Goto(BlockTarget::bare(bb_loop_hdr)));
+            b.terminate(bb_ret, RTerm::Return(Some(x)));
+            b.finish()
+        };
+
+        prog.add("blocker_caller", caller_fn);
+        prog.add("overlaps_ctor", ctor_fn);
+        prog.add("filter_fold_leaf", fold_fn);
+        prog.add("dead_front_arm_marker", dead_marker_fn);
+
+        let interns = &prog.interns;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            prog.funcs.keys().map(|n| (n.clone(), interns)).collect();
+        let graph = callgraph::build(&prog.funcs, &interns_map);
+        let caller_name = JsName::from("blocker_caller");
+        let ctor_name = JsName::from("overlaps_ctor");
+        let fold_name = JsName::from("filter_fold_leaf");
+        let dead_name = JsName::from("dead_front_arm_marker");
+        let sizes = BTreeMap::from([
+            (caller_name.clone(), 16_100u64),
+            (ctor_name.clone(), 900u64),
+            (fold_name.clone(), 1_560u64),
+            (dead_name.clone(), 3_000u64),
+        ]);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+            .funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: interns,
+                        interns: std::borrow::Cow::Borrowed(interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        // Synthetic size model near `SPEED_CALLER_CAP (16,384 B)` / `SPEED_HOT_LOOP_CALLER_CAP
+        // (18,432 B)`:
+        // - base caller with dead `frontiter` branch: 16,100 B
+        // - eliminating `dead_front_arm_marker` saves 2,000 B (dropping caller to 14,100 B)
+        // - inlining `overlaps_ctor` adds 250 B (`16,350 <= 16,384`, so ctor inlines in both cases)
+        // - inlining `filter_fold_leaf` (`callee_bytes = 1,560 <= 2,048`) adds 2,200 B:
+        //   - without dead-branch fold: 16,350 + 2,200 = 18,550 B > 18,432 B (REJECTED!)
+        //   - with Tier-0 `overlaps_ctor` inline + dead-branch fold:
+        //     14,350 + 2,200 = 16,550 B <= 18,432 B (ACCEPTED!)
+        let _stats = run_with_config(
+            &mut prog.funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let mut refs = BTreeSet::new();
+                    for blk in &func.blocks {
+                        for op in blk.all_ops() {
+                            if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                if let Some(s) = interns.str(*link_name) {
+                                    refs.insert(JsName::from(s));
+                                }
+                            }
+                        }
+                    }
+                    let bytes = if name == &caller_name {
+                        let mut b = 14_100u64;
+                        if refs.contains(&dead_name) {
+                            b += 2_000;
+                        }
+                        if !refs.contains(&ctor_name) {
+                            b += 250;
+                        }
+                        if !refs.contains(&fold_name) {
+                            b += 2_200;
+                        }
+                        b
+                    } else {
+                        sizes[name]
+                    };
+                    Some((bytes, refs))
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 1_200_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+        let remaining: BTreeSet<ItemId> = prog.funcs[&caller_name]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        (
+            !remaining.contains(&item(951)),
+            !remaining.contains(&item(952)),
+            !remaining.contains(&item(953)),
+        )
+    };
+
+    let (ctor_inlined, fold_inlined, dead_gone) = run_case(true);
+    assert!(
+        ctor_inlined,
+        "900 B (<= SPEED_LOOP_AGG_CTOR_MAX_BYTES = 1280) loop-consumed iterator ctor must inline first"
+    );
+    assert!(
+        dead_gone,
+        "inlining constant-None iterator ctor must fold the dead frontiter=Some branch"
+    );
+    assert!(
+        fold_inlined,
+        "once Tier-0 ctor inline folds -1200 B dead branch, 1560 B in-loop single-loop leaf must fit caller cap and inline"
+    );
+
+    let (dyn_ctor_inlined, dyn_fold_inlined, dyn_dead_gone) = run_case(false);
+    assert!(
+        dyn_ctor_inlined,
+        "loop-consumed iterator ctor itself still inlines within budget"
+    );
+    assert!(
+        !dyn_dead_gone,
+        "dynamic frontiter must NOT fold away dead_front_arm_marker"
+    );
+    assert!(
+        !dyn_fold_inlined,
+        "when dead branch does NOT fold, 1560 B in-loop leaf would exceed caller cap and must fail closed"
+    );
 }

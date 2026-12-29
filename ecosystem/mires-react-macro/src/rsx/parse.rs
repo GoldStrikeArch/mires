@@ -15,6 +15,9 @@ use super::ast::{
     KeyValue, ReactEventKind, RsxChild, RsxElse, RsxFor, RsxIf, RsxMatch, RsxMatchArm, RsxNode,
     TextSegment,
 };
+use super::validate::{
+    classify_and_validate_tag, validate_event_attr, validate_prop_attr, TagNamespace,
+};
 
 /// Parses an `rsx!(...)` token stream into its structured [`RsxNode`] AST.
 pub(crate) fn parse_rsx_tokens(input: TokenStream) -> syn::Result<RsxNode> {
@@ -50,6 +53,8 @@ impl Parse for RsxRoot {
 enum TagHead {
     Html {
         name: String,
+        display: String,
+        explicit_tag: bool,
         span: Span,
     },
     Component {
@@ -63,8 +68,7 @@ enum TagHead {
 impl TagHead {
     fn display(&self) -> &str {
         match self {
-            Self::Html { name, .. } => name,
-            Self::Component { display, .. } => display,
+            Self::Html { display, .. } | Self::Component { display, .. } => display,
         }
     }
 
@@ -183,6 +187,38 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
     }
 
     let first_name = strip_raw_ident(&first);
+
+    // Explicit unknown/experimental intrinsic tag escape hatch: `<tag:custom ...></tag:custom>`
+    if input.peek(Token![:]) && !input.peek2(Token![:]) {
+        let colon: Token![:] = input.parse()?;
+        if first_name != "tag" {
+            return Err(syn::Error::new(
+                start_span.join(colon.span()).unwrap_or(start_span),
+                format!(
+                    "unknown tag prefix `{first_name}:`; use `<tag:...>` to bypass HTML/SVG tag validation"
+                ),
+            ));
+        }
+        let tag_first = Ident::parse_any(input)?;
+        let mut name = strip_raw_ident(&tag_first);
+        let mut end_span = tag_first.span();
+        while input.peek(Token![-]) {
+            input.parse::<Token![-]>()?;
+            let seg = Ident::parse_any(input)?;
+            end_span = seg.span();
+            name.push('-');
+            name.push_str(&strip_raw_ident(&seg));
+        }
+        let span = start_span.join(end_span).unwrap_or(start_span);
+        let display = format!("tag:{name}");
+        return Ok(TagHead::Html {
+            name,
+            display,
+            explicit_tag: true,
+            span,
+        });
+    }
+
     if first_name
         .chars()
         .next()
@@ -220,7 +256,13 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
         name.push_str(&strip_raw_ident(&seg));
     }
     let span = start_span.join(end_span).unwrap_or(start_span);
-    Ok(TagHead::Html { name, span })
+    let display = name.clone();
+    Ok(TagHead::Html {
+        name,
+        display,
+        explicit_tag: false,
+        span,
+    })
 }
 
 fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxNode> {
@@ -228,6 +270,17 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
     let mut key: Option<KeyValue> = None;
     let mut has_children_attr: Option<Span> = None;
     let open_span = head.span();
+    let (tag_name, explicit_tag) = match &head {
+        TagHead::Html {
+            name, explicit_tag, ..
+        } => (name.as_str(), *explicit_tag),
+        TagHead::Component { .. } => unreachable!("parse_html_element called with TagHead::Html"),
+    };
+    let ns = if explicit_tag {
+        TagNamespace::Explicit
+    } else {
+        classify_and_validate_tag(tag_name, open_span)?
+    };
 
     let end = loop {
         if input.is_empty() {
@@ -255,12 +308,12 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
             continue;
         }
 
-        let (raw_name, attr_span) = parse_html_attr_name(input)?;
-        let value = parse_attr_value(input, attr_span)?;
+        let attr_name = parse_html_attr_name(input)?;
+        let value = parse_attr_value(input, attr_name.span())?;
         classify_html_attr(
-            head.display(),
-            &raw_name,
-            attr_span,
+            tag_name,
+            ns,
+            attr_name,
             value,
             &mut key,
             &mut has_children_attr,
@@ -292,15 +345,56 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
     }))
 }
 
+fn require_event_handler_expr(raw_name: &str, value: AttrValue) -> syn::Result<Expr> {
+    match value {
+        AttrValue::Expr(expr) => Ok(expr),
+        AttrValue::Lit(lit) => Err(syn::Error::new(
+            lit.span(),
+            format!(
+                "event handler `{raw_name}` expects a braced Rust closure or callback \
+                 expression `{{{raw_name}_handler}}`, not a string literal"
+            ),
+        )),
+        AttrValue::BoolTrue(span) => Err(syn::Error::new(
+            span,
+            format!(
+                "event handler `{raw_name}` requires a value, e.g. `{raw_name}={{move |e| ...}}`"
+            ),
+        )),
+    }
+}
+
 fn classify_html_attr(
     tag: &str,
-    raw_name: &str,
-    attr_span: Span,
+    ns: TagNamespace,
+    attr_name: ParsedHtmlAttrName,
     value: AttrValue,
     key: &mut Option<KeyValue>,
     has_children_attr: &mut Option<Span>,
     attrs: &mut Vec<HtmlAttr>,
 ) -> syn::Result<()> {
+    let (raw_name, attr_span) = match attr_name {
+        ParsedHtmlAttrName::ExplicitAttr { name, .. } => {
+            attrs.push(HtmlAttr::Prop {
+                js_name: name,
+                value,
+            });
+            return Ok(());
+        }
+        ParsedHtmlAttrName::ExplicitEvent { name, span } => {
+            let display = format!("on:{name}");
+            let handler = require_event_handler_expr(&display, value)?;
+            let js_name = format_explicit_event_name(&name, span)?;
+            attrs.push(HtmlAttr::Event {
+                js_name,
+                event_kind: ReactEventKind::Synthetic,
+                handler,
+            });
+            return Ok(());
+        }
+        ParsedHtmlAttrName::Normal { raw, span } => (raw, span),
+    };
+
     if raw_name == "key" {
         if key.is_some() {
             return Err(syn::Error::new(
@@ -316,27 +410,9 @@ fn classify_html_attr(
         *has_children_attr = Some(attr_span);
     }
 
-    if let Some((js_event_name, event_kind)) = parse_event_attr(tag, raw_name) {
-        let handler = match value {
-            AttrValue::Expr(expr) => expr,
-            AttrValue::Lit(lit) => {
-                return Err(syn::Error::new(
-                    lit.span(),
-                    format!(
-                        "event handler `{raw_name}` expects a braced Rust closure or callback \
-                         expression `{{{raw_name}_handler}}`, not a string literal"
-                    ),
-                ));
-            }
-            AttrValue::BoolTrue(span) => {
-                return Err(syn::Error::new(
-                    span,
-                    format!(
-                        "event handler `{raw_name}` requires a value, e.g. `{raw_name}={{move |e| ...}}`"
-                    ),
-                ));
-            }
-        };
+    if let Some((js_event_name, event_kind)) = parse_event_attr(tag, &raw_name) {
+        validate_event_attr(tag, ns, &raw_name, &js_event_name, attr_span)?;
+        let handler = require_event_handler_expr(&raw_name, value)?;
         attrs.push(HtmlAttr::Event {
             js_name: js_event_name,
             event_kind,
@@ -345,7 +421,7 @@ fn classify_html_attr(
         return Ok(());
     }
 
-    if matches!(raw_name, "ref" | "node_ref") {
+    if matches!(raw_name.as_str(), "ref" | "node_ref") {
         if let AttrValue::BoolTrue(span) = value {
             return Err(syn::Error::new(
                 span,
@@ -354,7 +430,12 @@ fn classify_html_attr(
         }
     }
 
-    let js_name = map_html_attr_name(raw_name);
+    let js_name = if ns == TagNamespace::CustomElement {
+        map_custom_element_attr_name(&raw_name)
+    } else {
+        map_html_attr_name(&raw_name)
+    };
+    validate_prop_attr(tag, ns, &raw_name, &js_name, attr_span)?;
     attrs.push(HtmlAttr::Prop { js_name, value });
     Ok(())
 }
@@ -493,12 +574,97 @@ fn parse_spread_attr(input: ParseStream<'_>) -> syn::Result<Expr> {
     Ok(expr)
 }
 
-fn parse_html_attr_name(input: ParseStream<'_>) -> syn::Result<(String, Span)> {
+enum ParsedHtmlAttrName {
+    Normal { raw: String, span: Span },
+    ExplicitAttr { name: String, span: Span },
+    ExplicitEvent { name: String, span: Span },
+}
+
+impl ParsedHtmlAttrName {
+    fn span(&self) -> Span {
+        match self {
+            Self::Normal { span, .. }
+            | Self::ExplicitAttr { span, .. }
+            | Self::ExplicitEvent { span, .. } => *span,
+        }
+    }
+}
+
+fn parse_escaped_attr_tail(
+    input: ParseStream<'_>,
+    allow_colon: bool,
+) -> syn::Result<(String, Span)> {
     let first = Ident::parse_any(input)?;
     let start_span = first.span();
     let mut end_span = start_span;
     let mut name = strip_raw_ident(&first);
 
+    loop {
+        if input.peek(Token![-]) {
+            input.parse::<Token![-]>()?;
+            let next = Ident::parse_any(input)?;
+            end_span = next.span();
+            name.push('-');
+            name.push_str(&strip_raw_ident(&next));
+        } else if allow_colon && input.peek(Token![:]) && !input.peek2(Token![:]) {
+            input.parse::<Token![:]>()?;
+            let next = Ident::parse_any(input)?;
+            end_span = next.span();
+            name.push(':');
+            name.push_str(&strip_raw_ident(&next));
+        } else {
+            break;
+        }
+    }
+
+    let span = start_span.join(end_span).unwrap_or(start_span);
+    Ok((name, span))
+}
+
+fn parse_html_attr_name(input: ParseStream<'_>) -> syn::Result<ParsedHtmlAttrName> {
+    let first = Ident::parse_any(input)?;
+    let start_span = first.span();
+    let first_str = strip_raw_ident(&first);
+
+    if input.peek(Token![:]) && !input.peek2(Token![:]) {
+        input.parse::<Token![:]>()?;
+        let allow_colon = first_str != "on";
+        let (rest, rest_span) = parse_escaped_attr_tail(input, allow_colon)?;
+        let span = start_span.join(rest_span).unwrap_or(start_span);
+        return match first_str.as_str() {
+            "attr" => Ok(ParsedHtmlAttrName::ExplicitAttr { name: rest, span }),
+            "on" => Ok(ParsedHtmlAttrName::ExplicitEvent { name: rest, span }),
+            other => {
+                let full = format!("{other}:{rest}");
+                let react_snake = match full.as_str() {
+                    "xml:lang" => Some("xml_lang"),
+                    "xml:space" => Some("xml_space"),
+                    "xml:base" => Some("xml_base"),
+                    "xlink:href" => Some("xlink_href"),
+                    "xlink:actuate" => Some("xlink_actuate"),
+                    "xlink:arcrole" => Some("xlink_arcrole"),
+                    "xlink:role" => Some("xlink_role"),
+                    "xlink:show" => Some("xlink_show"),
+                    "xlink:title" => Some("xlink_title"),
+                    "xlink:type" => Some("xlink_type"),
+                    "xmlns:xlink" => Some("xmlns_xlink"),
+                    _ => None,
+                };
+                let msg = if let Some(snake) = react_snake {
+                    format!("unknown attribute prefix `{other}:`; use `attr:{full}` or `{snake}`")
+                } else {
+                    format!(
+                        "unknown attribute prefix `{other}:`; use `attr:{full}` for custom \
+                         attributes or `on:{rest}` for custom events"
+                    )
+                };
+                Err(syn::Error::new(span, msg))
+            }
+        };
+    }
+
+    let mut end_span = start_span;
+    let mut name = first_str;
     while input.peek(Token![-]) {
         input.parse::<Token![-]>()?;
         let next = Ident::parse_any(input)?;
@@ -508,7 +674,7 @@ fn parse_html_attr_name(input: ParseStream<'_>) -> syn::Result<(String, Span)> {
     }
 
     let span = start_span.join(end_span).unwrap_or(start_span);
-    Ok((name, span))
+    Ok(ParsedHtmlAttrName::Normal { raw: name, span })
 }
 
 enum ComponentPropName {
@@ -675,7 +841,18 @@ fn parse_element_children(input: ParseStream<'_>, open: &TagHead) -> syn::Result
 
 fn validate_closing_tag(open: &TagHead, close: &TagHead) -> syn::Result<()> {
     let matched = match (open, close) {
-        (TagHead::Html { name: a, .. }, TagHead::Html { name: b, .. }) => a == b,
+        (
+            TagHead::Html {
+                name: a,
+                explicit_tag: ea,
+                ..
+            },
+            TagHead::Html {
+                name: b,
+                explicit_tag: eb,
+                ..
+            },
+        ) => a == b && ea == eb,
         (TagHead::Component { path: a, .. }, TagHead::Component { path: b, .. }) => {
             paths_match(a, b)
         }
@@ -897,11 +1074,9 @@ fn parse_rsx_for(input: ParseStream<'_>) -> syn::Result<RsxFor> {
     Ok(RsxFor { pat, iter, body })
 }
 
-/// Maps an HTML attribute name (with any `r#` prefix already stripped) to its React 19 prop name.
-fn map_html_attr_name(name: &str) -> String {
-    if name.contains('-') {
-        return name.to_owned();
-    }
+/// Maps standard global React HTML prop names on hyphenated custom elements (`<my-widget>`) while
+/// preserving SVG/tag-specific and custom attribute names (such as `font_size`) verbatim.
+fn map_custom_element_attr_name(name: &str) -> String {
     match name {
         "class" => String::from("className"),
         "for" | "html_for" => String::from("htmlFor"),
@@ -909,21 +1084,224 @@ fn map_html_attr_name(name: &str) -> String {
         "read_only" => String::from("readOnly"),
         "auto_focus" => String::from("autoFocus"),
         "auto_complete" => String::from("autoComplete"),
+        "content_editable" => String::from("contentEditable"),
+        "spell_check" => String::from("spellCheck"),
+        "input_mode" => String::from("inputMode"),
+        "enter_key_hint" => String::from("enterKeyHint"),
+        "ref" | "node_ref" => String::from("ref"),
+        other => other.to_owned(),
+    }
+}
+
+/// Maps an HTML/SVG attribute name (with any `r#` prefix already stripped) to its React 19 prop
+/// name.
+pub(super) fn map_html_attr_name(name: &str) -> String {
+    if name.contains('-') {
+        return name.to_owned();
+    }
+    match name {
+        // Global HTML / React 19 special props
+        "class" | "class_name" => String::from("className"),
+        "node_ref" | "ref" => String::from("ref"),
+        "tab_index" => String::from("tabIndex"),
+        "auto_focus" => String::from("autoFocus"),
+        "auto_capitalize" => String::from("autoCapitalize"),
+        "auto_correct" => String::from("autoCorrect"),
+        "auto_save" => String::from("autoSave"),
+        "access_key" => String::from("accessKey"),
+        "content_editable" => String::from("contentEditable"),
+        "context_menu" => String::from("contextMenu"),
+        "enter_key_hint" => String::from("enterKeyHint"),
+        "input_mode" => String::from("inputMode"),
+        "item_id" => String::from("itemID"),
+        "item_prop" => String::from("itemProp"),
+        "item_ref" => String::from("itemRef"),
+        "item_scope" => String::from("itemScope"),
+        "item_type" => String::from("itemType"),
+        "popover_target" => String::from("popoverTarget"),
+        "popover_target_action" => String::from("popoverTargetAction"),
+        "radio_group" => String::from("radioGroup"),
+        "spell_check" => String::from("spellCheck"),
+        "virtual_keyboard_policy" => String::from("virtualKeyboardPolicy"),
+        "writing_suggestions" => String::from("writingSuggestions"),
+        "default_value" => String::from("defaultValue"),
+        "default_checked" => String::from("defaultChecked"),
+        "dangerously_set_inner_html" => String::from("dangerouslySetInnerHTML"),
+        "suppress_content_editable_warning" => String::from("suppressContentEditableWarning"),
+        "suppress_hydration_warning" => String::from("suppressHydrationWarning"),
+        // Tag-specific HTML props
+        "for" | "html_for" => String::from("htmlFor"),
+        "read_only" => String::from("readOnly"),
+        "auto_complete" => String::from("autoComplete"),
         "max_length" => String::from("maxLength"),
         "min_length" => String::from("minLength"),
         "col_span" => String::from("colSpan"),
         "row_span" => String::from("rowSpan"),
-        "default_value" => String::from("defaultValue"),
-        "default_checked" => String::from("defaultChecked"),
-        "content_editable" => String::from("contentEditable"),
         "cross_origin" => String::from("crossOrigin"),
-        "spell_check" => String::from("spellCheck"),
         "no_validate" => String::from("noValidate"),
         "auto_play" => String::from("autoPlay"),
         "plays_inline" => String::from("playsInline"),
-        "node_ref" | "ref" => String::from("ref"),
+        "allow_full_screen" => String::from("allowFullScreen"),
+        "allow_payment_request" => String::from("allowPaymentRequest"),
+        "allow_transparency" => String::from("allowTransparency"),
+        "accept_charset" => String::from("acceptCharset"),
+        "char_set" => String::from("charSet"),
+        "class_id" => String::from("classID"),
+        "dir_name" => String::from("dirName"),
+        "http_equiv" => String::from("httpEquiv"),
+        "href_lang" => String::from("hrefLang"),
+        "key_params" => String::from("keyParams"),
+        "key_type" => String::from("keyType"),
+        "media_group" => String::from("mediaGroup"),
+        "referrer_policy" => String::from("referrerPolicy"),
+        "fetch_priority" => String::from("fetchPriority"),
+        "form_action" => String::from("formAction"),
+        "form_enc_type" => String::from("formEncType"),
+        "form_method" => String::from("formMethod"),
+        "form_no_validate" => String::from("formNoValidate"),
+        "form_target" => String::from("formTarget"),
+        "enc_type" => String::from("encType"),
+        "src_set" => String::from("srcSet"),
+        "src_doc" => String::from("srcDoc"),
+        "src_lang" => String::from("srcLang"),
+        "use_map" => String::from("useMap"),
+        "is_map" => String::from("isMap"),
+        "date_time" => String::from("dateTime"),
+        "no_module" => String::from("noModule"),
+        "controls_list" => String::from("controlsList"),
+        "disable_picture_in_picture" => String::from("disablePictureInPicture"),
+        "disable_remote_playback" => String::from("disableRemotePlayback"),
+        "image_sizes" => String::from("imageSizes"),
+        "image_src_set" => String::from("imageSrcSet"),
+        "cell_padding" => String::from("cellPadding"),
+        "cell_spacing" => String::from("cellSpacing"),
+        "frame_border" => String::from("frameBorder"),
+        "margin_height" => String::from("marginHeight"),
+        "margin_width" => String::from("marginWidth"),
+        "shadow_root_mode" => String::from("shadowRootMode"),
+        "shadow_root_delegates_focus" => String::from("shadowRootDelegatesFocus"),
+        "shadow_root_clonable" => String::from("shadowRootClonable"),
+        "shadow_root_serializable" => String::from("shadowRootSerializable"),
+        "command_for" => String::from("commandFor"),
+        // SVG props
+        "view_box" => String::from("viewBox"),
+        "preserve_aspect_ratio" => String::from("preserveAspectRatio"),
+        "stroke_width" => String::from("strokeWidth"),
+        "stroke_linecap" => String::from("strokeLinecap"),
+        "stroke_linejoin" => String::from("strokeLinejoin"),
+        "stroke_dasharray" => String::from("strokeDasharray"),
+        "stroke_dashoffset" => String::from("strokeDashoffset"),
+        "stroke_miterlimit" => String::from("strokeMiterlimit"),
+        "stroke_opacity" => String::from("strokeOpacity"),
+        "fill_opacity" => String::from("fillOpacity"),
+        "fill_rule" => String::from("fillRule"),
+        "clip_rule" => String::from("clipRule"),
+        "clip_path" => String::from("clipPath"),
+        "clip_path_units" => String::from("clipPathUnits"),
+        "text_anchor" => String::from("textAnchor"),
+        "text_decoration" => String::from("textDecoration"),
+        "text_length" => String::from("textLength"),
+        "text_rendering" => String::from("textRendering"),
+        "dominant_baseline" => String::from("dominantBaseline"),
+        "alignment_baseline" => String::from("alignmentBaseline"),
+        "baseline_shift" => String::from("baselineShift"),
+        "stop_color" => String::from("stopColor"),
+        "stop_opacity" => String::from("stopOpacity"),
+        "gradient_units" => String::from("gradientUnits"),
+        "gradient_transform" => String::from("gradientTransform"),
+        "spread_method" => String::from("spreadMethod"),
+        "pattern_units" => String::from("patternUnits"),
+        "pattern_content_units" => String::from("patternContentUnits"),
+        "pattern_transform" => String::from("patternTransform"),
+        "marker_start" => String::from("markerStart"),
+        "marker_mid" => String::from("markerMid"),
+        "marker_end" => String::from("markerEnd"),
+        "marker_units" => String::from("markerUnits"),
+        "marker_width" => String::from("markerWidth"),
+        "marker_height" => String::from("markerHeight"),
+        "mask_units" => String::from("maskUnits"),
+        "mask_content_units" => String::from("maskContentUnits"),
+        "mask_type" => String::from("maskType"),
+        "filter_units" => String::from("filterUnits"),
+        "primitive_units" => String::from("primitiveUnits"),
+        "vector_effect" => String::from("vectorEffect"),
+        "pointer_events" => String::from("pointerEvents"),
+        "shape_rendering" => String::from("shapeRendering"),
+        "image_rendering" => String::from("imageRendering"),
+        "color_interpolation" => String::from("colorInterpolation"),
+        "color_interpolation_filters" => String::from("colorInterpolationFilters"),
+        "color_rendering" => String::from("colorRendering"),
+        "flood_color" => String::from("floodColor"),
+        "flood_opacity" => String::from("floodOpacity"),
+        "lighting_color" => String::from("lightingColor"),
+        "font_family" => String::from("fontFamily"),
+        "font_size" => String::from("fontSize"),
+        "font_size_adjust" => String::from("fontSizeAdjust"),
+        "font_stretch" => String::from("fontStretch"),
+        "font_style" => String::from("fontStyle"),
+        "font_variant" => String::from("fontVariant"),
+        "font_weight" => String::from("fontWeight"),
+        "letter_spacing" => String::from("letterSpacing"),
+        "word_spacing" => String::from("wordSpacing"),
+        "writing_mode" => String::from("writingMode"),
+        "paint_order" => String::from("paintOrder"),
+        "path_length" => String::from("pathLength"),
+        "start_offset" => String::from("startOffset"),
+        "length_adjust" => String::from("lengthAdjust"),
+        "ref_x" => String::from("refX"),
+        "ref_y" => String::from("refY"),
+        "std_deviation" => String::from("stdDeviation"),
+        "base_frequency" => String::from("baseFrequency"),
+        "num_octaves" => String::from("numOctaves"),
+        "surface_scale" => String::from("surfaceScale"),
+        "specular_constant" => String::from("specularConstant"),
+        "specular_exponent" => String::from("specularExponent"),
+        "diffuse_constant" => String::from("diffuseConstant"),
+        "kernel_matrix" => String::from("kernelMatrix"),
+        "kernel_unit_length" => String::from("kernelUnitLength"),
+        "target_x" => String::from("targetX"),
+        "target_y" => String::from("targetY"),
+        "edge_mode" => String::from("edgeMode"),
+        "preserve_alpha" => String::from("preserveAlpha"),
+        "stitch_tiles" => String::from("stitchTiles"),
+        "x_channel_selector" => String::from("xChannelSelector"),
+        "y_channel_selector" => String::from("yChannelSelector"),
+        "table_values" => String::from("tableValues"),
+        "attribute_name" => String::from("attributeName"),
+        "attribute_type" => String::from("attributeType"),
+        "repeat_count" => String::from("repeatCount"),
+        "repeat_dur" => String::from("repeatDur"),
+        "calc_mode" => String::from("calcMode"),
+        "key_times" => String::from("keyTimes"),
+        "key_splines" => String::from("keySplines"),
+        "key_points" => String::from("keyPoints"),
+        "xlink_actuate" => String::from("xlinkActuate"),
+        "xlink_arcrole" => String::from("xlinkArcrole"),
+        "xlink_href" => String::from("xlinkHref"),
+        "xlink_role" => String::from("xlinkRole"),
+        "xlink_show" => String::from("xlinkShow"),
+        "xlink_title" => String::from("xlinkTitle"),
+        "xlink_type" => String::from("xlinkType"),
+        "xmlns_xlink" => String::from("xmlnsXlink"),
+        "xml_base" => String::from("xmlBase"),
+        "xml_lang" => String::from("xmlLang"),
+        "xml_space" => String::from("xmlSpace"),
+        "mix_blend_mode" => String::from("mixBlendMode"),
+        "transform_box" => String::from("transformBox"),
+        "transform_origin" => String::from("transformOrigin"),
         other => other.to_owned(),
     }
+}
+
+fn format_explicit_event_name(name: &str, span: Span) -> syn::Result<String> {
+    if name.contains('-') {
+        return Ok(format!("on{name}"));
+    }
+    if is_camel_case_event(name) {
+        return Ok(name.to_owned());
+    }
+    snake_to_camel_event(name)
+        .ok_or_else(|| syn::Error::new(span, format!("invalid custom event name `on:{name}`")))
 }
 
 /// Recognizes React event handler attributes (`on_snake_case` or camelCase `onX...`) and returns

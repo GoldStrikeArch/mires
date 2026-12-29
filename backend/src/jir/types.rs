@@ -935,6 +935,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             peeled,
             byte_element,
             shape,
+            is_freeze: ty.is_freeze(tcx, typing_env()),
         })
     }
 

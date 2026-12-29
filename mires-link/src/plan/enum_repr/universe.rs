@@ -180,6 +180,7 @@ pub(super) trait TypeUniverse: TypeLookup {
     type DecisionMap;
 
     fn is_enum_pinned(&self, key: Self::Key) -> bool;
+    fn is_codec_only_exported_enum(&self, key: Self::Key) -> bool;
     fn is_newtype_or_enum_pinned(&self, key: Self::Key) -> bool;
     fn is_vtable_concrete(&self, key: Self::Key) -> bool;
     fn is_host_boundary(&self, key: Self::Key) -> bool;
@@ -291,6 +292,17 @@ impl TypeUniverse for GlobalTypeUniverse<'_> {
     #[inline]
     fn is_enum_pinned(&self, key: TypeId) -> bool {
         self.audit.is_enum_pinned(key)
+    }
+
+    #[inline]
+    fn is_codec_only_exported_enum(&self, key: TypeId) -> bool {
+        self.audit.has(key, TypeEscapeFlags::EXPORTED)
+            && !self.audit.intersects(
+                key,
+                TypeEscapeFlags::HOST_BOUNDARY
+                    | TypeEscapeFlags::REPR_C
+                    | TypeEscapeFlags::UNLOWERED_REF,
+            )
     }
 
     #[inline]

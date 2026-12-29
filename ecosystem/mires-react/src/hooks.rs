@@ -7,7 +7,6 @@ use alloc::boxed::Box;
 #[cfg(not(mires))]
 use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::RefCell;
 use core::marker::PhantomData;
 
 use mires::{
@@ -137,11 +136,91 @@ impl<T> Clone for StateSetter<T> {
 
 impl<T> Copy for StateSetter<T> {}
 
+#[cfg(all(mires, debug_assertions))]
+#[inline(always)]
+fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue), bool> {
+    mires::js_once(|| {
+        mires::js!(
+            r#"(() => {
+  const H = Object.prototype.hasOwnProperty;
+  const P = Object.prototype;
+  const isPrim = (x) =>
+    x === null || (typeof x !== "object" && typeof x !== "function");
+  const isPlain = (x) =>
+    x !== null && typeof x === "object" && Object.getPrototypeOf(x) === P;
+  const sameNativeStr = (a, b) => {
+    if (!H.call(a, "s") || !H.call(a, "cap") || !H.call(b, "s") || !H.call(b, "cap")) {
+      return false;
+    }
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== 2 || kb.length !== 2) return false;
+    return typeof a.s === "string" && typeof b.s === "string"
+      && typeof a.cap === "number" && typeof b.cap === "number"
+      && a.s === b.s && a.cap === b.cap;
+  };
+  const sameLeaf = (a, b) => {
+    if (isPrim(a) && isPrim(b)) return Object.is(a, b);
+    if (!isPlain(a) || !isPlain(b)) return false;
+    return sameNativeStr(a, b);
+  };
+  const sameTagged = (a, b) => {
+    if (!H.call(a, "TAG") || !H.call(b, "TAG")) return false;
+    const ta = a.TAG;
+    const tb = b.TAG;
+    if ((typeof ta !== "string" && typeof ta !== "number") || ta !== tb) return false;
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    if (ka.length === 1) return true;
+    if (ka.length === 2 && H.call(a, "_0") && H.call(b, "_0")) {
+      return sameLeaf(a._0, b._0);
+    }
+    return false;
+  };
+  return (prevBox, nextBox) => {
+    if (Object.is(prevBox, nextBox)) return true;
+    if (!prevBox || !nextBox || typeof prevBox.$b !== "number" || typeof nextBox.$b !== "number") {
+      return false;
+    }
+    if (prevBox.$b === -2 || nextBox.$b === -2) return false;
+    const a = prevBox.$v;
+    const b = nextBox.$v;
+    if (sameLeaf(a, b)) return true;
+    return isPlain(a) && isPlain(b) && sameTagged(a, b);
+  };
+})()"#
+        )
+        .read()
+    })
+}
+
+#[cfg(all(mires, debug_assertions))]
+#[inline(always)]
+fn same_dev_box_val(prev_box: JsValue, next_box: JsValue) -> bool {
+    dev_box_val_eq_fn().call2(prev_box, next_box)
+}
+
+#[cfg(all(mires, debug_assertions))]
+#[inline(always)]
+fn make_dev_set_bailout_updater(next_box: JsValue) -> JsValue {
+    let factory: JsFn<(JsValue, JsValue), JsValue> = mires::js_once(|| {
+        mires::js!(r#"(eq, nextBox) => (prevBox) => eq(prevBox, nextBox) ? prevBox : nextBox"#)
+            .read()
+    });
+    factory.call2(dev_box_val_eq_fn().as_value(), next_box)
+}
+
 impl<T: 'static> StateSetter<T> {
     /// Schedules a React state update replacing the state with `next`.
     #[inline(always)]
     pub fn set(&self, next: T) {
-        #[cfg(mires)]
+        #[cfg(all(mires, debug_assertions))]
+        {
+            let next_box = HostBox::new(next).as_value();
+            self.0.call1(make_dev_set_bailout_updater(next_box));
+        }
+        #[cfg(all(mires, not(debug_assertions)))]
         {
             self.0.call1(HostBox::new(next).as_value());
         }
@@ -159,7 +238,20 @@ impl<T: 'static> StateSetter<T> {
     /// closures and React StrictMode double-invocation.
     #[inline(always)]
     pub fn update(&self, f: impl Fn(&T) -> T + 'static) {
-        #[cfg(mires)]
+        #[cfg(all(mires, debug_assertions))]
+        {
+            let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
+                let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
+                let next_box = HostBox::new(next).as_value();
+                if same_dev_box_val(prev, next_box) {
+                    prev
+                } else {
+                    next_box
+                }
+            });
+            self.0.call1(updater.into());
+        }
+        #[cfg(all(mires, not(debug_assertions)))]
         {
             let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
                 let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
@@ -294,6 +386,24 @@ pub fn use_state_with_thunk<T: 'static>(
     }
 }
 
+#[inline(always)]
+pub(crate) const fn init_needs_drop<F>() -> bool {
+    core::mem::needs_drop::<F>()
+}
+
+#[inline(always)]
+fn call_react_use_state<T: 'static, F: Fn() -> T + 'static>(init: F) -> JsValue {
+    if const { !init_needs_drop::<F>() } {
+        // Non-Drop `'static` initializers carry no drop glue or `FinalizationRegistry` entry, so
+        // passing a direct `JsFn::new` avoids `with_scoped` wrapper overhead and keeps the direct
+        // `react_use_state` call visible to hook-stability analysis.
+        let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
+        react_use_state(lazy_init)
+    } else {
+        JsFn::<(), JsValue>::with_scoped(|| HostBox::new(init()).as_value(), react_use_state)
+    }
+}
+
 /// Declares a piece of React component state initialized lazily by `init` (`React.useState`).
 #[must_use]
 pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, StateSetter<T>) {
@@ -304,8 +414,7 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
             StateSetter::from_raw_fn(crate::ssr::noop_setter_fn()),
         );
     }
-    let lazy_init = JsFn::new(move || HostBox::new(init()).as_value());
-    let pair = react_use_state(lazy_init);
+    let pair = call_react_use_state(init);
     let raw_box = mires::js_slot_get(pair, 0);
     let raw_setter = mires::js_slot_get(pair, 1);
     (
@@ -347,6 +456,22 @@ impl<A> Dispatch<A> {
     }
 }
 
+#[inline(always)]
+fn call_react_use_reducer<S: 'static, F: Fn() -> S + 'static>(
+    reducer_js: JsFn<(JsValue, JsValue), JsValue>,
+    init: F,
+) -> JsValue {
+    if const { !init_needs_drop::<F>() } {
+        let init_js = JsFn::new(move |_: JsValue| HostBox::new(init()).as_value());
+        react_use_reducer(reducer_js, JsValue::null(), init_js)
+    } else {
+        JsFn::<(JsValue,), JsValue>::with_scoped(
+            |_: JsValue| HostBox::new(init()).as_value(),
+            |init_js| react_use_reducer(reducer_js, JsValue::null(), init_js),
+        )
+    }
+}
+
 /// Declares state managed by a pure reducer function (`React.useReducer`).
 ///
 /// Both state `&S` and action `&A` are borrowed immutably so the reducer stays safe under React
@@ -369,8 +494,7 @@ pub fn use_reducer<S: 'static, A: 'static>(
         });
         HostBox::new(next).as_value()
     });
-    let init_js = JsFn::new(move |_: JsValue| HostBox::new(init()).as_value());
-    let pair = react_use_reducer(reducer_js, JsValue::null(), init_js);
+    let pair = call_react_use_reducer(reducer_js, init);
     let raw_state = mires::js_slot_get(pair, 0);
     let raw_dispatch = mires::js_slot_get(pair, 1);
     (
@@ -386,12 +510,7 @@ pub struct TransitionStarter(JsFn<(JsValue,), ()>);
 impl TransitionStarter {
     /// Marks state updates performed inside `f` as a non-urgent React transition.
     pub fn start(&self, f: impl FnOnce() + 'static) {
-        let slot = RefCell::new(Some(f));
-        let cb: JsFn<(), ()> = JsFn::new(move || {
-            if let Some(run) = slot.borrow_mut().take() {
-                run();
-            }
-        });
+        let cb: JsFn<(), ()> = JsFn::new_once(f);
         self.0.call1(cb.into());
     }
 
@@ -557,15 +676,7 @@ pub(crate) const fn subscriber_is_stateless<Sub>() -> bool {
 #[inline(always)]
 fn wrap_subscribe_result(unsub: Option<Box<dyn FnOnce()>>) -> JsValue {
     match unsub {
-        Some(unsub) => {
-            let slot = RefCell::new(Some(unsub));
-            let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
-                if let Some(run) = slot.borrow_mut().take() {
-                    run();
-                }
-            });
-            unsub_fn.as_value()
-        }
+        Some(unsub) => JsFn::<(), ()>::new_once(unsub).as_value(),
         None => JsValue::undefined(),
     }
 }
@@ -582,6 +693,129 @@ fn make_subscribe_js_fn<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'st
     })
 }
 
+#[cfg(mires)]
+#[inline(always)]
+fn same_boxed_subscriber_val(prev_box: JsValue, next_val: JsValue) -> bool {
+    let cmp: JsFn<(JsValue, JsValue), bool> = mires::js_once(|| {
+        mires::js!(
+            r#"(() => {
+  const H = Object.prototype.hasOwnProperty;
+  const P = Object.prototype;
+  const isPlain = (x) =>
+    x !== null && typeof x === "object" && Object.getPrototypeOf(x) === P;
+  const samePtrSlot = (a, b) => {
+    if (!H.call(a, "$b") || !H.call(a, "$o") || !H.call(b, "$b") || !H.call(b, "$o")) {
+      return false;
+    }
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!H.call(b, k) || !Object.is(a[k], b[k])) return false;
+    }
+    return true;
+  };
+  const samePtrChain = (a, b, depth) => {
+    if (Object.is(a, b)) return true;
+    if (depth <= 0 || !isPlain(a) || !isPlain(b)) return false;
+    if (samePtrSlot(a, b)) return true;
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    let ptrKey = null;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!H.call(b, k)) return false;
+      if (k === "ptr" || k === "pointer") {
+        if (ptrKey !== null) return false;
+        ptrKey = k;
+      } else if (a[k] !== undefined || b[k] !== undefined) {
+        return false;
+      }
+    }
+    return ptrKey !== null && samePtrChain(a[ptrKey], b[ptrKey], depth - 1);
+  };
+  const sameNativeStr = (a, b) => {
+    if (!H.call(a, "s") || !H.call(a, "cap") || !H.call(b, "s") || !H.call(b, "cap")) {
+      return false;
+    }
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== 2 || kb.length !== 2) return false;
+    return typeof a.s === "string" && typeof b.s === "string"
+      && typeof a.cap === "number" && typeof b.cap === "number"
+      && a.s === b.s && a.cap === b.cap;
+  };
+  const sameUpvar = (a, b) => {
+    if (Object.is(a, b)) return true;
+    if (!isPlain(a) || !isPlain(b)) return false;
+    if (sameNativeStr(a, b)) return true;
+    return samePtrChain(a, b, 3);
+  };
+  return (prevBox, nextVal) => {
+    if (!prevBox || typeof prevBox.$b !== "number" || prevBox.$b === -2) {
+      return false;
+    }
+    const a = prevBox.$v;
+    if (Object.is(a, nextVal)) return true;
+    if (Array.isArray(a) && Array.isArray(nextVal)) {
+      const n = a.length;
+      if (n !== nextVal.length) return false;
+      for (let i = 0; i < n; i++) {
+        if (!sameUpvar(a[i], nextVal[i])) return false;
+      }
+      return true;
+    }
+    return sameUpvar(a, nextVal);
+  };
+})()"#
+        )
+        .read()
+    });
+    cmp.call2(prev_box, next_val)
+}
+
+#[cfg(mires)]
+#[inline(always)]
+fn use_cached_capturing_subscribe_js<
+    Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static,
+>(
+    subscribe: Sub,
+) -> JsValue {
+    let ref_obj = react_use_ref(JsValue::null());
+    let prev = mires::js_prop_get(ref_obj, "current");
+    let raw_next = mires::opaque_into_js(subscribe);
+    if !prev.is_null() && !prev.is_undefined() {
+        let prev_box_val = mires::js_slot_get(prev, 0);
+        if same_boxed_subscriber_val(prev_box_val, raw_next) {
+            drop(core::mem::ManuallyDrop::into_inner(
+                mires::opaque_from_js::<Sub>(raw_next),
+            ));
+            return mires::js_slot_get(prev, 1);
+        }
+    }
+    let subscribe: Sub =
+        core::mem::ManuallyDrop::into_inner(mires::opaque_from_js::<Sub>(raw_next));
+    let next_box = HostBox::new(subscribe);
+    let sub_box = next_box.clone();
+    let js_fn = JsFn::new(move |on_store_change: JsValue| -> JsValue {
+        sub_box.with_ref(|sub| {
+            let notify = Callback::new(move |()| {
+                let _ = mires::invoke(on_store_change, JsValue::undefined(), &[]);
+            });
+            wrap_subscribe_result(sub(notify))
+        })
+    })
+    .as_value();
+    mires::js_prop_set(
+        ref_obj,
+        "current",
+        mires::js_arr2(next_box.as_value(), js_fn),
+    );
+    js_fn
+}
+
 #[inline(always)]
 fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static>(
     subscribe: Sub,
@@ -593,10 +827,18 @@ fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static
         // order stays static.
         use_stable_js_fn(move || make_subscribe_js_fn(subscribe))
     } else {
-        // Capturing closures (and `fn` pointers) may depend on props or state (e.g. a selected
-        // room or key); creating a fresh JS function identity each render lets React unsubscribe
-        // the old subscription and re-subscribe with the new closure.
-        make_subscribe_js_fn(subscribe).as_value()
+        // Capturing closures (and `fn` pointers) reuse their cached JS subscriber wrapper while
+        // every captured upvar remains shallowly identical (e.g. the same `Rc<Store>` handle or
+        // unchanged prop/key), and allocate a fresh JS wrapper whenever any captured value changes
+        // so React unsubscribes and re-subscribes cleanly.
+        #[cfg(mires)]
+        {
+            use_cached_capturing_subscribe_js(subscribe)
+        }
+        #[cfg(not(mires))]
+        {
+            make_subscribe_js_fn(subscribe).as_value()
+        }
     }
 }
 
@@ -604,9 +846,11 @@ fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static
 ///
 /// Non-capturing `subscribe` closures and function items (`size_of::<Sub>() == 0`) reuse a single
 /// ref-cached JS wrapper across renders to avoid unsubscribe/resubscribe churn on global stores.
-/// Capturing `subscribe` closures (and function pointers) allocate a fresh JS function identity on
-/// each render so React unsubscribes and re-subscribes when captured props or state change,
-/// matching standard React `useSyncExternalStore` semantics.
+/// Capturing `subscribe` closures (and function pointers) compare captured upvars shallowly in
+/// `O(1)` (`Object.is`, pointer/Rc identity, and native strings) against the previous render,
+/// reusing the cached JS wrapper when captures are unchanged (e.g. a stable `Rc<Store>` handle)
+/// and allocating a fresh JS wrapper whenever any capture changes (e.g. a switched room or key)
+/// so React unsubscribes and re-subscribes cleanly.
 ///
 /// Snapshot getters update synchronously during render before React reads the snapshot; returned
 /// values are compared by `PartialEq` and cached by handle identity so React's `Object.is` check
@@ -725,6 +969,18 @@ impl DepValue for JsValue {
 impl DepValue for Style {
     fn into_dep_value(self) -> JsValue {
         self.as_value()
+    }
+}
+
+impl DepValue for crate::element::RestProps {
+    fn into_dep_value(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl DepValue for &crate::element::RestProps {
+    fn into_dep_value(self) -> JsValue {
+        (*self).as_value()
     }
 }
 
@@ -871,6 +1127,8 @@ impl_single_into_deps!(
     JsString,
     JsValue,
     Style,
+    crate::element::RestProps,
+    &crate::element::RestProps,
     TransitionStarter
 );
 
@@ -996,8 +1254,9 @@ pub fn use_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
 ///
 /// When `effect` returns `Some(cleanup)`, React invokes `cleanup` once before re-running the
 /// effect or when the component unmounts.
-pub fn use_effect_with_cleanup(
-    effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
+#[inline]
+pub fn use_effect_with_cleanup<C: FnOnce() + 'static>(
+    effect: impl Fn() -> Option<C> + 'static,
     deps: impl IntoDeps,
 ) {
     #[cfg(feature = "ssr")]
@@ -1005,15 +1264,7 @@ pub fn use_effect_with_cleanup(
         return;
     }
     let cb = JsFn::new(move || match effect() {
-        Some(cleanup) => {
-            let slot = RefCell::new(Some(cleanup));
-            let cleanup_fn: JsFn<(), ()> = JsFn::new(move || {
-                if let Some(run) = slot.borrow_mut().take() {
-                    run();
-                }
-            });
-            cleanup_fn.as_value()
-        }
+        Some(cleanup) => JsFn::<(), ()>::new_once(cleanup).as_value(),
         None => JsValue::undefined(),
     });
     react_use_effect(cb, deps.into_deps());
@@ -1034,8 +1285,9 @@ pub fn use_layout_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
 
 /// Runs a synchronous DOM layout effect that may return an optional cleanup closure
 /// (`React.useLayoutEffect`).
-pub fn use_layout_effect_with_cleanup(
-    effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
+#[inline]
+pub fn use_layout_effect_with_cleanup<C: FnOnce() + 'static>(
+    effect: impl Fn() -> Option<C> + 'static,
     deps: impl IntoDeps,
 ) {
     #[cfg(feature = "ssr")]
@@ -1043,15 +1295,7 @@ pub fn use_layout_effect_with_cleanup(
         return;
     }
     let cb = JsFn::new(move || match effect() {
-        Some(cleanup) => {
-            let slot = RefCell::new(Some(cleanup));
-            let cleanup_fn: JsFn<(), ()> = JsFn::new(move || {
-                if let Some(run) = slot.borrow_mut().take() {
-                    run();
-                }
-            });
-            cleanup_fn.as_value()
-        }
+        Some(cleanup) => JsFn::<(), ()>::new_once(cleanup).as_value(),
         None => JsValue::undefined(),
     });
     react_use_layout_effect(cb, deps.into_deps());
@@ -1064,21 +1308,36 @@ pub fn use_callback<T: 'static>(
     callback: impl Fn(T) + 'static,
     deps: impl IntoDeps,
 ) -> Callback<T> {
-    let cb = Callback::new(callback);
     #[cfg(mires)]
     {
         #[cfg(feature = "ssr")]
         if crate::ssr::is_ssr_active() {
-            return cb;
+            return Callback::new(callback);
         }
-        let val = cb.dep_value();
-        let cached = react_use_memo(JsFn::new(move || val), deps.into_deps());
+        let deps_val = deps.into_deps();
+        let mut callback_slot = Some(callback);
+        let mut created: Option<JsValue> = None;
+        let cached = JsFn::<(), JsValue>::with_scoped_mut(
+            || {
+                if let Some(val) = created {
+                    return val;
+                }
+                let Some(cb_fn) = callback_slot.take() else {
+                    mires::abort("use_callback factory initialized once per render");
+                };
+                let cb = Callback::new(cb_fn);
+                let val = cb.dep_value();
+                created = Some(val);
+                val
+            },
+            |factory| react_use_memo(factory, deps_val),
+        );
         Callback::from_raw_value(cached)
     }
     #[cfg(not(mires))]
     {
         let _ = deps;
-        cb
+        Callback::new(callback)
     }
 }
 
@@ -1172,6 +1431,22 @@ impl<T> Memo<T> {
     }
 }
 
+#[inline(always)]
+fn call_react_use_memo<T: 'static, F: Fn() -> T + 'static>(
+    compute: F,
+    deps_val: JsValue,
+) -> JsValue {
+    if const { !init_needs_drop::<F>() } {
+        let factory = JsFn::new(move || HostBox::new(compute()).as_value());
+        react_use_memo(factory, deps_val)
+    } else {
+        JsFn::<(), JsValue>::with_scoped(
+            || HostBox::new(compute()).as_value(),
+            |factory| react_use_memo(factory, deps_val),
+        )
+    }
+}
+
 /// Caches the result of `compute` between re-renders until `deps` change (`React.useMemo`).
 #[must_use]
 pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDeps) -> Memo<T> {
@@ -1179,8 +1454,8 @@ pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDe
     if crate::ssr::is_ssr_active() {
         return Memo::from_box_inner(HostBox::new(compute()));
     }
-    let factory = JsFn::new(move || HostBox::new(compute()).as_value());
-    let raw = react_use_memo(factory, deps.into_deps());
+    let deps_val = deps.into_deps();
+    let raw = call_react_use_memo(compute, deps_val);
     Memo::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
 }
 
@@ -1299,6 +1574,12 @@ impl<T> Ref<T> {
     }
 }
 
+#[cfg(mires)]
+#[inline(always)]
+fn uninit_ref_sentinel() -> JsValue {
+    mires::js_once(|| crate::__private::symbol_for("mires.ref.uninit"))
+}
+
 /// Creates a mutable ref initialized lazily once on mount (`React.useRef`), performing zero
 /// extra allocations on subsequent re-renders.
 #[must_use]
@@ -1307,17 +1588,35 @@ pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
     if crate::ssr::is_ssr_active() {
         return Ref::from_box_inner(HostBox::new(init()));
     }
-    let ref_obj = react_use_ref(JsValue::null());
-    let current = mires::js_prop_get(ref_obj, "current");
-    let boxed = if current.is_null() || current.is_undefined() {
-        let boxed = HostBox::new(init());
-        let val = boxed.as_value();
-        mires::js_prop_set(ref_obj, "current", val);
-        boxed
-    } else {
-        HostBox::<T>::from_value_unchecked(current)
-    };
-    Ref::from_box_inner(boxed)
+    #[cfg(mires)]
+    {
+        let uninit = uninit_ref_sentinel();
+        let ref_obj = react_use_ref(uninit);
+        let current = mires::js_prop_get(ref_obj, "current");
+        let boxed = if current.strictly_equals(uninit) {
+            let boxed = HostBox::new(init());
+            let val = boxed.as_value();
+            mires::js_prop_set(ref_obj, "current", val);
+            boxed
+        } else {
+            HostBox::<T>::from_value_unchecked(current)
+        };
+        Ref::from_box_inner(boxed)
+    }
+    #[cfg(not(mires))]
+    {
+        let ref_obj = react_use_ref(JsValue::null());
+        let current = mires::js_prop_get(ref_obj, "current");
+        let boxed = if current.is_null() || current.is_undefined() {
+            let boxed = HostBox::new(init());
+            let val = boxed.as_value();
+            mires::js_prop_set(ref_obj, "current", val);
+            boxed
+        } else {
+            HostBox::<T>::from_value_unchecked(current)
+        };
+        Ref::from_box_inner(boxed)
+    }
 }
 
 /// A typed React DOM ref object (`{ current: T | null }`) created by [`use_dom_ref`] or
@@ -1645,4 +1944,172 @@ js_bindings! {
 
     #[js(call = "useContext")]
     fn react_use_context(context: JsValue) -> JsValue;
+}
+
+#[cfg(all(not(mires), test))]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::rc::Rc;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+
+    use mires::HostBox;
+
+    use super::{
+        create_context, init_needs_drop, subscriber_is_stateless, use_context, use_memo,
+        use_reducer, use_state, use_sync_external_store, Context, Dispatch, Element, Memo, State,
+        StateSetter,
+    };
+    use crate::events::Callback;
+
+    struct NonPartialEqRegistry {
+        items: RefCell<Vec<i32>>,
+    }
+
+    #[derive(Default)]
+    struct ExternalStore {
+        value: Cell<i32>,
+        listeners: RefCell<Vec<Callback<()>>>,
+    }
+
+    #[test]
+    fn state_and_context_preserve_non_partial_eq_types_and_host_reads() {
+        let opt_state = State::from_box(HostBox::new(None::<i32>));
+        assert_eq!(opt_state.get(), None);
+
+        let str_state = State::from_box(HostBox::new(String::from("alpha")));
+        assert_eq!(str_state.with(|s| s.len()), 5);
+        assert_eq!(str_state.get(), "alpha");
+
+        let reg = Rc::new(NonPartialEqRegistry {
+            items: RefCell::new(alloc::vec![1, 2]),
+        });
+        let rc_state = State::from_box(HostBox::new(Rc::clone(&reg)));
+        assert_eq!(rc_state.with(|r| r.items.borrow().len()), 2);
+
+        // Compile-time contract: `!PartialEq` types remain accepted by `use_state`, `StateSetter`,
+        // `create_context`, `Context::provider`, and `use_context`.
+        fn check_non_partial_eq_hooks(
+            ctx: &Context<Rc<NonPartialEqRegistry>>,
+            child: Element,
+        ) -> Element {
+            let (state, setter) = use_state(|| {
+                Rc::new(NonPartialEqRegistry {
+                    items: RefCell::new(Vec::new()),
+                })
+            });
+            setter.set(state.with(Rc::clone));
+            setter.update(Rc::clone);
+            let read = use_context(ctx);
+            let _ = read.with(|r| r.items.borrow().len());
+            ctx.provider(state.with(Rc::clone), child)
+        }
+        let _keep: fn(&Context<Rc<NonPartialEqRegistry>>, Element) -> Element =
+            check_non_partial_eq_hooks;
+        let _keep_create: fn(NonPartialEqRegistry) -> Context<NonPartialEqRegistry> =
+            create_context;
+    }
+
+    #[test]
+    fn use_sync_external_store_accepts_rc_store_and_prop_capturing_subscribers() {
+        fn check_store_and_room(
+            store: Rc<ExternalStore>,
+            room: String,
+        ) -> (State<i32>, State<i32>) {
+            let sub_store = Rc::clone(&store);
+            let snap_store = Rc::clone(&store);
+            let s1 = use_sync_external_store(
+                move |cb: Callback<()>| {
+                    sub_store.listeners.borrow_mut().push(cb);
+                    let drop_store = Rc::clone(&sub_store);
+                    Some(Box::new(move || {
+                        drop_store.listeners.borrow_mut().pop();
+                    }) as Box<dyn FnOnce()>)
+                },
+                move || snap_store.value.get(),
+                None::<fn() -> i32>,
+            );
+            let sub_room = room.clone();
+            let s2 = use_sync_external_store(
+                move |_cb: Callback<()>| {
+                    let _ = sub_room.as_str();
+                    None
+                },
+                move || i32::try_from(room.len()).unwrap_or(0),
+                None::<fn() -> i32>,
+            );
+            (s1, s2)
+        }
+        type StoreRoomCheck = fn(Rc<ExternalStore>, String) -> (State<i32>, State<i32>);
+        let _keep: StoreRoomCheck = check_store_and_room;
+
+        let store = Rc::new(ExternalStore::default());
+        let cap_store = move |_cb: Callback<()>| {
+            let _ = store.value.get();
+            None::<Box<dyn FnOnce()>>
+        };
+        assert!(!subscriber_is_stateless_of(&cap_store));
+
+        fn subscriber_is_stateless_of<
+            F: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static,
+        >(
+            _: &F,
+        ) -> bool {
+            subscriber_is_stateless::<F>()
+        }
+    }
+
+    #[test]
+    fn lazy_hook_initializers_dispatch_on_needs_drop_and_accept_both_kinds() {
+        fn init_needs_drop_of<T, F: Fn() -> T + 'static>(_: &F) -> bool {
+            init_needs_drop::<F>()
+        }
+
+        let seed = 42_i32;
+        let stateless = || 0_i32;
+        let copy_cap = move || seed + 1;
+        let owned = String::from("owned");
+        let drop_cap = move || owned.len();
+
+        assert!(!init_needs_drop_of(&stateless));
+        assert!(!init_needs_drop_of(&copy_cap));
+        assert!(init_needs_drop_of(&drop_cap));
+
+        #[expect(
+            dead_code,
+            reason = "compile-time check verifying both hook initializer paths"
+        )]
+        struct BothPathsResult {
+            s_copy: (State<i32>, StateSetter<i32>),
+            s_drop: (State<usize>, StateSetter<usize>),
+            r_copy: (State<i32>, Dispatch<i32>),
+            r_drop: (State<usize>, Dispatch<usize>),
+            m_copy: Memo<i32>,
+            m_drop: Memo<usize>,
+        }
+
+        fn check_both_paths(seed: i32, label: String) -> BothPathsResult {
+            let label_for_state = label.clone();
+            let label_for_reducer = label.clone();
+            let s_copy = use_state(move || seed);
+            let s_drop = use_state(move || label_for_state.len());
+            let r_copy = use_reducer(|s: &i32, a: &i32| *s + *a, move || seed);
+            let r_drop = use_reducer(
+                |s: &usize, a: &usize| *s + *a,
+                move || label_for_reducer.len(),
+            );
+            let m_copy = use_memo(move || seed * 2, seed);
+            let m_drop = use_memo(move || label.len(), ());
+            BothPathsResult {
+                s_copy,
+                s_drop,
+                r_copy,
+                r_drop,
+                m_copy,
+                m_drop,
+            }
+        }
+        let _keep: fn(i32, String) -> BothPathsResult = check_both_paths;
+    }
 }

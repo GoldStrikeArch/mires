@@ -348,7 +348,21 @@ fn scan_leading_decl_flags(body: &[Stmt]) -> FnOptPresence {
                     }
                 }
             }
-            Stmt::Const(_, _) => {}
+            Stmt::Const(_, _) | Stmt::Loc(_) | Stmt::Comment(_) => {}
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs))
+                if matches!(
+                    rhs.as_ref(),
+                    Expr::Array(items)
+                        if matches!(
+                            items.as_slice(),
+                            [elem]
+                                if !matches!(elem, mires_jsast::jsast::ArgOrElem::Spread(_))
+                                    && matches!(elem.expr(), Expr::Ident(id) if id == name)
+                        )
+                ) =>
+            {
+                flags.set(FnOptPresence::LEADING_SINGLE_SLOT_ARRAY_INIT);
+            }
             _ => break,
         }
     }

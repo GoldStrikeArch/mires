@@ -4202,6 +4202,7 @@ mod tests {
                     signed: false,
                     width: IntWidth::W32,
                 }),
+                is_freeze: false,
             },
         });
         let func = Func {
@@ -4343,6 +4344,7 @@ mod tests {
                         Some(i) => mires_object::jir::types::JsShape::Int(i),
                         None => mires_object::jir::types::JsShape::Plain,
                     },
+                    is_freeze: false,
                 },
             }
         };

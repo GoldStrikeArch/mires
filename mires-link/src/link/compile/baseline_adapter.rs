@@ -156,6 +156,7 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -200,6 +201,7 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts: input.opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -251,6 +253,7 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
         let default_heap = HeapPlan::default();
         let ctx = Ctx {
             opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -535,6 +538,7 @@ fn load_and_build_drop_glue_helpers(
     }
     let extra_ctx = Ctx {
         opts: bcx.opts,
+        devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
         items: items_idx,
         drop_glue: drop_glue_idx,
         vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -603,6 +607,7 @@ fn build_baseline_fallback_funcs(
         let mut built = {
             let build_ctx = Ctx {
                 opts: bcx.opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items: items_idx,
                 drop_glue: drop_glue_idx,
                 vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -653,6 +658,7 @@ fn build_baseline_fallback_funcs(
             if !helper_names.is_empty() {
                 let extra_ctx = Ctx {
                     opts: bcx.opts,
+                    devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                     items: items_idx,
                     drop_glue: drop_glue_idx,
                     vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -1012,6 +1018,7 @@ fn lower_partition_miss_batch(
 
     let ctx = Ctx {
         opts,
+        devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
         items: &items_idx,
         drop_glue: &drop_glue_idx,
         vec_oob_asserts: &vec_oob_asserts,
@@ -1081,6 +1088,7 @@ fn lower_partition_miss_batch(
                 split_i64_fields: None,
                 soa: None,
                 native_map_iters: None,
+                heap: Some(&heap_state.heap),
                 string_capacity_observed: Some(heap_state.heap.string_capacity_observed()),
             },
         );

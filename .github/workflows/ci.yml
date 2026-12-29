@@ -39,8 +39,8 @@ jobs:
           sh -n scripts/install.sh
           bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
           shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
-          bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/incremental-rebuild-e2e.sh
-          shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/incremental-rebuild-e2e.sh
+          bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh scripts/incremental-rebuild-e2e.sh
+          shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh scripts/incremental-rebuild-e2e.sh
 
   deny:
     runs-on: ubuntu-latest
@@ -418,7 +418,7 @@ jobs:
           fi
       - name: Run JS bundler plugin tests & strict declaration typecheck
         run: |
-          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs packages/mires-cli/test.mjs
           node_modules/.bin/tsc --noEmit --strict --target es2022 --module esnext \
             packages/unplugin-mires/index.d.mts packages/vite-plugin-mires/index.d.mts
       - name: Run bindgen E2E suite
@@ -445,3 +445,80 @@ jobs:
         run: node oracle/react-memo/run.mjs --check
       - name: Run full DX onboarding smoke suite
         run: bash scripts/onboarding-e2e.sh
+
+  framework-browser-e2e:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: framework-browser-e2e
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - name: Pre-warm dev and release-speed abort sysroots
+        run: |
+          target/release/cargo-mires sysroot --profile dev --panic abort --panic-fmt full --mires-root "$PWD" >/dev/null
+          target/release/cargo-mires sysroot --profile release-speed --panic abort --panic-fmt minimal --mires-root "$PWD" >/dev/null
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('oracle/framework-browser-e2e/pnpm-workspace.yaml', 'oracle/framework-browser-e2e/**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ hashFiles('oracle/framework-browser-e2e/pnpm-workspace.yaml', 'oracle/framework-browser-e2e/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-chromium-
+      - name: Install framework E2E pnpm workspace dependencies
+        run: pnpm --dir oracle/framework-browser-e2e install
+      - name: Install Playwright Chromium and system dependencies
+        run: pnpm --dir oracle/framework-browser-e2e exec playwright install --with-deps chromium
+      - name: Run real-framework headless Chromium E2E suite
+        run: bash scripts/framework-browser-e2e.sh --skip-install
+
+  bindgen-real-npm-e2e:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: oracle/bindgen-real-npm/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bindgen-real-npm-e2e
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - name: Install real-npm bindgen oracle dependencies
+        run: npm --prefix oracle/bindgen-real-npm ci --ignore-scripts
+      - name: Run real-npm bindgen compile-check suite
+        run: bash scripts/bindgen-real-npm-e2e.sh --skip-install --target-dir "$PWD/target"

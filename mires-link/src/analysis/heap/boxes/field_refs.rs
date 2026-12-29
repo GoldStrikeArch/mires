@@ -261,6 +261,7 @@ pub(super) fn mark_raw_view_containers(
     root: &Root,
     path: &[Proj],
     boxed: &mut BoxedSet,
+    embeds: &mut super::AdtInlineEmbeds,
 ) {
     let mut ty = match root {
         Root::Cell(c) => match func.cells.get(*c) {
@@ -296,14 +297,14 @@ pub(super) fn mark_raw_view_containers(
                 let transparent =
                     matches!(desc.key, mires_object::jir::types::FieldKey::Transparent);
                 if !transparent && table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
-                    boxed.record(table, pod_flat, ty);
+                    boxed.record(table, pod_flat, ty, embeds);
                 }
                 ty = *field_ty;
                 variant = None;
             }
             Proj::Index(_) | Proj::ConstantIndex { .. } => {
                 if table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
-                    boxed.record(table, pod_flat, ty);
+                    boxed.record(table, pod_flat, ty, embeds);
                 }
                 let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
                     value::kind(table, ty)
@@ -320,6 +321,33 @@ pub(super) fn mark_raw_view_containers(
     }
 }
 
+/// Lifetime-independent structural discriminator for the primary generic type argument `T` of a
+/// generic ADT (such as `RcInner<T>`, `ArcInner<T>`, `Cell<T>`, `UnsafeCell<T>`, `MaybeUninit<T>`,
+/// `ManuallyDrop<T>`, `RefCell<T>`, `Option<T>`), keeping [`FieldSlotKey`] `Copy` while preventing
+/// unrelated instantiations `Wrapper<A>` and `Wrapper<B>` from colliding on one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::heap) enum SlotArgKey {
+    /// Non-generic ADT (no type arguments).
+    None,
+    Int(IntWidth, bool),
+    Float(FloatWidth),
+    Bool,
+    Char,
+    Str,
+    Slice,
+    Dyn(Option<DefinitionId>),
+    /// Nominal ADT argument with optional 2nd-level primary ADT/dyn/closure/foreign argument
+    /// (separating e.g. `RcInner<RefCell<A>>` from `RcInner<RefCell<B>>`).
+    Adt(DefinitionId, Option<DefinitionId>),
+    Ptr,
+    Fn,
+    Tuple(usize),
+    Array(u64),
+    Closure(DefinitionId),
+    Foreign(DefinitionId),
+    Opaque,
+}
+
 /// Lifetime-independent structural key for a direct non-ZST slot pointee type `F` (e.g. `i32`,
 /// `&str`, `Option<NonZeroU32>`). Borrowing a non-transparent field `f: F` out of an indirect
 /// aggregate `C` produces `{ $b: c, $o: "f" }`; if any site observes the address or ordering of a
@@ -331,19 +359,166 @@ pub(in crate::analysis::heap) enum FieldSlotKey {
     Float(FloatWidth),
     Bool,
     Char,
-    Adt(DefinitionId),
+    Adt(DefinitionId, SlotArgKey),
     PtrStr,
     PtrSlice,
     PtrDyn,
-    PtrOther,
+    PtrAdt(DefinitionId, SlotArgKey),
+    PtrInt(IntWidth, bool),
+    PtrFloat(FloatWidth),
+    PtrBool,
+    PtrChar,
+    PtrFn,
+    PtrTuple(usize),
+    PtrArray(u64),
+    PtrPtr,
+    PtrClosure(DefinitionId),
+    PtrForeign(DefinitionId),
+    PtrOpaque,
     FnPtr,
     Tuple(usize),
     Array(u64),
     Other,
 }
 
+impl FieldSlotKey {
+    /// Whether this key represents a pointer/reference field (`&T`, `*const T`, `*mut T`, or
+    /// `NonNull<T>`), conservatively matched by fail-closed [`FieldSlotKey::PtrOpaque`].
+    #[inline]
+    pub(super) const fn is_ptr(self) -> bool {
+        matches!(
+            self,
+            Self::PtrStr
+                | Self::PtrSlice
+                | Self::PtrDyn
+                | Self::PtrAdt(_, _)
+                | Self::PtrInt(_, _)
+                | Self::PtrFloat(_)
+                | Self::PtrBool
+                | Self::PtrChar
+                | Self::PtrFn
+                | Self::PtrTuple(_)
+                | Self::PtrArray(_)
+                | Self::PtrPtr
+                | Self::PtrClosure(_)
+                | Self::PtrForeign(_)
+                | Self::PtrOpaque
+        )
+    }
+}
+
 pub(super) fn is_direct_slot_pointee(table: &TypeTable, ty: TypeId) -> bool {
     !table.is_zst(ty) && !table.is_indirect(ty) && value::is_slot_pointee(table, ty)
+}
+
+fn peel_pattern_for_slot_key(table: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..8 {
+        let p = table.peeled(ty);
+        if let Some(TypeKind::Pattern(base)) = table.get(p).map(|d| &d.kind) {
+            if *base == p {
+                return p;
+            }
+            ty = *base;
+        } else {
+            return p;
+        }
+    }
+    table.peeled(ty)
+}
+
+fn slot_arg_nominal_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
+    let p = peel_pattern_for_slot_key(table, ty);
+    match table.get(p).map(|d| &d.kind)? {
+        TypeKind::Adt { def, .. }
+        | TypeKind::Closure { def, .. }
+        | TypeKind::CoroutineClosure { def, .. }
+        | TypeKind::Foreign(def) => Some(*def),
+        TypeKind::Coroutine(cd) => Some(cd.def),
+        TypeKind::Dynamic { principal, .. } => *principal,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. } => None,
+    }
+}
+
+fn slot_arg_key_of(table: &TypeTable, args: &[TypeId]) -> SlotArgKey {
+    let Some(&first) = args.first() else {
+        return SlotArgKey::None;
+    };
+    let p = peel_pattern_for_slot_key(table, first);
+    match table.get(p).map(|d| &d.kind) {
+        None => SlotArgKey::Opaque,
+        Some(kind) => match kind {
+            TypeKind::Integer { width, signed } => SlotArgKey::Int(*width, *signed),
+            TypeKind::Float(width) => SlotArgKey::Float(*width),
+            TypeKind::Bool => SlotArgKey::Bool,
+            TypeKind::Char => SlotArgKey::Char,
+            TypeKind::Str => SlotArgKey::Str,
+            TypeKind::Slice(_) => SlotArgKey::Slice,
+            TypeKind::Dynamic { principal, .. } => SlotArgKey::Dyn(*principal),
+            TypeKind::Adt {
+                def,
+                args: inner_args,
+                ..
+            } => {
+                let inner_def = inner_args
+                    .first()
+                    .and_then(|&inner_ty| slot_arg_nominal_def(table, inner_ty));
+                SlotArgKey::Adt(*def, inner_def)
+            }
+            TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => SlotArgKey::Ptr,
+            TypeKind::FnDef { .. } | TypeKind::FnPtr { .. } => SlotArgKey::Fn,
+            TypeKind::Tuple(elems) => SlotArgKey::Tuple(elems.len()),
+            TypeKind::Array { length, .. } => SlotArgKey::Array(*length),
+            TypeKind::Closure { def, .. } | TypeKind::CoroutineClosure { def, .. } => {
+                SlotArgKey::Closure(*def)
+            }
+            TypeKind::Coroutine(cd) => SlotArgKey::Closure(cd.def),
+            TypeKind::Foreign(def) => SlotArgKey::Foreign(*def),
+            TypeKind::Never | TypeKind::Pattern(_) | TypeKind::Opaque => SlotArgKey::Opaque,
+        },
+    }
+}
+
+fn ptr_pointee_slot_key(table: &TypeTable, pointee: TypeId) -> FieldSlotKey {
+    let pt = peel_pattern_for_slot_key(table, pointee);
+    match table.get(pt).map(|d| &d.kind) {
+        None => FieldSlotKey::PtrOpaque,
+        Some(kind) => match kind {
+            TypeKind::Str => FieldSlotKey::PtrStr,
+            TypeKind::Slice(_) => FieldSlotKey::PtrSlice,
+            TypeKind::Dynamic { .. } => FieldSlotKey::PtrDyn,
+            TypeKind::Adt { def, args, .. } => {
+                FieldSlotKey::PtrAdt(*def, slot_arg_key_of(table, args))
+            }
+            TypeKind::Integer { width, signed } => FieldSlotKey::PtrInt(*width, *signed),
+            TypeKind::Float(width) => FieldSlotKey::PtrFloat(*width),
+            TypeKind::Bool => FieldSlotKey::PtrBool,
+            TypeKind::Char => FieldSlotKey::PtrChar,
+            TypeKind::FnDef { .. } | TypeKind::FnPtr { .. } => FieldSlotKey::PtrFn,
+            TypeKind::Tuple(elems) => FieldSlotKey::PtrTuple(elems.len()),
+            TypeKind::Array { length, .. } => FieldSlotKey::PtrArray(*length),
+            TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => FieldSlotKey::PtrPtr,
+            TypeKind::Closure { def, .. } | TypeKind::CoroutineClosure { def, .. } => {
+                FieldSlotKey::PtrClosure(*def)
+            }
+            TypeKind::Coroutine(cd) => FieldSlotKey::PtrClosure(cd.def),
+            TypeKind::Foreign(def) => FieldSlotKey::PtrForeign(*def),
+            TypeKind::Never | TypeKind::Pattern(_) | TypeKind::Opaque => FieldSlotKey::PtrOpaque,
+        },
+    }
 }
 
 pub(super) fn field_slot_key_of(table: &TypeTable, ty: TypeId) -> FieldSlotKey {
@@ -356,33 +531,17 @@ pub(super) fn field_slot_key_of(table: &TypeTable, ty: TypeId) -> FieldSlotKey {
         TypeKind::Float(width) => FieldSlotKey::Float(*width),
         TypeKind::Bool => FieldSlotKey::Bool,
         TypeKind::Char => FieldSlotKey::Char,
-        TypeKind::Adt { def, .. } => FieldSlotKey::Adt(*def),
+        TypeKind::Adt { def, args, .. } => FieldSlotKey::Adt(*def, slot_arg_key_of(table, args)),
         TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-            match table.get(table.peeled(*pointee)).map(|d| &d.kind) {
-                None => FieldSlotKey::PtrOther,
-                Some(kind) => match kind {
-                    TypeKind::Str => FieldSlotKey::PtrStr,
-                    TypeKind::Slice(_) => FieldSlotKey::PtrSlice,
-                    TypeKind::Dynamic { .. } => FieldSlotKey::PtrDyn,
-                    TypeKind::Bool
-                    | TypeKind::Char
-                    | TypeKind::Integer { .. }
-                    | TypeKind::Float(_)
-                    | TypeKind::Never
-                    | TypeKind::Tuple(_)
-                    | TypeKind::Array { .. }
-                    | TypeKind::Reference { .. }
-                    | TypeKind::RawPointer { .. }
-                    | TypeKind::Adt { .. }
-                    | TypeKind::Pattern(_)
-                    | TypeKind::Opaque
-                    | TypeKind::FnDef { .. }
-                    | TypeKind::FnPtr { .. }
-                    | TypeKind::Closure { .. }
-                    | TypeKind::Coroutine(_)
-                    | TypeKind::CoroutineClosure { .. }
-                    | TypeKind::Foreign(_) => FieldSlotKey::PtrOther,
-                },
+            ptr_pointee_slot_key(table, *pointee)
+        }
+        TypeKind::Pattern(base) => {
+            let unpat = peel_pattern_for_slot_key(table, *base);
+            match table.get(unpat).map(|d| &d.kind) {
+                Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) => ptr_pointee_slot_key(table, *pointee),
+                _ => FieldSlotKey::Other,
             }
         }
         TypeKind::FnPtr { .. } => FieldSlotKey::FnPtr,
@@ -391,7 +550,6 @@ pub(super) fn field_slot_key_of(table: &TypeTable, ty: TypeId) -> FieldSlotKey {
         TypeKind::Str
         | TypeKind::Never
         | TypeKind::Slice(_)
-        | TypeKind::Pattern(_)
         | TypeKind::Opaque
         | TypeKind::FnDef { .. }
         | TypeKind::Dynamic { .. }
@@ -676,10 +834,11 @@ pub(super) fn insert_field_slot_containers(
     key: FieldSlotKey,
     containers: Vec<TypeId>,
     out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
+    embeds: &mut super::AdtInlineEmbeds,
 ) {
     let entry = out.entry(key).or_default();
     for c in containers {
-        entry.record(table, pod_flat, c);
+        entry.record(table, pod_flat, c, embeds);
     }
 }
 
@@ -692,9 +851,10 @@ pub(super) fn record_field_slot_containers(
     root: &Root,
     path: &[Proj],
     out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
+    embeds: &mut super::AdtInlineEmbeds,
 ) -> Option<FieldSlotKey> {
     let (key, containers) = field_slot_containers_of(func, table, root, path)?;
-    insert_field_slot_containers(table, pod_flat, key, containers, out);
+    insert_field_slot_containers(table, pod_flat, key, containers, out, embeds);
     Some(key)
 }
 
@@ -908,8 +1068,8 @@ pub(crate) fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
         .any(|p| matches!(p, Proj::Index(idx) if *idx == v))
 }
 
-/// Classification of transitive uses of a direct-slot raw pointer `*const/*mut F`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Classification of transitive uses of a raw pointer `*const/*mut F` produced by `OpKind::RawView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RawFieldPtrUseKind {
     /// Pointer may escape, cross a pointee-changing cast, or observe address/identity/ordering.
     Escapes,
@@ -921,6 +1081,14 @@ pub(super) enum RawFieldPtrUseKind {
     /// producing `RawView` with zero intervening container-mutating operations — so no enclosing
     /// container can be overwritten while the raw field pointer is live.
     SameBlockInPlace,
+    /// Every transitive use stays within the same basic block after the producing `RawView` with
+    /// zero intervening container-mutating operations and terminates exclusively in in-place
+    /// `Deref`/`StoreThrough` or safe `BorrowView { path: [Proj::Deref] }` reborrows (e.g.
+    /// `&*UnsafeCell::raw_get(&raw const self.value)` in `RefCell::try_borrow` /
+    /// `RefCell::try_borrow_mut`). Carries the resulting safe `BorrowView` `ValueId`s so direct
+    /// field-slot borrows still register `field_slot_containers` when their safe refs are not
+    /// proven `field_ref_stays_safe`.
+    SameBlockSafeReborrow(Vec<ValueId>),
 }
 
 fn is_in_place_direct_slot_intrinsic(
@@ -1330,6 +1498,123 @@ pub(super) fn classify_raw_field_ptr_uses(
     RawFieldPtrUseKind::InPlaceOnly
 }
 
+/// Classifies a same-block `RawView` result `seed` whose pointee may be direct or indirect (e.g.
+/// `UnsafeCell::raw_get(&raw const self.value)` inside `RefCell::try_borrow` / `try_borrow_mut`
+/// or `BorrowFlagCell::get` / `set`). Succeeds with `SameBlockSafeReborrow(reborrows)` iff every
+/// transitive use of the raw pointer stays in `block` strictly after `raw_op_idx` with zero
+/// intervening container mutations, never changes the peeled pointee, and consumes the raw pointer
+/// exclusively via `BorrowView([Proj::Deref])` (forming a safe `&T` / `&mut T`) or `Deref` /
+/// `StoreThrough`, with at least one `BorrowView([Proj::Deref])`.
+pub(super) fn classify_same_block_raw_to_ref_view(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    block: &RBlock,
+    raw_op_idx: usize,
+) -> Option<Vec<ValueId>> {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut queue = vec![seed];
+    let mut reborrows: Vec<ValueId> = Vec::new();
+    let mut max_use_idx = raw_op_idx;
+
+    while let Some(p) = queue.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        let p_uses = uses.val_uses.get(p.0 as usize)?;
+        for &use_site in p_uses {
+            let FieldRefUse::Op(op) = use_site else {
+                return None;
+            };
+            let pos = block.all_ops().position(|bo| std::ptr::eq(bo, op))?;
+            if pos <= raw_op_idx {
+                return None;
+            }
+            if pos > max_use_idx {
+                max_use_idx = pos;
+            }
+            match &op.kind {
+                OpKind::Copy(u) | OpKind::Move(u) if *u == p => {
+                    queue.push(op.result?);
+                }
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: u,
+                    from,
+                    to,
+                } if *u == p
+                    && !target_is_dynamic(table, *to)
+                    && matches!(
+                        (
+                            value::pointee_of(table, *from),
+                            value::pointee_of(table, *to),
+                        ),
+                        (Some(fp), Some(tp))
+                            if table.peeled(fp) == table.peeled(tp)
+                                && !table.crosses_transparent_union(fp)
+                                && !table.crosses_transparent_union(tp)
+                    ) =>
+                {
+                    queue.push(op.result?);
+                }
+                OpKind::BorrowView { root, path, .. }
+                    if matches!(root, Root::Value(rv) if *rv == p)
+                        && matches!(path.as_slice(), [Proj::Deref]) =>
+                {
+                    reborrows.push(op.result?);
+                }
+                OpKind::Deref(ptr) if *ptr == p => {}
+                OpKind::StoreThrough { ptr, v } if *ptr == p && *v != p => {}
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return None,
+            }
+        }
+    }
+
+    if reborrows.is_empty() || max_use_idx <= raw_op_idx {
+        return None;
+    }
+    let clean_intervening = block
+        .all_ops()
+        .enumerate()
+        .skip(raw_op_idx + 1)
+        .take(max_use_idx - raw_op_idx - 1)
+        .all(|(_, mid_op)| intervening_op_preserves_containers(mid_op, interns, &seen));
+    clean_intervening.then_some(reborrows)
+}
+
 /// Returns `true` iff `seed` (a raw pointer `*const/*mut F` to a direct field slot) has at least
 /// one in-place single-slot access use and NEVER escapes into any address/identity observation,
 /// call, return, or pointee-changing cast.
@@ -1339,7 +1624,10 @@ pub(super) fn raw_field_ptr_only_in_place_access(
     interns: &Interns,
     seed: ValueId,
 ) -> bool {
-    classify_raw_field_ptr_uses(uses, table, interns, seed, None) != RawFieldPtrUseKind::Escapes
+    matches!(
+        classify_raw_field_ptr_uses(uses, table, interns, seed, None),
+        RawFieldPtrUseKind::InPlaceOnly | RawFieldPtrUseKind::SameBlockInPlace
+    )
 }
 
 /// Returns `true` when `val` is a reference to the built-in `Global` allocator (`&Global` or

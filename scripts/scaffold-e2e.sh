@@ -129,7 +129,7 @@ EOF
 	cat >"$project_dir/node_modules/vite/package.json" <<'EOF'
 {
   "name": "vite",
-  "version": "6.0.0",
+  "version": "8.0.0",
   "types": "client.d.ts",
   "exports": {
     "./client": { "types": "./client.d.ts" }
@@ -235,6 +235,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+const vitePkg = JSON.parse(
+  fs.readFileSync(path.join(process.env.VITE_DIR, "package.json"), "utf8")
+);
+assert.equal(vitePkg.devDependencies?.vite, "^8.0.0", JSON.stringify(vitePkg.devDependencies));
+assert.equal(
+  vitePkg.devDependencies?.["@vitejs/plugin-react"],
+  "^6.0.0",
+  JSON.stringify(vitePkg.devDependencies)
+);
+
 const { default: miresVitePlugin } = await import(
   pathToFileURL(path.join(process.env.MIRES_ROOT, "packages", "vite-plugin-mires", "index.mjs")).href
 );
@@ -277,6 +287,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+const nextPkg = JSON.parse(
+  fs.readFileSync(path.join(process.env.NEXT_DIR, "package.json"), "utf8")
+);
+assert.equal(nextPkg.dependencies?.next, "^16.0.0", JSON.stringify(nextPkg.dependencies));
+assert.equal(nextPkg.scripts?.dev, "next dev", JSON.stringify(nextPkg.scripts));
+assert.equal(nextPkg.scripts?.build, "next build", JSON.stringify(nextPkg.scripts));
+assert.equal(nextPkg.scripts?.["dev:webpack"], "next dev --webpack", JSON.stringify(nextPkg.scripts));
+assert.equal(
+  nextPkg.scripts?.["build:webpack"],
+  "next build --webpack",
+  JSON.stringify(nextPkg.scripts)
+);
+
 const { getMiresTurbopackAliases } = await import(
   pathToFileURL(path.join(process.env.MIRES_ROOT, "packages", "unplugin-mires", "next.mjs")).href
 );
@@ -289,10 +312,48 @@ const aliases = getMiresTurbopackAliases({
   profile: "release-speed",
 });
 assert.ok(aliases["virtual:mires"]?.endsWith("demo_next.mjs"), JSON.stringify(aliases));
-assert.ok(aliases["virtual:mires/logic"]?.includes("logic"), JSON.stringify(aliases));
+const nextEntryPath = path.resolve(process.env.NEXT_DIR, aliases["virtual:mires"]);
+const nextEntryCode = fs.readFileSync(nextEntryPath, "utf8");
+assert.ok(
+  !nextEntryCode.startsWith('"use client"'),
+  "mixed Next.js virtual:mires barrel must remain server-safe (no leading \"use client\")"
+);
+const nextClientPath = path.join(path.dirname(nextEntryPath), "demo_next.client.mjs");
+assert.ok(fs.existsSync(nextClientPath), `expected synthesized RSC client boundary at ${nextClientPath}`);
+assert.ok(
+  fs.readFileSync(nextClientPath, "utf8").startsWith('"use client";\n'),
+  "synthesized RSC client boundary must start with \"use client\""
+);
 const shimPath = path.join(process.env.NEXT_DIR, "src", "mires-env.d.ts");
 const altShimPath = path.join(process.env.NEXT_DIR, "mires-env.d.ts");
 assert.ok(fs.existsSync(shimPath) || fs.existsSync(altShimPath), "expected mires-env.d.ts");
+
+// Verify explicit `use-client = true` in Cargo.toml ranks above default `withMires()` ("auto")
+// and emits `"use client";` on the primary module (fixing mixed UI+hook and client-callback crates).
+const cargoTomlPath = path.join(process.env.NEXT_DIR, "Cargo.toml");
+const origCargoToml = fs.readFileSync(cargoTomlPath, "utf8");
+try {
+  fs.writeFileSync(
+    cargoTomlPath,
+    origCargoToml.replace('use-client = "auto"', "use-client = true")
+  );
+  const alwaysAliases = getMiresTurbopackAliases({
+    crateDir: process.env.NEXT_DIR,
+    projectRoot: process.env.NEXT_DIR,
+    targetDir: process.env.TARGET_DIR,
+    cargoMiresBin: process.env.CARGO_MIRES,
+    miresRoot: process.env.MIRES_ROOT,
+    profile: "release-speed",
+  });
+  const alwaysEntryPath = path.resolve(process.env.NEXT_DIR, alwaysAliases["virtual:mires"]);
+  const alwaysEntryCode = fs.readFileSync(alwaysEntryPath, "utf8");
+  assert.ok(
+    alwaysEntryCode.startsWith('"use client";\n'),
+    `expected Cargo.toml use-client = true to survive default withMires() and emit "use client";\n${alwaysEntryCode.slice(0, 200)}`
+  );
+} finally {
+  fs.writeFileSync(cargoTomlPath, origCargoToml);
+}
 EOF
 
 install_offline_react_types "$next_dir"

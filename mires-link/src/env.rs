@@ -22,6 +22,23 @@ pub(crate) const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
 /// so the OS reclaims whole-program arenas on clean exit.
 pub(crate) const ENV_LINK_ONESHOT_EXIT: &str = "MIRES_LINK_ONESHOT_EXIT";
 
+/// Environment variable enabling automatic per-export React Server/Client splitting for mixed
+/// primary ES modules (`cargo-mires --use-client` / `mires-link --rsc-split`).
+pub(crate) const ENV_RSC_SPLIT: &str = "MIRES_RSC_SPLIT";
+
+/// Environment variable listing newline-delimited external/local import specifiers known to be
+/// React Client modules (`"use client"`), forwarded from `cargo-mires` or CLI callers.
+pub(crate) const ENV_RSC_CLIENT_SPECIFIERS: &str = "MIRES_RSC_CLIENT_SPECIFIERS";
+
+/// Environment variable pointing to a UTF-8 file of newline-delimited React Client module
+/// specifiers (`"use client"`), avoiding OS `E2BIG` limits when hundreds of local client modules
+/// exist.
+pub(crate) const ENV_RSC_CLIENT_SPECIFIERS_FILE: &str = "MIRES_RSC_CLIENT_SPECIFIERS_FILE";
+
+/// Environment variable listing newline-delimited local project directories searched when
+/// inspecting relative JS/TS/TSX imports for a leading `"use client"` directive.
+pub(crate) const ENV_RSC_LOCAL_DIRS: &str = "MIRES_RSC_LOCAL_DIRS";
+
 #[expect(
     clippy::disallowed_methods,
     reason = "crate::env is the sole sanctioned environment-read seam in mires-link"
@@ -93,6 +110,155 @@ pub(crate) fn daemon_socket_path() -> Option<PathBuf> {
 #[must_use]
 pub(crate) fn oneshot_exit_enabled() -> bool {
     read_raw(ENV_LINK_ONESHOT_EXIT).is_some_and(|raw| parse_env_bool(&raw) == Some(true))
+}
+
+/// Parsed `MIRES_RSC_SPLIT` mode controlling automatic React Server/Client boundary placement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RscSplitMode {
+    /// Disabled (`MIRES_RSC_SPLIT` unset or falsy).
+    #[default]
+    Off,
+    /// Automatic per-export splitting (`MIRES_RSC_SPLIT=1|true|on|yes|auto`):
+    /// splits mixed primary exports into server barrel + `<crate>.client.<ext>` while keeping
+    /// pure-Rust crates as Server Components.
+    Auto,
+    /// Explicit primary `"use client";` (`MIRES_RSC_SPLIT=always`):
+    /// keeps the primary module tagged `"use client";` (preserving third-party hook wrappers like
+    /// `zustand`/`swr` alongside React components) unless a primary export reaches
+    /// `react-dom/server` or all client exports are isolated into manual chunks.
+    AlwaysPrimary,
+}
+
+impl RscSplitMode {
+    #[must_use]
+    pub(crate) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub(crate) const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Auto
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Parses a raw `MIRES_RSC_SPLIT` environment value into [`RscSplitMode`].
+#[must_use]
+pub(crate) fn parse_rsc_split_mode(raw: &str) -> RscSplitMode {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("always") {
+        return RscSplitMode::AlwaysPrimary;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || parse_env_bool(trimmed) == Some(true) {
+        return RscSplitMode::Auto;
+    }
+    RscSplitMode::Off
+}
+
+/// Reads the raw `MIRES_RSC_SPLIT` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_split_raw() -> Option<String> {
+    read_raw(ENV_RSC_SPLIT)
+}
+
+/// Reads the parsed [`RscSplitMode`] from `MIRES_RSC_SPLIT`.
+#[must_use]
+pub(crate) fn rsc_split_mode() -> RscSplitMode {
+    read_raw(ENV_RSC_SPLIT)
+        .as_deref()
+        .map(parse_rsc_split_mode)
+        .unwrap_or(RscSplitMode::Off)
+}
+
+/// Reads the raw `MIRES_RSC_CLIENT_SPECIFIERS` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_client_specifiers_raw() -> Option<String> {
+    read_raw(ENV_RSC_CLIENT_SPECIFIERS)
+}
+
+/// Reads the raw `MIRES_RSC_CLIENT_SPECIFIERS_FILE` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_client_specifiers_file_raw() -> Option<String> {
+    read_raw(ENV_RSC_CLIENT_SPECIFIERS_FILE)
+}
+
+/// Parses newline-delimited client module specifiers into a deterministic sorted set.
+#[must_use]
+pub(crate) fn parse_rsc_client_specifiers(raw: &str) -> std::collections::BTreeSet<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Merges inline `MIRES_RSC_CLIENT_SPECIFIERS` with file-backed `MIRES_RSC_CLIENT_SPECIFIERS_FILE`
+/// (resolving relative file paths against `base_dir` when provided).
+pub(crate) fn resolve_rsc_client_specifiers(
+    inline_raw: Option<&str>,
+    file_raw: Option<&str>,
+    base_dir: Option<&std::path::Path>,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut specs = inline_raw
+        .map(parse_rsc_client_specifiers)
+        .unwrap_or_default();
+    if let Some(trimmed) = file_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw_path = PathBuf::from(trimmed);
+        let path = if raw_path.is_relative() {
+            base_dir.map_or(raw_path.clone(), |dir| dir.join(&raw_path))
+        } else {
+            raw_path
+        };
+        let contents = std::fs::read_to_string(&path).map_err(|err| {
+            format!(
+                "failed to read `{}` from `{ENV_RSC_CLIENT_SPECIFIERS_FILE}`: {err}",
+                path.display()
+            )
+        })?;
+        specs.extend(parse_rsc_client_specifiers(&contents));
+    }
+    Ok(specs)
+}
+
+/// Reads `MIRES_RSC_CLIENT_SPECIFIERS` and `MIRES_RSC_CLIENT_SPECIFIERS_FILE` from the current
+/// environment.
+pub(crate) fn rsc_client_specifiers() -> Result<std::collections::BTreeSet<String>, String> {
+    resolve_rsc_client_specifiers(
+        read_rsc_client_specifiers_raw().as_deref(),
+        read_rsc_client_specifiers_file_raw().as_deref(),
+        None,
+    )
+}
+
+/// Reads the raw `MIRES_RSC_LOCAL_DIRS` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_local_dirs_raw() -> Option<String> {
+    read_raw(ENV_RSC_LOCAL_DIRS)
+}
+
+/// Parses newline-delimited local search directories for `"use client"` module inspection.
+#[must_use]
+pub(crate) fn parse_rsc_local_dirs(raw: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(line);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+/// Reads `MIRES_RSC_LOCAL_DIRS` from the current environment.
+#[must_use]
+pub(crate) fn rsc_local_dirs() -> Vec<PathBuf> {
+    read_rsc_local_dirs_raw()
+        .as_deref()
+        .map(parse_rsc_local_dirs)
+        .unwrap_or_default()
 }
 
 /// Reads a test-harness environment variable not registered in [`EnvKnob`]
@@ -292,5 +458,66 @@ mod tests {
         for falsy in ["", " \t\n", "0", "false", "False", "off", "OFF", "no", "NO"] {
             assert!(!is_truthy_or_selector(falsy), "raw={falsy:?}");
         }
+    }
+
+    #[test]
+    fn resolve_rsc_client_specifiers_round_trips_500_file_backed_entries() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mires_link_rsc_specs_file_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_name = "specifiers.txt";
+        let file_path = dir.join(file_name);
+
+        let expected: std::collections::BTreeSet<String> = (0..500)
+            .map(|i| format!("./components/mod_{i:03}/widget_{i:03}.tsx"))
+            .collect();
+        let content = expected
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&file_path, &content).unwrap();
+
+        // Relative path resolved against `base_dir`, merged with an inline entry.
+        let merged = resolve_rsc_client_specifiers(
+            Some("@/inline/client_hook"),
+            Some(file_name),
+            Some(&dir),
+        )
+        .expect("file-backed specifiers must load");
+        assert_eq!(merged.len(), 501);
+        assert!(merged.contains("@/inline/client_hook"));
+        for spec in &expected {
+            assert!(merged.contains(spec), "missing specifier {spec}");
+        }
+
+        // Missing file reports an actionable error instead of silently succeeding.
+        let err = resolve_rsc_client_specifiers(None, Some("does-not-exist.txt"), Some(&dir))
+            .expect_err("missing specifiers file must fail");
+        assert!(err.contains(ENV_RSC_CLIENT_SPECIFIERS_FILE), "{err}");
+
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort temp cleanup.
+        }
+    }
+
+    #[test]
+    fn parse_rsc_split_mode_distinguishes_off_auto_and_always() {
+        assert_eq!(parse_rsc_split_mode("0"), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode("false"), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode("off"), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode(""), RscSplitMode::Off);
+        assert_eq!(parse_rsc_split_mode("1"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("true"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("auto"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("AUTO"), RscSplitMode::Auto);
+        assert_eq!(parse_rsc_split_mode("always"), RscSplitMode::AlwaysPrimary);
+        assert_eq!(parse_rsc_split_mode("ALWAYS"), RscSplitMode::AlwaysPrimary);
     }
 }

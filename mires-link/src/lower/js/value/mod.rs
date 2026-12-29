@@ -12,7 +12,7 @@ mod zero;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 
@@ -90,6 +90,12 @@ pub struct FlatPlans<'a> {
     pub split_i64_fields: Option<&'a BTreeSet<(TypeId, u32)>>,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
+    /// Whole-program committed native map/set `TypeId`s (`None` falls back to runtime guards).
+    pub(crate) committed_collections:
+        Option<&'a BTreeMap<TypeId, crate::lower::semantic_ops::map::NativeCollectionKind>>,
+    /// Final post-Phase-O [`crate::analysis::heap::HeapPlan`] (authoritative for committed
+    /// `BareArr` vs boxed `{ buf, len }` `Vec` representations; `None` falls back to guards).
+    pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
     /// When `Some(false)`, `HeapPlan::string_capacity_observed()` is false so `NativeString`
     /// clones emit single-field `{ s: v.s }`; `None` or `Some(true)` keeps `{ s: v.s, cap: v.cap }`.
     pub string_capacity_observed: Option<bool>,

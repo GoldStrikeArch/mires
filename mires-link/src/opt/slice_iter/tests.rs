@@ -2911,3 +2911,257 @@ fn scalarized_slice_any_parameterized_exit_lowers_and_rejects_tainted_exit_arg()
         "tainted cursor pointer in exit_target.args must fail closed"
     );
 }
+
+#[test]
+fn scalarized_slice_loop_with_switch_preheader_and_invoke_backedge_lowers_and_fails_closed() {
+    use crate::jir::repr::InvokeOp;
+    use crate::jir::semantic::DropGlue;
+
+    let tbl = table();
+    let build_loop = |escape_in_unwind: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: if escape_in_unwind { 7702 } else { 7701 },
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![REF_SLICE, BOOL],
+                result: USIZE,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let driver = b.block();
+        let call_bb = b.block();
+        let unwind_bb = b.block();
+        let exit = b.block();
+
+        let slice = b.param(REF_SLICE, O);
+        let run_flag = b.param(BOOL, O);
+        let raw = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(slice),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_U8,
+            O,
+        );
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            USIZE,
+            O,
+        );
+        let end = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: raw,
+                r: len,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let zero = constant(&mut b, entry, 0);
+        // Guarded `Switch` preheader directly entering `header` on arm 1!
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: run_flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(
+                    1,
+                    BlockTarget::new(header, vec![raw, zero]),
+                )],
+                default: BlockTarget::new(exit, vec![zero]),
+            },
+        );
+
+        let cur_param = b.block_param(header, RAW_U8, O);
+        let acc_param = b.block_param(header, USIZE, O);
+        b.effect(
+            header,
+            OpKind::Drop {
+                root: Root::Value(cur_param),
+                path: vec![Proj::Deref],
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        let is_eq = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: cur_param,
+                r: end,
+                ty: RAW_U8,
+            },
+            BOOL,
+            O,
+        );
+        let not_done = b.op(
+            header,
+            OpKind::Unary {
+                op: UnaryOp::Not,
+                v: is_eq,
+                ty: BOOL,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: not_done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, driver)],
+                default: BlockTarget::new(exit, vec![acc_param]),
+            },
+        );
+
+        let one = constant(&mut b, driver, 1);
+        let next_ptr = b.op(
+            driver,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: cur_param,
+                r: one,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let item_ref = b.op(
+            driver,
+            OpKind::BorrowView {
+                root: Root::Value(cur_param),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let byte = b.op(driver, OpKind::Deref(item_ref), U8, O);
+        let thresh = b.op(
+            driver,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W8,
+            }),
+            U8,
+            O,
+        );
+        let keep = b.op(
+            driver,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: byte,
+                r: thresh,
+                ty: U8,
+            },
+            BOOL,
+            O,
+        );
+        // Filter branch: skipped elements loop directly back; matching elements invoke a callee
+        // whose `normal` edge is an `RTerm::Invoke` backedge to `header`!
+        b.terminate(
+            driver,
+            RTerm::Switch {
+                scrut: keep,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, call_bb)],
+                default: BlockTarget::new(header, vec![next_ptr, acc_param]),
+            },
+        );
+
+        let next_acc = b.value(USIZE, O);
+        let invoke_op = InvokeOp::try_from_op(Op {
+            result: Some(next_acc),
+            origin: O,
+            kind: OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 888,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(1),
+                },
+                args: vec![item_ref, acc_param],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        })
+        .expect("valid invoke op");
+        let after_call = b.block();
+        b.terminate(
+            call_bb,
+            RTerm::Invoke {
+                op: Box::new(invoke_op),
+                normal: BlockTarget::bare(after_call),
+                unwind: BlockTarget::new(
+                    unwind_bb,
+                    if escape_in_unwind {
+                        vec![cur_param]
+                    } else {
+                        Vec::new()
+                    },
+                ),
+            },
+        );
+        b.terminate(
+            after_call,
+            RTerm::Goto(BlockTarget::new(header, vec![next_ptr, next_acc])),
+        );
+        if escape_in_unwind {
+            let escaped = b.block_param(unwind_bb, RAW_U8, O);
+            b.terminate(unwind_bb, RTerm::Throw(Some(escaped)));
+        } else {
+            b.terminate(unwind_bb, RTerm::Throw(None));
+        }
+
+        let res_param = b.block_param(exit, USIZE, O);
+        b.terminate(exit, RTerm::Return(Some(res_param)));
+        b.finish()
+    };
+
+    // Positive: Switch preheader + negated header + Invoke backedge lowers cleanly and passes
+    // SliceCursorLoop witness verification!
+    let mut good = build_loop(false);
+    good.verify(&tbl).expect("good pre verify");
+    let loops = run(&mut good, &tbl);
+    assert_eq!(
+        loops.len(),
+        1,
+        "Switch-preheader + Invoke-backedge slice loop must lower to SMI cursor"
+    );
+    let witnesses = vec![loops[0].to_witness()];
+    crate::opt::witness::check_anchored(&witnesses, &good, &tbl)
+        .expect("SliceCursorLoop witness must verify after Switch preheader split");
+    crate::opt::dce::run(&mut good, &tbl);
+    good.verify(&tbl).expect("good post verify");
+
+    // Negative (fail-closed): tainted cursor pointer escaping on Invoke unwind edge MUST refuse!
+    let mut bad = build_loop(true);
+    bad.verify(&tbl).expect("bad pre verify");
+    assert!(
+        run(&mut bad, &tbl).is_empty(),
+        "Invoke unwind edge escaping cursor pointer must fail closed"
+    );
+}

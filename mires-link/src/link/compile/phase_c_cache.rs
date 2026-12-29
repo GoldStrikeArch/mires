@@ -2942,6 +2942,7 @@ mod tests {
         let sentinel_err = JsName::new("$err".to_owned());
         let ctx = Ctx {
             opts: &opts,
+            devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
             items: &items,
             drop_glue: &drop_glue,
             vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -4672,6 +4673,7 @@ mod tests {
                            meta: Option<&CachedOptPostMeta>| {
             let ctx = Ctx {
                 opts: &opts,
+                devirt_policy: crate::link::DevirtWorldPolicy::WholeProgram,
                 items: &items,
                 drop_glue: &drop_glue,
                 vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
@@ -5163,6 +5165,7 @@ mod tests {
                 needs_clone: false,
                 crosses_transparent_union: false,
                 byte_element: false,
+                is_freeze: true,
                 shape: JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
@@ -5184,6 +5187,7 @@ mod tests {
                 needs_clone: false,
                 crosses_transparent_union: false,
                 byte_element: false,
+                is_freeze: true,
                 shape: JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W64,

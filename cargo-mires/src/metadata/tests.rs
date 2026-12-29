@@ -64,7 +64,7 @@ fn metadata_overrides_defaults_and_cli_overrides_metadata() {
         dts: Some(true),
         source_map: Some(false),
         boundary_checks: Some(false),
-        use_client: Some(true),
+        use_client: Some(crate::cli::UseClientMode::Always),
         profile: Some(Profile::ReleaseSize),
         ecma_target: Some(EcmaTarget::Es2020),
         out_dir: Some("dist".to_owned()),
@@ -1246,6 +1246,112 @@ fn parses_and_resolves_js_dir_metadata_kebab_and_snake_case() {
     )
     .unwrap();
     assert_eq!(ctx.js_dir, Some(PathBuf::from("/ws").join("shop ui")));
+}
+
+#[test]
+fn parses_three_state_use_client_metadata() {
+    use crate::cli::UseClientMode;
+
+    let m_true = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": true }
+    }))
+    .unwrap();
+    assert_eq!(m_true.use_client, Some(UseClientMode::Always));
+
+    let m_false = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": false }
+    }))
+    .unwrap();
+    assert_eq!(m_false.use_client, Some(UseClientMode::Off));
+
+    let m_auto = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": "auto" }
+    }))
+    .unwrap();
+    assert_eq!(m_auto.use_client, Some(UseClientMode::Auto));
+
+    let m_always = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use_client": "always" }
+    }))
+    .unwrap();
+    assert_eq!(m_always.use_client, Some(UseClientMode::Always));
+
+    let m_off = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": "off" }
+    }))
+    .unwrap();
+    assert_eq!(m_off.use_client, Some(UseClientMode::Off));
+
+    let err = parse_mires_metadata(&serde_json::json!({
+        "mires": { "use-client": "sometimes" }
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("use-client"), "{err}");
+}
+
+#[test]
+fn use_client_resolution_precedence_honors_explicit_cli_over_metadata_over_default() {
+    use crate::cli::UseClientMode;
+
+    let manifest = Path::new("/ws/crate");
+    let target = Path::new("/ws/target");
+
+    let meta_true = MiresMetadata {
+        use_client: Some(UseClientMode::Always),
+        ..Default::default()
+    };
+    let meta_none = MiresMetadata::default();
+    let meta_off = MiresMetadata {
+        use_client: Some(UseClientMode::Off),
+        ..Default::default()
+    };
+
+    // 1. `--use-client-default=auto` (Next.js plugin default) yields to `Cargo.toml` `use-client = true`.
+    let cli_default_auto = BuildCliOptions {
+        emit: BuildOverrides {
+            use_client_default: Some(UseClientMode::Auto),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolved = merge_config(&cli_default_auto, &meta_true, manifest, target).unwrap();
+    assert_eq!(resolved.use_client, UseClientMode::Always);
+
+    // 2. `--use-client-default=auto` yields to `Cargo.toml` `use-client = false`.
+    let resolved_off = merge_config(&cli_default_auto, &meta_off, manifest, target).unwrap();
+    assert_eq!(resolved_off.use_client, UseClientMode::Off);
+
+    // 3. `--use-client-default=auto` activates `Auto` when `Cargo.toml` omits `use-client`.
+    let resolved_auto = merge_config(&cli_default_auto, &meta_none, manifest, target).unwrap();
+    assert_eq!(resolved_auto.use_client, UseClientMode::Auto);
+
+    // 4. Explicit CLI `--no-use-client` / `--use-client=auto` overrides `Cargo.toml` `use-client = true`.
+    let cli_explicit_off = BuildCliOptions {
+        emit: BuildOverrides {
+            use_client: Some(UseClientMode::Off),
+            use_client_default: Some(UseClientMode::Auto),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolved_cli_off = merge_config(&cli_explicit_off, &meta_true, manifest, target).unwrap();
+    assert_eq!(resolved_cli_off.use_client, UseClientMode::Off);
+
+    let cli_explicit_auto = BuildCliOptions {
+        emit: BuildOverrides {
+            use_client: Some(UseClientMode::Auto),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolved_cli_auto = merge_config(&cli_explicit_auto, &meta_true, manifest, target).unwrap();
+    assert_eq!(resolved_cli_auto.use_client, UseClientMode::Auto);
+
+    // 5. Neither CLI, metadata, nor default -> `Off`.
+    let resolved_none =
+        merge_config(&BuildCliOptions::default(), &meta_none, manifest, target).unwrap();
+    assert_eq!(resolved_none.use_client, UseClientMode::Off);
 }
 
 #[test]

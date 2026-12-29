@@ -118,6 +118,13 @@ impl From<JsObject> for Style {
     }
 }
 
+impl From<&Style> for JsValue {
+    #[inline(always)]
+    fn from(style: &Style) -> Self {
+        (*style).as_value()
+    }
+}
+
 impl IntoPropValue for Style {
     #[inline(always)]
     fn into_prop_value(self) -> JsValue {
@@ -392,7 +399,28 @@ impl From<Classes> for String {
     }
 }
 
+impl From<Classes> for JsValue {
+    #[inline(always)]
+    fn from(classes: Classes) -> Self {
+        Self::erase(classes.as_str())
+    }
+}
+
+impl From<&Classes> for JsValue {
+    #[inline(always)]
+    fn from(classes: &Classes) -> Self {
+        Self::erase(classes.as_str())
+    }
+}
+
 impl IntoPropValue for Classes {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoPropValue for &Classes {
     #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         JsValue::erase(self.as_str())

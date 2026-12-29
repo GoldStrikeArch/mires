@@ -2,12 +2,15 @@
 
 use crate::jir::decline::OpClass;
 use crate::opt::dynamic_witness::{self, WitnessPass};
-use mires_jir_ssa::repr::{Carrier, CellId, OpKind, Proj, RBlockId, Root, ValueId};
+use mires_jir_ssa::repr::{Carrier, CellId, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
-use mires_object::jir::semantic::{CastKind, ConstTree, GlobalReference};
+use mires_object::jir::semantic::{
+    CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, StandardOperation,
+};
 use mires_object::jir::types::{
     AdtKind, EnumRepr, FieldKey, IntRepr, PointerForm, RepresentationCandidate, TypeId, TypeKind,
+    TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -1315,6 +1318,11 @@ impl Intrinsic<'_, '_> {
         }
         match value::kind(table, inner) {
             Some(TypeKind::Integer { .. }) => {
+                let target_a = const_type_id_target_ty(self.cx, self.args[0]);
+                let target_b = const_type_id_target_ty(self.cx, self.args[1]);
+                if let Some(outcome) = self.try_lower_dyn_any_type_id_eq(target_a, target_b)? {
+                    return Ok(Some(outcome));
+                }
                 let a = apply_field_keys(self.cx.interns, self.arg(0)?, &a_keys);
                 let b = apply_field_keys(self.cx.interns, self.arg(1)?, &b_keys);
                 Ok(Some(Outcome::Value(jsast::binary(BinOp::StrictEq, a, b))))
@@ -1339,14 +1347,23 @@ impl Intrinsic<'_, '_> {
                 };
                 let allow_scalar_int = lane_pointee.is_none() && allow_unsigned_const;
                 let const_a = allow_unsigned_const
-                    .then(|| const_type_id_u32_words(self.cx, self.args[0], len, allow_scalar_int))
+                    .then(|| const_type_id_info(self.cx, self.args[0], len, allow_scalar_int))
                     .flatten();
                 let const_b = allow_unsigned_const
-                    .then(|| const_type_id_u32_words(self.cx, self.args[1], len, allow_scalar_int))
+                    .then(|| const_type_id_info(self.cx, self.args[1], len, allow_scalar_int))
                     .flatten();
-                if let (Some(wa), Some(wb)) = (&const_a, &const_b) {
-                    return Ok(Some(Outcome::Value(jsast::boolean(wa == wb))));
+                if let (Some(ca), Some(cb)) = (&const_a, &const_b) {
+                    return Ok(Some(Outcome::Value(jsast::boolean(ca.words == cb.words))));
                 }
+                if let Some(outcome) = self.try_lower_dyn_any_type_id_eq(
+                    const_a.as_ref().and_then(|c| c.target_ty),
+                    const_b.as_ref().and_then(|c| c.target_ty),
+                )? {
+                    return Ok(Some(outcome));
+                }
+
+                let const_a = const_a.map(|c| c.words);
+                let const_b = const_b.map(|c| c.words);
 
                 let arr_a = if const_a.is_none() {
                     let arg0 = self.arg(0)?;
@@ -1371,6 +1388,16 @@ impl Intrinsic<'_, '_> {
                     None
                 };
 
+                let a_numeric_only = const_a.is_some()
+                    || lane_pointee.is_some_and(|pt| {
+                        type_id_operand_is_pure_numeric(self.cx, self.args[0], pt)
+                    });
+                let b_numeric_only = const_b.is_some()
+                    || lane_pointee.is_some_and(|pt| {
+                        type_id_operand_is_pure_numeric(self.cx, self.args[1], pt)
+                    });
+                let numeric_only_eq = lane_pointee.is_none() || (a_numeric_only && b_numeric_only);
+
                 let not_number = |e: Expr| {
                     jsast::binary(
                         BinOp::StrictNe,
@@ -1385,7 +1412,7 @@ impl Intrinsic<'_, '_> {
                             let x = jsast::index(aa.clone(), jsast::num(i as f64));
                             let c = jsast::num(f64::from(wb[i]));
                             let direct = jsast::binary(BinOp::StrictEq, x.clone(), c.clone());
-                            if let Some(pointee) = lane_pointee {
+                            if let Some(pointee) = lane_pointee.filter(|_| !numeric_only_eq) {
                                 let addr_eq = jsast::binary(
                                     BinOp::StrictEq,
                                     jsast::u32_wrap(self.cx.ptr_addr(pointee, x.clone())),
@@ -1404,7 +1431,7 @@ impl Intrinsic<'_, '_> {
                             let y = jsast::index(bb.clone(), jsast::num(i as f64));
                             let c = jsast::num(f64::from(wa[i]));
                             let direct = jsast::binary(BinOp::StrictEq, y.clone(), c.clone());
-                            if let Some(pointee) = lane_pointee {
+                            if let Some(pointee) = lane_pointee.filter(|_| !numeric_only_eq) {
                                 let addr_eq = jsast::binary(
                                     BinOp::StrictEq,
                                     jsast::u32_wrap(self.cx.ptr_addr(pointee, y.clone())),
@@ -1423,7 +1450,7 @@ impl Intrinsic<'_, '_> {
                             let x = jsast::index(aa.clone(), jsast::num(i as f64));
                             let y = jsast::index(bb.clone(), jsast::num(i as f64));
                             let direct = jsast::binary(BinOp::StrictEq, x.clone(), y.clone());
-                            if let Some(pointee) = lane_pointee {
+                            if let Some(pointee) = lane_pointee.filter(|_| !numeric_only_eq) {
                                 let addr_eq = jsast::binary(
                                     BinOp::StrictEq,
                                     jsast::u32_wrap(self.cx.ptr_addr(pointee, x.clone())),
@@ -1451,6 +1478,53 @@ impl Intrinsic<'_, '_> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Lowers `type_id_eq(<dyn core::any::Any>::type_id(fat), TypeId::of::<T>())` directly to
+    /// vtable pointer identity `fat.$m === vt_T` when `T`'s exact `(T, Some(Any))` vtable is
+    /// uniquely resolved and unsplit by `fat_region`.
+    ///
+    /// Fails closed (returns `Ok(None)`) whenever unoptimized, when `core::any::Any` cannot be
+    /// authenticated against rustc-tagged `core` items, when `(T, Some(Any))` is absent from
+    /// `plans.vtables` (never folds absence to `false` under partial ThinLTO/test indexes), when
+    /// `fat_region` may have cloned the vtable into `$fstr`, or when `fat` cannot be resolved to a
+    /// non-inline baseline `&dyn Any` fat-pointer local.
+    fn try_lower_dyn_any_type_id_eq(
+        &mut self,
+        const_target_a: Option<TypeId>,
+        const_target_b: Option<TypeId>,
+    ) -> Res<Option<Outcome>> {
+        if !self.cx.opts.is_optimized() {
+            return Ok(None);
+        }
+        let (dyn_val, target_ty) = match (const_target_a, const_target_b) {
+            (Some(target_ty), None) => (self.args[1], target_ty),
+            (None, Some(target_ty)) => (self.args[0], target_ty),
+            _ => return Ok(None),
+        };
+        let Some((fat_arg, principal)) = match_authenticated_dyn_any_type_id_call(self.cx, dyn_val)
+        else {
+            return Ok(None);
+        };
+        // Exact concrete `TypeId` lookup only (never `table.peeled(target_ty)` so
+        // `#[repr(transparent)]` wrappers cannot alias their inner type's vtable).
+        let Some(vt_name) = self.cx.plans.vtables.get(&(target_ty, Some(principal))) else {
+            return Ok(None);
+        };
+        if vt_name.ends_with("$fstr")
+            || ((self.cx.plans.heap.fat_str() || self.cx.is_fat_str())
+                && ty_may_carry_str(self.cx.table, target_ty))
+        {
+            return Ok(None);
+        }
+        let Some(meta_expr) = resolve_dyn_any_meta_expr(self.cx, fat_arg, principal)? else {
+            return Ok(None);
+        };
+        Ok(Some(Outcome::Value(jsast::binary(
+            BinOp::StrictEq,
+            meta_expr,
+            jsast::id(vt_name.clone()),
+        ))))
     }
 
     /// `size_of_val` / `align_of_val`, whose answer depends on a fat pointer's metadata.
@@ -1774,12 +1848,9 @@ impl Intrinsic<'_, '_> {
         let ptr_val = self.args.first().copied();
         let is_direct = ptr_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let ptr = self.arg(0)?;
+        let ptr_summary = self.cx.ptr_summary_of_val_or_expr(ptr_val, &ptr);
         if !is_direct
-            && self
-                .cx
-                .ptr_summary_of_val_or_expr(ptr_val, &ptr)
-                .world
-                .is_world2_linear()
+            && ptr_summary.world.is_world2_linear()
             && crate::analysis::ptr_world::w2_byte_array_shape(self.cx.table, pointee).is_some()
         {
             return Ok(self.cx.emit_world2_byte_array_read(ptr, pointee));
@@ -1789,16 +1860,320 @@ impl Intrinsic<'_, '_> {
                 return Ok(inlined);
             }
         }
+        let elide_clone = !is_direct
+            && self.cx.opts.is_optimized()
+            && self.cx.table.needs_clone(pointee)
+            && !ptr_summary.world.is_world2_linear()
+            && !ptr_summary.world.needs_w2_guard()
+            && !ptr_summary.byte_view.raw_byte_derefs()
+            && self.can_elide_overwritten_read_via_copy(pointee, ptr_val);
         let read = if is_direct {
             ptr
         } else {
             self.cx.deref_read_val(pointee, ptr, ptr_val)
         };
-        Ok(if self.cx.table.needs_clone(pointee) {
-            self.cx.clone_value(pointee, read)
+        Ok(if self.cx.table.needs_clone(pointee) && !elide_clone {
+            self.cx
+                .clone_value_for_heap(pointee, read, value::ClonePolicy::Speed)
         } else {
             read
         })
+    }
+
+    /// Returns `true` when `read_via_copy(p)` (e.g. inlined `mem::replace` / `Option::take`) is
+    /// immediately followed in the same basic block by a reference-replacing overwrite of the exact
+    /// same slot (`write_via_move`, `StoreThrough`, `SetField`, or `CellStore`) with zero
+    /// intervening reads, calls, or aliasing uses of the result, so transferring the JS object
+    /// reference directly without `clone_value` is 100% sound.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed same-block overwrite and replaceable-slot verifier for read_via_copy clone elision"
+    )]
+    fn can_elide_overwritten_read_via_copy(
+        &self,
+        pointee: TypeId,
+        ptr_val: Option<ValueId>,
+    ) -> bool {
+        use mires_object::jir::semantic::{BinaryOp, CallSemantic, DropGlue, StandardOperation};
+
+        let (Some(res), Some(p1)) = (self.result, ptr_val) else {
+            return false;
+        };
+        // Never elide if expression fusion inlined `res` past the read site.
+        if self.cx.is_inline(res) {
+            return false;
+        }
+        let table = self.cx.table;
+        if !value::is_slot_pointee(table, pointee)
+            || table.crosses_transparent_union(pointee)
+            || self.cx.soa_layout(pointee).is_some()
+            || self.cx.flat_array_shape(pointee).is_some()
+            || self.cx.pod_flat_layout(pointee).is_some()
+        {
+            return false;
+        }
+        // When `pointee` is indirect, overwriting through a bare thin pointer mutates the object
+        // in place (`overwrite_indirect`); elision is ONLY sound when `can_direct_plain_store`
+        // holds AND the pointer targets a genuine replaceable slot (`base[idx] = v` /
+        // `base.field = v` / cell variable rebind).
+        let needs_replaceable_slot = table.is_indirect(pointee);
+        if needs_replaceable_slot && !self.cx.can_direct_plain_store(pointee) {
+            return false;
+        }
+
+        // Trace `v` through pure pointer identity wrappers (`Copy`/`Move`/`PtrToPtr`/`Subtype`).
+        let peel_ptr = |mut v: ValueId| -> ValueId {
+            for _ in 0..8 {
+                let Some(def) = self.cx.def_of(v) else {
+                    break;
+                };
+                match def.kind {
+                    OpKind::Copy(inner)
+                    | OpKind::Move(inner)
+                    | OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: inner,
+                        ..
+                    } => v = inner,
+                    _ => break,
+                }
+            }
+            v
+        };
+
+        // Resolve the canonical `(Root, &[Proj])` of a `BorrowView`/`RawView`, if any.
+        let view_place = |v: ValueId| -> Option<(Root, &[Proj])> {
+            let def = self.cx.def_of(peel_ptr(v))?;
+            match &def.kind {
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    Some((*root, path.as_slice()))
+                }
+                _ => None,
+            }
+        };
+
+        let same_ptr = |a: ValueId, b: ValueId| -> bool {
+            let pa = peel_ptr(a);
+            let pb = peel_ptr(b);
+            if pa == pb {
+                return true;
+            }
+            matches!((view_place(pa), view_place(pb)), (Some((ra, path_a)), Some((rb, path_b))) if ra == rb && path_a == path_b)
+        };
+
+        // Proves that `write_via_move(p)` / `StoreThrough(p)` emits a reference-replacing slot
+        // assignment (`base[idx] = v` or `base.field = v`) rather than in-place `overwrite_indirect`.
+        let is_replaceable_indirect_slot = |p: ValueId| -> bool {
+            let root_p = peel_ptr(p);
+            let Some(def) = self.cx.def_of(root_p) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    let Some(last) = path.last() else {
+                        return false;
+                    };
+                    let mut cur_ty = match *root {
+                        Root::Value(v) => self.cx.func.values[v].ty,
+                        Root::Cell(c) => self.cx.func.cells[c].ty,
+                    };
+                    for step in &path[..path.len() - 1] {
+                        cur_ty = match step {
+                            Proj::Deref => {
+                                let Some(pt) = value::pointee_of(table, table.peeled(cur_ty))
+                                else {
+                                    return false;
+                                };
+                                pt
+                            }
+                            Proj::Field { ty, .. } => *ty,
+                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                match value::kind(table, table.peeled(cur_ty)) {
+                                    Some(
+                                        TypeKind::Array { element, .. } | TypeKind::Slice(element),
+                                    ) => *element,
+                                    _ => return false,
+                                }
+                            }
+                            Proj::Downcast { .. } | Proj::Subslice { .. } => cur_ty,
+                        };
+                    }
+                    let parent_peeled = table.peeled(cur_ty);
+                    if table.transparent_field(cur_ty).is_some()
+                        || table.crosses_transparent_union(cur_ty)
+                        || self.cx.soa_layout(parent_peeled).is_some()
+                        || self.cx.pod_flat_layout(parent_peeled).is_some()
+                        || self.cx.flat_i64_array_info(parent_peeled).is_some()
+                        || self
+                            .cx
+                            .flat_fields_plan()
+                            .is_some_and(|fp| fp.get(table, parent_peeled).is_some())
+                    {
+                        return false;
+                    }
+                    match last {
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => matches!(
+                            value::kind(table, parent_peeled),
+                            Some(TypeKind::Array { .. } | TypeKind::Slice(_))
+                        ),
+                        Proj::Field { .. } => match value::kind(table, parent_peeled) {
+                            Some(
+                                TypeKind::Tuple(_)
+                                | TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                },
+                            ) => true,
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { .. },
+                                ..
+                            }) => matches!(
+                                table.enum_repr(parent_peeled),
+                                Some(
+                                    EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag {
+                                        fieldless: false,
+                                    }) | EnumRepr::Specialized(
+                                        mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                                            fieldless: false,
+                                        }
+                                    )
+                                )
+                            ),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    ..
+                } => true,
+                OpKind::Intrinsic { name, .. } => matches!(
+                    self.cx.interns.str(*name),
+                    Some("offset" | "arith_offset" | "slice_get_unchecked")
+                ),
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                    ..
+                } => true,
+                _ => false,
+            }
+        };
+
+        // Locate `(block_id, op_idx)` of this `read_via_copy` op.
+        let mut loc: Option<(RBlockId, usize)> = None;
+        'find: for (bb, block) in self.cx.func.blocks.iter_enumerated() {
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                if op.result == Some(res) {
+                    loc = Some((bb, oi));
+                    break 'find;
+                }
+            }
+        }
+        let Some((bb, op_idx)) = loc else {
+            return false;
+        };
+        let pointee_peeled = table.peeled(pointee);
+        let ops = &self.cx.func.blocks[bb].plain_ops;
+        for later in &ops[op_idx + 1..] {
+            // Check if `later` is a matching reference-replacing overwrite of `p1`.
+            let mut uses_res = false;
+            later.kind.for_each_use(|u| {
+                if u == res {
+                    uses_res = true;
+                }
+            });
+            if uses_res {
+                return false;
+            }
+            match &later.kind {
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } if matches!(
+                    self.cx.interns.str(*name),
+                    Some(
+                        "write_via_move"
+                            | "volatile_store"
+                            | "unaligned_volatile_store"
+                            | "nontemporal_store"
+                    )
+                ) =>
+                {
+                    let same_ty = types
+                        .first()
+                        .is_some_and(|&t| table.peeled(t) == pointee_peeled);
+                    let same_dst = args.first().is_some_and(|&p2| same_ptr(p1, p2));
+                    if same_ty && same_dst {
+                        return !needs_replaceable_slot || is_replaceable_indirect_slot(p1);
+                    }
+                    return false;
+                }
+                OpKind::StoreThrough { ptr: p2, .. } => {
+                    let same_ty =
+                        value::pointee_of(table, table.peeled(self.cx.func.values[*p2].ty))
+                            .is_some_and(|t| table.peeled(t) == pointee_peeled);
+                    if same_ty && same_ptr(p1, *p2) {
+                        return !needs_replaceable_slot || is_replaceable_indirect_slot(p1);
+                    }
+                    return false;
+                }
+                OpKind::CellStore { cell, .. } => {
+                    if let Some((Root::Cell(c), [])) = view_place(p1) {
+                        if c == *cell && table.peeled(self.cx.func.cells[c].ty) == pointee_peeled {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                OpKind::SetField {
+                    base,
+                    variant,
+                    field,
+                    ..
+                } => {
+                    if let Some((Root::Value(b), path)) = view_place(p1) {
+                        let path_matches = match (variant, path) {
+                            (None, [Proj::Field { field: pf, ty }]) => {
+                                *pf == *field && table.peeled(*ty) == pointee_peeled
+                            }
+                            (
+                                Some(v),
+                                [Proj::Downcast { variant: dv, .. }, Proj::Field { field: pf, ty }],
+                            ) => *dv == *v && *pf == *field && table.peeled(*ty) == pointee_peeled,
+                            _ => false,
+                        };
+                        if b == *base && path_matches {
+                            return !needs_replaceable_slot || is_replaceable_indirect_slot(p1);
+                        }
+                    }
+                    return false;
+                }
+                // Pure, non-throwing, non-memory-reading ops (e.g. building the replacement
+                // value or casting `p` before the immediate write) may sit between `read_via_copy`
+                // and the overwrite.
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::VtableEq { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Binary { op: bin, .. } if !matches!(bin, BinaryOp::Div | BinaryOp::Rem) => {
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// `typed_swap_nonoverlapping(x, y)`: exchange the two pointees.
@@ -2585,20 +2960,83 @@ fn apply_field_keys(
     expr
 }
 
-fn const_type_id_u32_words(
+/// Returns `true` when closed-world pointer-world facts prove that every lane of `TypeId` operand
+/// `val` is a plain numeric hash word (produced by `TypeId::of::<T>()`), so `type_id_eq` can emit
+/// direct `===` without a cold `typeof !== "number" && __rt.addr(...)` provenance fallback.
+///
+/// Fails closed whenever unoptimized, when the lane pointee is non-ZST, when `val` is locally
+/// constructed via `Aggregate`/`Repeat`/`Transmute`/`PointerWithExposedProvenance`/non-u32 `Const`,
+/// or when `ptr_summary_of_val(Some(val))` allows raw-byte reinterpretation, int-to-ptr, raw
+/// allocations, or non-`World1Managed` pointers (including conservative global fallback when no
+/// per-function `ptr_world` summary is available).
+fn type_id_operand_is_pure_numeric(cx: &JsCx<'_>, mut val: ValueId, lane_pointee: TypeId) -> bool {
+    if !cx.opts.is_optimized() || !cx.table.is_zst(lane_pointee) {
+        return false;
+    }
+    for _ in 0..8 {
+        let Some(op) = cx.def_of(val) else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != val => val = *inner,
+            OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Const(_)
+            | OpKind::Cast {
+                kind: CastKind::Transmute | CastKind::PointerWithExposedProvenance,
+                ..
+            } => return false,
+            _ => break,
+        }
+    }
+    let summary = cx.ptr_summary_of_val(Some(val));
+    summary.world == crate::analysis::ptr_world::PtrWorldKind::World1Managed
+        && !summary.has_int_to_ptr
+        && !summary.may_be_raw_alloc
+        && !summary.touches_raw_bytes
+        && !summary.byte_view.raw_byte_derefs()
+}
+
+struct ConstTypeIdInfo {
+    target_ty: Option<TypeId>,
+    words: Vec<u32>,
+}
+
+fn const_type_id_info(
     cx: &JsCx<'_>,
     mut v: ValueId,
     expected_len: usize,
     allow_scalar_int: bool,
-) -> Option<Vec<u32>> {
+) -> Option<ConstTypeIdInfo> {
     for _ in 0..8 {
         let op = cx.def_of(v)?;
         match &op.kind {
-            OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != v => v = *inner,
             OpKind::Const(tree) => {
                 let mut cur = tree;
                 for _ in 0..16 {
                     match cur {
+                        ConstTree::Global {
+                            target: GlobalReference::Type(ty),
+                            offset,
+                        } if expected_len == 1 => {
+                            return Some(ConstTypeIdInfo {
+                                target_ty: Some(*ty),
+                                words: vec![u32::try_from(*offset).ok()?],
+                            });
+                        }
                         ConstTree::Aggregate(fields) if fields.len() == 1 && expected_len != 1 => {
                             cur = &fields[0];
                         }
@@ -2606,24 +3044,41 @@ fn const_type_id_u32_words(
                             cur = &fields[0];
                         }
                         ConstTree::Aggregate(elems) if elems.len() == expected_len => {
+                            let mut target_ty: Option<TypeId> = None;
                             let mut words = Vec::with_capacity(expected_len);
-                            for elem in elems {
+                            for (idx, elem) in elems.iter().enumerate() {
                                 match elem {
                                     ConstTree::Global {
-                                        target: GlobalReference::Type(_),
+                                        target: GlobalReference::Type(ty),
                                         offset,
                                     } => {
+                                        if let Some(prev) = target_ty {
+                                            if prev != *ty {
+                                                return None;
+                                            }
+                                        } else if idx > 0 {
+                                            return None;
+                                        } else {
+                                            target_ty = Some(*ty);
+                                        }
+                                        words.push(u32::try_from(*offset).ok()?);
+                                    }
+                                    ConstTree::Address(offset)
+                                        if idx > 0 && target_ty.is_some() =>
+                                    {
                                         words.push(u32::try_from(*offset).ok()?);
                                     }
                                     ConstTree::Scalar { bits, width }
-                                        if allow_scalar_int && width.bytes() <= 4 =>
+                                        if allow_scalar_int
+                                            && target_ty.is_none()
+                                            && width.bytes() <= 4 =>
                                     {
                                         words.push(u32::try_from(*bits).ok()?);
                                     }
                                     _ => return None,
                                 }
                             }
-                            return Some(words);
+                            return Some(ConstTypeIdInfo { target_ty, words });
                         }
                         _ => return None,
                     }
@@ -2634,6 +3089,393 @@ fn const_type_id_u32_words(
         }
     }
     None
+}
+
+fn const_type_id_target_ty(cx: &JsCx<'_>, mut v: ValueId) -> Option<TypeId> {
+    for _ in 0..8 {
+        let op = cx.def_of(v)?;
+        match &op.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != v => v = *inner,
+            OpKind::Const(tree) => {
+                return crate::opt::type_id_fold::extract_const_type_id(tree).map(|(ty, _)| ty);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_authenticated_core_std_op(op: StandardOperation) -> bool {
+    crate::analysis::std_index::is_core_std_op(op)
+        || matches!(
+            op,
+            StandardOperation::RefCellNew
+                | StandardOperation::RefCellBorrow
+                | StandardOperation::RefCellBorrowMut
+                | StandardOperation::RefCellIntoInner
+                | StandardOperation::RefCellGetMut
+                | StandardOperation::RefCellReplace
+                | StandardOperation::RefCellRefDeref
+                | StandardOperation::RefCellRefMutDeref
+                | StandardOperation::RefCellRefMutDerefMut
+        )
+}
+
+/// Strictly authenticates whether `crate_id` belongs to Rust's `core` crate via rustc-tagged
+/// standard/diagnostic items in `cx.plans.items` or `cx.table` (never via crate name strings).
+fn is_authenticated_core_crate(cx: &JsCx<'_>, crate_id: u64) -> bool {
+    for (item_id, entry) in cx.plans.items {
+        if item_id.definition.crate_id == crate_id
+            && entry.standard.is_some_and(is_authenticated_core_std_op)
+        {
+            return true;
+        }
+    }
+    for desc in cx.table.iter() {
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::RefCell
+                | RepresentationCandidate::RefCellRef
+                | RepresentationCandidate::RefCellRefMut
+        ) {
+            if let TypeKind::Adt { def, .. } = desc.kind {
+                if def.crate_id == crate_id {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Matches a `TypeId` value produced by `<dyn core::any::Any>::type_id(&self)` (vtable slot 3 on
+/// a strictly authenticated `dyn core::any::Any` trait object) and returns `(fat_arg, principal)`.
+fn match_authenticated_dyn_any_type_id_call(
+    cx: &JsCx<'_>,
+    mut val: ValueId,
+) -> Option<(ValueId, DefinitionId)> {
+    const ANY_TYPE_ID_VTABLE_SLOT: u32 = 3;
+    for _ in 0..8 {
+        let op = cx.def_of(val)?;
+        match &op.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != val => val = *inner,
+            OpKind::Deref(ptr) if *ptr != val => {
+                let ptr_op = cx.def_of(*ptr)?;
+                match &ptr_op.kind {
+                    OpKind::BorrowView {
+                        root: Root::Value(inner),
+                        path,
+                        mutable: false,
+                    } if path.is_empty() && *inner != val => val = *inner,
+                    _ => return None,
+                }
+            }
+            OpKind::Call {
+                callee: RCallee::Virtual { slot, receiver },
+                args,
+                ..
+            } if *slot == ANY_TYPE_ID_VTABLE_SLOT && args.len() == 1 => {
+                let peeled_recv = cx.table.peeled(*receiver);
+                let desc = cx.table.get(peeled_recv)?;
+                let TypeKind::Dynamic {
+                    principal: Some(principal),
+                    ..
+                } = desc.kind
+                else {
+                    return None;
+                };
+                let name = desc.name.and_then(|s| cx.interns.str(s))?;
+                if name != "dyn core::any::Any" && !name.starts_with("dyn core::any::Any + ") {
+                    return None;
+                }
+                if !is_authenticated_core_crate(cx, principal.crate_id) {
+                    return None;
+                }
+                return Some((args[0], principal));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_dyn_any_ptr_ty(table: &TypeTable, ty: TypeId, principal: DefinitionId) -> bool {
+    let Some(pointee) = value::pointee_of(table, table.peeled(ty)) else {
+        return false;
+    };
+    matches!(
+        value::kind(table, table.peeled(pointee)),
+        Some(TypeKind::Dynamic {
+            principal: Some(p),
+            ..
+        }) if *p == principal
+    )
+}
+
+fn is_baseline_dyn_any_ptr(cx: &JsCx<'_>, val: ValueId, principal: DefinitionId) -> bool {
+    let Some(def) = cx.func.values.get(val) else {
+        return false;
+    };
+    def.carrier == Carrier::Baseline && is_dyn_any_ptr_ty(cx.table, def.ty, principal)
+}
+
+/// Peels `Copy`/`Move`/`Subtype` aliases to a non-inline baseline `ValueId`.
+fn resolve_non_inline_baseline_val(cx: &JsCx<'_>, mut val: ValueId) -> Option<ValueId> {
+    for _ in 0..8 {
+        if !cx.is_inline(val) {
+            return cx
+                .func
+                .values
+                .get(val)
+                .is_some_and(|def| def.carrier == Carrier::Baseline)
+                .then_some(val);
+        }
+        let op = cx.def_of(val)?;
+        match &op.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != val => val = *inner,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolves `fat` to a side-effect-free vtable metadata expression (`fat.$m` / `carrier.$m`)
+/// without ever re-evaluating an inlined allocation or side-effecting call.
+///
+/// Handles:
+/// - Non-inline `&dyn Any` / `Box<dyn Any>` fat-pointer locals (including `[Proj::Deref]`
+///   reborrows);
+/// - Pure slot derefs of non-inline `&Box<dyn Any>` / `&&dyn Any` (`BorrowView([Deref, Deref])`
+///   and `Deref`) and local `Cell(Box<dyn Any> | &dyn Any)` borrows (`BorrowView(Cell, [Deref])`);
+/// - Inlined `NativeRcDeref` / `RcDeref` on non-inline `&Rc<dyn Any>` (`NativeRc` or committed
+///   `rcfree`), reading the `Rc<dyn Any>` carrier's `.$m` directly without re-running deref.
+fn resolve_dyn_any_meta_expr(
+    cx: &mut JsCx<'_>,
+    mut fat: ValueId,
+    principal: DefinitionId,
+) -> Res<Option<Expr>> {
+    for _ in 0..8 {
+        if !cx.is_inline(fat) {
+            if !is_baseline_dyn_any_ptr(cx, fat, principal) {
+                return Ok(None);
+            }
+            return Ok(Some(jsast::member(cx.expr_of(fat)?, ptr::META)));
+        }
+        let Some(op) = cx.def_of(fat) else {
+            return Ok(None);
+        };
+        match &op.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } if *inner != fat => fat = *inner,
+            OpKind::BorrowView {
+                root: Root::Value(inner),
+                path,
+                mutable: false,
+            } if path.as_slice() == [Proj::Deref]
+                && *inner != fat
+                && is_baseline_dyn_any_ptr(cx, *inner, principal) =>
+            {
+                fat = *inner;
+            }
+            OpKind::BorrowView {
+                root: Root::Value(b_ref),
+                path,
+                mutable: false,
+            } if path.as_slice() == [Proj::Deref, Proj::Deref] => {
+                let Some(base_val) = resolve_non_inline_baseline_val(cx, *b_ref) else {
+                    return Ok(None);
+                };
+                let Some(inner_ptr_ty) =
+                    value::pointee_of(cx.table, cx.table.peeled(cx.func.values[base_val].ty))
+                else {
+                    return Ok(None);
+                };
+                if cx.table.is_indirect(inner_ptr_ty)
+                    || !is_dyn_any_ptr_ty(cx.table, inner_ptr_ty, principal)
+                {
+                    return Ok(None);
+                }
+                let base_expr = cx.expr_of(base_val)?;
+                let fat_expr = super::super::ptr::slot_element_read(cx, base_expr);
+                return Ok(Some(jsast::member(fat_expr, ptr::META)));
+            }
+            OpKind::Deref(b_ref) => {
+                let Some(base_val) = resolve_non_inline_baseline_val(cx, *b_ref) else {
+                    return Ok(None);
+                };
+                let Some(inner_ptr_ty) =
+                    value::pointee_of(cx.table, cx.table.peeled(cx.func.values[base_val].ty))
+                else {
+                    return Ok(None);
+                };
+                if cx.table.is_indirect(inner_ptr_ty)
+                    || !is_dyn_any_ptr_ty(cx.table, inner_ptr_ty, principal)
+                {
+                    return Ok(None);
+                }
+                let base_expr = cx.expr_of(base_val)?;
+                let fat_expr = super::super::ptr::slot_element_read(cx, base_expr);
+                return Ok(Some(jsast::member(fat_expr, ptr::META)));
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path,
+                mutable: false,
+            } if path.as_slice() == [Proj::Deref] => {
+                let cell_ty = cx.cell_ty(*cell)?;
+                if cx.table.is_indirect(cell_ty) || !is_dyn_any_ptr_ty(cx.table, cell_ty, principal)
+                {
+                    return Ok(None);
+                }
+                let fat_expr = cx.cell_expr(*cell)?;
+                return Ok(Some(jsast::member(fat_expr, ptr::META)));
+            }
+            OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::NativeRcDeref | StandardOperation::RcDeref,
+                    ),
+                args,
+                ..
+            } if args.len() == 1 => {
+                let Some(rc_ref) = resolve_non_inline_baseline_val(cx, args[0]) else {
+                    return Ok(None);
+                };
+                let Some(rc_ty) =
+                    value::pointee_of(cx.table, cx.table.peeled(cx.func.values[rc_ref].ty))
+                else {
+                    return Ok(None);
+                };
+                let is_rcfree = crate::plan::rc_cell::is_rcfree_committed_ty(
+                    cx.plans.repr.rc_cell_ops,
+                    cx.plans.items,
+                    cx.table,
+                    rc_ty,
+                );
+                let is_native_rc = cx.heap().native_rc_enabled()
+                    && cx.heap().is_native_rc_ty(cx.table, rc_ty)
+                    && !crate::plan::rc_cell::is_rc_cell_committed_ty(
+                        cx.plans.repr.rc_cell_ops,
+                        cx.plans.items,
+                        cx.table,
+                        rc_ty,
+                    );
+                if !is_rcfree && !is_native_rc {
+                    return Ok(None);
+                }
+                let Some(rc_pointee) = cx
+                    .heap()
+                    .native_rc_or_weak_pointee(cx.table, rc_ty)
+                    .or_else(|| {
+                        crate::analysis::heap::native_rc::global_rc_or_arc_parts(cx.table, rc_ty)
+                            .map(|p| p.pointee_ty)
+                    })
+                else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    value::kind(cx.table, cx.table.peeled(rc_pointee)),
+                    Some(TypeKind::Dynamic {
+                        principal: Some(p),
+                        ..
+                    }) if *p == principal
+                ) {
+                    return Ok(None);
+                }
+                let rc_ref_expr = cx.expr_of(rc_ref)?;
+                let carrier = if !cx.table.is_indirect(rc_ty) {
+                    super::super::ptr::slot_element_read(cx, rc_ref_expr)
+                } else {
+                    let field = super::super::call::native_rc::rc_ptr_field_name(
+                        cx.table, cx.interns, rc_ty,
+                    );
+                    jsast::member(rc_ref_expr, field)
+                };
+                return Ok(Some(jsast::member(carrier, ptr::META)));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Conservative check mirroring `analysis::str_provenance::region::ty_may_carry_str`: returns
+/// `true` if `ty` may transitively carry a shared `&str` (or opaque `dyn` / `fn` pointer).
+fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        let peeled = table.peeled(cur);
+        if !seen.insert(peeled) {
+            continue;
+        }
+        let Some(desc) = table.get(peeled) else {
+            return true;
+        };
+        if value::is_const_str_ptr(table, peeled) {
+            return true;
+        }
+        match &desc.kind {
+            TypeKind::Dynamic { .. } | TypeKind::FnPtr { .. } | TypeKind::Foreign(_) => {
+                return true;
+            }
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                stack.push(*pointee);
+            }
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                stack.push(*element);
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                if desc.candidate() != RepresentationCandidate::String {
+                    stack.extend(args.iter().copied());
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            stack.extend(fields.iter().map(|f| f.ty));
+                        }
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                stack.extend(v.fields.iter().map(|f| f.ty));
+                            }
+                        }
+                        AdtKind::Opaque => return true,
+                    }
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2680,6 +3522,7 @@ mod tests {
                     Some(i) => mires_object::jir::types::JsShape::Int(i),
                     None => mires_object::jir::types::JsShape::Plain,
                 },
+                is_freeze: false,
             },
         }
     }
@@ -3087,6 +3930,7 @@ mod tests {
                 peeled: id,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         };
         interns
@@ -3749,6 +4593,7 @@ mod tests {
                         Some(i) => mires_object::jir::types::JsShape::Int(i),
                         None => mires_object::jir::types::JsShape::Plain,
                     },
+                    is_freeze: false,
                 },
             };
         let mk_slice = |id: u128, elem: TypeId| TypeDescriptor {
@@ -3764,6 +4609,7 @@ mod tests {
                 peeled: TypeId(id),
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         };
         let mk_ptr = |id: u128, pointee: TypeId, raw: bool, form: PointerForm| TypeDescriptor {
@@ -3792,6 +4638,7 @@ mod tests {
                 peeled: TypeId(id),
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Pointer(form),
+                is_freeze: false,
             },
         };
 
@@ -5040,5 +5887,1551 @@ mod tests {
             "Node execution failed: {}\nJS:\n{js}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests closed-world numeric TypeId eq fast path and fail-closed checks for has_int_to_ptr, RawByteDerefs, and local Aggregate"
+    )]
+    fn type_id_eq_closed_world_numeric_elides_typeof_addr_and_fails_closed() {
+        let mut interns = Interns::new();
+        let eq_name = interns.intern_str("type_id_eq");
+        let data_key = interns.intern_str("data");
+        let tid_name = interns.intern_str("TypeId");
+
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let raw_unit = TypeId(4);
+        let ptr_arr = TypeId(5);
+        let type_id_ty = TypeId(6);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(2, TypeKind::Bool, 1));
+        let mut raw_d = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: unit,
+                mutable: false,
+            },
+            4,
+        );
+        raw_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(raw_d);
+
+        let mut arr_d = mk_desc(
+            5,
+            TypeKind::Array {
+                element: raw_unit,
+                length: 4,
+            },
+            16,
+        );
+        arr_d.js.is_indirect = true;
+        arr_d.js.needs_clone = true;
+        interns.types.insert(arr_d);
+
+        let mut tid_d = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: tid_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(data_key),
+                        ty: ptr_arr,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            16,
+        );
+        tid_d.js.is_indirect = true;
+        tid_d.js.needs_clone = true;
+        interns.types.insert(tid_d);
+
+        let lower_with = |fn_name: &str,
+                          func: &Func,
+                          byte_views: ByteViewPlan,
+                          has_int_to_ptr: bool|
+         -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                byte_views,
+                has_int_to_ptr,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        // 1. Dynamic `TypeId` vs `TypeId::of` const.
+        let mut f_dyn_const = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![type_id_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let p_a = f_dyn_const.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_c = f_dyn_const.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_res = f_dyn_const.values.push(ValueDef {
+            ty: bool_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        f_dyn_const.blocks.push(RBlock {
+            params: vec![p_a],
+            plain_ops: vec![
+                Op {
+                    result: Some(v_c),
+                    kind: OpKind::Const(type_id_const(bool_ty, [11, 22, 33, 44])),
+                    origin: OriginId(0),
+                },
+                Op {
+                    result: Some(v_res),
+                    kind: OpKind::Intrinsic {
+                        name: eq_name,
+                        args: vec![p_a, v_c],
+                        types: Vec::new(),
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: OriginId(0),
+                },
+            ],
+            term: RTerm::Return(Some(v_res)),
+        });
+
+        let js_fast = lower_with(
+            "tid_fast",
+            &f_dyn_const,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            !js_fast.contains("typeof") && !js_fast.contains("__rt.addr"),
+            "closed-world numeric TypeId eq must emit direct === without typeof/__rt.addr:\n{js_fast}"
+        );
+        assert!(
+            js_fast.contains("=== 11") && js_fast.contains("=== 44"),
+            "expected direct word comparison:\n{js_fast}"
+        );
+
+        // Fail closed on `has_int_to_ptr = true`.
+        let js_int2ptr = lower_with(
+            "tid_int2ptr",
+            &f_dyn_const,
+            ByteViewPlan::ProxyFreeElideScalar,
+            true,
+        );
+        assert!(
+            js_int2ptr.contains("typeof") && js_int2ptr.contains("__rt.addr"),
+            "has_int_to_ptr=true MUST fail closed and keep typeof/__rt.addr fallback:\n{js_int2ptr}"
+        );
+
+        // Fail closed on `ByteViewPlan::RawByteDerefs`.
+        let js_raw_bytes = lower_with(
+            "tid_raw_bytes",
+            &f_dyn_const,
+            ByteViewPlan::RawByteDerefs,
+            false,
+        );
+        assert!(
+            js_raw_bytes.contains("typeof") && js_raw_bytes.contains("__rt.addr"),
+            "RawByteDerefs MUST fail closed and keep typeof/__rt.addr fallback:\n{js_raw_bytes}"
+        );
+
+        // Fail closed on local `Transmute` producing a `TypeId` even when byte_views is clean.
+        let mut f_transmute = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![ptr_arr],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let p_arr = f_transmute.values.push(ValueDef {
+            ty: ptr_arr,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_tid = f_transmute.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_c2 = f_transmute.values.push(ValueDef {
+            ty: type_id_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_res2 = f_transmute.values.push(ValueDef {
+            ty: bool_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        f_transmute.blocks.push(RBlock {
+            params: vec![p_arr],
+            plain_ops: vec![
+                Op {
+                    result: Some(v_tid),
+                    kind: OpKind::Aggregate {
+                        ty: type_id_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![p_arr],
+                    },
+                    origin: OriginId(0),
+                },
+                Op {
+                    result: Some(v_c2),
+                    kind: OpKind::Const(type_id_const(bool_ty, [11, 22, 33, 44])),
+                    origin: OriginId(0),
+                },
+                Op {
+                    result: Some(v_res2),
+                    kind: OpKind::Intrinsic {
+                        name: eq_name,
+                        args: vec![v_tid, v_c2],
+                        types: Vec::new(),
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: OriginId(0),
+                },
+            ],
+            term: RTerm::Return(Some(v_res2)),
+        });
+        let js_agg = lower_with(
+            "tid_agg",
+            &f_transmute,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            js_agg.contains("typeof") && js_agg.contains("__rt.addr"),
+            "locally Aggregate-constructed TypeId MUST fail closed and keep typeof/__rt.addr:\n{js_agg}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests direct vtable identity lowering for type_id_eq(<dyn core::any::Any>::type_id(fat), TypeId::of::<T>()) and fail-closed checks"
+    )]
+    fn type_id_eq_dyn_any_lowers_to_vtable_identity_and_fails_closed() {
+        const CORE_CRATE: u64 = 7;
+        const SPOOF_CRATE: u64 = 99;
+        const ANY_DEF: DefinitionId = DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 100,
+        };
+        const SPOOF_ANY_DEF: DefinitionId = DefinitionId {
+            crate_id: SPOOF_CRATE,
+            local_hash: 100,
+        };
+
+        let mut interns = Interns::new();
+        let eq_name = interns.intern_str("type_id_eq");
+        let data_key = interns.intern_str("data");
+        let tid_name = interns.intern_str("TypeId");
+        let dyn_any_name = interns.intern_str("dyn core::any::Any + Send + Sync");
+        let str_field_name = interns.intern_str("s");
+        let has_str_name = interns.intern_str("HasStr");
+        let transparent_name = interns.intern_str("TransparentU32");
+
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let raw_unit = TypeId(4);
+        let ptr_arr = TypeId(5);
+        let type_id_ty = TypeId(6);
+        let dyn_any_ty = TypeId(7);
+        let ref_dyn_any_ty = TypeId(8);
+        let dyn_spoof_ty = TypeId(9);
+        let ref_dyn_spoof_ty = TypeId(10);
+        let transparent_u32_ty = TypeId(11);
+        let str_ty = TypeId(12);
+        let ref_str_ty = TypeId(13);
+        let has_str_ty = TypeId(14);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(2, TypeKind::Bool, 1));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let mut raw_d = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: unit,
+                mutable: false,
+            },
+            4,
+        );
+        raw_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(raw_d);
+
+        let mut arr_d = mk_desc(
+            5,
+            TypeKind::Array {
+                element: raw_unit,
+                length: 4,
+            },
+            16,
+        );
+        arr_d.js.is_indirect = true;
+        arr_d.js.needs_clone = true;
+        interns.types.insert(arr_d);
+
+        let mut tid_d = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: CORE_CRATE,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: tid_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(data_key),
+                        ty: ptr_arr,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            16,
+        );
+        tid_d.js.is_indirect = true;
+        tid_d.js.needs_clone = true;
+        interns.types.insert(tid_d);
+
+        for (dyn_id, ref_id, def) in [(7u128, 8u128, ANY_DEF), (9u128, 10u128, SPOOF_ANY_DEF)] {
+            let mut dyn_d = TypeDescriptor {
+                id: TypeId(dyn_id),
+                name: Some(dyn_any_name),
+                kind: TypeKind::Dynamic {
+                    principal: Some(def),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+                js: JsFacts::plain(TypeId(dyn_id)),
+            };
+            dyn_d.js.is_indirect = true;
+            interns.types.insert(dyn_d);
+
+            let mut ref_d = mk_desc(
+                ref_id,
+                TypeKind::Reference {
+                    pointee: TypeId(dyn_id),
+                    mutable: false,
+                },
+                8,
+            );
+            ref_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
+            interns.types.insert(ref_d);
+        }
+
+        let mut transp_d = mk_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: SPOOF_CRATE,
+                    local_hash: 55,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Transparent,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: transparent_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            4,
+        );
+        transp_d.js.peeled = u32_ty;
+        interns.types.insert(transp_d);
+
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(str_ty),
+        });
+        let mut ref_str_d = mk_desc(
+            13,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+        );
+        ref_str_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+        interns.types.insert(ref_str_d);
+        interns.types.insert(mk_desc(
+            14,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: SPOOF_CRATE,
+                    local_hash: 56,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: has_str_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(str_field_name),
+                        ty: ref_str_ty,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            8,
+        ));
+
+        let mk_fn = |recv_ty: TypeId,
+                     ref_recv_ty: TypeId,
+                     slot: u32,
+                     const_tree: ConstTree,
+                     const_first: bool|
+         -> Func {
+            let mut f = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: SPOOF_CRATE,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                sig: Signature {
+                    arguments: vec![ref_recv_ty],
+                    result: bool_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::new(),
+                blocks: IndexVec::new(),
+            };
+            let p_fat = f.values.push(ValueDef {
+                ty: ref_recv_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            let v_tid = f.values.push(ValueDef {
+                ty: type_id_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            let v_c = f.values.push(ValueDef {
+                ty: type_id_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            let v_res = f.values.push(ValueDef {
+                ty: bool_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            let args = if const_first {
+                vec![v_c, v_tid]
+            } else {
+                vec![v_tid, v_c]
+            };
+            f.blocks.push(RBlock {
+                params: vec![p_fat],
+                plain_ops: vec![
+                    Op {
+                        result: Some(v_tid),
+                        kind: OpKind::Call {
+                            callee: mires_jir_ssa::repr::RCallee::Virtual {
+                                slot,
+                                receiver: recv_ty,
+                            },
+                            args: vec![p_fat],
+                            track_caller: CallerLocation::None,
+                            semantic: mires_object::jir::semantic::CallSemantic::Ordinary,
+                        },
+                        origin: OriginId(0),
+                    },
+                    Op {
+                        result: Some(v_c),
+                        kind: OpKind::Const(const_tree),
+                        origin: OriginId(0),
+                    },
+                    Op {
+                        result: Some(v_res),
+                        kind: OpKind::Intrinsic {
+                            name: eq_name,
+                            args,
+                            types: Vec::new(),
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        origin: OriginId(0),
+                    },
+                ],
+                term: RTerm::Return(Some(v_res)),
+            });
+            f
+        };
+
+        let mut base_items = host::ItemIndex::new();
+        base_items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: CORE_CRATE,
+                    local_hash: 50,
+                },
+                instantiation: 0,
+            },
+            host::ItemEntry {
+                name: "core_tid_eq".to_owned(),
+                params: Some(2),
+                result: Some(bool_ty),
+                arguments: vec![type_id_ty, type_id_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(mires_object::jir::semantic::StandardOperation::TypeIdEq),
+            },
+        );
+        // Spoofed `is_core: true` item WITHOUT rustc-tagged `StandardOperation` must NOT authenticate `SPOOF_CRATE`.
+        base_items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: SPOOF_CRATE,
+                    local_hash: 51,
+                },
+                instantiation: 0,
+            },
+            host::ItemEntry {
+                name: "spoof_core_fn".to_owned(),
+                params: Some(0),
+                result: Some(bool_ty),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+
+        let mut base_vtables = unsize::VtableIndex::new();
+        base_vtables.insert((u32_ty, Some(ANY_DEF)), "vt_u32_any".to_owned());
+        base_vtables.insert((u32_ty, Some(SPOOF_ANY_DEF)), "vt_u32_spoof".to_owned());
+        base_vtables.insert((has_str_ty, Some(ANY_DEF)), "vt_has_str_any".to_owned());
+
+        let lower_case = |fn_name: &str,
+                          func: &Func,
+                          vtables: &unsize::VtableIndex,
+                          optimized: bool,
+                          fat_str: bool,
+                          has_int_to_ptr: bool,
+                          byte_views: ByteViewPlan|
+         -> (String, std::collections::BTreeSet<JsName>) {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = if optimized {
+                crate::opts::Opts::default()
+                    .with_optimizer(crate::opts::OptimizerConfig::on())
+                    .with_profile(Some(Profile::ReleaseSpeed))
+            } else {
+                crate::opts::Opts::default()
+            };
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
+                .with_fat_str(fat_str);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &base_items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables,
+                heap: &heap,
+                byte_views,
+                has_int_to_ptr,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::from_fat(fat_str),
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            (jsast::stmt_to_string(&lowered.decl), lowered.refs)
+        };
+
+        // Positive 1: (dyn, const) and (const, dyn), even with `has_int_to_ptr = true` and `RawByteDerefs`.
+        for (name, const_first) in [("pos_dyn_const", false), ("pos_const_dyn", true)] {
+            let f = mk_fn(
+                dyn_any_ty,
+                ref_dyn_any_ty,
+                3,
+                type_id_const(u32_ty, [11, 22, 33, 44]),
+                const_first,
+            );
+            let (js, refs) = lower_case(
+                name,
+                &f,
+                &base_vtables,
+                true,
+                false,
+                true,
+                ByteViewPlan::RawByteDerefs,
+            );
+            assert!(
+                js.contains(".$m === vt_u32_any"),
+                "{name}: expected direct vtable identity check `.$m === vt_u32_any`:\n{js}"
+            );
+            assert!(
+                !js.contains("=== 11") && !js.contains("=== 44"),
+                "{name}: must not emit 4-word TypeId comparison:\n{js}"
+            );
+            assert!(
+                refs.contains(&JsName::from("vt_u32_any")),
+                "{name}: LoweredItem::refs must record vt_u32_any"
+            );
+        }
+
+        // Positive 2: rustc 1.102+ word-0 provenance + trailing `ConstTree::Address` words.
+        let addr_const = ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
+            ConstTree::Global {
+                target: GlobalReference::Type(u32_ty),
+                offset: 11,
+            },
+            ConstTree::Address(22),
+            ConstTree::Address(33),
+            ConstTree::Address(44),
+        ])]);
+        let f_addr = mk_fn(dyn_any_ty, ref_dyn_any_ty, 3, addr_const, false);
+        let (js_addr, _) = lower_case(
+            "pos_rustc_102",
+            &f_addr,
+            &base_vtables,
+            true,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            js_addr.contains(".$m === vt_u32_any"),
+            "rustc 1.102+ word-0 provenance const must lower to vtable identity:\n{js_addr}"
+        );
+
+        // Fail-closed 1: unoptimized dev mode.
+        let f_dev = mk_fn(
+            dyn_any_ty,
+            ref_dyn_any_ty,
+            3,
+            type_id_const(u32_ty, [11, 22, 33, 44]),
+            false,
+        );
+        let (js_dev, _) = lower_case(
+            "neg_dev",
+            &f_dev,
+            &base_vtables,
+            false,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_dev.contains("vt_u32_any") && js_dev.contains("=== 11"),
+            "unoptimized dev mode must fail closed:\n{js_dev}"
+        );
+
+        // Fail-closed 2: spoofed user `trait Any`.
+        let f_spoof = mk_fn(
+            dyn_spoof_ty,
+            ref_dyn_spoof_ty,
+            3,
+            type_id_const(u32_ty, [11, 22, 33, 44]),
+            false,
+        );
+        let (js_spoof, _) = lower_case(
+            "neg_spoof",
+            &f_spoof,
+            &base_vtables,
+            true,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_spoof.contains("vt_u32_spoof") && js_spoof.contains("=== 11"),
+            "spoofed user trait Any must fail closed:\n{js_spoof}"
+        );
+
+        // Fail-closed 3: missing vtable in `plans.vtables` (never fold to `false`).
+        let empty_vts = unsize::VtableIndex::new();
+        let (js_missing, _) = lower_case(
+            "neg_missing_vt",
+            &f_dev,
+            &empty_vts,
+            true,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_missing.contains("vt_u32_any") && js_missing.contains("=== 11"),
+            "missing vtable must fail closed to 4-word compare (never false):\n{js_missing}"
+        );
+
+        // Fail-closed 4: `#[repr(transparent)]` wrapper must not alias inner type's vtable.
+        let f_transp = mk_fn(
+            dyn_any_ty,
+            ref_dyn_any_ty,
+            3,
+            type_id_const(transparent_u32_ty, [55, 66, 77, 88]),
+            false,
+        );
+        let (js_transp, _) = lower_case(
+            "neg_transparent",
+            &f_transp,
+            &base_vtables,
+            true,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_transp.contains("vt_u32_any") && js_transp.contains("=== 55"),
+            "repr(transparent) wrapper must NOT alias inner type's vtable:\n{js_transp}"
+        );
+
+        // Fail-closed 5: `fat_str = true` with `&str`-carrying concrete type (or `$fstr` vtable).
+        let f_has_str = mk_fn(
+            dyn_any_ty,
+            ref_dyn_any_ty,
+            3,
+            type_id_const(has_str_ty, [1, 2, 3, 4]),
+            false,
+        );
+        let (js_fat_str, _) = lower_case(
+            "neg_fat_str",
+            &f_has_str,
+            &base_vtables,
+            true,
+            true,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_fat_str.contains("vt_has_str_any") && js_fat_str.contains("=== 1"),
+            "fat_str with &str-carrying type must fail closed:\n{js_fat_str}"
+        );
+        let mut fstr_vt = unsize::VtableIndex::new();
+        fstr_vt.insert((u32_ty, Some(ANY_DEF)), "vt_u32_any$fstr".to_owned());
+        let (js_fstr_vt, _) = lower_case(
+            "neg_fstr_suffix",
+            &f_dev,
+            &fstr_vt,
+            true,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_fstr_vt.contains("vt_u32_any$fstr") && js_fstr_vt.contains("=== 11"),
+            "$fstr-cloned vtable must fail closed:\n{js_fstr_vt}"
+        );
+
+        // Fail-closed 6: wrong vtable slot (`slot != 3`).
+        let f_slot = mk_fn(
+            dyn_any_ty,
+            ref_dyn_any_ty,
+            4,
+            type_id_const(u32_ty, [11, 22, 33, 44]),
+            false,
+        );
+        let (js_slot, _) = lower_case(
+            "neg_wrong_slot",
+            &f_slot,
+            &base_vtables,
+            true,
+            false,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_slot.contains("vt_u32_any") && js_slot.contains("=== 11"),
+            "non-slot-3 virtual call must fail closed:\n{js_slot}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers &Box<dyn Any>, Cell<Box<dyn Any>>, NativeRc<dyn Any>, and fail-closed side-effecting inline fat resolution"
+    )]
+    fn dyn_any_type_id_eq_resolves_box_and_native_rc_fat_and_fails_closed_on_inline_call() {
+        use mires_jir_ssa::repr::{CellDef, CellId, Proj, RCallee, Root};
+        use mires_object::jir::semantic::{CallSemantic, DirectItemRef, StandardOperation};
+        use mires_object::jir::types::{
+            AdtKind, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+            TransparentField,
+        };
+
+        const CORE_CRATE: u64 = 7;
+        const ALLOC_CRATE: u64 = 8;
+        const USER_CRATE: u64 = 99;
+        const ANY_DEF: DefinitionId = DefinitionId {
+            crate_id: CORE_CRATE,
+            local_hash: 1,
+        };
+        let mut interns = Interns::new();
+        let tid_eq_name = interns.intern_str("type_id_eq");
+        let dyn_any_name = interns.intern_str("dyn core::any::Any");
+        let box_name = interns.intern_str("Box");
+        let rc_name = interns.intern_str("Rc");
+        let rc_deref_name = interns.intern_str("native_rc_deref");
+        let side_effect_name = interns.intern_str("make_dyn_any");
+
+        let bool_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let zst_ty = TypeId(3);
+        let tid_lane_ptr_ty = TypeId(4);
+        let tid_arr_ty = TypeId(5);
+        let tid_ty = TypeId(6);
+        let dyn_any_ty = TypeId(7);
+        let ref_dyn_any_ty = TypeId(8);
+        let raw_dyn_any_ty = TypeId(9);
+        let box_dyn_any_ty = TypeId(10);
+        let ref_box_dyn_any_ty = TypeId(11);
+        let rc_dyn_any_ty = TypeId(12);
+        let ref_rc_dyn_any_ty = TypeId(13);
+
+        interns.types.insert(mk_desc(1, TypeKind::Bool, 1));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_desc(3, TypeKind::Tuple(Vec::new()), 0));
+        let mut lane_d = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: zst_ty,
+                mutable: false,
+            },
+            4,
+        );
+        lane_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(lane_d);
+        let mut arr_d = mk_desc(
+            5,
+            TypeKind::Array {
+                element: tid_lane_ptr_ty,
+                length: 4,
+            },
+            16,
+        );
+        arr_d.js.is_indirect = true;
+        interns.types.insert(arr_d);
+        let mut tid_d = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: CORE_CRATE,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: tid_eq_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: tid_arr_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+        );
+        tid_d.js.peeled = tid_arr_ty;
+        tid_d.js.is_indirect = true;
+        interns.types.insert(tid_d);
+
+        let mut dyn_d = TypeDescriptor {
+            id: dyn_any_ty,
+            name: Some(dyn_any_name),
+            kind: TypeKind::Dynamic {
+                principal: Some(ANY_DEF),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(dyn_any_ty),
+        };
+        dyn_d.js.is_indirect = true;
+        interns.types.insert(dyn_d);
+
+        let mut ref_dyn_d = mk_desc(
+            8,
+            TypeKind::Reference {
+                pointee: dyn_any_ty,
+                mutable: false,
+            },
+            8,
+        );
+        ref_dyn_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
+        interns.types.insert(ref_dyn_d);
+
+        let mut raw_dyn_d = mk_desc(
+            9,
+            TypeKind::RawPointer {
+                pointee: dyn_any_ty,
+                mutable: false,
+            },
+            8,
+        );
+        raw_dyn_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
+        interns.types.insert(raw_dyn_d);
+
+        let mut box_d = mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: ALLOC_CRATE,
+                    local_hash: 10,
+                },
+                args: vec![dyn_any_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: box_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_dyn_any_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+        );
+        box_d.js.peeled = raw_dyn_any_ty;
+        box_d.js.transparent = Some(TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: raw_dyn_any_ty,
+        });
+        box_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
+        interns.types.insert(box_d);
+
+        let mut ref_box_d = mk_desc(
+            11,
+            TypeKind::Reference {
+                pointee: box_dyn_any_ty,
+                mutable: false,
+            },
+            4,
+        );
+        ref_box_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(ref_box_d);
+
+        let mut rc_d = mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: ALLOC_CRATE,
+                    local_hash: 11,
+                },
+                args: vec![dyn_any_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: rc_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_dyn_any_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+        );
+        rc_d.js.peeled = raw_dyn_any_ty;
+        rc_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
+        interns.types.insert(rc_d);
+
+        let mut ref_rc_d = mk_desc(
+            13,
+            TypeKind::Reference {
+                pointee: rc_dyn_any_ty,
+                mutable: false,
+            },
+            4,
+        );
+        ref_rc_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(ref_rc_d);
+
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: CORE_CRATE,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            host::ItemEntry {
+                name: "core_str_eq".to_owned(),
+                params: Some(2),
+                result: Some(bool_ty),
+                arguments: vec![u32_ty, u32_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::StrEq),
+            },
+        );
+        let mut vtables = unsize::VtableIndex::new();
+        vtables.insert((u32_ty, Some(ANY_DEF)), "vt_u32_any".to_owned());
+
+        let tid_const = ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
+            ConstTree::Global {
+                target: GlobalReference::Type(u32_ty),
+                offset: 11,
+            },
+            ConstTree::Address(22),
+            ConstTree::Address(33),
+            ConstTree::Address(44),
+        ])]);
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let lower_case = |fn_name: &str, func: &Func| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let js_name = JsName::new(fn_name.to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
+                .with_native_rc(true);
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                heap: &heap,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                has_int_to_ptr: false,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. `&Box<dyn Any>` -> `BorrowView([Deref, Deref])` (inlined single-use!) -> `p.$b[p.$o].$m === vt_u32_any`
+        let f_ref_box = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 200,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![ref_box_dyn_any_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            values: IndexVec::from(vec![
+                vdef(ref_box_dyn_any_ty),
+                vdef(ref_dyn_any_ty),
+                vdef(tid_ty),
+                vdef(tid_ty),
+                vdef(bool_ty),
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![Proj::Deref, Proj::Deref],
+                            mutable: false,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: dyn_any_ty,
+                            },
+                            args: vec![ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Const(tid_const.clone()),
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Intrinsic {
+                            name: tid_eq_name,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(3)],
+                            track_caller: CallerLocation::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+        let js_ref_box = lower_case("pos_ref_box_dyn_any", &f_ref_box);
+        assert!(
+            js_ref_box.contains(".$m === vt_u32_any") && !js_ref_box.contains("=== 11"),
+            "&Box<dyn Any> BorrowView([Deref, Deref]) must resolve to .$m === vt_u32_any:\n{js_ref_box}"
+        );
+
+        // 2. Local `Cell(Box<dyn Any>)` -> `BorrowView(Cell, [Deref])` -> `c.$m === vt_u32_any`
+        let f_cell_box = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 201,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![box_dyn_any_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            values: IndexVec::from(vec![
+                vdef(box_dyn_any_ty),
+                vdef(ref_dyn_any_ty),
+                vdef(tid_ty),
+                vdef(tid_ty),
+                vdef(bool_ty),
+            ]),
+            cells: IndexVec::from(vec![CellDef {
+                ty: box_dyn_any_ty,
+                boxed: false,
+                origin: OriginId(0),
+            }]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::CellAlloc(CellId(0)),
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(0),
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: dyn_any_ty,
+                            },
+                            args: vec![ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Const(tid_const.clone()),
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Intrinsic {
+                            name: tid_eq_name,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(3)],
+                            track_caller: CallerLocation::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+        let js_cell_box = lower_case("pos_cell_box_dyn_any", &f_cell_box);
+        assert!(
+            js_cell_box.contains(".$m === vt_u32_any") && !js_cell_box.contains("=== 11"),
+            "Cell(Box<dyn Any>) BorrowView([Deref]) must resolve to .$m === vt_u32_any:\n{js_cell_box}"
+        );
+
+        // 3. `&Rc<dyn Any>` -> `NativeRcDeref` -> reads carrier `.$m === vt_u32_any` cleanly!
+        let f_rc_dyn = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 202,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![ref_rc_dyn_any_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            values: IndexVec::from(vec![
+                vdef(ref_rc_dyn_any_ty),
+                vdef(ref_dyn_any_ty),
+                vdef(tid_ty),
+                vdef(tid_ty),
+                vdef(bool_ty),
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: ALLOC_CRATE,
+                                        local_hash: 50,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: rc_deref_name,
+                            },
+                            args: vec![ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: dyn_any_ty,
+                            },
+                            args: vec![ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Const(tid_const.clone()),
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Intrinsic {
+                            name: tid_eq_name,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(3)],
+                            track_caller: CallerLocation::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+        let js_rc_dyn = lower_case("pos_rc_dyn_any", &f_rc_dyn);
+        assert!(
+            js_rc_dyn.contains(".$m === vt_u32_any") && !js_rc_dyn.contains("=== 11"),
+            "&Rc<dyn Any> NativeRcDeref must resolve to .$m === vt_u32_any:\n{js_rc_dyn}"
+        );
+
+        // 4. Fail-closed negative: arbitrary side-effecting call producing `&dyn Any` that stays
+        //    inline must NOT be re-evaluated (`make_dyn_any` must appear at most once).
+        let f_side_effect = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: USER_CRATE,
+                    local_hash: 203,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: bool_ty,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                vdef(ref_dyn_any_ty),
+                vdef(tid_ty),
+                vdef(tid_ty),
+                vdef(bool_ty),
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(0)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: USER_CRATE,
+                                        local_hash: 299,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: side_effect_name,
+                            },
+                            args: Vec::new(),
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: dyn_any_ty,
+                            },
+                            args: vec![ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Const(tid_const),
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Intrinsic {
+                            name: tid_eq_name,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![ValueId(1), ValueId(2)],
+                            track_caller: CallerLocation::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(3))),
+            }]),
+        };
+        let js_side = lower_case("neg_inline_side_effect_call", &f_side_effect);
+        assert_eq!(
+            js_side.matches("make_dyn_any(").count(),
+            1,
+            "arbitrary call producing &dyn Any must NEVER be evaluated twice:\n{js_side}"
+        );
+        let _ = DirectItemRef {
+            item: f_side_effect.item,
+            link_name: side_effect_name,
+        };
     }
 }

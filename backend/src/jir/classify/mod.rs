@@ -34,7 +34,9 @@ use self::collections::{
 };
 use self::known::standard_owner;
 use self::str_fmt::{fmt_op, format_args_item_operation, format_to_string_operation, string_op};
-use self::sync_cell::{mutex_rwlock_op, rc_global_payload, rc_op, refcell_op};
+use self::sync_cell::{
+    mutex_rwlock_op, native_rc_diagnostic_op, rc_global_payload, rc_op, refcell_op,
+};
 
 /// Classifies a standard library function or method call/body into its JIR-S [`StandardOperation`].
 pub(crate) fn standard_operation<'tcx>(
@@ -146,7 +148,7 @@ fn jir_diagnostic_item_op(name: &str) -> Option<StandardOperation> {
         "mires_vec_push_mut" => StandardOperation::NativeVecPushMut,
         "mires_vec_pop" => StandardOperation::NativeVecPop,
         "mires_vec_into_boxed_slice" => StandardOperation::NativeVecIntoBoxedSlice,
-        _ => return None,
+        _ => return native_rc_diagnostic_op(name),
     })
 }
 

@@ -76,8 +76,8 @@ pub(crate) use shapes::{niche_product_result_shape, sentinel_result_shape};
 pub use shapes::{
     ByValueOptRefResultShape, ByteStrParam, ClosureNode, FlatParam, FlatParamKind, FlatResult,
     FlatResultKind, FlatReturnMode, FlatReturnModeRef, FlatSig, LaneComponent, NichePayloadShape,
-    NicheProductResultShape, NonEmptyFields, ParamAccess, ProductNode, RecursiveShape,
-    ScalarRefAccess, SentinelOkPayload, SentinelResultShape, TaggedLane, TaggedShape,
-    TaggedSubLane,
+    NicheProductResultShape, NonEmptyFields, OptDirectRefShape, ParamAccess, ProductNode,
+    RecursiveShape, ScalarRefAccess, SentinelOkPayload, SentinelResultShape, TaggedLane,
+    TaggedShape, TaggedSubLane,
 };
 pub(crate) use zero_offset::{func_zero_offset_op_count, verify_caller_zero_offset_unchanged};

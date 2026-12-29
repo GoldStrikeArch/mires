@@ -1,5 +1,6 @@
 //! Cargo `rustc` invocation, Direct `rustc` Leaf Replay, and JSON artifact message extraction.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::cli::CargoSelection;
+use crate::cli::{CargoSelection, UseClientMode};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata::SelectedTarget;
 use crate::sysroot::ToolchainInfo;
@@ -24,6 +25,7 @@ use super::leaf_replay::{
     compute_plan_key_and_path, is_leaf_fastpath_enabled, record_leaf_plan, try_replay,
     LeafReplayIdentity, LeafReplayOutcome, PreBuildInputSnapshot,
 };
+use super::local_assets::discover_local_use_client_specifiers;
 use super::plan::BuildPlan;
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +48,129 @@ struct CargoArtifactTarget {
     kind: Vec<String>,
 }
 
+pub(super) const ENV_RSC_SPLIT: &str = "MIRES_RSC_SPLIT";
+pub(super) const ENV_RSC_CLIENT_SPECIFIERS: &str = "MIRES_RSC_CLIENT_SPECIFIERS";
+pub(super) const ENV_RSC_CLIENT_SPECIFIERS_FILE: &str = "MIRES_RSC_CLIENT_SPECIFIERS_FILE";
+pub(super) const ENV_RSC_LOCAL_DIRS: &str = "MIRES_RSC_LOCAL_DIRS";
+
+/// Byte threshold above which `MIRES_RSC_CLIENT_SPECIFIERS` is written to a file under `target_dir`
+/// and passed via `MIRES_RSC_CLIENT_SPECIFIERS_FILE` to avoid OS `E2BIG` environment limits.
+pub(super) const RSC_SPECIFIERS_INLINE_LIMIT_BYTES: usize = 2048;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RscClientSpecifiersDelivery {
+    Empty,
+    Inline(String),
+    File(PathBuf),
+}
+
+pub(super) fn prepare_rsc_client_specifiers_delivery(
+    specifiers: &BTreeSet<String>,
+    target_dir: &Path,
+) -> Result<RscClientSpecifiersDelivery> {
+    if specifiers.is_empty() {
+        return Ok(RscClientSpecifiersDelivery::Empty);
+    }
+    let joined = specifiers
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if joined.len() <= RSC_SPECIFIERS_INLINE_LIMIT_BYTES {
+        return Ok(RscClientSpecifiersDelivery::Inline(joined));
+    }
+    let abs_target = if target_dir.is_relative() {
+        env::current_dir()
+            .map(|cwd| cwd.join(target_dir))
+            .unwrap_or_else(|_| target_dir.to_path_buf())
+    } else {
+        target_dir.to_path_buf()
+    };
+    std::fs::create_dir_all(&abs_target).map_err(|err| {
+        io_err(
+            format!(
+                "failed to create target directory `{}` for RSC client specifiers file",
+                abs_target.display()
+            ),
+            err,
+        )
+    })?;
+    let digest = mires_config::sha256_bytes(joined.as_bytes());
+    let file_path = abs_target.join(format!(
+        "mires-rsc-specifiers-{}.txt",
+        &digest.as_str()[..16]
+    ));
+    let needs_write = std::fs::read(&file_path)
+        .map(|existing| existing != joined.as_bytes())
+        .unwrap_or(true);
+    if needs_write {
+        let tmp_path = abs_target.join(format!(
+            ".mires-rsc-specifiers-{}-{}.tmp",
+            &digest.as_str()[..16],
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, joined.as_bytes()).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to write RSC client specifiers file `{}`",
+                    tmp_path.display()
+                ),
+                err,
+            )
+        })?;
+        if let Err(err) = std::fs::rename(&tmp_path, &file_path) {
+            if std::fs::remove_file(&tmp_path).is_err() {
+                // Best-effort cleanup of temp file after rename failure.
+            }
+            if std::fs::read(&file_path).ok().as_deref() != Some(joined.as_bytes()) {
+                return Err(io_err(
+                    format!(
+                        "failed to install RSC client specifiers file `{}`",
+                        file_path.display()
+                    ),
+                    err,
+                ));
+            }
+        }
+    }
+    Ok(RscClientSpecifiersDelivery::File(file_path))
+}
+
+/// Collect link-affecting environment overrides including the build's RSC-split setting
+/// (`MIRES_RSC_SPLIT=1` when `use_client` is active) so toggling `--use-client` invalidates
+/// `mires_link_fp` without invalidating cached dependency `.rlib`s (`mires_build_fp`).
+#[cfg(test)]
+pub(super) fn effective_link_env_overrides(use_client: UseClientMode) -> Vec<(String, String)> {
+    effective_link_env_overrides_with_specs(use_client, &BTreeSet::new())
+}
+
+fn rsc_split_env_value(use_client: UseClientMode) -> Option<&'static str> {
+    match use_client {
+        UseClientMode::Off => None,
+        UseClientMode::Auto => Some("1"),
+        UseClientMode::Always => Some("always"),
+    }
+}
+
+pub(super) fn effective_link_env_overrides_with_specs(
+    use_client: UseClientMode,
+    client_specifiers: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut overrides = collect_link_env_overrides();
+    if let Some(mode_val) = rsc_split_env_value(use_client) {
+        overrides.push((ENV_RSC_SPLIT.to_owned(), mode_val.to_owned()));
+        if !client_specifiers.is_empty() {
+            let joined = client_specifiers
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            overrides.push((ENV_RSC_CLIENT_SPECIFIERS.to_owned(), joined));
+        }
+    }
+    overrides
+}
+
 /// Primary Cargo artifact path paired with the optional raw `rustc` output path (where sidecars
 /// live).
 pub(super) struct CompiledArtifactPaths {
@@ -53,6 +178,10 @@ pub(super) struct CompiledArtifactPaths {
     pub(super) recorded_raw: Option<PathBuf>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates RSC discovery, leaf replay, daemon wiring, and cargo rustc invocation in one linear build flow"
+)]
 pub(super) fn run_cargo_rustc(
     plan: &BuildPlan,
     toolchain: &ToolchainInfo,
@@ -72,7 +201,18 @@ pub(super) fn run_cargo_rustc(
 
     let profile = ctx.config.profile();
     let codegen_units = resolve_codegen_units(profile);
-    let link_env_overrides = collect_link_env_overrides();
+    let (rsc_client_specifiers, rsc_local_dirs) = if ctx.config.use_client.is_enabled() {
+        discover_local_use_client_specifiers(
+            &ctx.package.manifest_dir,
+            ctx.js_dir.as_deref(),
+            &ctx.workspace_root,
+            &ctx.config.out_dir,
+        )
+    } else {
+        (BTreeSet::new(), Vec::new())
+    };
+    let link_env_overrides =
+        effective_link_env_overrides_with_specs(ctx.config.use_client, &rsc_client_specifiers);
     let build_fp = compute_build_fp(
         toolchain,
         ctx.config.panic,
@@ -87,6 +227,16 @@ pub(super) fn run_cargo_rustc(
         .target_dir
         .as_deref()
         .unwrap_or(&ctx.target_directory);
+    // Materialize any file-backed RSC client specifiers before leaf replay or Cargo runs so
+    // direct `rustc` replay sees the same specifiers file on disk if it was cleaned externally.
+    let rsc_specifiers_delivery = if ctx.config.use_client.is_enabled() {
+        Some(prepare_rsc_client_specifiers_delivery(
+            &rsc_client_specifiers,
+            target_dir,
+        )?)
+    } else {
+        None
+    };
     let daemon_sock = crate::daemon_client::ensure_persistent_daemon(
         target_dir,
         &toolchain.mires_link_path,
@@ -188,6 +338,41 @@ pub(super) fn run_cargo_rustc(
     }
     if plan.react_report && env::var_os("MIRES_REACT_REPORT").is_none() {
         cmd.env("MIRES_REACT_REPORT", "manifest");
+    }
+    if let (Some(mode_val), Some(delivery)) = (
+        rsc_split_env_value(ctx.config.use_client),
+        rsc_specifiers_delivery,
+    ) {
+        cmd.env(ENV_RSC_SPLIT, mode_val);
+        match delivery {
+            RscClientSpecifiersDelivery::Empty => {
+                cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS);
+                cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS_FILE);
+            }
+            RscClientSpecifiersDelivery::Inline(joined) => {
+                cmd.env(ENV_RSC_CLIENT_SPECIFIERS, joined);
+                cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS_FILE);
+            }
+            RscClientSpecifiersDelivery::File(path) => {
+                cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS);
+                cmd.env(ENV_RSC_CLIENT_SPECIFIERS_FILE, path);
+            }
+        }
+        if rsc_local_dirs.is_empty() {
+            cmd.env_remove(ENV_RSC_LOCAL_DIRS);
+        } else {
+            let joined = rsc_local_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            cmd.env(ENV_RSC_LOCAL_DIRS, joined);
+        }
+    } else {
+        cmd.env_remove(ENV_RSC_SPLIT);
+        cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS);
+        cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS_FILE);
+        cmd.env_remove(ENV_RSC_LOCAL_DIRS);
     }
 
     apply_default_cargo_env(&mut cmd, profile, Some(target_dir));

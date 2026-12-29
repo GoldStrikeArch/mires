@@ -2063,10 +2063,10 @@ impl<'a> JsCx<'a> {
                 vec![p.clone()],
             )));
         }
-        let lo_name = self.alloc_temp();
-        let hi_name = self.alloc_temp();
-        stmts.push(jsast::let_(&lo_name, jsast::num(0)));
-        stmts.push(jsast::let_(&hi_name, jsast::num(0)));
+        let (bind_lo, lo_name) = self.temp_var(jsast::num(0));
+        let (bind_hi, hi_name) = self.temp_var(jsast::num(0));
+        stmts.push(bind_lo);
+        stmts.push(bind_hi);
         let w2_i32 = || {
             jsast::member(
                 jsast::id("__rt"),

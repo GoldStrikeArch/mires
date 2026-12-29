@@ -1,12 +1,14 @@
 //! Common imports for `mires-react` applications and components.
 
+pub use mires::JsInterfaceExt;
 pub use mires_react_macro::{component, extern_components, rsx};
 
 pub use crate::classes;
 pub use crate::dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
 pub use crate::element::{
     create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
-    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode, RestProps,
+    Element, IntoExternJsProp, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode,
+    RestProps,
 };
 pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,

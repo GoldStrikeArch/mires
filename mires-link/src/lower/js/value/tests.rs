@@ -35,6 +35,7 @@ fn mk_u32(id: TypeId) -> TypeDescriptor {
                 signed: false,
                 width: mires_object::jir::types::IntWidth::W32,
             }),
+            is_freeze: false,
         },
     }
 }
@@ -53,6 +54,7 @@ fn mk_zst(id: TypeId) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -74,6 +76,7 @@ fn mk_arr(id: TypeId, elem: TypeId, len: u64) -> TypeDescriptor {
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -135,6 +138,7 @@ fn mk_struct(
             peeled: id,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     }
 }
@@ -198,6 +202,7 @@ fn mk_int_tag_enum(
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     }
 }
@@ -260,6 +265,7 @@ fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
             peeled: f64_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let e_float = TypeId(15);
@@ -682,6 +688,7 @@ fn clone_expr_skips_redundant_clone_on_fresh_shallow_values_and_keeps_aliasing_o
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     });
     interns.types.set_specialized_enum_repr(
@@ -717,6 +724,7 @@ fn clone_expr_skips_redundant_clone_on_fresh_shallow_values_and_keeps_aliasing_o
                     },
                 ]),
             ),
+            is_freeze: false,
         },
     });
 
@@ -1216,6 +1224,7 @@ fn build_pod_flat_value_fixture() -> (Interns, crate::plan::pod_flat::PodFlatPla
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(mk_u32(u32_ty));
@@ -1277,6 +1286,7 @@ fn build_pod_flat_value_fixture() -> (Interns, crate::plan::pod_flat::PodFlatPla
             peeled: flat_u8_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -1461,6 +1471,8 @@ fn pod_flat_clone_uninit_fresh_container_and_zero_value() {
             split_i64_fields: None,
             soa: None,
             native_map_iters: None,
+            committed_collections: None,
+            heap: None,
             string_capacity_observed: None,
         },
     )
@@ -1555,6 +1567,7 @@ fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
                 signed: false,
                 width: IntWidth::W8,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -1570,6 +1583,7 @@ fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
             peeled: f64_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -1588,6 +1602,7 @@ fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
             peeled: arr_u8_ty,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
     let mut d_complex = mk_struct(
@@ -2037,6 +2052,7 @@ fn uninit_with_plans_uses_typed_arrays_for_nonzero_primitive_arrays() {
             Some(i) => mires_object::jir::types::JsShape::Int(i),
             None => mires_object::jir::types::JsShape::Plain,
         },
+        is_freeze: false,
     };
     interns.intern_type(TypeDescriptor {
         id: u8_ty,
@@ -2181,6 +2197,7 @@ fn repr_u128_and_i128_discriminant_literals_and_resign_mask_preserve_high_bit() 
                         signed,
                     },
                 ),
+                is_freeze: false,
             },
         }
     };
@@ -3007,6 +3024,7 @@ fn compact_per_variant_int_tag_shapes_normalize_fresh_zero_clone_and_execute_in_
             shape: mires_object::jir::types::JsShape::Pointer(
                 mires_object::jir::types::PointerForm::Thin,
             ),
+            is_freeze: false,
         },
     });
 
@@ -3300,6 +3318,7 @@ fn tagged_small_enum_virtual_product_helpers_handle_unit_and_shared_key_variants
             shape: mires_object::jir::types::JsShape::Pointer(
                 mires_object::jir::types::PointerForm::Thin,
             ),
+            is_freeze: false,
         },
     });
 
@@ -3681,5 +3700,383 @@ fn flat_fields_unboxed_string_fresh_uninit_zero_and_clone() {
             && !helper_js.contains("{ s:")
             && !helper_js.contains(".s"),
         "ReleaseSize clone helper for UnboxedString struct must copy bare string props:\n{helper_js}"
+    );
+}
+
+#[test]
+fn static_monomorphic_map_clone_eliminates_runtime_iife() {
+    use crate::lower::semantic_ops::map::NativeCollectionKind;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+        TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let committed_hm_ty = TypeId(2);
+    let uncommitted_hm_ty = TypeId(3);
+    let committed_bt_ty = TypeId(4);
+    let uncommitted_bt_ty = TypeId(5);
+    let holder_ty = TypeId(6);
+
+    let s_hm = interns.intern_str("HashMap");
+    let s_bt = interns.intern_str("BTreeMap");
+    let s_holder = interns.intern_str("Holder");
+    let s_ctrl = interns.intern_str("ctrl");
+    let s_root = interns.intern_str("root");
+    let s_c_hm = interns.intern_str("c_hm");
+    let s_u_hm = interns.intern_str("u_hm");
+    let s_c_bt = interns.intern_str("c_bt");
+    let s_u_bt = interns.intern_str("u_bt");
+
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(u32_ty),
+    });
+
+    let mut mk_indirect_struct = |id: TypeId, name, field_name, meta: StructMeta| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(field_name),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta,
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        });
+    };
+
+    mk_indirect_struct(
+        committed_hm_ty,
+        s_hm,
+        s_ctrl,
+        StructMeta {
+            boundary_kind: StructBoundaryKind::StdHashMap,
+            ..StructMeta::default()
+        },
+    );
+    mk_indirect_struct(
+        uncommitted_hm_ty,
+        s_hm,
+        s_ctrl,
+        StructMeta {
+            boundary_kind: StructBoundaryKind::StdHashMap,
+            ..StructMeta::default()
+        },
+    );
+    mk_indirect_struct(
+        committed_bt_ty,
+        s_bt,
+        s_root,
+        StructMeta {
+            candidate: StructCandidate::BTreeMap(HeapAllocator::Global),
+            ..StructMeta::default()
+        },
+    );
+    mk_indirect_struct(
+        uncommitted_bt_ty,
+        s_bt,
+        s_root,
+        StructMeta {
+            candidate: StructCandidate::BTreeMap(HeapAllocator::Global),
+            ..StructMeta::default()
+        },
+    );
+
+    let mut holder_js = JsFacts::plain(holder_ty);
+    holder_js.is_indirect = true;
+    holder_js.needs_clone = true;
+    interns.intern_type(TypeDescriptor {
+        id: holder_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 60,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_holder,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_c_hm),
+                        ty: committed_hm_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_u_hm),
+                        ty: uncommitted_hm_ty,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_c_bt),
+                        ty: committed_bt_ty,
+                        offset: 16,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_u_bt),
+                        ty: uncommitted_bt_ty,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(4).unwrap()),
+        js: holder_js,
+    });
+
+    let nc = crate::lower::NestedClone {
+        map: true,
+        ..crate::lower::NestedClone::default()
+    };
+
+    // 1. Static committed_collections: committed maps copy by reference directly; uncommitted maps
+    //    emit direct struct clones; ZERO runtime IIFE or `.size`/`.c` probes!
+    let committed = BTreeMap::from([
+        (committed_hm_ty, NativeCollectionKind::StdHashMap),
+        (committed_bt_ty, NativeCollectionKind::BTreeMap),
+    ]);
+    let static_plans = FlatPlans {
+        committed_collections: Some(&committed),
+        ..FlatPlans::default()
+    };
+    let static_js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("h"),
+        nc,
+        ClonePolicy::Speed,
+        static_plans,
+    ));
+    assert_eq!(
+        static_js,
+        "{ c_hm: h.c_hm, u_hm: { ctrl: h.u_hm.ctrl }, c_bt: h.c_bt, u_bt: { root: h.u_bt.root } }",
+        "committed_collections must eliminate all runtime $cm IIFEs and shape checks"
+    );
+
+    // 2. Fallback (`committed_collections: None`): preserves runtime guard for standalone callers.
+    let fallback_js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("h"),
+        nc,
+        ClonePolicy::Speed,
+        FlatPlans::default(),
+    ));
+    assert!(
+        fallback_js.contains("$cm") && fallback_js.contains(".size"),
+        "committed_collections: None must preserve fail-closed runtime guard:\n{fallback_js}"
+    );
+}
+
+#[test]
+fn committed_bare_arr_and_boxed_native_vec_eliminate_array_is_array_iifes() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let bare_vec_ty = TypeId(2);
+    let boxed_vec_ty = TypeId(3);
+    let unknown_vec_ty = TypeId(4);
+    let holder_ty = TypeId(5);
+
+    let s_vec = interns.intern_str("Vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_holder = interns.intern_str("Line");
+    let s_bare = interns.intern_str("bare");
+    let s_boxed = interns.intern_str("boxed");
+    let s_unk = interns.intern_str("unk");
+
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(u32_ty),
+    });
+
+    let mut mk_vec = |id: TypeId| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        });
+    };
+    mk_vec(bare_vec_ty);
+    mk_vec(boxed_vec_ty);
+    mk_vec(unknown_vec_ty);
+
+    let mut holder_js = JsFacts::plain(holder_ty);
+    holder_js.is_indirect = true;
+    holder_js.needs_clone = true;
+    interns.intern_type(TypeDescriptor {
+        id: holder_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 50,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_holder,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_bare),
+                        ty: bare_vec_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_boxed),
+                        ty: boxed_vec_ty,
+                        offset: 12,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_unk),
+                        ty: unknown_vec_ty,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(36, std::num::NonZeroU64::new(4).unwrap()),
+        js: holder_js,
+    });
+
+    let nc = crate::lower::NestedClone {
+        native_vec: true,
+        ..crate::lower::NestedClone::default()
+    };
+
+    // 1. Authoritative post-Phase-O `FlatPlans::heap`: `BareArr` -> direct `c.bare`; boxed
+    //    native Vec -> direct `{ buf, len }` (zero IIFE, zero Array.isArray).
+    let heap = crate::analysis::heap::HeapPlan::default()
+        .with_native_vec(true)
+        .with_packed_arr_vec_types(BTreeSet::from([bare_vec_ty]))
+        .with_bare_arr_vec_types(BTreeSet::from([bare_vec_ty]));
+    let plans = FlatPlans {
+        heap: Some(&heap),
+        ..FlatPlans::default()
+    };
+    let js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("c"),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(
+        js,
+        "{ bare: c.bare, boxed: { buf: c.boxed.buf, len: c.boxed.len }, unk: { buf: c.unk.buf, len: c.unk.len } }",
+        "authoritative HeapPlan must eliminate Array.isArray IIFEs:\n{js}"
+    );
+
+    // 2. Complex call expression for boxed Vec keeps `$cv` single-eval IIFE (no double call!).
+    let call_boxed = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        boxed_vec_ty,
+        jsast::call(jsast::id("get_vec"), vec![]),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(
+        call_boxed, "(($cv) => ({ buf: $cv.buf, len: $cv.len }))(get_vec())",
+        "impure boxed Vec expressions must evaluate once without Array.isArray:\n{call_boxed}"
+    );
+
+    // 3. Fail-closed when `FlatPlans::heap` is None (standalone callers): keeps runtime guard.
+    let fallback_js = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        holder_ty,
+        jsast::id("c"),
+        nc,
+        ClonePolicy::Speed,
+        FlatPlans::default(),
+    ));
+    assert_eq!(
+        fallback_js,
+        "{ bare: (($cv) => Array.isArray($cv) ? $cv : { buf: $cv.buf, len: $cv.len })(c.bare), boxed: (($cv) => Array.isArray($cv) ? $cv : { buf: $cv.buf, len: $cv.len })(c.boxed), unk: (($cv) => Array.isArray($cv) ? $cv : { buf: $cv.buf, len: $cv.len })(c.unk) }",
+        "absent HeapPlan must fail closed to runtime Array.isArray guard:\n{fallback_js}"
     );
 }

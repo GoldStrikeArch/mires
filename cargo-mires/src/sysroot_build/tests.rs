@@ -327,7 +327,7 @@ fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
     let err = KeyLock::acquire_with_timeout_and_remover(
         &locks,
         "k-stuck-stale",
-        Duration::from_millis(180),
+        Duration::from_millis(600),
         |_| {
             attempts += 1;
             Err(std::io::Error::new(
@@ -344,8 +344,8 @@ fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
         msg.contains("simulated sharing violation"),
         "expected removal failure context in error: {msg}"
     );
-    // Initial poll is 50ms then 100ms, so 180ms should allow only a handful of retries,
-    // proving exponential backoff ran instead of a hot spin loop.
+    // Initial poll is 50ms -> 100ms -> 200ms -> 400ms, so 600ms allows ~4 retries on normal
+    // hosts while giving busy Windows CI VMs headroom to complete at least 2 attempts.
     assert!(
         (2..=10).contains(&attempts),
         "expected bounded backoff attempts, got {attempts}"

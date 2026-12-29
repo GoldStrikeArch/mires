@@ -9,6 +9,8 @@
 //!   under optimized profiles, or
 //! - `__rt.slice_sort_val` / `__rt.slice_sort_ind` fallback helpers.
 
+use std::collections::BTreeSet;
+
 use mires_jir_ssa::repr::Func;
 use mires_jsast::jsast::{self, AssignTarget, BinOp, CompoundOp, Expr, Stmt};
 use mires_jsast::ptr::{BUF, LEN, OFF};
@@ -50,6 +52,7 @@ struct ValidatedSliceSortSig<'a> {
     elem_desc: &'a mires_object::jir::types::TypeDescriptor,
     capture_count: usize,
     capture_params: Vec<String>,
+    capture_is_zst: Vec<bool>,
     params: Vec<String>,
 }
 
@@ -94,6 +97,14 @@ fn validate_slice_sort_sig<'a>(
             .map(|i| format!("_is_less_{i}"))
             .collect()
     };
+    let capture_is_zst: Vec<bool> = func
+        .sig
+        .arguments
+        .iter()
+        .skip(1)
+        .take(capture_count)
+        .map(|&arg_ty| input.table.is_zst(arg_ty))
+        .collect();
     let params: Vec<String> = std::iter::once("_v".to_owned())
         .chain(capture_params.iter().cloned())
         .collect();
@@ -102,6 +113,7 @@ fn validate_slice_sort_sig<'a>(
         elem_desc,
         capture_count,
         capture_params,
+        capture_is_zst,
         params,
     })
 }
@@ -236,8 +248,8 @@ fn resolve_slice_sort_cmp(
                             access: ScalarRefAccess::Shared,
                         }
                         | FlatParamKind::DirectRef { mutable: false },
-                })] if *a_ty == elem_ty
-                    && *b_ty == elem_ty
+                })] if input.table.peeled(*a_ty) == input.table.peeled(elem_ty)
+                    && input.table.peeled(*b_ty) == input.table.peeled(elem_ty)
                     && !input.table.is_indirect(elem_ty)
                     && !elem_contains_unsafe_cell(input.table, input.interns, elem_ty) =>
                 {
@@ -253,8 +265,12 @@ fn resolve_slice_sort_cmp(
         cmp_args.len() == capture_count + 2
             && slice_sort_capture_args_match_params(func, input.table, &cmp_args[..capture_count])
             && (elem_arg_mode == SliceSortElemArgMode::Canonical
-                || (func.ty(cmp_args[capture_count]) == Some(elem_ty)
-                    && func.ty(cmp_args[capture_count + 1]) == Some(elem_ty)))
+                || (func
+                    .ty(cmp_args[capture_count])
+                    .is_some_and(|t| input.table.peeled(t) == input.table.peeled(elem_ty))
+                    && func
+                        .ty(cmp_args[capture_count + 1])
+                        .is_some_and(|t| input.table.peeled(t) == input.table.peeled(elem_ty))))
     };
     if !cmp_args_ok {
         return None;
@@ -289,52 +305,262 @@ fn resolve_slice_sort_cmp(
 }
 
 /// Returns `true` when elements of `elem_ty` can legally hold JS `undefined` at runtime (unions,
-/// `MaybeUninit`, host/JS/opaque values). ECMAScript `Array.prototype.sort` never passes
-/// `undefined` to its comparator and moves all `undefined` slots to the end, so Tier-1 native
-/// `Array.prototype.sort` must fail closed on any such element type.
+/// `MaybeUninit`, host/JS/opaque values, or `NullNiche` `Option` wrapping a value that may be
+/// `undefined`). ECMAScript `Array.prototype.sort` never passes `undefined` to its comparator and
+/// moves all `undefined` slots to the end, so Tier-1 native `Array.prototype.sort` must fail closed
+/// on any such element type unless gated by a runtime `undefined`-free scan.
 fn elem_may_be_js_undefined(
     table: &mires_object::jir::types::TypeTable,
     elem_ty: mires_object::jir::types::TypeId,
     elem_desc: &mires_object::jir::types::TypeDescriptor,
 ) -> bool {
+    elem_may_be_js_undefined_at(table, elem_ty, elem_desc, 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier1UndefPolicy {
+    /// Elements can never legally inhabit JS `undefined`; Tier-1 `Array.prototype.sort` is
+    /// unconditionally sound on plain JS arrays.
+    ProvablyDefined,
+    /// Non-nullable-in-practice host/opaque JS handle type (`HostHandle`, `#[js_opaque]` DOM
+    /// elements, `JsObject`, `JsString`, etc.) where a hostile JS interop value could still be
+    /// `undefined`. Gate Tier-1 `Array.prototype.sort` on an O(N) `=== void 0` scan, falling back
+    /// to Tier-2 merge/insertion sort if any slot is `undefined`.
+    RuntimeUndefGuard,
+    /// Elements may legitimately inhabit `undefined` (unions, `MaybeUninit`, `JsValue`, `Option`
+    /// wrapping a nullable/host payload, raw opaque/foreign types); stay on Tier-2.
+    Forbidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tier1Native3Way {
+    ord: OrderingCmpRepr,
+    guard_undef: bool,
+    /// Whether numeric JS TypedArrays (`Int8`/`Uint8`/`Uint8Clamped`/`Int16`/`Uint16`/`Int32`/
+    /// `Uint32`/`Float32`/`Float64`) may use ES2019+ spec-stable `TypedArray.prototype.sort(cmp)`
+    /// (requires `pass_direct_elem` so boxed `{ $b, $o }` scratch-array comparators fail closed to
+    /// inline JS merge-sort; never enabled on ES2018, `panic=unwind`, indirect elements,
+    /// `BigInt64Array`/`BigUint64Array`, or `DataView`).
+    allow_typed_array: bool,
+}
+
+/// Whether `elem_ty` (peeling transparent wrappers) is a direct numeric scalar whose slice backing
+/// buffer may be a numeric JS TypedArray (`Int8`/`Uint8`/`Int16`/`Uint16`/`Int32`/`Uint32`/
+/// `Float32`/`Float64`) — excluding `BigInt` (`i64`/`u64`/`i128`/`u128`), `bool`, and non-scalars.
+fn is_numeric_typed_array_elem(
+    table: &mires_object::jir::types::TypeTable,
+    elem_ty: mires_object::jir::types::TypeId,
+) -> bool {
+    use mires_object::jir::types::{FloatWidth, IntWidth, PinnedBoundary, TypeKind};
+
+    let Some(outer) = table.get(elem_ty) else {
+        return false;
+    };
+    if !outer.layout.is_sized()
+        || outer.layout.is_zst()
+        || outer.js.is_indirect
+        || outer.js.crosses_transparent_union
+        || outer.boundary() != PinnedBoundary::None
+    {
+        return false;
+    }
+    let Some(peeled) = table.get(table.peeled(elem_ty)) else {
+        return false;
+    };
+    if !peeled.layout.is_sized()
+        || peeled.layout.is_zst()
+        || peeled.js.is_indirect
+        || peeled.js.crosses_transparent_union
+        || peeled.boundary() != PinnedBoundary::None
+    {
+        return false;
+    }
+    matches!(
+        peeled.kind,
+        TypeKind::Integer {
+            width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+            ..
+        } | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+            | TypeKind::Char
+    )
+}
+
+fn elem_tier1_undef_policy(
+    table: &mires_object::jir::types::TypeTable,
+    interns: &mires_object::jir::interns::Interns,
+    elem_ty: mires_object::jir::types::TypeId,
+    elem_desc: &mires_object::jir::types::TypeDescriptor,
+) -> Tier1UndefPolicy {
     use mires_object::jir::types::{AdtKind, BoundaryKind, PinnedBoundary, TypeKind};
 
-    if elem_desc.js.crosses_transparent_union
+    if !elem_may_be_js_undefined(table, elem_ty, elem_desc) {
+        return Tier1UndefPolicy::ProvablyDefined;
+    }
+    if elem_desc.js.crosses_transparent_union {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let peeled = table.peeled(elem_ty);
+    let Some(peeled_desc) = table.get(peeled) else {
+        return Tier1UndefPolicy::Forbidden;
+    };
+    if peeled_desc.js.crosses_transparent_union {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let shape_ok = matches!(
+        &peeled_desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        } | TypeKind::Integer { .. }
+    );
+    if !shape_ok {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let is_named = |desc: &mires_object::jir::types::TypeDescriptor, expected: &str| {
+        matches!(
+            &desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { name, .. },
+                ..
+            } if interns.str(*name) == Some(expected)
+        )
+    };
+    if is_named(elem_desc, "JsValue") {
+        return Tier1UndefPolicy::Forbidden;
+    }
+    let is_non_nullable_host_boundary = |bk: BoundaryKind| {
+        matches!(
+            bk,
+            BoundaryKind::Opaque
+                | BoundaryKind::JsObject
+                | BoundaryKind::JsString
+                | BoundaryKind::JsArray
+                | BoundaryKind::JsUint8Array
+                | BoundaryKind::JsFn
+                | BoundaryKind::Promise
+                | BoundaryKind::TypedPromise
+                | BoundaryKind::HostBox
+                | BoundaryKind::DisposableCallback
+                | BoundaryKind::JsCallback
+        )
+    };
+    let is_host_handle = |desc: &mires_object::jir::types::TypeDescriptor| {
+        desc.boundary() == PinnedBoundary::Host
+            && desc.boundary_kind() == BoundaryKind::HostAny
+            && is_named(desc, "HostHandle")
+    };
+    if is_non_nullable_host_boundary(elem_desc.boundary_kind())
+        || (elem_desc.boundary_kind() == BoundaryKind::None
+            && is_non_nullable_host_boundary(peeled_desc.boundary_kind()))
+        || is_host_handle(elem_desc)
+        || (elem_desc.boundary_kind() == BoundaryKind::None && is_host_handle(peeled_desc))
+    {
+        Tier1UndefPolicy::RuntimeUndefGuard
+    } else {
+        Tier1UndefPolicy::Forbidden
+    }
+}
+
+fn elem_may_be_js_undefined_at(
+    table: &mires_object::jir::types::TypeTable,
+    elem_ty: mires_object::jir::types::TypeId,
+    elem_desc: &mires_object::jir::types::TypeDescriptor,
+    depth: u8,
+) -> bool {
+    use mires_object::jir::types::{
+        AdtKind, BoundaryKind, EnumRepr, PinnedBoundary, SpecializedEnumRepr, TypeKind,
+    };
+
+    if depth >= 8
+        || elem_desc.js.crosses_transparent_union
         || elem_desc.boundary() != PinnedBoundary::None
-        || elem_desc.boundary_kind() != BoundaryKind::None
     {
         return true;
     }
+    let peeled = table.peeled(elem_ty);
+    let Some(peeled_desc) = table.get(peeled) else {
+        return true;
+    };
+    if peeled_desc.js.crosses_transparent_union || peeled_desc.boundary() != PinnedBoundary::None {
+        return true;
+    }
+    for bk in [elem_desc.boundary_kind(), peeled_desc.boundary_kind()] {
+        match bk {
+            BoundaryKind::None
+            | BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::Result
+            | BoundaryKind::Box
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::BTreeMap
+            | BoundaryKind::StdHashSet
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::BTreeSet => {}
+            BoundaryKind::Option => {
+                if let Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                    some_variant,
+                    ..
+                })) = table.enum_repr(peeled)
+                {
+                    let TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    } = &peeled_desc.kind
+                    else {
+                        return true;
+                    };
+                    let Some(var) = variants.get(some_variant) else {
+                        return true;
+                    };
+                    for field in &var.fields {
+                        if table.is_zst(field.ty) {
+                            continue;
+                        }
+                        let Some(payload_desc) = table.get(field.ty) else {
+                            return true;
+                        };
+                        if elem_may_be_js_undefined_at(table, field.ty, payload_desc, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
     matches!(
-        table.get(table.peeled(elem_ty)).map(|d| &d.kind),
-        Some(
-            TypeKind::Adt {
-                kind: AdtKind::Union { .. } | AdtKind::Opaque,
-                ..
-            } | TypeKind::Opaque
-                | TypeKind::Foreign(_)
-                | TypeKind::Dynamic { .. }
-        ) | None
+        &peeled_desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        } | TypeKind::Opaque
+            | TypeKind::Foreign(_)
+            | TypeKind::Dynamic { .. }
     )
 }
 
 /// Returns `true` when `elem_ty` contains an `UnsafeCell`, `Union`, or opaque type by value so
 /// passing a direct element through a scratch `{ $b, $o }` slot could drop interior mutations.
+///
+/// Stops descending at global `Rc<T>` / `Arc<T>` / `Box<T>` indirection boundaries: passing an
+/// `Rc<T>` / `Arc<T>` / `Box<T>` handle into comparator args `(a, b)` copies the shared JS object
+/// reference rather than copying `T`'s interior `Cell`/`UnsafeCell` fields by value.
 fn elem_contains_unsafe_cell(
     table: &mires_object::jir::types::TypeTable,
     interns: &mires_object::jir::interns::Interns,
     elem_ty: mires_object::jir::types::TypeId,
 ) -> bool {
-    use mires_object::jir::types::{AdtKind, TypeKind, TypeWalk};
+    use mires_object::jir::types::{AdtKind, AllocatorIdentity, RepresentationCandidate, TypeKind};
 
-    let mut found = false;
-    table.visit_types(elem_ty, TypeWalk::ByValue, &mut |cur| {
-        if found {
-            return;
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![elem_ty];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
         }
         let Some(desc) = table.get(cur) else {
-            found = true;
-            return;
+            return true;
         };
         if desc.js.crosses_transparent_union
             || crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns)
@@ -347,10 +573,71 @@ fn elem_contains_unsafe_cell(
                     | TypeKind::Foreign(_)
             )
         {
-            found = true;
+            return true;
         }
-    });
-    found
+        // Global `Rc<T>` / `Arc<T>` / `Box<T>` store `T` behind a heap object reference; copying
+        // the handle into comparator arguments shares that object rather than copying `T` by value.
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::Box
+        ) && desc.allocator() == AllocatorIdentity::Global
+        {
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Tuple(elements) => {
+                for &elem in elements.iter().rev() {
+                    stack.push(elem);
+                }
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } => {
+                    for field in fields.iter().rev() {
+                        stack.push(field.ty);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants.iter().rev() {
+                        for field in variant.fields.iter().rev() {
+                            stack.push(field.ty);
+                        }
+                    }
+                }
+                AdtKind::Union { .. } | AdtKind::Opaque => unreachable!("handled above"),
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &upvar in upvars.iter().rev() {
+                    stack.push(upvar);
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                for saved in coro.saved_locals.iter().rev() {
+                    stack.push(saved.ty);
+                }
+                for &upvar in coro.upvars.iter().rev() {
+                    stack.push(upvar);
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. } => {}
+            TypeKind::Opaque | TypeKind::Foreign(_) => unreachable!("handled above"),
+        }
+    }
+    false
 }
 
 /// Returns `true` when sorting `&mut [elem_ty]` may require `_boxes` slot relocation via
@@ -361,17 +648,26 @@ fn elem_needs_sort_box_tracking(
 ) -> bool {
     use mires_object::jir::types::TypeKind;
 
+    if !input.table.is_indirect(elem_ty) || !input.plans.heap.any_boxed() {
+        return false;
+    }
     if input.plans.heap.needs_box_tracking(input.table, elem_ty) {
         return true;
     }
-    input.plans.heap.any_boxed()
-        && matches!(
-            input
-                .table
-                .get(input.table.peeled(elem_ty))
-                .map(|d| &d.kind),
-            Some(TypeKind::Array { .. })
-        )
+    if matches!(
+        input
+            .table
+            .get(input.table.peeled(elem_ty))
+            .map(|d| &d.kind),
+        Some(TypeKind::Array { .. })
+    ) {
+        return input
+            .plans
+            .heap
+            .ext()
+            .is_none_or(|_| input.plans.heap.ty_needs_box_tracking(input.table, elem_ty));
+    }
+    false
 }
 
 /// Returns `true` when both `&T` element arguments of `cmp` are proven `NoAddrNoRet` by
@@ -424,17 +720,494 @@ fn direct_sort_cmp_args_addr_free(
         && params.lookup(pre_abi_name, b_slot) == StdOpArgAddrMode::NoAddrNoRet
 }
 
+/// Maximum slice length for inline JS insertion sort on integer TypedArrays.
+const SMALL_INT_TYPED_ARRAY_INSERTION_SORT_MAX: f64 = 32.0;
+
+/// Maximum slice length for inline iterative quartile dual-pivot quicksort on integer TypedArrays
+/// before falling back to `TypedArray.prototype.subarray(...).sort()`.
+///
+/// Eliminates `.subarray(...)` view allocation and V8 C++/Torque runtime transition overhead for
+/// small-to-medium integer slices (`2..=512`), while guaranteeing O(n) fast-exit on already-sorted
+/// and reverse-sorted slices and delegating `> 512` slices to V8's worst-case `O(n log n)` native
+/// sort. Strictly spec-identical to Rust `Ord::cmp` for all 8/16/32-bit signed and unsigned
+/// integer TypedArrays (all values are finite JS numbers: no NaN / -0, and equal integers are
+/// observationally indistinguishable).
+const SMALL_INT_TYPED_ARRAY_QSORT_MAX: f64 = 512.0;
+
+/// Subarray size threshold below which inline quicksort switches to insertion sort.
+const SMALL_INT_TYPED_ARRAY_QSORT_CUTOFF: f64 = 24.0;
+
+fn build_int_typed_array_insertion_loop(
+    lo_expr: Expr,
+    end_expr: Expr,
+    inclusive_end: bool,
+) -> Vec<Stmt> {
+    let cmp_op = if inclusive_end { BinOp::Le } else { BinOp::Lt };
+    vec![
+        jsast::let_(
+            "_i",
+            jsast::binary(BinOp::Add, lo_expr.clone(), jsast::num(1.0)),
+        ),
+        jsast::while_(
+            jsast::binary(cmp_op, jsast::id("_i"), end_expr),
+            vec![
+                jsast::let_("_k", jsast::index(jsast::id("_b"), jsast::id("_i"))),
+                jsast::let_(
+                    "_j",
+                    jsast::binary(BinOp::Sub, jsast::id("_i"), jsast::num(1.0)),
+                ),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::Lt,
+                        jsast::id("_k"),
+                        jsast::index(jsast::id("_b"), jsast::id("_j")),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("_b"),
+                                jsast::binary(BinOp::Add, jsast::id("_j"), jsast::num(1.0)),
+                            ),
+                            jsast::index(jsast::id("_b"), jsast::id("_j")),
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Sub,
+                            AssignTarget::ident("_j"),
+                            jsast::num(1.0),
+                        )),
+                        jsast::while_(
+                            jsast::binary(
+                                BinOp::And,
+                                jsast::binary(BinOp::Ge, jsast::id("_j"), lo_expr),
+                                jsast::binary(
+                                    BinOp::Lt,
+                                    jsast::id("_k"),
+                                    jsast::index(jsast::id("_b"), jsast::id("_j")),
+                                ),
+                            ),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::index(
+                                        jsast::id("_b"),
+                                        jsast::binary(BinOp::Add, jsast::id("_j"), jsast::num(1.0)),
+                                    ),
+                                    jsast::index(jsast::id("_b"), jsast::id("_j")),
+                                ),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Sub,
+                                    AssignTarget::ident("_j"),
+                                    jsast::num(1.0),
+                                )),
+                            ],
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(
+                                jsast::id("_b"),
+                                jsast::binary(BinOp::Add, jsast::id("_j"), jsast::num(1.0)),
+                            ),
+                            jsast::id("_k"),
+                        ),
+                    ],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    AssignTarget::ident("_i"),
+                    jsast::num(1.0),
+                )),
+            ],
+        ),
+    ]
+}
+
+fn build_int_typed_array_run_fastpath(v_off: Expr) -> Vec<Stmt> {
+    let b = jsast::id("_b");
+    let so = jsast::id("_so");
+    let end = jsast::id("_e");
+    vec![
+        jsast::let_("_so", v_off),
+        jsast::let_("_e", jsast::binary(BinOp::Add, so.clone(), jsast::id("_l"))),
+        jsast::let_("_s", jsast::binary(BinOp::Add, so.clone(), jsast::num(1.0))),
+        jsast::while_(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Lt, jsast::id("_s"), end.clone()),
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::index(
+                        b.clone(),
+                        jsast::binary(BinOp::Sub, jsast::id("_s"), jsast::num(1.0)),
+                    ),
+                    jsast::index(b.clone(), jsast::id("_s")),
+                ),
+            ),
+            vec![jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("_s"),
+                jsast::num(1.0),
+            ))],
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Ge, jsast::id("_s"), end.clone()),
+            vec![jsast::ret_void()],
+        ),
+        jsast::if_(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::id("_s"),
+                jsast::binary(BinOp::Add, so.clone(), jsast::num(1.0)),
+            ),
+            vec![
+                jsast::let_("_d", jsast::id("_s")),
+                jsast::while_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Lt, jsast::id("_d"), end.clone()),
+                        jsast::binary(
+                            BinOp::Ge,
+                            jsast::index(
+                                b.clone(),
+                                jsast::binary(BinOp::Sub, jsast::id("_d"), jsast::num(1.0)),
+                            ),
+                            jsast::index(b.clone(), jsast::id("_d")),
+                        ),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Add,
+                        AssignTarget::ident("_d"),
+                        jsast::num(1.0),
+                    ))],
+                ),
+                jsast::if_(
+                    jsast::binary(BinOp::Ge, jsast::id("_d"), end.clone()),
+                    vec![
+                        jsast::let_("_rx", so),
+                        jsast::let_("_ry", jsast::binary(BinOp::Sub, end, jsast::num(1.0))),
+                        jsast::while_(
+                            jsast::binary(BinOp::Lt, jsast::id("_rx"), jsast::id("_ry")),
+                            vec![
+                                jsast::let_("_rt", jsast::index(b.clone(), jsast::id("_rx"))),
+                                jsast::assign_stmt(
+                                    AssignTarget::index(b.clone(), jsast::id("_rx")),
+                                    jsast::index(b.clone(), jsast::id("_ry")),
+                                ),
+                                jsast::assign_stmt(
+                                    AssignTarget::index(b, jsast::id("_ry")),
+                                    jsast::id("_rt"),
+                                ),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    AssignTarget::ident("_rx"),
+                                    jsast::num(1.0),
+                                )),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Sub,
+                                    AssignTarget::ident("_ry"),
+                                    jsast::num(1.0),
+                                )),
+                            ],
+                        ),
+                        jsast::ret_void(),
+                    ],
+                ),
+            ],
+        ),
+    ]
+}
+
+fn build_int_typed_array_dual_pivot_partition() -> Vec<Stmt> {
+    let b = jsast::id("_b");
+    let lo = jsast::id("_lo");
+    let hi = jsast::id("_hi");
+    let st = jsast::id("_st");
+    let sp = jsast::id("_sp");
+    let p1 = jsast::id("_p1");
+    let p2 = jsast::id("_p2");
+    let lt = jsast::id("_lt");
+    let gt = jsast::id("_gt");
+    let k = jsast::id("_qk");
+    let push_range = |a: Expr, z: Expr| -> Vec<Stmt> {
+        vec![
+            jsast::assign_stmt(AssignTarget::index(st.clone(), sp.clone()), a),
+            jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("_sp"),
+                jsast::num(1.0),
+            )),
+            jsast::assign_stmt(AssignTarget::index(st.clone(), sp.clone()), z),
+            jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("_sp"),
+                jsast::num(1.0),
+            )),
+        ]
+    };
+
+    let mut part_body = vec![
+        jsast::let_(
+            "_q",
+            jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Sub, hi.clone(), lo.clone()),
+                jsast::num(2.0),
+            ),
+        ),
+        jsast::let_(
+            "_m1",
+            jsast::binary(BinOp::Add, lo.clone(), jsast::id("_q")),
+        ),
+        jsast::let_(
+            "_m2",
+            jsast::binary(BinOp::Sub, hi.clone(), jsast::id("_q")),
+        ),
+        jsast::let_("_p1", jsast::index(b.clone(), jsast::id("_m1"))),
+        jsast::let_("_p2", jsast::index(b.clone(), jsast::id("_m2"))),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), jsast::id("_m1")),
+            jsast::index(b.clone(), lo.clone()),
+        ),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), jsast::id("_m2")),
+            jsast::index(b.clone(), hi.clone()),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, p1.clone(), p2.clone()),
+            vec![
+                jsast::let_("_pt", p1.clone()),
+                jsast::assign_stmt(AssignTarget::ident("_p1"), p2.clone()),
+                jsast::assign_stmt(AssignTarget::ident("_p2"), jsast::id("_pt")),
+            ],
+        ),
+        jsast::assign_stmt(AssignTarget::index(b.clone(), lo.clone()), p1.clone()),
+        jsast::assign_stmt(AssignTarget::index(b.clone(), hi.clone()), p2.clone()),
+        jsast::let_(
+            "_lt",
+            jsast::binary(BinOp::Add, lo.clone(), jsast::num(1.0)),
+        ),
+        jsast::let_(
+            "_gt",
+            jsast::binary(BinOp::Sub, hi.clone(), jsast::num(1.0)),
+        ),
+        jsast::let_("_qk", lt.clone()),
+        jsast::while_(
+            jsast::binary(BinOp::Le, k.clone(), gt.clone()),
+            vec![
+                jsast::let_("_qv", jsast::index(b.clone(), k.clone())),
+                jsast::if_else(
+                    jsast::binary(BinOp::Lt, jsast::id("_qv"), p1.clone()),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(b.clone(), k.clone()),
+                            jsast::index(b.clone(), lt.clone()),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::index(b.clone(), lt.clone()),
+                            jsast::id("_qv"),
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("_lt"),
+                            jsast::num(1.0),
+                        )),
+                    ],
+                    vec![jsast::if_(
+                        jsast::binary(BinOp::Gt, jsast::id("_qv"), p2.clone()),
+                        vec![
+                            jsast::while_(
+                                jsast::binary(
+                                    BinOp::And,
+                                    jsast::binary(
+                                        BinOp::Gt,
+                                        jsast::index(b.clone(), gt.clone()),
+                                        p2.clone(),
+                                    ),
+                                    jsast::binary(BinOp::Lt, k.clone(), gt.clone()),
+                                ),
+                                vec![jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Sub,
+                                    AssignTarget::ident("_gt"),
+                                    jsast::num(1.0),
+                                ))],
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::index(b.clone(), k.clone()),
+                                jsast::index(b.clone(), gt.clone()),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::index(b.clone(), gt.clone()),
+                                jsast::id("_qv"),
+                            ),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                CompoundOp::Sub,
+                                AssignTarget::ident("_gt"),
+                                jsast::num(1.0),
+                            )),
+                            jsast::if_(
+                                jsast::binary(
+                                    BinOp::Lt,
+                                    jsast::index(b.clone(), k.clone()),
+                                    p1.clone(),
+                                ),
+                                vec![
+                                    jsast::let_("_qt", jsast::index(b.clone(), k.clone())),
+                                    jsast::assign_stmt(
+                                        AssignTarget::index(b.clone(), k),
+                                        jsast::index(b.clone(), lt.clone()),
+                                    ),
+                                    jsast::assign_stmt(
+                                        AssignTarget::index(b.clone(), lt.clone()),
+                                        jsast::id("_qt"),
+                                    ),
+                                    jsast::expr_stmt(jsast::compound_assign(
+                                        CompoundOp::Add,
+                                        AssignTarget::ident("_lt"),
+                                        jsast::num(1.0),
+                                    )),
+                                ],
+                            ),
+                        ],
+                    )],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    AssignTarget::ident("_qk"),
+                    jsast::num(1.0),
+                )),
+            ],
+        ),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            AssignTarget::ident("_lt"),
+            jsast::num(1.0),
+        )),
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            AssignTarget::ident("_gt"),
+            jsast::num(1.0),
+        )),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), lo.clone()),
+            jsast::index(b.clone(), lt.clone()),
+        ),
+        jsast::assign_stmt(AssignTarget::index(b.clone(), lt.clone()), p1.clone()),
+        jsast::assign_stmt(
+            AssignTarget::index(b.clone(), hi.clone()),
+            jsast::index(b.clone(), gt.clone()),
+        ),
+        jsast::assign_stmt(AssignTarget::index(b, gt.clone()), p2.clone()),
+        jsast::if_(
+            jsast::binary(
+                BinOp::Gt,
+                jsast::binary(BinOp::Sub, lt.clone(), jsast::num(1.0)),
+                lo.clone(),
+            ),
+            push_range(
+                lo.clone(),
+                jsast::binary(BinOp::Sub, lt.clone(), jsast::num(1.0)),
+            ),
+        ),
+        jsast::if_(
+            jsast::binary(
+                BinOp::Lt,
+                jsast::binary(BinOp::Add, gt.clone(), jsast::num(1.0)),
+                hi.clone(),
+            ),
+            push_range(jsast::binary(BinOp::Add, gt.clone(), jsast::num(1.0)), hi),
+        ),
+    ];
+    part_body.push(jsast::if_else(
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Lt, p1, p2),
+            jsast::binary(
+                BinOp::Lt,
+                jsast::binary(BinOp::Add, lt.clone(), jsast::num(1.0)),
+                jsast::binary(BinOp::Sub, gt.clone(), jsast::num(1.0)),
+            ),
+        ),
+        vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("_lo"),
+                jsast::binary(BinOp::Add, lt, jsast::num(1.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("_hi"),
+                jsast::binary(BinOp::Sub, gt, jsast::num(1.0)),
+            ),
+        ],
+        vec![
+            jsast::assign_stmt(AssignTarget::ident("_hi"), lo),
+            Stmt::Break(None),
+        ],
+    ));
+    part_body
+}
+
+fn build_int_typed_array_qsort_stmts(v_off: Expr) -> Vec<Stmt> {
+    let so = jsast::id("_so");
+    let end = jsast::id("_e");
+    let lo = jsast::id("_lo");
+    let hi = jsast::id("_hi");
+    let st = jsast::id("_st");
+    let sp = jsast::id("_sp");
+
+    let mut stmts = build_int_typed_array_run_fastpath(v_off);
+    let mut outer_body = vec![jsast::while_(
+        jsast::binary(
+            BinOp::Gt,
+            jsast::binary(BinOp::Sub, hi.clone(), lo.clone()),
+            jsast::num(SMALL_INT_TYPED_ARRAY_QSORT_CUTOFF),
+        ),
+        build_int_typed_array_dual_pivot_partition(),
+    )];
+    outer_body.extend(build_int_typed_array_insertion_loop(lo, hi, true));
+    outer_body.push(jsast::if_(
+        jsast::binary(BinOp::StrictEq, sp.clone(), jsast::num(0.0)),
+        vec![Stmt::Break(None)],
+    ));
+    outer_body.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Sub,
+        AssignTarget::ident("_sp"),
+        jsast::num(1.0),
+    )));
+    outer_body.push(jsast::assign_stmt(
+        AssignTarget::ident("_hi"),
+        jsast::index(st.clone(), sp.clone()),
+    ));
+    outer_body.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Sub,
+        AssignTarget::ident("_sp"),
+        jsast::num(1.0),
+    )));
+    outer_body.push(jsast::assign_stmt(
+        AssignTarget::ident("_lo"),
+        jsast::index(st, sp),
+    ));
+
+    stmts.push(jsast::const_("_st", jsast::array(Vec::new())));
+    stmts.push(jsast::let_("_sp", jsast::num(0.0)));
+    stmts.push(jsast::let_("_lo", so));
+    stmts.push(jsast::let_(
+        "_hi",
+        jsast::binary(BinOp::Sub, end, jsast::num(1.0)),
+    ));
+    stmts.push(Stmt::LoopForever(outer_body));
+    stmts
+}
+
 fn build_int_typed_array_sort_body(
     ctor: &str,
     cmp_name: String,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     elem_arg_mode: SliceSortElemArgMode,
 ) -> Vec<Stmt> {
-    // Unboxed integer TypedArray fast path: `TypedArray.prototype.sort()` uses numerical
-    // ascending order in C++/Torque, which is 100% spec-identical to Rust `Ord::cmp` for all
-    // 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0). Plain JS arrays or
-    // mismatched buffer views fall back cleanly to `__rt.slice_sort_val` (canonical ABI) or the
-    // monomorphized direct-value sort (flattened `ScalarRef::Shared` comparator ABI).
+    // Unboxed integer TypedArray fast path:
+    // - For small slices (`len <= 32`), sort in place directly on `_b[_so.._so + _l]` via inline
+    //   insertion sort (zero `.subarray(...)` allocation and zero C++ runtime call overhead).
+    // - For medium slices (`33 <= len <= 512`), check sorted/reverse runs in O(n) and otherwise
+    //   run inline iterative quartile dual-pivot quicksort directly on `_b[_so.._so + _l]`.
+    // - For larger slices (`len > 512`), delegate to `TypedArray.prototype.subarray(...).sort()`,
+    //   which uses worst-case `O(n log n)` numerical ascending order in C++/Torque.
     let v_off = jsast::member(jsast::id("_v"), OFF);
     let fast_cond = jsast::binary(
         BinOp::And,
@@ -445,6 +1218,19 @@ fn build_int_typed_array_sort_body(
             jsast::id(ctor),
         ),
     );
+    let mut small_sort_stmts = vec![
+        jsast::let_("_so", v_off.clone()),
+        jsast::let_(
+            "_e",
+            jsast::binary(BinOp::Add, jsast::id("_so"), jsast::id("_l")),
+        ),
+    ];
+    small_sort_stmts.extend(build_int_typed_array_insertion_loop(
+        jsast::id("_so"),
+        jsast::id("_e"),
+        false,
+    ));
+    let medium_sort_stmts = build_int_typed_array_qsort_stmts(v_off.clone());
     let fast_sort = jsast::method_call(
         jsast::method_call(
             jsast::id("_b"),
@@ -457,6 +1243,23 @@ fn build_int_typed_array_sort_body(
         "sort",
         Vec::new(),
     );
+    let fast_branch = vec![jsast::if_else(
+        jsast::binary(
+            BinOp::Le,
+            jsast::id("_l"),
+            jsast::num(SMALL_INT_TYPED_ARRAY_INSERTION_SORT_MAX),
+        ),
+        small_sort_stmts,
+        vec![jsast::if_else(
+            jsast::binary(
+                BinOp::Le,
+                jsast::id("_l"),
+                jsast::num(SMALL_INT_TYPED_ARRAY_QSORT_MAX),
+            ),
+            medium_sort_stmts,
+            vec![jsast::expr_stmt(fast_sort)],
+        )],
+    )];
     let fallback_stmts = match elem_arg_mode {
         SliceSortElemArgMode::Canonical => vec![jsast::expr_stmt(jsast::rt_call(
             "slice_sort_val",
@@ -471,6 +1274,7 @@ fn build_int_typed_array_sort_body(
         SliceSortElemArgMode::DirectValue => build_monomorphized_direct_value_slice_sort_with(
             &cmp_name,
             capture_params,
+            capture_is_zst,
             SliceSortCmpKind::Bool,
             None,
         ),
@@ -482,7 +1286,7 @@ fn build_int_typed_array_sort_body(
             vec![jsast::ret_void()],
         ),
         jsast::let_("_b", jsast::member(jsast::id("_v"), BUF)),
-        jsast::if_else(fast_cond, vec![jsast::expr_stmt(fast_sort)], fallback_stmts),
+        jsast::if_else(fast_cond, fast_branch, fallback_stmts),
     ]
 }
 
@@ -566,21 +1370,23 @@ fn build_runtime_helper_sort_body(
     is_indirect: bool,
     capture_count: usize,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_name: &str,
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
-    if let Some(ord) = native_3way_ord {
+    if let Some(tier1) = native_3way {
         let emit = SortEmit {
             cmp_name,
             capture_params,
+            capture_is_zst,
             cmp_kind,
             emit_dw: dynamic_witness::enabled(),
             bounds_msg: "native 3-way slice_sort bounds violated",
             invariant_msg: "native 3-way slice_sort length/buffer invariant violated",
         };
         let mut stmts = emit.prelude();
-        stmts.push(emit.tier1_native_3way_if(is_indirect, ord));
+        stmts.push(emit.tier1_native_3way_if(is_indirect, tier1, true));
         stmts.push(jsast::expr_stmt(build_runtime_helper_sort_call(
             is_indirect,
             capture_count,
@@ -659,42 +1465,55 @@ pub(super) fn try_lower_slice_sort_verified(
             sig.elem_ty,
         )
         .is_some();
+    let needs_sync_boxes = elem_needs_sort_box_tracking(input, sig.elem_ty);
     // Tier-1 native `Array.prototype.sort(cmp3way)` soundness preconditions:
     // 1. ES2020+ target (`EcmaTarget::Es2020 | Latest` guarantees ES2019+ spec-stable sort;
     //    `Es2018` fails closed to Tier-2 stable merge/insertion sort).
     // 2. `panic=abort` (`!track_panic_unwind`: under unwind a comparator panic must preserve a
     //    valid slice permutation, which V8's in-place TimSort does not guarantee).
     // 3. Genuine 3-way `Ordering` comparator (never wrap 2-way `bool` `is_less` into `.sort()`).
-    // 4. Elements need no `_boxes` relocation and cannot legally inhabit JS `undefined` (which
-    //    `Array.prototype.sort` skips without calling the comparator).
+    // 4. Elements need no `_boxes` relocation and either cannot legally inhabit JS `undefined`
+    //    or are non-nullable-in-practice host/opaque handles gated by a runtime O(N) `=== void 0`
+    //    scan (falling back to Tier-2 merge/insertion sort if any slot is `undefined`).
     // 5. Direct (`!is_indirect`) canonical-slot elements additionally require `UnsafeCell`-freedom
     //    and whole-program `NoAddrNoRet` on both comparator element parameters so frame-local
     //    scratch `{ $b, $o }` slot views are observationally indistinguishable from slice slots.
     //    Flattened `ScalarRef { ReadOnly }` comparators already take raw values by value.
-    let native_3way_ord = match cmp.kind {
-        SliceSortCmpKind::Ordering(ord)
-            if matches!(
-                input.opts.ecma_target(),
-                mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
-            ) && !input.plans.track_panic_unwind
-                && !may_alias_chunks
-                && !elem_needs_sort_box_tracking(input, sig.elem_ty)
-                && !elem_may_be_js_undefined(input.table, sig.elem_ty, sig.elem_desc)
-                && (pass_direct_elem
-                    || (!elem_contains_unsafe_cell(input.table, input.interns, sig.elem_ty)
-                        && direct_sort_cmp_args_addr_free(
-                            input,
-                            phase,
-                            &cmp,
-                            sig.capture_count,
-                        ))) =>
+    let undef_policy =
+        elem_tier1_undef_policy(input.table, input.interns, sig.elem_ty, sig.elem_desc);
+    let native_3way = match (cmp.kind, undef_policy) {
+        (
+            SliceSortCmpKind::Ordering(ord),
+            Tier1UndefPolicy::ProvablyDefined | Tier1UndefPolicy::RuntimeUndefGuard,
+        ) if matches!(
+            input.opts.ecma_target(),
+            mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
+        ) && !input.plans.track_panic_unwind
+            && !may_alias_chunks
+            && !needs_sync_boxes
+            && (pass_direct_elem
+                || (!elem_contains_unsafe_cell(input.table, input.interns, sig.elem_ty)
+                    && direct_sort_cmp_args_addr_free(input, phase, &cmp, sig.capture_count))) =>
         {
-            Some(ord)
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: undef_policy == Tier1UndefPolicy::RuntimeUndefGuard,
+                allow_typed_array: pass_direct_elem
+                    && !is_indirect
+                    && undef_policy == Tier1UndefPolicy::ProvablyDefined
+                    && is_numeric_typed_array_elem(input.table, sig.elem_ty),
+            })
         }
         _ => None,
     };
     let body = if let Some(ctor) = int_typed_array_ctor(sig.elem_desc).filter(|_| is_std_lt) {
-        build_int_typed_array_sort_body(ctor, cmp.name, &sig.capture_params, cmp.elem_arg_mode)
+        build_int_typed_array_sort_body(
+            ctor,
+            cmp.name,
+            &sig.capture_params,
+            &sig.capture_is_zst,
+            cmp.elem_arg_mode,
+        )
     } else if let Some(is_native_str) =
         str_slice_sort_kind(input, sig.elem_desc).filter(|_| is_std_lt)
     {
@@ -703,15 +1522,17 @@ pub(super) fn try_lower_slice_sort_verified(
         build_monomorphized_direct_value_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
+            &sig.capture_is_zst,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
         )
     } else if !is_indirect && input.opts.is_optimized() {
         build_monomorphized_direct_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
+            &sig.capture_is_zst,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
         )
     } else if is_indirect
         && !may_alias_chunks
@@ -721,17 +1542,20 @@ pub(super) fn try_lower_slice_sort_verified(
         build_monomorphized_indirect_slice_sort_with(
             &cmp.name,
             &sig.capture_params,
+            &sig.capture_is_zst,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
+            needs_sync_boxes,
         )
     } else {
         build_runtime_helper_sort_body(
             is_indirect,
             sig.capture_count,
             &sig.capture_params,
+            &sig.capture_is_zst,
             &cmp.name,
             cmp.kind,
-            native_3way_ord,
+            native_3way,
         )
     };
     let decl = jsast::function(input.name.as_str(), sig.params, body);
@@ -896,10 +1720,16 @@ fn sync_boxes(len_expr: Expr) -> Stmt {
     ))
 }
 
+/// Maximum slice length sorted via in-place zero-alloc insertion sort before entering Tier-1
+/// `Array.prototype.sort` (avoiding closure allocation, Torque TimSort entry, and over-capacity
+/// `Vec` `.slice()` + copy-back on small slices while staying 100% spec-stable and panic-safe).
+const SMALL_MONOMORPHIZED_INSERTION_SORT_MAX: f64 = 24.0;
+
 /// Shared AST builder for monomorphized direct and indirect slice-sort bodies.
 struct SortEmit<'a> {
     cmp_name: &'a str,
     capture_params: &'a [String],
+    capture_is_zst: &'a [bool],
     cmp_kind: SliceSortCmpKind,
     emit_dw: bool,
     bounds_msg: &'static str,
@@ -908,7 +1738,18 @@ struct SortEmit<'a> {
 
 impl<'a> SortEmit<'a> {
     fn cmp_raw_call(&self, a: Expr, b: Expr) -> Expr {
-        let mut args: Vec<Expr> = self.capture_params.iter().map(|p| id(p)).collect();
+        let mut args: Vec<Expr> = self
+            .capture_params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if self.capture_is_zst.get(i).copied().unwrap_or(false) {
+                    Expr::Undefined
+                } else {
+                    id(p)
+                }
+            })
+            .collect();
         args.push(a);
         args.push(b);
         jsast::call(id(self.cmp_name), args)
@@ -949,7 +1790,13 @@ impl<'a> SortEmit<'a> {
     ///   merge buffers).
     /// - Tiny sub-slices (`_sl < 16`) and TypedArrays fall through cleanly to Tier-2's zero-alloc
     ///   inline insertion sort / TypedArray path.
-    fn tier1_native_3way_if(&self, pass_direct_elem: bool, ord: OrderingCmpRepr) -> Stmt {
+    fn tier1_native_3way_if(
+        &self,
+        pass_direct_elem: bool,
+        tier1: Tier1Native3Way,
+        guard_small_sub_slice: bool,
+    ) -> Stmt {
+        let ord = tier1.ord;
         let is_arr = jsast::method_call(id("Array"), "isArray", vec![id("_sb")]);
         let is_full = jsast::binary(
             BinOp::And,
@@ -987,16 +1834,16 @@ impl<'a> SortEmit<'a> {
                     ]
                 }
             } else {
-                // Frame-local 1-element scratch arrays initialized from `target[0]` preserve V8's
-                // elements kind (SMI / DOUBLE / PACKED) and remain reentrant across nested sorts.
+                // Frame-local 2-element scratch array initialized from `target[0]` preserves V8's
+                // elements kind (SMI / DOUBLE / PACKED), halves scratch array allocations, and
+                // remains reentrant across nested sorts.
                 vec![
                     jsast::let_(
                         "_sba",
-                        jsast::array(vec![jsast::index(id(target_name), jsast::num(0.0))]),
-                    ),
-                    jsast::let_(
-                        "_sbb",
-                        jsast::array(vec![jsast::index(id(target_name), jsast::num(0.0))]),
+                        jsast::array(vec![
+                            jsast::index(id(target_name), jsast::num(0.0)),
+                            jsast::index(id(target_name), jsast::num(0.0)),
+                        ]),
                     ),
                     jsast::let_(
                         "_sra",
@@ -1004,14 +1851,14 @@ impl<'a> SortEmit<'a> {
                     ),
                     jsast::let_(
                         "_srb",
-                        jsast::object_of(vec![(BUF, id("_sbb")), (OFF, jsast::num(0.0))]),
+                        jsast::object_of(vec![(BUF, id("_sba")), (OFF, jsast::num(1.0))]),
                     ),
                     jsast::function(
                         helper_name,
                         vec!["_sx".to_owned(), "_sy".to_owned()],
                         vec![
                             set_idx("_sba", jsast::num(0.0), id("_sx")),
-                            set_idx("_sbb", jsast::num(0.0), id("_sy")),
+                            set_idx("_sba", jsast::num(1.0), id("_sy")),
                             jsast::ret(self.cmp_3way_expr(id("_sra"), id("_srb"), ord)),
                         ],
                     ),
@@ -1024,49 +1871,140 @@ impl<'a> SortEmit<'a> {
             }
         };
 
-        let mut full_body = build_sort_stmts("_sb", "_sf1");
-        if self.emit_dw {
-            full_body.push(self.post_invariant_check());
-        }
-        full_body.push(jsast::ret_void());
+        let wrap_undef_guard = |indexed_elem: Expr, inner_body: Vec<Stmt>| -> Vec<Stmt> {
+            if !tier1.guard_undef {
+                return inner_body;
+            }
+            vec![
+                jsast::let_("_su", jsast::boolean(false)),
+                jsast::let_("_sk", jsast::num(0.0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, id("_sk"), id("_sl")),
+                    vec![
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, indexed_elem, Expr::Undefined),
+                            vec![set_id("_su", jsast::boolean(true)), Stmt::Break(None)],
+                        ),
+                        add_assign("_sk", jsast::num(1.0)),
+                    ],
+                ),
+                jsast::if_(jsast::not(id("_su")), inner_body),
+            ]
+        };
 
-        let mut sub_body = vec![jsast::const_(
+        let mut full_sort_body = build_sort_stmts("_sb", "_sf1");
+        if self.emit_dw {
+            full_sort_body.push(self.post_invariant_check());
+        }
+        full_sort_body.push(jsast::ret_void());
+        let full_body = wrap_undef_guard(jsast::index(id("_sb"), id("_sk")), full_sort_body);
+
+        let mut sub_sort_body = Vec::new();
+        // Zero-alloc already-sorted pre-check before `.slice()` + copy-back on over-capacity
+        // `Vec`s / sub-slices (skipped when `guard_undef` is active to avoid extra host calls).
+        if pass_direct_elem && !tier1.guard_undef && !guard_small_sub_slice {
+            sub_sort_body.extend(self.indirect_sorted_precheck());
+        }
+        sub_sort_body.push(jsast::const_(
             "_st",
             jsast::method_call(
                 id("_sb"),
                 "slice",
                 vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
             ),
-        )];
-        sub_body.extend(build_sort_stmts("_st", "_sf2"));
-        sub_body.push(jsast::let_("_si", jsast::num(0.0)));
-        sub_body.push(jsast::while_(
-            jsast::binary(BinOp::Lt, id("_si"), id("_sl")),
+        ));
+        sub_sort_body.extend(build_sort_stmts("_st", "_sf2"));
+        sub_sort_body.push(jsast::let_("_sc", jsast::num(0.0)));
+        sub_sort_body.push(jsast::while_(
+            jsast::binary(BinOp::Lt, id("_sc"), id("_sl")),
             vec![
                 set_idx(
                     "_sb",
-                    jsast::binary(BinOp::Add, id("_so"), id("_si")),
-                    jsast::index(id("_st"), id("_si")),
+                    jsast::binary(BinOp::Add, id("_so"), id("_sc")),
+                    jsast::index(id("_st"), id("_sc")),
                 ),
-                add_assign("_si", jsast::num(1.0)),
+                add_assign("_sc", jsast::num(1.0)),
             ],
         ));
         if self.emit_dw {
-            sub_body.push(self.post_invariant_check());
+            sub_sort_body.push(self.post_invariant_check());
         }
-        sub_body.push(jsast::ret_void());
+        sub_sort_body.push(jsast::ret_void());
+        let sub_body = wrap_undef_guard(
+            jsast::index(id("_sb"), jsast::binary(BinOp::Add, id("_so"), id("_sk"))),
+            sub_sort_body,
+        );
 
-        jsast::if_(
-            is_arr,
-            vec![jsast::if_else(
-                is_full,
-                full_body,
-                vec![jsast::if_(
-                    jsast::binary(BinOp::Ge, id("_sl"), jsast::num(16.0)),
-                    sub_body,
-                )],
-            )],
-        )
+        let else_branch = if guard_small_sub_slice {
+            vec![jsast::if_(
+                jsast::binary(BinOp::Ge, id("_sl"), jsast::num(16.0)),
+                sub_body,
+            )]
+        } else {
+            sub_body
+        };
+
+        let arr_body = vec![jsast::if_else(is_full.clone(), full_body, else_branch)];
+        if !tier1.allow_typed_array || !pass_direct_elem {
+            return jsast::if_(is_arr, arr_body);
+        }
+
+        // ES2019+ spec-stable `TypedArray.prototype.sort(cmp3way)` for numeric TypedArrays
+        // (strictly gated on `EcmaTarget::Es2020 | Latest` + `panic=abort` via `native_3way`):
+        // excludes `DataView` (`BYTES_PER_ELEMENT > 0`) and `BigInt64Array`/`BigUint64Array`
+        // (`typeof _sb[0] === "number"`), sorting full buffers in place and sub-slices via
+        // zero-copy `_sb.subarray(_so, _so + _sl).sort(...)` with zero element buffer copies.
+        let is_num_ta = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::method_call(id("ArrayBuffer"), "isView", vec![id("_sb")]),
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::member(id("_sb"), "BYTES_PER_ELEMENT"),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(
+                    jsast::UnOp::TypeOf,
+                    jsast::index(id("_sb"), jsast::num(0.0)),
+                ),
+                jsast::string("number"),
+            ),
+        );
+        let ta_view = jsast::cond(
+            is_full,
+            id("_sb"),
+            jsast::method_call(
+                id("_sb"),
+                "subarray",
+                vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
+            ),
+        );
+        let mut ta_body = if self.capture_params.is_empty() && ord.equal == 0.0 {
+            vec![jsast::expr_stmt(jsast::method_call(
+                ta_view,
+                "sort",
+                vec![id(self.cmp_name)],
+            ))]
+        } else {
+            vec![
+                jsast::function(
+                    "_sf3",
+                    vec!["_sx".to_owned(), "_sy".to_owned()],
+                    vec![jsast::ret(self.cmp_3way_expr(id("_sx"), id("_sy"), ord))],
+                ),
+                jsast::expr_stmt(jsast::method_call(ta_view, "sort", vec![id("_sf3")])),
+            ]
+        };
+        if self.emit_dw {
+            ta_body.push(self.post_invariant_check());
+        }
+        ta_body.push(jsast::ret_void());
+
+        jsast::if_else(is_arr, arr_body, vec![jsast::if_(is_num_ta, ta_body)])
     }
 
     fn entry_bounds_check(&self) -> Stmt {
@@ -1152,11 +2090,11 @@ impl<'a> SortEmit<'a> {
         jsast::if_(bin(BinOp::StrictEq, id("_sl"), num(2.0)), len2_body)
     }
 
-    fn direct_small_if(&self) -> Stmt {
+    fn direct_small_body(&self) -> Vec<Stmt> {
         let bin = jsast::binary;
         let idx = jsast::index;
         let num = jsast::num;
-        // len <= 16 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw)
+        // len <= 24 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on throw)
         let mut small_body = vec![
             jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
             jsast::let_("_si", bin(BinOp::Add, id("_so"), num(1.0))),
@@ -1204,7 +2142,18 @@ impl<'a> SortEmit<'a> {
             small_body.push(self.post_invariant_check());
         }
         small_body.push(jsast::ret_void());
-        jsast::if_(bin(BinOp::Le, id("_sl"), num(16.0)), small_body)
+        small_body
+    }
+
+    fn direct_small_if(&self) -> Stmt {
+        jsast::if_(
+            jsast::binary(
+                BinOp::Le,
+                id("_sl"),
+                jsast::num(SMALL_MONOMORPHIZED_INSERTION_SORT_MAX),
+            ),
+            self.direct_small_body(),
+        )
     }
 
     fn direct_sorted_precheck(&self) -> Vec<Stmt> {
@@ -1593,7 +2542,14 @@ impl<'a> SortEmit<'a> {
             small_body.push(self.post_invariant_check());
         }
         small_body.push(jsast::ret_void());
-        jsast::if_(bin(BinOp::Le, id("_sl"), num(16.0)), small_body)
+        jsast::if_(
+            bin(
+                BinOp::Le,
+                id("_sl"),
+                num(SMALL_MONOMORPHIZED_INSERTION_SORT_MAX),
+            ),
+            small_body,
+        )
     }
 
     fn indirect_sorted_precheck(&self) -> Vec<Stmt> {
@@ -1862,6 +2818,7 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
     build_monomorphized_direct_slice_sort_with(
         cmp_name,
         capture_params,
+        &[],
         SliceSortCmpKind::Bool,
         None,
     )
@@ -1870,36 +2827,54 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
 fn build_monomorphized_direct_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        capture_is_zst,
         cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized direct slice_sort bounds violated",
         invariant_msg: "monomorphized direct slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(ord) = native_3way_ord {
-        stmts.push(emit.tier1_native_3way_if(false, ord));
+    let slot_decls = || {
+        vec![
+            jsast::let_(
+                "_sra",
+                jsast::object_of(vec![(BUF, id("_sb")), (OFF, id("_so"))]),
+            ),
+            jsast::let_(
+                "_srb",
+                jsast::object_of(vec![
+                    (BUF, id("_sb")),
+                    (OFF, jsast::binary(BinOp::Add, id("_so"), jsast::num(1.0))),
+                ]),
+            ),
+        ]
+    };
+    if let Some(tier1) = native_3way {
+        let mut small_guard_body = slot_decls();
+        small_guard_body.push(emit.direct_len2_if());
+        small_guard_body.extend(emit.direct_small_body());
+        stmts.push(jsast::if_(
+            jsast::binary(
+                BinOp::Le,
+                id("_sl"),
+                jsast::num(SMALL_MONOMORPHIZED_INSERTION_SORT_MAX),
+            ),
+            small_guard_body,
+        ));
+        stmts.push(emit.tier1_native_3way_if(false, tier1, false));
+        stmts.extend(slot_decls());
+    } else {
+        stmts.extend(slot_decls());
+        stmts.push(emit.direct_len2_if());
+        stmts.push(emit.direct_small_if());
     }
-    stmts.extend([
-        jsast::let_(
-            "_sra",
-            jsast::object_of(vec![(BUF, id("_sb")), (OFF, id("_so"))]),
-        ),
-        jsast::let_(
-            "_srb",
-            jsast::object_of(vec![
-                (BUF, id("_sb")),
-                (OFF, jsast::binary(BinOp::Add, id("_so"), jsast::num(1.0))),
-            ]),
-        ),
-        emit.direct_len2_if(),
-        emit.direct_small_if(),
-    ]);
     stmts.extend(emit.direct_sorted_precheck());
     stmts.extend(emit.direct_init_indices());
     stmts.extend(emit.direct_run_sort());
@@ -1923,30 +2898,34 @@ pub(crate) fn build_monomorphized_indirect_slice_sort(
     build_monomorphized_indirect_slice_sort_with(
         cmp_name,
         capture_params,
+        &[],
         SliceSortCmpKind::Bool,
         None,
+        true,
     )
 }
 
 fn build_monomorphized_direct_value_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        capture_is_zst,
         cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized direct-value slice_sort bounds violated",
         invariant_msg: "monomorphized direct-value slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(ord) = native_3way_ord {
-        stmts.push(emit.tier1_native_3way_if(true, ord));
-    }
     stmts.extend([emit.indirect_len2_if(false), emit.indirect_small_if(false)]);
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(true, tier1, false));
+    }
     stmts.extend(emit.indirect_sorted_precheck());
     stmts.extend(emit.indirect_init_elems());
     stmts.extend(emit.indirect_run_sort());
@@ -1961,27 +2940,33 @@ fn build_monomorphized_direct_value_slice_sort_with(
 fn build_monomorphized_indirect_slice_sort_with(
     cmp_name: &str,
     capture_params: &[String],
+    capture_is_zst: &[bool],
     cmp_kind: SliceSortCmpKind,
-    native_3way_ord: Option<OrderingCmpRepr>,
+    native_3way: Option<Tier1Native3Way>,
+    needs_sync_boxes: bool,
 ) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        capture_is_zst,
         cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized indirect slice_sort bounds violated",
         invariant_msg: "monomorphized indirect slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    if let Some(ord) = native_3way_ord {
-        stmts.push(emit.tier1_native_3way_if(true, ord));
+    stmts.extend([
+        emit.indirect_len2_if(needs_sync_boxes),
+        emit.indirect_small_if(needs_sync_boxes),
+    ]);
+    if let Some(tier1) = native_3way {
+        stmts.push(emit.tier1_native_3way_if(true, tier1, false));
     }
-    stmts.extend([emit.indirect_len2_if(true), emit.indirect_small_if(true)]);
     stmts.extend(emit.indirect_sorted_precheck());
     stmts.extend(emit.indirect_init_elems());
     stmts.extend(emit.indirect_run_sort());
     stmts.extend(emit.indirect_merge_sort());
-    stmts.extend(emit.indirect_writeback(true));
+    stmts.extend(emit.indirect_writeback(needs_sync_boxes));
     if emit.emit_dw {
         stmts.push(emit.post_invariant_check());
     }
@@ -3871,12 +4856,12 @@ mod tests {
                 && ind_num.contains("function _sf1(_sx, _sy)")
                 && ind_num.contains("return cmp_3way(_is_less, _sx, _sy);")
                 && ind_num.contains("_sb.sort(_sf1)")
-                && ind_num.contains("_sl >= 16")
+                && ind_num.contains("_sl <= 24")
                 && ind_num.contains("_sb.slice(_so, _so + _sl)")
                 && ind_num.contains("function _sf2(_sx, _sy)")
                 && ind_num.contains("_st.sort(_sf2)")
                 && ind_num.contains("=== -1"),
-            "expected Tier-1 full + sub-slice 3-way sort + Tier-2 === -1, got:\n{ind_num}"
+            "expected small <=24 in-place + Tier-1 full & sub-slice 3-way sort + Tier-2 === -1, got:\n{ind_num}"
         );
 
         // Positive 2: Indirect + Ordering::IntTag {0, 1, 2} + Latest + abort -> Tier-1 `- 1`
@@ -4273,14 +5258,14 @@ mod tests {
                return origProtoSort.call(this, cb);\n\
              }};\n\
              try {{\n\
-               for (const [fn, label, expectNative] of [\n\
-                 [sort_ind_num, 'ind_num', true],\n\
-                 [sort_ind_inttag, 'ind_inttag', true],\n\
-                 [sort_es2018_num, 'es2018_num', false],\n\
-                 [sort_size_inttag, 'size_inttag', true],\n\
+               for (const [fn, label, expectNative, smallCutoff] of [\n\
+                 [sort_ind_num, 'ind_num', true, 24],\n\
+                 [sort_ind_inttag, 'ind_inttag', true, 24],\n\
+                 [sort_es2018_num, 'es2018_num', false, 24],\n\
+                 [sort_size_inttag, 'size_inttag', true, 1],\n\
                ]) {{\n\
-                 for (const len of [0, 1, 2, 5, 15, 16, 17, 40, 128]) {{\n\
-                   // 1. Full plain JS Array (Tier-1 in-place when expectNative, Tier-2 for Es2018)\n\
+                 for (const len of [0, 1, 2, 5, 15, 16, 24, 25, 40, 128]) {{\n\
+                   // 1. Full plain JS Array (ReleaseSpeed <= 24 runs in-place insertion sort; ReleaseSize / > 24 uses Tier-1 when expectNative, Tier-2 for Es2018)\n\
                    const full = Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 5) % 7, id: i }}));\n\
                    let nativeCalls = 0;\n\
                    Object.defineProperty(full, 'sort', {{\n\
@@ -4290,13 +5275,13 @@ mod tests {
                    protoSortCalls = 0;\n\
                    fn({{ $b: full, $o: 0, $l: len }}, null);\n\
                    checkStable(full, 0, len, label + '_full');\n\
-                   if (len >= 2) {{\n\
+                   if (len > smallCutoff) {{\n\
                      if (expectNative && nativeCalls !== 1) throw new Error(label + ' expected Tier-1 sort');\n\
                      if (!expectNative && nativeCalls !== 0) throw new Error(label + ' must not call native sort');\n\
+                   }} else {{\n\
+                     if (nativeCalls !== 0) throw new Error(label + ' <=cutoff must run in-place insertion sort');\n\
                    }}\n\
                    // 2. Non-packed Vec prefix slice (`o = 0`, `l < b.length`, trailing `undefined` cap slots):\n\
-                   //    len >= 16 uses Tier-1 `_st = _sb.slice(...)` without mutating `_sb.length`;\n\
-                   //    len < 16 falls through to Tier-2 zero-alloc insertion sort.\n\
                    const prefix = [...Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 7) % 9, id: i }})), undefined, undefined, undefined, undefined];\n\
                    let prefixDirectCalls = 0;\n\
                    Object.defineProperty(prefix, 'sort', {{\n\
@@ -4309,10 +5294,10 @@ mod tests {
                    if (prefix.length !== len + 4) throw new Error(label + ' prefix mutated length');\n\
                    for (let k = len; k < len + 4; k++) if (prefix[k] !== undefined) throw new Error(label + ' prefix cap clobbered');\n\
                    checkStable(prefix, 0, len, label + '_prefix');\n\
-                   const wantSubNative = expectNative && len >= 16 ? 1 : 0;\n\
+                   const wantSubNative = expectNative && len > (smallCutoff === 1 ? 15 : smallCutoff) ? 1 : 0;\n\
                    if (protoSortCalls !== wantSubNative) throw new Error(label + '_prefix protoSortCalls=' + protoSortCalls + ' want=' + wantSubNative + ' len=' + len);\n\
-                   // 3. Mid sub-slice (`o = 1`, `l < b.length`): len >= 16 uses Tier-1 slice-sort-copy;\n\
-                   //    len < 16 falls through to Tier-2; both preserve sentinels and length.\n\
+                   // 3. Mid sub-slice (`o = 1`, `l < b.length`): len > 24 uses Tier-1 slice-sort-copy;\n\
+                   //    len <= 24 runs zero-alloc in-place insertion sort; both preserve sentinels and length.\n\
                    const pad = {{ k: -999, id: -1 }};\n\
                    const sub = [pad, ...Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 3) % 5, id: i }})), pad];\n\
                    let subDirectCalls = 0;\n\
@@ -4328,8 +5313,8 @@ mod tests {
                    if (protoSortCalls !== wantSubNative) throw new Error(label + '_sub protoSortCalls=' + protoSortCalls + ' want=' + wantSubNative + ' len=' + len);\n\
                  }}\n\
                }}\n\
-               // Direct 3-way sort: full Array (Tier-1 + reentrancy), Vec prefix & sub-slice (Tier-1 >= 16, Tier-2 < 16), TypedArray (Tier-2).\n\
-               for (const len of [0, 1, 2, 5, 15, 16, 17, 48]) {{\n\
+               // Direct 3-way sort: <= 24 in-place insertion sort; > 24 full Array (Tier-1 + reentrancy), Vec prefix & sub-slice (Tier-1), TypedArray (Tier-2).\n\
+               for (const len of [0, 1, 2, 5, 15, 24, 25, 48]) {{\n\
                  const raw = Array.from({{ length: len }}, (_, i) => ((len - i) * 11) % 19 - 9);\n\
                  const full = [...raw];\n\
                  let dirNative = 0;\n\
@@ -4337,26 +5322,27 @@ mod tests {
                    value(cb) {{ dirNative++; return origProtoSort.call(this, cb); }},\n\
                    configurable: true,\n\
                  }});\n\
-                 reenterBudget = len === 17 ? 2 : 0;\n\
+                 reenterBudget = len === 25 ? 2 : 0;\n\
                  sort_dir_num({{ $b: full, $o: 0, $l: len }}, 1);\n\
                  const want = [...raw].sort((a, b) => a - b);\n\
-                 if (len >= 2 && dirNative !== 1) throw new Error('dir expected Tier-1');\n\
+                 if (len > 24 && dirNative !== 1) throw new Error('dir expected Tier-1');\n\
+                 if (len <= 24 && dirNative !== 0) throw new Error('dir <=24 must run in-place');\n\
                  for (let i = 0; i < len; i++) if (full[i] !== want[i]) throw new Error('dir full ' + len);\n\
                  const prefix = [...raw, undefined, undefined, undefined];\n\
                  protoSortCalls = 0;\n\
                  sort_dir_num({{ $b: prefix, $o: 0, $l: len }}, 1);\n\
                  if (prefix.length !== len + 3) throw new Error('dir prefix length');\n\
-                 if (protoSortCalls !== (len >= 16 ? 1 : 0)) throw new Error('dir prefix protoSortCalls ' + len + '=' + protoSortCalls);\n\
+                 if (protoSortCalls !== (len > 24 ? 1 : 0)) throw new Error('dir prefix protoSortCalls ' + len + '=' + protoSortCalls);\n\
                  for (let i = 0; i < len; i++) if (prefix[i] !== want[i]) throw new Error('dir prefix ' + len);\n\
                  for (let k = len; k < len + 3; k++) if (prefix[k] !== undefined) throw new Error('dir prefix cap');\n\
                  const sub = [999, ...raw, -999];\n\
                  const wantDesc = [...raw].sort((a, b) => b - a);\n\
                  protoSortCalls = 0;\n\
-                 reenterBudget = len === 17 ? 2 : 0;\n\
+                 reenterBudget = len === 25 ? 2 : 0;\n\
                  sort_dir_num({{ $b: sub, $o: 1, $l: len }}, -1);\n\
                  if (sub.length !== len + 2 || sub[0] !== 999 || sub[len + 1] !== -999) throw new Error('dir sub sentinel');\n\
-                 if (len !== 17 && protoSortCalls !== (len >= 16 ? 1 : 0)) throw new Error('dir sub protoSortCalls ' + len + '=' + protoSortCalls);\n\
-                 if (len === 17 && protoSortCalls < 1) throw new Error('dir sub reentrant must use Tier-1');\n\
+                 if (len !== 25 && protoSortCalls !== (len > 24 ? 1 : 0)) throw new Error('dir sub protoSortCalls ' + len + '=' + protoSortCalls);\n\
+                 if (len === 25 && protoSortCalls < 1) throw new Error('dir sub reentrant must use Tier-1');\n\
                  for (let i = 0; i < len; i++) if (sub[1 + i] !== wantDesc[i]) throw new Error('dir sub ' + len);\n\
                  const ta = Int32Array.from(raw);\n\
                  protoSortCalls = 0;\n\
@@ -4382,6 +5368,7 @@ mod tests {
         let emit = SortEmit {
             cmp_name: "cmp_ord",
             capture_params: &[],
+            capture_is_zst: &[],
             cmp_kind: SliceSortCmpKind::Ordering(OrderingCmpRepr {
                 less: -1.0,
                 equal: 0.0,
@@ -4392,10 +5379,15 @@ mod tests {
         };
         let js_ind = jsast::stmt_to_string(&emit.tier1_native_3way_if(
             true,
-            OrderingCmpRepr {
-                less: -1.0,
-                equal: 0.0,
+            Tier1Native3Way {
+                ord: OrderingCmpRepr {
+                    less: -1.0,
+                    equal: 0.0,
+                },
+                guard_undef: false,
+                allow_typed_array: false,
             },
+            true,
         ));
         assert_eq!(
             js_ind.matches("post_inv_marker").count(),
@@ -4404,10 +5396,15 @@ mod tests {
         );
         let js_dir = jsast::stmt_to_string(&emit.tier1_native_3way_if(
             false,
-            OrderingCmpRepr {
-                less: -1.0,
-                equal: 0.0,
+            Tier1Native3Way {
+                ord: OrderingCmpRepr {
+                    less: -1.0,
+                    equal: 0.0,
+                },
+                guard_undef: false,
+                allow_typed_array: false,
             },
+            true,
         ));
         assert_eq!(
             js_dir.matches("post_inv_marker").count(),
@@ -5246,6 +6243,1891 @@ mod tests {
         assert!(
             build_direct_rc_case(true).is_none(),
             "SOUNDNESS: mutable DirectRef comparator must fail closed"
+        );
+    }
+
+    #[test]
+    fn non_boxed_indirect_sort_elides_sync_boxes_and_direct_scratch_uses_single_array() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams;
+        use crate::analysis::heap::HeapPlan;
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_speed = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let opts_es2018 = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2018);
+        let clean_heap = HeapPlan::default().with_no_boxes();
+
+        // 1. Non-boxed indirect slice (even on Tier-2 Es2018 or Tier-1+Tier-2 Speed) must NEVER
+        //    emit `__rt.sync_boxes`.
+        let ind_speed = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_clean_speed",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_speed.clone(),
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            ind_speed.contains("_sb.sort(") && !ind_speed.contains("__rt.sync_boxes("),
+            "non-boxed indirect 3-way sort must use Tier-1 .sort() and emit ZERO sync_boxes:\n{ind_speed}"
+        );
+        let ind_es2018 = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_clean_es2018",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2018,
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !ind_es2018.contains(".sort(") && !ind_es2018.contains("__rt.sync_boxes("),
+            "non-boxed indirect Tier-2 sort must omit __rt.sync_boxes:\n{ind_es2018}"
+        );
+
+        // 2. Direct canonical Tier-1 sort uses ONE 2-element scratch array `_sba` (no `_sbb`).
+        let mut dir_af = AddrFreeRefParams::default();
+        dir_af.no_addr_no_ret.insert(
+            JsName::new("cmp_dir_single_arr".to_owned()),
+            (1u64 << 1) | (1u64 << 2),
+        );
+        let dir_af_heap = HeapPlan::default()
+            .with_no_boxes()
+            .with_addr_free_ref_params(dir_af.into());
+        let dir_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_dir_single_arr",
+                "cmp_dir_single_arr",
+                false,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_speed,
+                false,
+                &dir_af_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            dir_js.contains("_sba") && !dir_js.contains("_sbb"),
+            "direct canonical Tier-1 sort must share one 2-element _sba scratch array:\n{dir_js}"
+        );
+
+        // 3. `elem_may_be_js_undefined` allows Rust-owned String/Vec/NullNiche Option<i32> while
+        //    failing closed on PinnedBoundary::Host and NullNiche Option<Host>.
+        let mut interns = Interns::new();
+        let s_str = interns.intern_str("String");
+        let s_host = interns.intern_str("Host");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let t_i32 = TypeId(1);
+        let t_str = TypeId(2);
+        let t_host = TypeId(3);
+        let t_opt_i32 = TypeId(4);
+        let t_opt_host = TypeId(5);
+        interns.intern_type(TypeDescriptor {
+            id: t_i32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_i32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: Some(s_str),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: s_str,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_str)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_host,
+            name: Some(s_host),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: s_host,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_host),
+        });
+        let mk_nn_opt = |id: TypeId, hash: u64, payload: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: payload,
+                                offset: 4,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
+                        mires_object::jir::types::IntWidth::W8,
+                    ),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+                    fieldless: false,
+                }),
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_nn_opt(t_opt_i32, 3, t_i32));
+        interns.intern_type(mk_nn_opt(t_opt_host, 4, t_host));
+        let mut tbl = interns.types;
+        tbl.set_specialized_enum_repr(
+            t_opt_i32,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
+            },
+        );
+        tbl.set_specialized_enum_repr(
+            t_opt_host,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
+            },
+        );
+        assert!(!elem_may_be_js_undefined(
+            &tbl,
+            t_str,
+            tbl.get(t_str).unwrap()
+        ));
+        assert!(!elem_may_be_js_undefined(
+            &tbl,
+            t_opt_i32,
+            tbl.get(t_opt_i32).unwrap()
+        ));
+        assert!(elem_may_be_js_undefined(
+            &tbl,
+            t_host,
+            tbl.get(t_host).unwrap()
+        ));
+        assert!(elem_may_be_js_undefined(
+            &tbl,
+            t_opt_host,
+            tbl.get(t_opt_host).unwrap()
+        ));
+    }
+
+    #[test]
+    fn small_int_typed_array_uses_inline_insertion_sort_and_matches_node_sort() {
+        let emit_sort = |fn_name: &str, ctor: &'static str| -> String {
+            let stmts = build_int_typed_array_sort_body(
+                ctor,
+                "__fallback_cmp".to_owned(),
+                &["_is_less".to_owned()],
+                &[],
+                SliceSortElemArgMode::Canonical,
+            );
+            let decl =
+                jsast::function(fn_name, vec!["_v".to_owned(), "_is_less".to_owned()], stmts);
+            jsast::stmt_to_string(&decl)
+        };
+
+        let js_u32 = emit_sort("sort_u32", "Uint32Array");
+        let js_i32 = emit_sort("sort_i32", "Int32Array");
+        let js_i8 = emit_sort("sort_i8", "Int8Array");
+        for (label, js, ctor) in [
+            ("u32", &js_u32, "Uint32Array"),
+            ("i32", &js_i32, "Int32Array"),
+            ("i8", &js_i8, "Int8Array"),
+        ] {
+            assert!(
+                js.contains(&format!("constructor === {ctor}"))
+                    && js.contains("<= 32")
+                    && js.contains("<= 512")
+                    && js.contains(".subarray(_v.$o, _v.$o + _l).sort()"),
+                "{label} sort must emit <= 32 insertion sort + <= 512 inline qsort + > 512 .subarray().sort():\n{js}"
+            );
+        }
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const __rt = {{ slice_sort_val() {{ throw new Error('unexpected fallback'); }} }};\n\
+             let subarrayCalls = 0;\n\
+             const origSubarray = Object.getPrototypeOf(Uint32Array.prototype).subarray;\n\
+             Object.getPrototypeOf(Uint32Array.prototype).subarray = function(s, e) {{\n\
+               subarrayCalls++;\n\
+               return origSubarray.call(this, s, e);\n\
+             }};\n\
+             {js_u32}\n{js_i32}\n{js_i8}\n\
+             function check(fn, Ctor, vals, off, tail) {{\n\
+               const prefix = Array.from({{ length: off }}, (_, i) => (i + 77) & 0x7f);\n\
+               const suffix = Array.from({{ length: tail }}, (_, i) => (i + 55) & 0x7f);\n\
+               const buf = new Ctor([...prefix, ...vals, ...suffix]);\n\
+               const expected = Array.from(new Ctor(vals)).sort((a, b) => a - b);\n\
+               const before = subarrayCalls;\n\
+               fn({{ $b: buf, $o: off, $l: vals.length }}, null);\n\
+               const calls = subarrayCalls - before;\n\
+               if (vals.length <= 512) assert.strictEqual(calls, 0, 'len=' + vals.length + ' must NOT call subarray');\n\
+               else assert.strictEqual(calls, 1, 'len=' + vals.length + ' must call subarray once');\n\
+               assert.deepStrictEqual(Array.from(buf.slice(0, off)), Array.from(new Ctor(prefix)));\n\
+               assert.deepStrictEqual(Array.from(buf.slice(off, off + vals.length)), expected);\n\
+               assert.deepStrictEqual(Array.from(buf.slice(off + vals.length)), Array.from(new Ctor(suffix)));\n\
+             }}\n\
+             for (const len of [0, 1, 2, 3, 7, 16, 24, 25, 31, 32, 33, 64, 100, 256, 512, 513]) {{\n\
+               const sorted = Array.from({{ length: len }}, (_, i) => i * 3);\n\
+               const rev = Array.from({{ length: len }}, (_, i) => (len - i) * 3);\n\
+               const dup = Array.from({{ length: len }}, (_, i) => (i * 17) % 5);\n\
+               const eq = Array.from({{ length: len }}, () => 42);\n\
+               const pipe = Array.from({{ length: len }}, (_, i) => i < (len >> 1) ? i : len - i);\n\
+               let seed = 0x12345678 + len;\n\
+               const rand = Array.from({{ length: len }}, () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0)));\n\
+               check(sort_u32, Uint32Array, sorted, 3, 2);\n\
+               check(sort_u32, Uint32Array, rev, 3, 2);\n\
+               check(sort_u32, Uint32Array, dup, 0, 0);\n\
+               check(sort_u32, Uint32Array, eq, 2, 1);\n\
+               check(sort_u32, Uint32Array, pipe, 1, 3);\n\
+               check(sort_u32, Uint32Array, rand, 4, 2);\n\
+             }}\n\
+             const bigU32 = Array.from({{ length: 100 }}, (_, i) => (i & 1) ? (0x80000000 + ((i * 7919) & 0x7fffffff)) >>> 0 : (i * 997) >>> 0);\n\
+             bigU32[0] = 0xffffffff; bigU32[1] = 0; bigU32[2] = 0x80000000; bigU32[3] = 0x7fffffff;\n\
+             check(sort_u32, Uint32Array, bigU32, 2, 2);\n\
+             const negI32 = Array.from({{ length: 100 }}, (_, i) => (i & 1) ? -(i * 1234567) | 0 : (i * 987654) | 0);\n\
+             negI32[0] = 2147483647; negI32[1] = -2147483648; negI32[2] = 0; negI32[3] = -1;\n\
+             check(sort_i32, Int32Array, negI32, 3, 1);\n\
+             check(sort_u32, Uint32Array, [0xffffffff, 0, 0x80000000, 1, 0x7fffffff, 0xffffffff, 0], 2, 2);\n\
+             check(sort_i32, Int32Array, [2147483647, -2147483648, 0, -1, 1, -100, 100, -2147483648], 3, 1);\n\
+             check(sort_i8, Int8Array, [127, -128, 0, -1, 1, -128, 127, 42, -42], 1, 3);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run small_int_typed_array insertion sort test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    fn elem_contains_unsafe_cell_stops_at_global_rc_arc_box_and_fails_closed() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+            NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+            TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let uc_ty = TypeId(2);
+        let rc_uc_ty = TypeId(3);
+        let arc_uc_ty = TypeId(4);
+        let box_uc_ty = TypeId(5);
+        let custom_box_uc_ty = TypeId(6);
+        let outer_uc_rc_ty = TypeId(7);
+        let tuple_rc_ty = TypeId(8);
+        let struct_uc_ty = TypeId(9);
+
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_rc = interns.intern_str("Rc");
+        let s_arc = interns.intern_str("Arc");
+        let s_box = interns.intern_str("Box");
+        let s_wrap = interns.intern_str("Wrap");
+        let s_val = interns.intern_str("value");
+        let s_ptr = interns.intern_str("ptr");
+
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: uc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![u32_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_freeze: false,
+                ..JsFacts::plain(uc_ty)
+            },
+        });
+        for (id, name, cand) in [
+            (rc_uc_ty, s_rc, StructCandidate::Rc(HeapAllocator::Global)),
+            (
+                arc_uc_ty,
+                s_arc,
+                StructCandidate::Arc(HeapAllocator::Global),
+            ),
+            (
+                box_uc_ty,
+                s_box,
+                StructCandidate::Box(HeapAllocator::Global),
+            ),
+            (
+                custom_box_uc_ty,
+                s_box,
+                StructCandidate::Box(HeapAllocator::Custom),
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: id.0 as u64,
+                    },
+                    args: vec![uc_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: uc_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: cand,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(id),
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: outer_uc_rc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: vec![rc_uc_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: rc_uc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_freeze: false,
+                ..JsFacts::plain(outer_uc_rc_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: tuple_rc_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty, rc_uc_ty]),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(tuple_rc_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: struct_uc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: uc_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_freeze: false,
+                ..JsFacts::plain(struct_uc_ty)
+            },
+        });
+
+        // Positive: global Rc/Arc/Box stop ByValue walk at the heap indirection boundary.
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            rc_uc_ty
+        ));
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            arc_uc_ty
+        ));
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            box_uc_ty
+        ));
+        assert!(!elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            tuple_rc_ty
+        ));
+
+        // Fail closed: direct UnsafeCell, struct containing UnsafeCell, UnsafeCell<Rc<T>>, and
+        // custom-allocator Box<UnsafeCell<T>, A> all return true.
+        assert!(elem_contains_unsafe_cell(&interns.types, &interns, uc_ty));
+        assert!(elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            struct_uc_ty
+        ));
+        assert!(elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            outer_uc_rc_ty
+        ));
+        assert!(elem_contains_unsafe_cell(
+            &interns.types,
+            &interns,
+            custom_box_uc_ty
+        ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Tier1UndefPolicy across HostHandle/DomElement/JsValue/Option<DomElement> and executes guarded sort in Node"
+    )]
+    fn host_handle_tier1_undef_policy_and_node_runtime_guard() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, BoundaryKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldIdx, FieldKey, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructBoundaryKind, StructMeta, TransparentField, TypeDescriptor,
+            TypeId, TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        let mut interns = Interns::new();
+        let s_u32 = interns.intern_str("u32");
+        let s_hh = interns.intern_str("HostHandle");
+        let s_jsv = interns.intern_str("JsValue");
+        let s_dom = interns.intern_str("DomElement");
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_inner = interns.intern_str("0");
+
+        let t_u32 = TypeId(1);
+        let t_host_handle = TypeId(2);
+        let t_dom_el = TypeId(3);
+        let t_js_value = TypeId(4);
+        let t_opt_dom = TypeId(5);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: Some(s_u32),
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_host_handle,
+            name: Some(s_hh),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_hh,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_host_handle),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_dom_el,
+            name: Some(s_dom),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_dom,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_host_handle,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::Opaque,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_host_handle,
+                }),
+                ..JsFacts::plain(t_dom_el)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_js_value,
+            name: Some(s_jsv),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: s_jsv,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_host_handle,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_host_handle,
+                }),
+                ..JsFacts::plain(t_js_value)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_dom,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 4,
+                },
+                args: vec![t_dom_el],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_inner),
+                                ty: t_dom_el,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt_dom)
+            },
+        });
+        let mut tbl = interns.types.clone();
+        tbl.set_specialized_enum_repr(
+            t_opt_dom,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        assert_eq!(
+            tbl.get(t_dom_el).unwrap().boundary_kind(),
+            BoundaryKind::Opaque
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_u32, tbl.get(t_u32).unwrap()),
+            Tier1UndefPolicy::ProvablyDefined
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(
+                &tbl,
+                &interns,
+                t_host_handle,
+                tbl.get(t_host_handle).unwrap()
+            ),
+            Tier1UndefPolicy::RuntimeUndefGuard
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_dom_el, tbl.get(t_dom_el).unwrap()),
+            Tier1UndefPolicy::RuntimeUndefGuard
+        );
+        // Fail closed on JsValue and Option<DomElement> (which legally hold undefined/nullish).
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_js_value, tbl.get(t_js_value).unwrap()),
+            Tier1UndefPolicy::Forbidden
+        );
+        assert_eq!(
+            elem_tier1_undef_policy(&tbl, &interns, t_opt_dom, tbl.get(t_opt_dom).unwrap()),
+            Tier1UndefPolicy::Forbidden
+        );
+
+        let ord = OrderingCmpRepr {
+            less: -1.0,
+            equal: 0.0,
+        };
+        let stmts = build_monomorphized_direct_value_slice_sort_with(
+            "cmp3",
+            &[],
+            &[],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: true,
+                allow_typed_array: false,
+            }),
+        );
+        let decl = jsast::function("sort_handles", vec!["_v".to_owned()], stmts);
+        let js = jsast::stmt_to_string(&decl);
+        assert!(
+            js.contains("=== undefined") || js.contains("=== void 0"),
+            "guarded Tier-1 sort must scan for undefined:\n{js}"
+        );
+        assert!(
+            js.contains(".sort(cmp3)"),
+            "guarded Tier-1 sort must call native .sort(cmp3):\n{js}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let nativeSortCalls = 0;\n\
+             const origSort = Array.prototype.sort;\n\
+             Array.prototype.sort = function(fn) {{\n\
+               nativeSortCalls++;\n\
+               return origSort.call(this, fn);\n\
+             }};\n\
+             let cmpCalls = 0;\n\
+             function keyOf(x) {{ return x === undefined ? -1 : x.k; }}\n\
+             function cmp3(a, b) {{\n\
+               cmpCalls++;\n\
+               const ka = keyOf(a), kb = keyOf(b);\n\
+               return ka < kb ? -1 : ka > kb ? 1 : 0;\n\
+             }}\n\
+             {js}\n\
+             // 1. Empty & 1-element slices exit with 0 comparisons and 0 native sort calls.\n\
+             cmpCalls = 0; nativeSortCalls = 0;\n\
+             sort_handles({{ $b: [], $o: 0, $l: 0 }});\n\
+             sort_handles({{ $b: [{{ k: 5 }}], $o: 0, $l: 1 }});\n\
+             assert.strictEqual(cmpCalls, 0);\n\
+             assert.strictEqual(nativeSortCalls, 0);\n\
+             // 2a. Small slices (len <= 24) run in-place insertion sort with 0 native .sort() calls & preserve stability.\n\
+             const smallItems = [\n\
+               {{ k: 3, id: 'a' }}, {{ k: 1, id: 'b' }}, {{ k: 2, id: 'c' }},\n\
+               {{ k: 1, id: 'd' }}, {{ k: 3, id: 'e' }}, {{ k: 0, id: 'f' }},\n\
+             ];\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: smallItems, $o: 0, $l: smallItems.length }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'small <=24 slice must run in-place insertion sort');\n\
+             assert.deepStrictEqual(smallItems.map(x => x.id), ['f', 'b', 'd', 'c', 'a', 'e']);\n\
+             // 2b. Clean HostHandle full array (> 24) uses Tier-1 Array.prototype.sort & preserves stability.\n\
+             const items = Array.from({{ length: 30 }}, (_, i) => ({{ k: (30 - i) % 5, id: i }}));\n\
+             const snapItems = items.slice();\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: items, $o: 0, $l: items.length }});\n\
+             assert.strictEqual(nativeSortCalls, 1, 'clean HostHandle >24 array must use Tier-1 .sort');\n\
+             assert.deepStrictEqual(items, snapItems.sort(cmp3));\n\
+             // 3. Hostile undefined in >24 full array falls back to Tier-2 (does NOT mis-sort undefined to end!).\n\
+             const hostile = Array.from({{ length: 28 }}, (_, i) => i === 13 ? undefined : ({{ k: 28 - i, id: i }}));\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: hostile, $o: 0, $l: hostile.length }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'hostile undefined must skip Tier-1 .sort');\n\
+             assert.strictEqual(hostile[0], undefined, 'undefined (key -1) must sort FIRST, not last');\n\
+             // 4. Clean > 24 sub-slice uses Tier-1 .slice().sort(); hostile undefined > 24 sub-slice falls back to Tier-2.\n\
+             const subClean = Array.from({{ length: 34 }}, (_, i) => ({{ k: (34 - i) % 7, id: i }}));\n\
+             const snapClean = subClean.slice();\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: subClean, $o: 2, $l: 28 }});\n\
+             assert.strictEqual(nativeSortCalls, 1, 'clean >24 sub-slice must use Tier-1 .sort');\n\
+             assert.strictEqual(subClean[0], snapClean[0]);\n\
+             assert.strictEqual(subClean[1], snapClean[1]);\n\
+             assert.strictEqual(subClean[30], snapClean[30]);\n\
+             assert.strictEqual(subClean[33], snapClean[33]);\n\
+             const expectedSub = snapClean.slice(2, 30).sort(cmp3);\n\
+             assert.deepStrictEqual(subClean.slice(2, 30), expectedSub);\n\
+             const subHostile = Array.from({{ length: 34 }}, (_, i) => i === 12 ? undefined : ({{ k: 34 - i, id: i }}));\n\
+             nativeSortCalls = 0;\n\
+             sort_handles({{ $b: subHostile, $o: 2, $l: 28 }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'hostile undefined sub-slice must skip Tier-1 .sort');\n\
+             assert.strictEqual(subHostile[2], undefined, 'undefined in sub-slice must sort to offset 2');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run host_handle_tier1_undef_policy test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    fn wave7a_slice_sort_small_inplace_sorted_precheck_and_zst_capture_node() {
+        let ord = OrderingCmpRepr {
+            less: -1.0,
+            equal: 0.0,
+        };
+        let stmts = build_monomorphized_indirect_slice_sort_with(
+            "cmp3",
+            &[],
+            &[],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: false,
+                allow_typed_array: false,
+            }),
+            false,
+        );
+        let js_sort =
+            jsast::stmt_to_string(&jsast::function("sort_items", vec!["_v".to_owned()], stmts));
+
+        // ZST capture elision: comparator closure passes `void 0` instead of capturing `_is_less`.
+        let stmts_zst = build_monomorphized_indirect_slice_sort_with(
+            "cmp3_cap",
+            &["_is_less".to_owned()],
+            &[true],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: false,
+                allow_typed_array: false,
+            }),
+            false,
+        );
+        let js_zst = jsast::stmt_to_string(&jsast::function(
+            "sort_zst_cap",
+            vec!["_v".to_owned(), "_is_less".to_owned()],
+            stmts_zst,
+        ));
+        assert!(
+            js_zst.contains("cmp3_cap(undefined,") && !js_zst.contains("cmp3_cap(_is_less,"),
+            "ZST closure capture must pass undefined instead of capturing _is_less:\n{js_zst}"
+        );
+
+        let stmts_non_zst = build_monomorphized_indirect_slice_sort_with(
+            "cmp3_cap",
+            &["_is_less".to_owned()],
+            &[false],
+            SliceSortCmpKind::Ordering(ord),
+            Some(Tier1Native3Way {
+                ord,
+                guard_undef: false,
+                allow_typed_array: false,
+            }),
+            false,
+        );
+        let js_non_zst = jsast::stmt_to_string(&jsast::function(
+            "sort_non_zst_cap",
+            vec!["_v".to_owned(), "_is_less".to_owned()],
+            stmts_non_zst,
+        ));
+        assert!(
+            js_non_zst.contains("cmp3_cap(_is_less,"),
+            "non-ZST closure capture must forward _is_less:\n{js_non_zst}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             let nativeSortCalls = 0;\n\
+             let sliceCalls = 0;\n\
+             const origSort = Array.prototype.sort;\n\
+             const origSlice = Array.prototype.slice;\n\
+             Array.prototype.sort = function(fn) {{\n\
+               nativeSortCalls++;\n\
+               return origSort.call(this, fn);\n\
+             }};\n\
+             Array.prototype.slice = function(...a) {{\n\
+               sliceCalls++;\n\
+               return origSlice.apply(this, a);\n\
+             }};\n\
+             function cmp3(a, b) {{ return a.k < b.k ? -1 : a.k > b.k ? 1 : 0; }}\n\
+             function cmp3_cap(_c, a, b) {{ return cmp3(a, b); }}\n\
+             {js_sort}\n{js_zst}\n\
+             // 1. Over-capacity Vec with len=24 sorts in-place with ZERO .sort() and ZERO .slice().\n\
+             const buf24 = Array.from({{ length: 48 }}, (_, i) => ({{ k: i < 24 ? (24 - i) % 6 : 999 - i, id: i }}));\n\
+             const tail24 = origSlice.call(buf24, 24);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: buf24, $o: 0, $l: 24 }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'len=24 over-capacity Vec must sort in-place');\n\
+             assert.strictEqual(sliceCalls, 0, 'len=24 over-capacity Vec must not call .slice()');\n\
+             for (let i = 1; i < 24; i++) {{\n\
+               assert(buf24[i - 1].k < buf24[i].k || (buf24[i - 1].k === buf24[i].k && buf24[i - 1].id < buf24[i].id));\n\
+             }}\n\
+             assert.deepStrictEqual(origSlice.call(buf24, 24), tail24, 'elements past len must stay untouched');\n\
+             // 2. Non-zero sub-slice with len=16 sorts in-place with ZERO .sort() / .slice().\n\
+             const sub16 = Array.from({{ length: 30 }}, (_, i) => ({{ k: (30 - i) % 5, id: i }}));\n\
+             const head16 = origSlice.call(sub16, 0, 5);\n\
+             const back16 = origSlice.call(sub16, 21);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: sub16, $o: 5, $l: 16 }});\n\
+             assert.strictEqual(nativeSortCalls, 0);\n\
+             assert.strictEqual(sliceCalls, 0);\n\
+             assert.deepStrictEqual(origSlice.call(sub16, 0, 5), head16);\n\
+             assert.deepStrictEqual(origSlice.call(sub16, 21), back16);\n\
+             for (let i = 6; i < 21; i++) {{\n\
+               assert(sub16[i - 1].k < sub16[i].k || (sub16[i - 1].k === sub16[i].k && sub16[i - 1].id < sub16[i].id));\n\
+             }}\n\
+             // 3. Over-capacity Vec with len=40 ALREADY SORTED exits with ZERO .sort() and ZERO .slice()!\n\
+             const sorted40 = Array.from({{ length: 64 }}, (_, i) => ({{ k: i < 40 ? (i >> 1) : 1000 - i, id: i }}));\n\
+             const tail40s = origSlice.call(sorted40, 40);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: sorted40, $o: 0, $l: 40 }});\n\
+             assert.strictEqual(nativeSortCalls, 0, 'already-sorted >24 over-capacity Vec must skip .sort()');\n\
+             assert.strictEqual(sliceCalls, 0, 'already-sorted >24 over-capacity Vec must skip .slice()');\n\
+             assert.deepStrictEqual(origSlice.call(sorted40, 40), tail40s);\n\
+             // 4. Over-capacity Vec with len=40 UNSORTED uses .slice().sort() and preserves stability + tail [40..64].\n\
+             const unsorted40 = Array.from({{ length: 64 }}, (_, i) => ({{ k: i < 40 ? (40 - i) % 8 : 500 - i, id: i }}));\n\
+             const tail40u = origSlice.call(unsorted40, 40);\n\
+             nativeSortCalls = 0; sliceCalls = 0;\n\
+             sort_items({{ $b: unsorted40, $o: 0, $l: 40 }});\n\
+             assert.strictEqual(nativeSortCalls, 1);\n\
+             assert.strictEqual(sliceCalls, 1);\n\
+             assert.deepStrictEqual(origSlice.call(unsorted40, 40), tail40u);\n\
+             for (let i = 1; i < 40; i++) {{\n\
+               assert(unsorted40[i - 1].k < unsorted40[i].k || (unsorted40[i - 1].k === unsorted40[i].k && unsorted40[i - 1].id < unsorted40[i].id));\n\
+             }}\n\
+             // 5. ZST capture sort executes cleanly on >24 unsorted slice.\n\
+             const zbuf = Array.from({{ length: 30 }}, (_, i) => ({{ k: 30 - i, id: i }}));\n\
+             sort_zst_cap({{ $b: zbuf, $o: 0, $l: 30 }}, undefined);\n\
+             assert.strictEqual(zbuf[0].k, 1);\n\
+             assert.strictEqual(zbuf[29].k, 30);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run wave7a slice_sort test");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies TypedArray.prototype.sort(cmp) stability, bounds, ES2018 guard, and BigInt/DataView fallback in Node"
+    )]
+    fn wave9a_typed_array_native_3way_sort_es2020_stability_bounds_and_es2018_guard() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::ActiveAbi;
+        use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FloatWidth, IntFacts, IntWidth, VariantDescriptor,
+            WireEnumRepr,
+        };
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_es2020 = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let opts_es2018 = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2018);
+
+        let build_typed_elem_case = |sort_name: &str,
+                                     cmp_name: &str,
+                                     elem_desc: TypeDescriptor,
+                                     extra_inner: Option<TypeDescriptor>,
+                                     direct_value: bool,
+                                     opts: &Opts,
+                                     track_panic_unwind: bool|
+         -> LoweredItem {
+            let mut interns = Interns::new();
+            let t_unit = TypeId(0);
+            let t_elem = elem_desc.id;
+            let t_slice = TypeId(10);
+            let t_mut_slice = TypeId(11);
+            let t_cap = TypeId(12);
+            let t_ord = TypeId(13);
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            if let Some(inner) = extra_inner {
+                interns.intern_type(inner);
+            }
+            interns.intern_type(elem_desc);
+            interns.intern_type(TypeDescriptor {
+                id: t_slice,
+                name: None,
+                kind: TypeKind::Slice(t_elem),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_slice,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_mut_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_cap,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_cap)
+                },
+            });
+            let less_n = interns.intern_str("Less");
+            let eq_n = interns.intern_str("Equal");
+            let gt_n = interns.intern_str("Greater");
+            let ord_n = interns.intern_str("Ordering");
+            let mk_v = |name, discr| VariantDescriptor {
+                name,
+                logical_discr: discr,
+                fields: IndexVec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_ord,
+                name: Some(ord_n),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 990,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            mk_v(less_n, -1),
+                            mk_v(eq_n, 0),
+                            mk_v(gt_n, 1),
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9100,
+                },
+                instantiation: 0,
+            };
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9101,
+                },
+                instantiation: 0,
+            };
+            let cmp_sym = interns.intern_str(cmp_name);
+            let sort_sig = Signature {
+                arguments: vec![t_mut_slice, t_cap],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(sort_item, sort_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _slice_p = b.param(t_mut_slice, OriginId(0));
+            let cap_p = b.param(t_cap, OriginId(0));
+            let dummy_a = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_elem,
+                OriginId(0),
+            );
+            let dummy_b = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_elem,
+                OriginId(0),
+            );
+            let _c = b.op(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: cmp_sym,
+                    },
+                    args: vec![cap_p, dummy_a, dummy_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                t_ord,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut abi_plan = AbiPlan::default();
+            if direct_value {
+                let cmp_flat = FlatSig::from_parts(
+                    vec![
+                        None,
+                        Some(FlatParam::scalar_ref(t_elem, false, false)),
+                        Some(FlatParam::scalar_ref(t_elem, false, false)),
+                    ],
+                    FlatReturnMode::Canonical,
+                );
+                abi_plan.insert_test_target(cmp_item, JsName::new(cmp_name.to_owned()), cmp_flat);
+            }
+            let mut af = AddrFreeRefParams::default();
+            af.no_addr_no_ret
+                .insert(JsName::new(cmp_name.to_owned()), (1u64 << 1) | (1u64 << 2));
+            let heap = HeapPlan::default()
+                .with_no_boxes()
+                .with_addr_free_ref_params(af.into());
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                heap: &heap,
+                track_panic_unwind,
+                ..WholeProgramPlans::default()
+            };
+            let name = JsName::new(sort_name.to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sort_sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sort_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let phase = LoweringPhase::Final {
+                abi: direct_value.then(|| ActiveAbi::new(&abi_plan)),
+                bigints: None,
+            };
+            try_lower_slice_sort(&input, &func, phase, None)
+                .expect("lower ok")
+                .expect("lowered")
+        };
+
+        let u32_desc = TypeDescriptor {
+            id: TypeId(1),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(TypeId(1))
+            },
+        };
+        let f64_desc = TypeDescriptor {
+            id: TypeId(2),
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(TypeId(2)),
+        };
+        let i64_desc = TypeDescriptor {
+            id: TypeId(3),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W64,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(TypeId(3)),
+        };
+        let bool_desc = TypeDescriptor {
+            id: TypeId(4),
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(TypeId(4)),
+        };
+
+        // 1. Positive: ES2020 + panic=abort emits TypedArray.prototype.sort(cmp) for u32 & f64.
+        let sort_u32_dv = build_typed_elem_case(
+            "sort_u32_dv",
+            "cmp_u32_dv",
+            u32_desc.clone(),
+            None,
+            true,
+            &opts_es2020,
+            false,
+        );
+        let sort_u32_canon = build_typed_elem_case(
+            "sort_u32_canon",
+            "cmp_u32_canon",
+            u32_desc.clone(),
+            None,
+            false,
+            &opts_es2020,
+            false,
+        );
+        let sort_f64_dv = build_typed_elem_case(
+            "sort_f64_dv",
+            "cmp_f64_dv",
+            f64_desc,
+            None,
+            true,
+            &opts_es2020,
+            false,
+        );
+        let js_u32_dv = jsast::stmt_to_string(&sort_u32_dv.decl);
+        let js_u32_canon = jsast::stmt_to_string(&sort_u32_canon.decl);
+        let js_f64_dv = jsast::stmt_to_string(&sort_f64_dv.decl);
+        for (label, js) in [("u32_dv", &js_u32_dv), ("f64_dv", &js_f64_dv)] {
+            assert!(
+                js.contains("ArrayBuffer.isView(_sb)")
+                    && js.contains("_sb.BYTES_PER_ELEMENT > 0")
+                    && js.contains("typeof _sb[0] === \"number\"")
+                    && js.contains(".subarray(_so, _so + _sl)"),
+                "{label} on ES2020 must emit numeric TypedArray.prototype.sort fast path:\n{js}"
+            );
+        }
+        // Fail-closed: boxed slot comparators (`pass_direct_elem == false`, e.g. canonical `{ $b, $o }`
+        // closures) MUST NOT route scratch-boxing closures through `TypedArray.prototype.sort`.
+        assert!(
+            !js_u32_canon.contains("typeof _sb[0] === \"number\"")
+                && !js_u32_canon.contains(".subarray("),
+            "canonical boxed slot comparator must fail closed without TypedArray.prototype.sort:\n{js_u32_canon}"
+        );
+
+        // 2. Fail-closed: ES2018, panic=unwind, i64 (BigInt), and bool NEVER emit TypedArray sort.
+        let sort_es2018 = build_typed_elem_case(
+            "sort_u32_es2018",
+            "cmp_u32_dv",
+            u32_desc.clone(),
+            None,
+            true,
+            &opts_es2018,
+            false,
+        );
+        let js_es2018 = jsast::stmt_to_string(&sort_es2018.decl);
+        assert!(
+            !js_es2018.contains("ArrayBuffer.isView") && !js_es2018.contains(".sort("),
+            "ES2018 must fail closed without TypedArray.prototype.sort:\n{js_es2018}"
+        );
+        let sort_unwind = build_typed_elem_case(
+            "sort_u32_unwind",
+            "cmp_u32_dv",
+            u32_desc,
+            None,
+            true,
+            &opts_es2020,
+            true,
+        );
+        let js_unwind = jsast::stmt_to_string(&sort_unwind.decl);
+        assert!(
+            !js_unwind.contains("ArrayBuffer.isView") && !js_unwind.contains(".sort("),
+            "panic=unwind must fail closed without TypedArray.prototype.sort:\n{js_unwind}"
+        );
+        let sort_i64 = build_typed_elem_case(
+            "sort_i64_dv",
+            "cmp_i64",
+            i64_desc,
+            None,
+            false,
+            &opts_es2020,
+            false,
+        );
+        let js_i64 = jsast::stmt_to_string(&sort_i64.decl);
+        assert!(
+            !js_i64.contains("typeof _sb[0] === \"number\"") && !js_i64.contains(".subarray("),
+            "i64 (BigInt) must not emit numeric TypedArray.prototype.sort:\n{js_i64}"
+        );
+        let sort_bool = build_typed_elem_case(
+            "sort_bool_dv",
+            "cmp_bool",
+            bool_desc,
+            None,
+            true,
+            &opts_es2020,
+            false,
+        );
+        let js_bool = jsast::stmt_to_string(&sort_bool.decl);
+        assert!(
+            !js_bool.contains("typeof _sb[0] === \"number\"") && !js_bool.contains(".subarray("),
+            "bool must not emit numeric TypedArray.prototype.sort:\n{js_bool}"
+        );
+
+        // 3. Dynamic witness emits post_invariant_check on all 3 Tier-1 branches (full Array,
+        //    sub-slice Array, numeric TypedArray).
+        let ord = OrderingCmpRepr {
+            less: -1.0,
+            equal: 0.0,
+        };
+        let dw_emit = SortEmit {
+            cmp_name: "cmp3",
+            capture_params: &[],
+            capture_is_zst: &[],
+            cmp_kind: SliceSortCmpKind::Ordering(ord),
+            emit_dw: true,
+            bounds_msg: "bounds",
+            invariant_msg: "post_inv_marker",
+        };
+        let dw_js = jsast::stmt_to_string(&dw_emit.tier1_native_3way_if(
+            true,
+            Tier1Native3Way {
+                ord,
+                guard_undef: false,
+                allow_typed_array: true,
+            },
+            false,
+        ));
+        assert_eq!(
+            dw_js.matches("post_inv_marker").count(),
+            4,
+            "expected post_invariant_check on full Array, already-sorted sub-slice, sub-slice Array, and TypedArray branches:\n{dw_js}"
+        );
+
+        for decl in [&sort_u32_dv.decl, &sort_u32_canon.decl, &sort_f64_dv.decl] {
+            crate::lower::js::verify_ast::verify_decl(
+                decl,
+                &crate::lower::js::verify_ast::VerifyConfig::default(),
+            )
+            .expect("TypedArray slice_sort AST must verify");
+        }
+
+        // 4. Execute in Node: verify stability, full vs sub-slice zero-copy subarray, bounds,
+        //    -0.0/+0.0 bit preservation on Float64Array, BigInt64Array fallback, and throw safety.
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const TypedArrayProto = Object.getPrototypeOf(Uint32Array.prototype);\n\
+             const origTaSort = TypedArrayProto.sort;\n\
+             const origTaSubarray = TypedArrayProto.subarray;\n\
+             const origArrSort = Array.prototype.sort;\n\
+             let taSortCalls = 0, subarrayCalls = 0, arrSortCalls = 0, cmpCalls = 0;\n\
+             let throwOnCall = -1;\n\
+             TypedArrayProto.sort = function(fn) {{ taSortCalls++; return origTaSort.call(this, fn); }};\n\
+             TypedArrayProto.subarray = function(...a) {{ subarrayCalls++; return origTaSubarray.apply(this, a); }};\n\
+             Array.prototype.sort = function(fn) {{ arrSortCalls++; return origArrSort.call(this, fn); }};\n\
+             // Key table: multiple distinct u32 indices share the same key (k = idx % 7) so\n\
+             // stability is directly observable on the sorted index order!\n\
+             function cmp_u32_dv(mod, a, b) {{\n\
+               cmpCalls++;\n\
+               if (throwOnCall > 0 && cmpCalls === throwOnCall) throw new Error('cmp_boom');\n\
+               const ka = a % mod, kb = b % mod;\n\
+               return ka < kb ? -1 : ka > kb ? 1 : 0;\n\
+             }}\n\
+             function cmp_u32_canon(mod, a, b) {{\n\
+               return cmp_u32_dv(mod, a.$b[a.$o], b.$b[b.$o]);\n\
+             }}\n\
+             function cmp_f64_dv(_cap, a, b) {{\n\
+               const ka = Math.abs(a), kb = Math.abs(b);\n\
+               return ka < kb ? -1 : ka > kb ? 1 : 0;\n\
+             }}\n\
+             {js_u32_dv}\n{js_u32_canon}\n{js_f64_dv}\n\
+             function checkStableMod(buf, off, len, mod, label) {{\n\
+               for (let i = 1; i < len; i++) {{\n\
+                 const p = buf[off + i - 1], c = buf[off + i];\n\
+                 const kp = p % mod, kc = c % mod;\n\
+                 assert(kp < kc || (kp === kc && p > c), label + ' unstable at ' + i + ': ' + p + ',' + c);\n\
+               }}\n\
+             }}\n\
+             // 4a. len=0 and len=1 are pure no-ops.\n\
+             for (const len of [0, 1]) {{\n\
+               const b = new Uint32Array([42, 7]);\n\
+               taSortCalls = subarrayCalls = arrSortCalls = cmpCalls = 0;\n\
+               sort_u32_dv({{ $b: b, $o: 0, $l: len }}, 7);\n\
+               assert.strictEqual(taSortCalls, 0);\n\
+               assert.strictEqual(subarrayCalls, 0);\n\
+               assert.strictEqual(cmpCalls, 0);\n\
+             }}\n\
+             // 4b. Full Uint32Array (len=40, descending values so equal keys must stay descending):\n\
+             const full = Uint32Array.from({{ length: 40 }}, (_, i) => 100 - i);\n\
+             taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
+             sort_u32_dv({{ $b: full, $o: 0, $l: 40 }}, 7);\n\
+             assert.strictEqual(taSortCalls, 1, 'full Uint32Array len=40 must use TypedArray.prototype.sort');\n\
+             assert.strictEqual(subarrayCalls, 0, 'full Uint32Array must sort in-place without subarray()');\n\
+             assert.strictEqual(arrSortCalls, 0);\n\
+             checkStableMod(full, 0, 40, 7, 'u32_full');\n\
+             // 4c. Sub-slice Uint32Array (o=5, l=40 inside len=52): uses subarray(5, 45).sort, outer untouched.\n\
+             const sub = Uint32Array.from({{ length: 52 }}, (_, i) => i < 5 ? 900 + i : i >= 45 ? 800 + i : 100 - (i - 5));\n\
+             const headSnap = Array.from(sub.slice(0, 5));\n\
+             const tailSnap = Array.from(sub.slice(45));\n\
+             taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
+             sort_u32_dv({{ $b: sub, $o: 5, $l: 40 }}, 7);\n\
+             assert.strictEqual(taSortCalls, 1);\n\
+             assert.strictEqual(subarrayCalls, 1);\n\
+             assert.strictEqual(arrSortCalls, 0);\n\
+             assert.deepStrictEqual(Array.from(sub.slice(0, 5)), headSnap);\n\
+             assert.deepStrictEqual(Array.from(sub.slice(45)), tailSnap);\n\
+             checkStableMod(sub, 5, 40, 7, 'u32_sub');\n\
+             // 4d. Canonical boxed-slot Uint32Array sub-slice (len=36, o=3) fails closed to Tier-2\n\
+             //     inline JS merge-sort (no TypedArray.prototype.sort / subarray scratch-boxing).\n\
+             const csub = Uint32Array.from({{ length: 42 }}, (_, i) => i < 3 ? 777 : i >= 39 ? 888 : 100 - (i - 3));\n\
+             taSortCalls = subarrayCalls = arrSortCalls = 0;\n\
+             sort_u32_canon({{ $b: csub, $o: 3, $l: 36 }}, 5);\n\
+             assert.strictEqual(taSortCalls, 0, 'boxed slot comparator must not use TypedArray.prototype.sort');\n\
+             assert.strictEqual(subarrayCalls, 0);\n\
+             assert.strictEqual(arrSortCalls, 0);\n\
+             assert.strictEqual(csub[0], 777); assert.strictEqual(csub[2], 777);\n\
+             assert.strictEqual(csub[39], 888); assert.strictEqual(csub[41], 888);\n\
+             checkStableMod(csub, 3, 36, 5, 'u32_canon_sub');\n\
+             // 4e. Float64Array preserves stability and -0.0 vs +0.0 order under |x| comparator.\n\
+             const fbuf = new Float64Array(32);\n\
+             for (let i = 0; i < 32; i++) fbuf[i] = i === 10 ? -0.0 : i === 20 ? 0.0 : (i % 2 === 0 ? -(32 - i) : (32 - i));\n\
+             taSortCalls = subarrayCalls = 0;\n\
+             sort_f64_dv({{ $b: fbuf, $o: 0, $l: 32 }}, 0);\n\
+             assert.strictEqual(taSortCalls, 1);\n\
+             assert.strictEqual(subarrayCalls, 0);\n\
+             assert(Object.is(fbuf[0], -0.0), 'stability must keep -0.0 before +0.0');\n\
+             assert(Object.is(fbuf[1], 0.0));\n\
+             // 4f. Runtime BigInt64Array guard: typeof _sb[0] !== 'number' skips TypedArray.prototype.sort.\n\
+             const bi = BigInt64Array.from({{ length: 30 }}, (_, i) => BigInt(30 - i));\n\
+             taSortCalls = 0;\n\
+             try {{\n\
+               // Our u32 comparator uses `% mod` which throws TypeError on BigInt ONLY if Tier-2 runs it;\n\
+               // the key assertion is that taSortCalls stays 0 (the numeric TypedArray branch is skipped).\n\
+               sort_u32_dv({{ $b: bi, $o: 0, $l: 30 }}, 7);\n\
+             }} catch (_e) {{}}\n\
+             assert.strictEqual(taSortCalls, 0, 'BigInt64Array must NOT enter numeric TypedArray.prototype.sort');\n\
+             // 4g. Comparator throw propagates cleanly out of TypedArray.prototype.sort.\n\
+             const tbuf = Uint32Array.from({{ length: 32 }}, (_, i) => 32 - i);\n\
+             cmpCalls = 0; throwOnCall = 5;\n\
+             assert.throws(() => sort_u32_dv({{ $b: tbuf, $o: 0, $l: 32 }}, 7), /cmp_boom/);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("spawn node");
+        assert!(
+            out.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            script
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies DirectValue lowering for HostHandle/Opaque and UnsafeCell fail-closed guard"
+    )]
+    fn wave9a_slice_sort_direct_value_for_host_handle_and_unsafe_cell_guard() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::ActiveAbi;
+        use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, IntFacts, IntWidth, StructBoundaryKind,
+            VariantDescriptor, WireEnumRepr,
+        };
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_speed = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let clean_heap = HeapPlan::default().with_no_boxes();
+
+        let build_host_case = |mutable: bool, with_unsafe_cell: bool| -> Option<LoweredItem> {
+            let mut interns = Interns::new();
+            let t_unit = TypeId(0);
+            let t_ucell = TypeId(1);
+            let t_dom = TypeId(2);
+            let t_slice = TypeId(3);
+            let t_mut_slice = TypeId(4);
+            let t_cap = TypeId(5);
+            let t_ord = TypeId(6);
+            let s_dom = interns.intern_str("DomElement");
+            let s_ucell = interns.intern_str("UnsafeCell");
+            let s_inner = interns.intern_str("inner");
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_ucell,
+                name: Some(s_ucell),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 9200,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_ucell,
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_ucell),
+            });
+            let dom_fields = if with_unsafe_cell {
+                IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_inner),
+                    ty: t_ucell,
+                    offset: 0,
+                }])
+            } else {
+                IndexVec::new()
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_dom,
+                name: Some(s_dom),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 9201,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::Host,
+                    kind: AdtKind::Struct {
+                        name: s_dom,
+                        fields: dom_fields,
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::Opaque,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    ..JsFacts::plain(t_dom)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_slice,
+                name: None,
+                kind: TypeKind::Slice(t_dom),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_slice,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_mut_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_cap,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_cap)
+                },
+            });
+            let less_n = interns.intern_str("Less");
+            let eq_n = interns.intern_str("Equal");
+            let gt_n = interns.intern_str("Greater");
+            let ord_n = interns.intern_str("Ordering");
+            let mk_v = |name, discr| VariantDescriptor {
+                name,
+                logical_discr: discr,
+                fields: IndexVec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_ord,
+                name: Some(ord_n),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 9202,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            mk_v(less_n, -1),
+                            mk_v(eq_n, 0),
+                            mk_v(gt_n, 1),
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9210,
+                },
+                instantiation: 0,
+            };
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9211,
+                },
+                instantiation: 0,
+            };
+            let cmp_sym = interns.intern_str("cmp_dom_direct");
+            let sort_sig = Signature {
+                arguments: vec![t_mut_slice, t_cap],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(sort_item, sort_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _slice_p = b.param(t_mut_slice, OriginId(0));
+            let cap_p = b.param(t_cap, OriginId(0));
+            let dummy_a = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: t_dom,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_dom,
+                OriginId(0),
+            );
+            let dummy_b = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: t_dom,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_dom,
+                OriginId(0),
+            );
+            let _c = b.op(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: cmp_sym,
+                    },
+                    args: vec![cap_p, dummy_a, dummy_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                t_ord,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut abi_plan = AbiPlan::default();
+            let cmp_flat = FlatSig::from_parts(
+                vec![
+                    None,
+                    Some(FlatParam::direct_ref(t_dom, mutable)),
+                    Some(FlatParam::direct_ref(t_dom, mutable)),
+                ],
+                FlatReturnMode::Canonical,
+            );
+            abi_plan.insert_test_target(
+                cmp_item,
+                JsName::new("cmp_dom_direct".to_owned()),
+                cmp_flat,
+            );
+
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                heap: &clean_heap,
+                ..WholeProgramPlans::default()
+            };
+            let name = JsName::new("sort_dom_direct".to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sort_sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sort_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts_speed,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let phase = LoweringPhase::Final {
+                abi: Some(ActiveAbi::new(&abi_plan)),
+                bigints: None,
+            };
+            try_lower_slice_sort(&input, &func, phase, None).expect("lower ok")
+        };
+
+        let ok_dom = build_host_case(false, false)
+            .expect("Shared DirectRef HostHandle/Opaque comparator must lower to DirectValue");
+        let ok_js = jsast::stmt_to_string(&ok_dom.decl);
+        assert!(
+            ok_js.contains("_sb.sort(_sf1)")
+                && ok_js.contains("return cmp_dom_direct(_is_less, _sx, _sy);")
+                && (ok_js.contains("=== undefined") || ok_js.contains("=== void 0"))
+                && !ok_js.contains("_sba")
+                && !ok_js.contains("_sra")
+                && !ok_js.contains("ArrayBuffer.isView"),
+            "HostHandle DirectValue sort must eliminate scratch slots while retaining undefined guard:\n{ok_js}"
+        );
+        assert!(
+            build_host_case(true, false).is_none(),
+            "SOUNDNESS: mutable DirectRef HostHandle comparator must fail closed"
+        );
+        assert!(
+            build_host_case(false, true).is_none(),
+            "SOUNDNESS: UnsafeCell-containing HostHandle must fail closed"
         );
     }
 }

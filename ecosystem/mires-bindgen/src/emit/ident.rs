@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ast::{TsType, TsTypeParam};
+use crate::ast::{ExportKind, TsType, TsTypeParam};
 
 use super::ts_ops::type_param_ref;
 
@@ -131,18 +131,104 @@ pub(super) fn qualify_js_name(prefix: Option<&str>, name: &str) -> String {
     }
 }
 
+/// Trims bulky MDN CSS reference tables (`| Chrome | Firefox | ...`), `**Syntax**:` /
+/// `**Initial value**:` spec metadata blocks, and `@see https://developer.mozilla.org/...` lines
+/// from JSDoc comments so generated Rust bindings stay readable and compact.
+pub(super) fn trim_noisy_doc_lines(doc: &str) -> Vec<&str> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut skip_mdn_block = false;
+    let mut skip_see_block = false;
+
+    for raw_line in doc.trim().lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            skip_mdn_block = false;
+            skip_see_block = false;
+            kept.push(line);
+            continue;
+        }
+        if in_fence {
+            kept.push(line);
+            continue;
+        }
+        if trimmed.is_empty() {
+            skip_mdn_block = false;
+            skip_see_block = false;
+            if !kept.is_empty() && !kept.last().is_some_and(|l| l.is_empty()) {
+                kept.push("");
+            }
+            continue;
+        }
+        if is_mdn_metadata_line(trimmed) {
+            skip_mdn_block = true;
+            continue;
+        }
+        if is_mdn_see_line(trimmed) {
+            skip_see_block = true;
+            continue;
+        }
+        if skip_mdn_block || skip_see_block {
+            if trimmed.starts_with("https://developer.mozilla.org/")
+                || trimmed.starts_with('|')
+                || trimmed.starts_with('-')
+                || trimmed.starts_with('*')
+                || trimmed.starts_with('`')
+            {
+                continue;
+            }
+            skip_mdn_block = false;
+            skip_see_block = false;
+        }
+        if trimmed.starts_with('|') && trimmed.matches('|').count() >= 2 {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            continue;
+        }
+        kept.push(line);
+    }
+
+    while kept.last().is_some_and(|l| l.is_empty()) {
+        kept.pop();
+    }
+    kept
+}
+
+fn is_mdn_metadata_line(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "**Syntax**:",
+        "**Initial value**:",
+        "**Applies to**:",
+        "**Inherited**:",
+        "**Percentages**:",
+        "**Computed value**:",
+        "**Animation type**:",
+        "**Canonical order**:",
+        "**Media**:",
+    ];
+    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_mdn_see_line(trimmed: &str) -> bool {
+    (trimmed.starts_with("@see ") && trimmed.contains("developer.mozilla.org"))
+        || trimmed.starts_with("https://developer.mozilla.org/")
+        || trimmed.starts_with("[MDN Reference](https://developer.mozilla.org/")
+}
+
 pub(super) fn emit_doc_comment(out: &mut String, doc: Option<&str>, indent: usize) {
     let Some(doc) = doc else {
         return;
     };
-    let trimmed = doc.trim();
-    if trimmed.is_empty() {
+    let lines = trim_noisy_doc_lines(doc);
+    if lines.is_empty() {
         return;
     }
     let pad = " ".repeat(indent);
     let mut in_fence = false;
-    for line in trimmed.lines() {
-        let cleaned = line.trim_end();
+    for cleaned in lines {
         if cleaned.is_empty() {
             let _ = writeln!(out, "{pad}///");
         } else if cleaned.trim_start().starts_with("```") {
@@ -190,6 +276,19 @@ pub(super) fn strip_raw_prefix(ident: &str) -> &str {
     ident.strip_prefix("r#").unwrap_or(ident)
 }
 
+/// Strips any `r#` raw-identifier prefix and any redundant keyword-escape trailing `_`
+/// (e.g. `type_` -> `type`, `match_` -> `match`, `self_` -> `self`) when preparing a base
+/// identifier for a non-empty `_{suffix}` companion or overload name.
+pub(super) fn strip_keyword_escape(ident: &str) -> &str {
+    let raw = strip_raw_prefix(ident);
+    if let Some(stem) = raw.strip_suffix('_') {
+        if is_rust_raw_keyword(stem) || is_rust_non_raw_keyword(stem) {
+            return stem;
+        }
+    }
+    raw
+}
+
 /// Allocates a unique free-function identifier inside `js_bindings!` without `r#` raw prefixes
 /// (because `js_bindings!` generates `mod __mires_binding_{ident}`, which rejects `r#` idents).
 pub(super) fn allocate_unique_free_fn_ident(js_name: &str, used: &mut BTreeSet<String>) -> String {
@@ -197,9 +296,10 @@ pub(super) fn allocate_unique_free_fn_ident(js_name: &str, used: &mut BTreeSet<S
     if used.insert(first.clone()) {
         return first;
     }
+    let base = strip_keyword_escape(&first);
     let mut n = 2usize;
     loop {
-        let candidate = format!("{first}_{n}");
+        let candidate = format!("{base}_{n}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -221,7 +321,7 @@ pub(super) fn allocate_unique_fn_ident(js_name: &str, used: &mut BTreeSet<String
     if used.insert(first.clone()) {
         return first;
     }
-    let base = strip_raw_prefix(&first).to_owned();
+    let base = strip_keyword_escape(&first).to_owned();
     let mut n = 2usize;
     loop {
         let candidate = escape_rust_ident(&format!("{base}_{n}"));
@@ -238,7 +338,7 @@ pub(super) fn allocate_unique_field_ident(js_name: &str, used: &mut BTreeSet<Str
         used.insert(first.clone());
         return first;
     }
-    let base = strip_raw_prefix(&first).to_owned();
+    let base = strip_keyword_escape(&first).to_owned();
     let prop_candidate = escape_rust_ident(&format!("{base}_prop"));
     if used.insert(prop_candidate.clone()) {
         return prop_candidate;
@@ -268,7 +368,20 @@ pub(super) fn allocate_unique_const_ident(js_name: &str, used: &mut BTreeSet<Str
     }
 }
 
+pub(super) fn default_export_value_ident<'a>(name: &'a str, export: &ExportKind) -> &'a str {
+    if matches!(export, ExportKind::Default)
+        && (name == "default" || name.trim_matches('_').is_empty())
+    {
+        "default_export"
+    } else {
+        name
+    }
+}
+
 pub(super) fn sanitize_param_ident(raw: &str, idx: usize) -> String {
+    if raw.trim_matches('_').is_empty() {
+        return format!("arg{idx}");
+    }
     let cleaned = sanitize_snake_ident(raw);
     if cleaned == "_" || cleaned.is_empty() {
         format!("arg{idx}")
@@ -296,7 +409,11 @@ pub(crate) fn sanitize_snake_ident(raw: &str) -> String {
     let snake = camel_to_snake(&cleaned);
     let trimmed = snake.trim_end_matches('_');
     let mut ident = if trimmed.is_empty() {
-        "_item".to_owned()
+        if raw.contains('_') {
+            "default_export".to_owned()
+        } else {
+            "item".to_owned()
+        }
     } else {
         trimmed.to_owned()
     };
@@ -305,13 +422,13 @@ pub(crate) fn sanitize_snake_ident(raw: &str) -> String {
         ident.insert(0, '_');
     }
     if ident == "_" {
-        return "_value".to_owned();
+        return "default_export".to_owned();
     }
     escape_rust_ident(&ident)
 }
 
 pub(super) fn class_rust_ident(raw: &str) -> String {
-    if raw == "default" {
+    if raw == "default" || raw.trim_matches('_').is_empty() {
         "DefaultExport".to_owned()
     } else {
         sanitize_type_ident(raw)

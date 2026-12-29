@@ -146,11 +146,14 @@ impl JsError {
         }
     }
 
-    /// Throws this error as a synchronous JavaScript `Error` on the `mires` JS target (attaching
+    /// Converts this error into a JavaScript `Error` value on the `mires` JS target (attaching
     /// any retained host exception as `.cause`).
     ///
-    /// On native host targets (such as `cargo test`), panics with the error message.
-    pub fn throw(self) -> ! {
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[must_use]
+    pub fn to_js_value(&self) -> JsValue {
         #[cfg(mires)]
         {
             crate::js_bindings! {
@@ -162,7 +165,22 @@ impl JsError {
             if let Some(cause) = self.raw {
                 crate::js_prop_set(err, "cause", cause);
             }
-            crate::throw_value(err)
+            err
+        }
+        #[cfg(not(mires))]
+        {
+            panic!("mires::JsError::to_js_value is only available on the mires JS target")
+        }
+    }
+
+    /// Throws this error as a synchronous JavaScript `Error` on the `mires` JS target (attaching
+    /// any retained host exception as `.cause`).
+    ///
+    /// On native host targets (such as `cargo test`), panics with the error message.
+    pub fn throw(self) -> ! {
+        #[cfg(mires)]
+        {
+            crate::throw_value(self.to_js_value())
         }
         #[cfg(not(mires))]
         {
@@ -191,6 +209,12 @@ impl From<&str> for JsError {
     }
 }
 
+impl From<JsValue> for JsError {
+    fn from(value: JsValue) -> Self {
+        Self::from_js_value(value)
+    }
+}
+
 impl From<fmt::Error> for JsError {
     fn from(error: fmt::Error) -> Self {
         Self::new(error.to_string())
@@ -200,5 +224,27 @@ impl From<fmt::Error> for JsError {
 impl From<JsError> for String {
     fn from(error: JsError) -> Self {
         error.message
+    }
+}
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_error_from_js_value_conversion_typechecks() {
+        fn convert(val: JsValue) -> JsError {
+            val.into()
+        }
+        let _keep: fn(JsValue) -> JsError = convert;
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "mires::JsError::to_js_value is only available on the mires JS target"
+    )]
+    fn js_error_to_js_value_panics_cleanly_on_host() {
+        let _ = JsError::new("boom").to_js_value();
     }
 }

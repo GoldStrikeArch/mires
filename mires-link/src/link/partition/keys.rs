@@ -8,6 +8,8 @@ use mires_object::jir::summary::{
 };
 use mires_object::object::{ItemKind, Object, SectionId};
 
+use crate::analysis::heap::native_rc::NativeRcPlan;
+use crate::analysis::heap::{HeapPlanExt, NonAdtElemKey, TrackedSet};
 use crate::item::{JsName, LinkItem, LinkJir};
 use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
@@ -371,6 +373,130 @@ pub(crate) fn hash_item_summary_and_sections(
     hash_item_types_and_origins(hasher, item, origin_mode);
 }
 
+fn hash_non_adt_elem_key(hasher: &mut Hasher128, elem: NonAdtElemKey) {
+    match elem {
+        NonAdtElemKey::Adt(def) => {
+            hasher.write(&[0]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Int(signed, width) => {
+            hasher.write(&[1, u8::from(signed), width.bytes()]);
+        }
+        NonAdtElemKey::Float(width) => {
+            hasher.write(&[2, width.bytes()]);
+        }
+        NonAdtElemKey::Bool => hasher.write(&[3]),
+        NonAdtElemKey::Char => hasher.write(&[4]),
+        NonAdtElemKey::Str => hasher.write(&[5]),
+        NonAdtElemKey::Ref => hasher.write(&[6]),
+        NonAdtElemKey::Raw => hasher.write(&[7]),
+        NonAdtElemKey::Array(len) => {
+            hasher.write(&[8]);
+            hasher.write(&len.to_le_bytes());
+        }
+        NonAdtElemKey::Slice => hasher.write(&[9]),
+        NonAdtElemKey::Tuple(arity) => {
+            hasher.write(&[10]);
+            hasher.write(&(arity as u64).to_le_bytes());
+        }
+        NonAdtElemKey::Closure(def) => {
+            hasher.write(&[11]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Coroutine(def) => {
+            hasher.write(&[12]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::CoroutineClosure(def) => {
+            hasher.write(&[13]);
+            hasher.write(&def.crate_id.to_le_bytes());
+            hasher.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Other => hasher.write(&[14]),
+    }
+}
+
+fn hash_heap_plan_ext(hasher: &mut Hasher128, ext: Option<&HeapPlanExt>) {
+    match ext {
+        None => hasher.write(&[0]),
+        Some(HeapPlanExt {
+            vec_internally_accessed,
+            vec_from_raw_disqualified,
+            rc_retyped,
+            boxed_array_elems,
+            isolated_raw_alloc_needs_byte_slice_ref,
+            ptr_world,
+            native_rc:
+                NativeRcPlan {
+                    raw_map_handles,
+                    count_observed_handles,
+                },
+            intrusive_native_rc_types,
+            intrusive_native_rc_pointees,
+            noop_drop_dyn_principals,
+            noop_drop_dyn_tys,
+        }) => {
+            hasher.write(&[1, u8::from(*isolated_raw_alloc_needs_byte_slice_ref)]);
+            for ts in [
+                vec_internally_accessed,
+                vec_from_raw_disqualified,
+                rc_retyped,
+                raw_map_handles,
+                count_observed_handles,
+            ] {
+                match ts {
+                    TrackedSet::All => hasher.write(&[1]),
+                    TrackedSet::Exact(set) => {
+                        hasher.write(&[0]);
+                        hasher.write(&(set.len() as u64).to_le_bytes());
+                        for &ty in set {
+                            hasher.write(&ty.0.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            for set in [
+                intrusive_native_rc_types,
+                intrusive_native_rc_pointees,
+                noop_drop_dyn_tys,
+            ] {
+                hasher.write(&(set.len() as u64).to_le_bytes());
+                for &ty in set {
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+            hasher.write(&(noop_drop_dyn_principals.len() as u64).to_le_bytes());
+            for def in noop_drop_dyn_principals {
+                hasher.write(&def.crate_id.to_le_bytes());
+                hasher.write(&def.local_hash.to_le_bytes());
+            }
+            match boxed_array_elems {
+                TrackedSet::All => hasher.write(&[1]),
+                TrackedSet::Exact(set) => {
+                    hasher.write(&[0]);
+                    hasher.write(&(set.len() as u64).to_le_bytes());
+                    for &elem in set {
+                        hash_non_adt_elem_key(hasher, elem);
+                    }
+                }
+            }
+            match ptr_world {
+                None => hasher.write(&[0]),
+                Some(pw) => {
+                    hasher.write(&[1]);
+                    hasher.write(
+                        &crate::link::compile::fn_cache::compute_ptr_world_plan_digest(pw)
+                            .to_bytes(),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Computes a partition's final `full_key` combining its `content_key`, the active [`GlobalPlan`],
 /// and any optional `TypeId`-folding epoch.
 pub(crate) fn compute_full_key(
@@ -403,7 +529,7 @@ pub(crate) fn compute_full_key(
             hash_opt_hash(&mut hasher, type_id_epoch);
         }
         GlobalPlan::ThinLto(tp) => {
-            hasher.write(b"mires.partition.full.thin_lto.v1\0");
+            hasher.write(b"mires.partition.full.thin_lto.v2\0");
             hasher.write(&content_key.to_bytes());
             let bv_tag = match tp.byte_views {
                 crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar => 0u8,
@@ -415,13 +541,10 @@ pub(crate) fn compute_full_key(
                 u8::from(tp.fat_str()),
                 u8::from(tp.track_panic_unwind()),
                 bv_tag,
-                u8::from(tp.heap.typed_heap_enabled()),
-                u8::from(tp.heap.native_vec_enabled()),
-                u8::from(tp.heap.native_string_enabled()),
-                u8::from(tp.heap.string_capacity_observed()),
-                u8::from(tp.heap.rc_retype_reachable()),
-                u8::from(tp.heap.any_boxed()),
             ]);
+            let heap_obs = tp.heap.cache_observable();
+            heap_obs.hash_into(&mut hasher);
+            hash_heap_plan_ext(&mut hasher, heap_obs.ext);
             hash_opt_hash(&mut hasher, type_id_epoch);
         }
     }

@@ -15,6 +15,11 @@ import defaultMiresPlugin, {
   runCargoMiresBuild,
   wrapWithReactRefresh,
 } from "./index.mjs";
+import {
+  computeNonComponentExportFingerprints,
+  extractModuleExports,
+  nonComponentFingerprintsEqual,
+} from "../unplugin-mires/react-refresh.mjs";
 
 function createFixtureDir(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-test-"));
@@ -873,6 +878,24 @@ test("transformIndexHtml injects React Fast Refresh preamble once and coexists w
 
 test("triggerDevRebuild dispatches targeted js-update HMR payloads when React Fast Refresh is active, and falls back to full-reload otherwise", async (t) => {
   const fx = createFixtureDir(t);
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export function App() { return jsx('div', {}); }",
+      "//# sourceMappingURL=demo.mjs.map",
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(
+    fx.counterPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export function Counter() { return jsx('button', {}); }",
+      "//# sourceMappingURL=counter.mjs.map",
+      "",
+    ].join("\n")
+  );
   const reactReport = {
     ...fx.report,
     external_imports: ["react", "react/jsx-runtime"],
@@ -1005,6 +1028,16 @@ test("triggerDevRebuild dispatches targeted js-update HMR payloads when React Fa
 
 test("resolves crate-local copied JS assets in out_dir without Fast Refresh wrapping and rebuilds on tracked source edits", async (t) => {
   const fx = createFixtureDir(t);
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      'import { Helper } from "./helper.js";',
+      "export function App() { return jsx('div', { children: Helper() }); }",
+      "//# sourceMappingURL=demo.mjs.map",
+      "",
+    ].join("\n")
+  );
 
   // Source crate-local JS assets tracked in `dep_files` (as produced by Wave 5A `cargo-mires`).
   const srcHelperPath = path.join(fx.srcDir, "helper.js");
@@ -1365,15 +1398,24 @@ test("wrapWithReactRefresh supports @vitejs/plugin-react v4.7+ named exports and
     ["/dist/modal.mjs ReleaseModal"]
   );
 
-  // Utility functions like `helperUtil` must NOT poison Fast Refresh boundary validation.
-  sim.__triggerAccept({ ReleaseModal: () => null, helperUtil: () => 99 });
+  // Unchanged utility functions like `helperUtil` must NOT poison Fast Refresh boundary validation.
+  sim.__triggerAccept({ ReleaseModal: () => null, helperUtil: sim.helperUtil });
   assert.equal(rt.state.updates.length, 1);
   assert.deepEqual(rt.state.updates[0].prevKeys, ["ReleaseModal"]);
   assert.deepEqual(rt.state.updates[0].nextKeys, ["ReleaseModal"]);
   assert.deepEqual(sim.__invalidations, []);
 
+  // Changed non-component exports like `helperUtil` must be passed to boundary validation and trigger invalidation.
+  sim.__triggerAccept({ ReleaseModal: () => null, helperUtil: () => 99 });
+  assert.equal(rt.state.updates.length, 2);
+  assert.deepEqual(rt.state.updates[1].prevKeys, ["ReleaseModal", "helperUtil"]);
+  assert.deepEqual(rt.state.updates[1].nextKeys, ["ReleaseModal", "helperUtil"]);
+  assert.equal(sim.__invalidations.length, 1);
+  assert.match(sim.__invalidations[0], /helperUtil/);
+
   // Removing a component export triggers `import.meta.hot.invalidate`.
-  sim.__triggerAccept({ helperUtil: () => 99 });
+  sim.__invalidations.length = 0;
+  sim.__triggerAccept({ helperUtil: sim.helperUtil });
   assert.deepEqual(sim.__invalidations, ["export removed"]);
 
   // 2. Real Vite `config.plugins` array with NO React refresh plugin and NO `react-refresh` package
@@ -2332,6 +2374,823 @@ test("Vite HMR fails closed to full-reload for non-React logic chunks, removed c
   }
 });
 
+test("sibling layout resolves relative crateDir against config.root, re-anchors bare/alias imports, and bounds resolveCrateSourceModule", async (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-sibling-"));
+  t.after(() => {
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  const webDir = path.join(repo, "web");
+  const webUiDir = path.join(webDir, "src", "components", "ui");
+  const rustDir = path.join(repo, "rust");
+  const rustSrc = path.join(rustDir, "src");
+  const rustOut = path.join(rustDir, "target", "mires");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.mkdirSync(webUiDir, { recursive: true });
+  fs.mkdirSync(rustSrc, { recursive: true });
+  fs.mkdirSync(rustOut, { recursive: true });
+
+  const buttonPath = path.join(webUiDir, "button.tsx");
+  const bridgePath = path.join(rustSrc, "bridge.tsx");
+  const secretSibling = path.join(repo, "secret.js");
+  const entryPath = path.join(rustOut, "demo.mjs");
+  const dtsPath = path.join(rustOut, "demo.d.mts");
+  fs.writeFileSync(buttonPath, "export function Button() { return null; }\n");
+  fs.writeFileSync(bridgePath, 'import { Check } from "lucide-react";\nexport { Check };\n');
+  fs.writeFileSync(secretSibling, "export const secret = 1;\n");
+  fs.writeFileSync(
+    entryPath,
+    'import { useState } from "react";\nimport { Button } from "../web/src/components/ui/button.tsx";\nexport { useState, Button };\n'
+  );
+  fs.writeFileSync(dtsPath, "export declare function hello(): void;\n");
+
+  const report = {
+    schema: 2,
+    package: "demo",
+    profile: "dev",
+    format: "esm",
+    runtime: "inline",
+    out_dir: rustOut,
+    program: entryPath,
+    source_map: null,
+    dts: dtsPath,
+    runtime_file: null,
+    package_json: null,
+    manifest_path: null,
+    manifest: null,
+    chunks: [],
+    external_imports: ["react", "lucide-react"],
+    dep_files: [path.join(rustDir, "Cargo.toml"), bridgePath],
+    elapsed_secs: 0.01,
+  };
+
+  for (const command of ["serve", "build"]) {
+    const buildCalls = [];
+    const plugin = miresPlugin({
+      crateDir: "../rust",
+      execBuild: async (inv) => {
+        buildCalls.push(inv);
+        return report;
+      },
+    });
+
+    // 1. `config({ root: webDir })` resolves `../rust` against `webDir` (NOT `process.cwd()`).
+    const patch = plugin.config({ root: webDir });
+    const allow = patch?.server?.fs?.allow ?? [];
+    assert.ok(allow.includes(rustDir), `expected ${rustDir} in server.fs.allow: ${allow}`);
+    assert.ok(
+      allow.includes(path.join(rustDir, "target")),
+      `expected ${path.join(rustDir, "target")} in server.fs.allow: ${allow}`
+    );
+
+    plugin.configResolved({ command, root: webDir });
+    await plugin.buildStart.call({});
+    assert.equal(buildCalls.length, 1);
+    assert.equal(buildCalls[0].cwd, rustDir, `execBuild cwd must resolve relative to config.root (${command})`);
+
+    // 2. `resolveCrateSourceModule` resolves both `../web/src/components/ui/button.tsx` and `./src/bridge.tsx`,
+    //    while rejecting traversal outside `{crateDir, projectRoot}`.
+    assert.equal(
+      await plugin.resolveId("../web/src/components/ui/button.tsx", entryPath),
+      buttonPath
+    );
+    assert.equal(
+      await plugin.resolveId("../web/src/components/ui/button", entryPath),
+      buttonPath
+    );
+    assert.equal(
+      await plugin.resolveId("./src/bridge.tsx", entryPath),
+      bridgePath
+    );
+    assert.equal(await plugin.resolveId("../../etc/passwd", entryPath), null);
+    assert.equal(await plugin.resolveId("../secret.js", entryPath), null);
+
+    // 3. Bare specifiers and path aliases re-anchor to `<webDir>/__mires_resolve_anchor__.mjs`
+    //    from both out-of-root emitted `.mjs` and crate-local `rust/src/bridge.tsx`.
+    const resolveCalls = [];
+    const anchorPath = path.join(webDir, "__mires_resolve_anchor__.mjs");
+    const ctx = {
+      async resolve(source, importer, opts) {
+        resolveCalls.push({ source, importer, opts });
+        return { id: `/resolved/${source}`, external: source === "react" && opts?.ssr === true };
+      },
+    };
+
+    const fromArtifact = await plugin.resolveId.call(ctx, "react", entryPath, { ssr: true });
+    assert.deepEqual(fromArtifact, { id: "/resolved/react", external: true });
+    assert.equal(resolveCalls[0].importer, anchorPath);
+    assert.equal(resolveCalls[0].opts.skipSelf, true);
+    assert.equal(resolveCalls[0].opts.ssr, true);
+
+    const fromBridgeBare = await plugin.resolveId.call(ctx, "lucide-react", bridgePath, {
+      custom: { tag: "vite" },
+    });
+    assert.deepEqual(fromBridgeBare, { id: "/resolved/lucide-react", external: false });
+    assert.equal(resolveCalls[1].importer, anchorPath);
+    assert.equal(resolveCalls[1].opts.skipSelf, true);
+    assert.deepEqual(resolveCalls[1].opts.custom, { tag: "vite" });
+
+    const fromBridgeAlias = await plugin.resolveId.call(
+      ctx,
+      "@/components/ui/button",
+      `/@fs${bridgePath.startsWith("/") ? "" : "/"}${bridgePath.replace(/\\/g, "/")}?import`
+    );
+    assert.deepEqual(fromBridgeAlias, {
+      id: "/resolved/@/components/ui/button",
+      external: false,
+    });
+    assert.equal(resolveCalls[2].importer, anchorPath);
+
+    // Recursion guard + in-root non-Mires files + non-bare specifiers must NOT re-anchor.
+    const countBefore = resolveCalls.length;
+    assert.equal(await plugin.resolveId.call(ctx, "react", anchorPath), null);
+    assert.equal(
+      await plugin.resolveId.call(ctx, "react", path.join(webDir, "src", "App.tsx")),
+      null
+    );
+    assert.equal(await plugin.resolveId.call(ctx, "node:fs", entryPath), null);
+    assert.equal(await plugin.resolveId.call(ctx, "virtual:other", entryPath), null);
+    assert.equal(await plugin.resolveId.call(ctx, "\0internal", entryPath), null);
+    assert.equal(await plugin.resolveId.call(ctx, "/@vite/client", entryPath), null);
+    assert.equal(await plugin.resolveId.call(ctx, "https://esm.sh/react", entryPath), null);
+    assert.equal(resolveCalls.length, countBefore, "guarded specifiers/importers must not call this.resolve");
+  }
+});
+
+test("mixed component + loader modules invalidate on non-component changes and propagate HMR or reload", async (t) => {
+  // 1. Static extractor classifies components vs non-component exports (loader, clientLoader, action, helpers).
+  const mixedSrc = [
+    'import { jsx } from "react/jsx-runtime";',
+    "export function HomePage() { return jsx('main', {}); }",
+    "export async function loader() { return { items: [1, 2] }; }",
+    "export const clientLoader = async () => ({ ok: true });",
+    "export function action() { return null; }",
+    "",
+  ].join("\n");
+  const parsed = extractModuleExports(mixedSrc);
+  assert.equal(parsed.hasNonComponentExports, true);
+  assert.deepEqual(
+    parsed.components.map((e) => e.exportName),
+    ["HomePage"]
+  );
+  assert.deepEqual(
+    parsed.nonComponentExports.map((e) => e.exportName),
+    ["loader", "clientLoader", "action"]
+  );
+
+  // 2. Runtime `wrapWithReactRefresh` with `performReactRefresh`:
+  //    unchanged loader keeps Fast Refresh; changed loader calls `import.meta.hot.invalidate()`
+  //    instead of silently swallowing the update with `performReactRefresh()`.
+  const rtDir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-mixed-rt-"));
+  t.after(() => fs.rmSync(rtDir, { recursive: true, force: true }));
+  const mockRtPath = path.join(rtDir, "rt.mjs");
+  fs.writeFileSync(
+    mockRtPath,
+    [
+      "export default {",
+      "  refreshCount: 0,",
+      "  register() {},",
+      "  performReactRefresh() { this.refreshCount += 1; },",
+      "};",
+      "",
+    ].join("\n")
+  );
+  const wrappedMixed = wrapWithReactRefresh(
+    [
+      "export function HomePage() { return null; }",
+      "export async function clientLoader() { return 1; }",
+      "",
+    ].join("\n"),
+    "/dist/mixed.mjs",
+    { refreshRuntimeId: "./rt.mjs" }
+  );
+  const simMixedPath = path.join(rtDir, "sim-mixed.mjs");
+  fs.writeFileSync(
+    simMixedPath,
+    [
+      "let __acceptCb = null;",
+      "export const __invalidations = [];",
+      "const __mockHot = {",
+      "  accept(cb) { __acceptCb = cb; },",
+      "  invalidate(msg) { __invalidations.push(msg); },",
+      "};",
+      "export function __triggerAccept(next) { if (__acceptCb) __acceptCb(next); }",
+      wrappedMixed.replaceAll("import.meta.hot", "__mockHot"),
+    ].join("\n")
+  );
+  const prevReg = globalThis.__miresRefreshRegister;
+  t.after(() => {
+    if (prevReg === undefined) delete globalThis.__miresRefreshRegister;
+    else globalThis.__miresRefreshRegister = prevReg;
+  });
+  const rt = (await import(pathToFileURL(mockRtPath).href)).default;
+  const simMixed = await import(pathToFileURL(simMixedPath).href);
+
+  // Unchanged `clientLoader` reference -> Fast Refresh runs.
+  simMixed.__triggerAccept({ HomePage: () => null, clientLoader: simMixed.clientLoader });
+  assert.equal(rt.refreshCount, 1);
+  assert.deepEqual(simMixed.__invalidations, []);
+
+  // Changed `clientLoader` reference -> invalidates instead of swallowing with performReactRefresh.
+  simMixed.__triggerAccept({ HomePage: () => null, clientLoader: async () => 2 });
+  assert.equal(rt.refreshCount, 1, "must not call performReactRefresh when non-component export changed");
+  assert.equal(simMixed.__invalidations.length, 1);
+  assert.match(simMixed.__invalidations[0], /clientLoader/);
+
+  // 3. Single-file mixed module in Vite:
+  //    (a) Imported by a React Router v7 self-accepting route (`routes/home.tsx`, `isSelfAccepting: true`)
+  //        -> propagates `js-update` to `routes/home.tsx` (NOT self-accepting `demo.mjs`) so route `revalidate()` runs.
+  //    (b) Imported by plain `createBrowserRouter` (`router.tsx`, not self-accepting)
+  //        -> fails closed to `full-reload` instead of serving stale loader data.
+  for (const isRouteBoundary of [true, false]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-mixed-vite-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const srcDir = path.join(root, "src");
+    const outDir = path.join(root, "target", "mires");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const cargoToml = path.join(root, "Cargo.toml");
+    const libRs = path.join(srcDir, "lib.rs");
+    const entryPath = path.join(outDir, "app.mjs");
+    fs.writeFileSync(cargoToml, '[package]\nname = "app"\nversion = "0.1.0"\n');
+    fs.writeFileSync(libRs, "// v1\n");
+    fs.writeFileSync(
+      entryPath,
+      [
+        'import { jsx } from "react/jsx-runtime";',
+        "export function HomePage() { return jsx('h1', { children: 'v1' }); }",
+        "export async function clientLoader() { return { count: 1 }; }",
+        "",
+      ].join("\n")
+    );
+
+    const report = {
+      program: entryPath,
+      out_dir: outDir,
+      chunks: [],
+      external_imports: ["react", "react/jsx-runtime"],
+      dep_files: [cargoToml, srcDir, libRs],
+    };
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const wsPayloads = [];
+    const invalidatedIds = [];
+
+    const routePath = path.join(srcDir, isRouteBoundary ? "routes/home.tsx" : "router.tsx");
+    const routeMod = {
+      id: routePath,
+      file: routePath,
+      url: isRouteBoundary ? "/src/routes/home.tsx" : "/src/router.tsx",
+      isSelfAccepting: isRouteBoundary,
+      importers: new Set(),
+    };
+    const entryMod = {
+      id: entryPath,
+      file: entryPath,
+      url: "/target/mires/app.mjs",
+      importers: new Set([routeMod]),
+    };
+    const modules = new Map([[entryPath, entryMod]]);
+
+    const plugin = miresPlugin({ crateDir: root, debounceMs: 10, execBuild: async () => report });
+    plugin.configResolved({ command: "serve", root });
+    plugin.configureServer({
+      watcher,
+      moduleGraph: {
+        getModuleById: (id) => modules.get(id),
+        getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+        invalidateModule: (mod) => invalidatedIds.push(mod.id),
+      },
+      ws: { send: (p) => wsPayloads.push(p) },
+      config: { logger: { error() {} } },
+    });
+    await plugin.buildStart.call({});
+    await plugin.load(entryPath);
+
+    // Edit loader in app.mjs
+    fs.writeFileSync(
+      entryPath,
+      [
+        'import { jsx } from "react/jsx-runtime";',
+        "export function HomePage() { return jsx('h1', { children: 'v1' }); }",
+        "export async function clientLoader() { return { count: 2 }; }",
+        "",
+      ].join("\n")
+    );
+    watcher.emit("change", libRs);
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(wsPayloads.length, 1);
+    if (isRouteBoundary) {
+      assert.equal(wsPayloads[0].type, "update");
+      assert.deepEqual(
+        wsPayloads[0].updates.map((u) => u.path),
+        ["/src/routes/home.tsx"],
+        "mixed module must propagate js-update to self-accepting route boundary, not swallow at app.mjs"
+      );
+      assert.ok(invalidatedIds.includes(entryPath));
+      assert.ok(invalidatedIds.includes(routePath));
+    } else {
+      assert.deepEqual(wsPayloads[0], { type: "full-reload", path: "*" });
+    }
+    plugin.closeWatcher();
+  }
+
+  // 4. `--dev-esm` `.parts/` mixed barrel:
+  //    - editing ONLY the component-only part keeps Fast Refresh without invalidating loader part
+  //    - editing the loader part propagates to self-accepting route boundary (not component Fast Refresh)
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-mixed-parts-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const srcDir = path.join(root, "src");
+    const outDir = path.join(root, "target", "mires");
+    const partsDir = path.join(outDir, "app.parts");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(partsDir, { recursive: true });
+
+    const cargoToml = path.join(root, "Cargo.toml");
+    const libRs = path.join(srcDir, "lib.rs");
+    const entryPath = path.join(outDir, "app.mjs");
+    const partCompPath = path.join(partsDir, "p_home_00.mjs");
+    const partLoaderPath = path.join(partsDir, "p_loader_01.mjs");
+
+    fs.writeFileSync(cargoToml, '[package]\nname = "app"\nversion = "0.1.0"\n');
+    fs.writeFileSync(libRs, "// v1\n");
+    fs.writeFileSync(
+      partCompPath,
+      'import { jsx } from "react/jsx-runtime";\nexport function HomePage() { return jsx("div", { children: "v1" }); }\n'
+    );
+    fs.writeFileSync(partLoaderPath, "export async function loader() { return { v: 1 }; }\n");
+    fs.writeFileSync(
+      entryPath,
+      [
+        'export { HomePage } from "./app.parts/p_home_00.mjs";',
+        'export { loader } from "./app.parts/p_loader_01.mjs";',
+        "",
+      ].join("\n")
+    );
+
+    const report = {
+      program: entryPath,
+      out_dir: outDir,
+      chunks: [],
+      external_imports: ["react", "react/jsx-runtime"],
+      dep_files: [cargoToml, srcDir, libRs],
+    };
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const wsPayloads = [];
+    const invalidatedIds = [];
+
+    const routeMod = {
+      id: path.join(srcDir, "routes", "home.tsx"),
+      file: path.join(srcDir, "routes", "home.tsx"),
+      url: "/src/routes/home.tsx",
+      isSelfAccepting: true,
+      importers: new Set(),
+    };
+    const entryMod = { id: entryPath, file: entryPath, url: "/target/mires/app.mjs", importers: new Set([routeMod]) };
+    const partCompMod = { id: partCompPath, file: partCompPath, url: "/target/mires/app.parts/p_home_00.mjs", importers: new Set([entryMod]) };
+    const partLoaderMod = { id: partLoaderPath, file: partLoaderPath, url: "/target/mires/app.parts/p_loader_01.mjs", importers: new Set([entryMod]) };
+    const modules = new Map([
+      [entryPath, entryMod],
+      [partCompPath, partCompMod],
+      [partLoaderPath, partLoaderMod],
+    ]);
+
+    const plugin = miresPlugin({ crateDir: root, debounceMs: 10, execBuild: async () => report });
+    plugin.configResolved({ command: "serve", root });
+    plugin.configureServer({
+      watcher,
+      moduleGraph: {
+        getModuleById: (id) => modules.get(id),
+        getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+        invalidateModule: (mod) => invalidatedIds.push(mod.id),
+      },
+      ws: { send: (p) => wsPayloads.push(p) },
+      config: { logger: { error() {} } },
+    });
+    await plugin.buildStart.call({});
+    await plugin.load(entryPath);
+    await plugin.load(partCompPath);
+    await plugin.load(partLoaderPath);
+
+    // Edit ONLY component-only part -> targeted Fast Refresh for p_home_00.mjs, loader part untouched.
+    fs.writeFileSync(
+      partCompPath,
+      'import { jsx } from "react/jsx-runtime";\nexport function HomePage() { return jsx("div", { children: "v2" }); }\n'
+    );
+    watcher.emit("change", libRs);
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(wsPayloads.length, 1);
+    assert.equal(wsPayloads[0].type, "update");
+    assert.deepEqual(
+      wsPayloads[0].updates.map((u) => u.path),
+      ["/target/mires/app.parts/p_home_00.mjs"]
+    );
+    assert.ok(!invalidatedIds.includes(partLoaderPath), "unchanged loader part must stay cached");
+
+    // Edit loader part -> propagates to self-accepting route boundary `/src/routes/home.tsx`.
+    invalidatedIds.length = 0;
+    fs.writeFileSync(partLoaderPath, "export async function loader() { return { v: 2 }; }\n");
+    watcher.emit("change", libRs);
+    await new Promise((r) => setTimeout(r, 45));
+
+    assert.equal(wsPayloads.length, 2);
+    assert.equal(wsPayloads[1].type, "update");
+    assert.deepEqual(
+      wsPayloads[1].updates.map((u) => u.path),
+      ["/src/routes/home.tsx"]
+    );
+    assert.ok(invalidatedIds.includes(partLoaderPath));
+    assert.ok(invalidatedIds.includes(routeMod.id));
+    plugin.closeWatcher();
+  }
+});
+
+test("SSR-only chunk HMR preserves Fast Refresh when unchanged, reloads when SSR chunk bytes change, and invalidates Vite 6 server.environments", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-ssr-env-hmr-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const srcDir = path.join(root, "src");
+  const outDir = path.join(root, "target", "mires");
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const cargoToml = path.join(root, "Cargo.toml");
+  const libRs = path.join(srcDir, "lib.rs");
+  const clientEntryPath = path.join(outDir, "app.mjs");
+  const loadersPath = path.join(outDir, "loaders.mjs");
+
+  fs.writeFileSync(cargoToml, '[package]\nname = "app"\nversion = "0.1.0"\n');
+  fs.writeFileSync(libRs, "// v1\n");
+  fs.writeFileSync(
+    clientEntryPath,
+    'import { jsx } from "react/jsx-runtime";\nexport function Dashboard() { return jsx("section", { children: "v1" }); }\n'
+  );
+  fs.writeFileSync(
+    loadersPath,
+    "export async function loadDashboard() { return { heading: 'v1' }; }\n"
+  );
+
+  const report = {
+    program: clientEntryPath,
+    out_dir: outDir,
+    chunks: [{ name: "loaders", kind: "entry", path: loadersPath }],
+    external_imports: ["react", "react/jsx-runtime"],
+    dep_files: [cargoToml, srcDir, libRs],
+  };
+
+  // Vite 6/8 Environment API server (`server.environments.client` + `server.environments.ssr`,
+  // without legacy `server.moduleGraph`).
+  const watcher = new EventEmitter();
+  watcher.add = () => {};
+  const wsPayloads = [];
+  const clientInvalidated = [];
+  const ssrInvalidated = [];
+
+  const appTsx = { id: path.join(srcDir, "App.tsx"), file: path.join(srcDir, "App.tsx"), importers: new Set() };
+  const clientAppMod = { id: clientEntryPath, file: clientEntryPath, url: "/target/mires/app.mjs", importers: new Set([appTsx]) };
+  const ssrAppShadowMod = { id: clientEntryPath, file: clientEntryPath, url: "/target/mires/app.mjs", importers: new Set() };
+  const ssrLoadersMod = { id: loadersPath, file: loadersPath, url: "/target/mires/loaders.mjs", importers: new Set() };
+
+  const clientModules = new Map([[clientEntryPath, clientAppMod]]);
+  const ssrModules = new Map([
+    [clientEntryPath, ssrAppShadowMod],
+    [loadersPath, ssrLoadersMod],
+  ]);
+
+  const plugin = miresPlugin({ crateDir: root, debounceMs: 10, execBuild: async () => report });
+  plugin.configResolved({ command: "serve", root });
+  plugin.configureServer({
+    watcher,
+    environments: {
+      client: {
+        config: { consumer: "client" },
+        moduleGraph: {
+          getModuleById: (id) => clientModules.get(id),
+          getModulesByFile: (f) => (clientModules.has(f) ? new Set([clientModules.get(f)]) : undefined),
+          invalidateModule: (mod) => clientInvalidated.push(mod.id),
+        },
+      },
+      ssr: {
+        config: { consumer: "server" },
+        moduleGraph: {
+          getModuleById: (id) => ssrModules.get(id),
+          getModulesByFile: (f) => (ssrModules.has(f) ? new Set([ssrModules.get(f)]) : undefined),
+          invalidateModule: (mod) => ssrInvalidated.push(mod.id),
+        },
+      },
+    },
+    ws: { send: (p) => wsPayloads.push(p) },
+    config: { logger: { error() {} } },
+  });
+  await plugin.buildStart.call({});
+
+  // Initial client & Vite 6 server-environment loads.
+  await plugin.load.call({ environment: { config: { consumer: "client" } } }, clientEntryPath);
+  await plugin.load.call({ environment: { config: { consumer: "server" } } }, clientEntryPath);
+  await plugin.load.call({ environment: { config: { consumer: "server" } } }, loadersPath);
+
+  // 1. Edit ONLY client component (`loaders.mjs` bytes unchanged):
+  //    invalidates both client and ssr environments, preserves targeted client Fast Refresh!
+  fs.writeFileSync(
+    clientEntryPath,
+    'import { jsx } from "react/jsx-runtime";\nexport function Dashboard() { return jsx("section", { children: "v2" }); }\n'
+  );
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 1);
+  assert.equal(wsPayloads[0].type, "update");
+  assert.deepEqual(
+    wsPayloads[0].updates.map((u) => u.path),
+    ["/target/mires/app.mjs"],
+    "unchanged SSR-only loaders chunk must preserve client Fast Refresh"
+  );
+  assert.ok(clientInvalidated.includes(clientEntryPath), "Vite 6 client environment must be invalidated");
+  assert.ok(ssrInvalidated.includes(clientEntryPath), "Vite 6 ssr environment must be invalidated");
+  assert.ok(ssrInvalidated.includes(loadersPath), "Vite 6 ssr environment loaders chunk must be invalidated");
+
+  // 2. Edit SSR-only server loader (`loaders.mjs` bytes CHANGED):
+  //    invalidates `server.environments.ssr` AND triggers full-reload (NOT client-only Fast Refresh)!
+  clientInvalidated.length = 0;
+  ssrInvalidated.length = 0;
+  fs.writeFileSync(
+    loadersPath,
+    "export async function loadDashboard() { return { heading: 'v2-from-rust-loader' }; }\n"
+  );
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 2);
+  assert.deepEqual(
+    wsPayloads[1],
+    { type: "full-reload", path: "*" },
+    "changed SSR-only loader chunk must NOT be silently covered by client Refresh boundaries"
+  );
+  assert.ok(ssrInvalidated.includes(loadersPath), "changed SSR loader must be invalidated in server.environments.ssr");
+  plugin.closeWatcher();
+});
+
+test("computeNonComponentExportFingerprints tracks two-phase static reassignments, cyclic Object.assign, and opaque top-level calls while ignoring harmless markers", () => {
+  // 1. Direct two-phase static reassignment (`let S; S = 1;` -> `let S; S = 2;`).
+  const v1 = [
+    "let S;",
+    "S = 1;",
+    "__rt._bv_enable;",
+    "export function getS() { return S; }",
+    "export function App() { return 'v1'; }",
+    "",
+  ].join("\n");
+  const v1CompEdit = [
+    "let S;",
+    "S = 1;",
+    "__rt._bv_enable;",
+    "export function getS() { return S; }",
+    "export function App() { return 'v2'; }",
+    "",
+  ].join("\n");
+  const v2 = [
+    "let S;",
+    "S = 2;",
+    "__rt._bv_enable;",
+    "export function getS() { return S; }",
+    "export function App() { return 'v1'; }",
+    "",
+  ].join("\n");
+
+  const fp1 = computeNonComponentExportFingerprints(v1);
+  const fp1CompEdit = computeNonComponentExportFingerprints(v1CompEdit);
+  const fp2 = computeNonComponentExportFingerprints(v2);
+  assert.ok(nonComponentFingerprintsEqual(fp1, fp1CompEdit), "component-only edit should keep getS fingerprint identical");
+  assert.ok(!nonComponentFingerprintsEqual(fp1, fp2), "editing top-level S = 1 -> S = 2 must change getS fingerprint");
+
+  // 2. Member/index reassignment (`S.x = ...`, `S[0] = ...`) and two-phase cyclic `Object.assign`.
+  const cyclicV1 = [
+    "let A = {};",
+    "let B = {};",
+    "A.inner = {};",
+    "Object.assign(A.inner, { v: 1 });",
+    "Object.assign(A, { next: B, inner: A.inner });",
+    "Object.assign(B, { next: A });",
+    "export function readCyclic() { return A; }",
+    "export function App() { return 'v1'; }",
+    "",
+  ].join("\n");
+  const cyclicV2 = cyclicV1.replace("{ v: 1 }", "{ v: 2 }");
+  const cyclicCompEdit = cyclicV1.replace("'v1'", "'v2'");
+  const cfp1 = computeNonComponentExportFingerprints(cyclicV1);
+  const cfp2 = computeNonComponentExportFingerprints(cyclicV2);
+  const cfpComp = computeNonComponentExportFingerprints(cyclicCompEdit);
+  assert.ok(nonComponentFingerprintsEqual(cfp1, cfpComp), "component-only edit must not invalidate readCyclic");
+  assert.ok(!nonComponentFingerprintsEqual(cfp1, cfp2), "editing cyclic Object.assign target must invalidate readCyclic");
+
+  // 3. Unrecognized top-level init call (`init_foo();`) fails closed on editing either the call or callee body.
+  const opaqueV1 = [
+    "let state = 0;",
+    "function init_foo() { state = 1; }",
+    "init_foo();",
+    "export function loader() { return state; }",
+    "export function App() { return 'v1'; }",
+    "",
+  ].join("\n");
+  const opaqueCallEdit = opaqueV1.replace("init_foo();", "init_foo(1);");
+  const opaqueCalleeEdit = opaqueV1.replace("state = 1;", "state = 2;");
+  const opaqueCompEdit = opaqueV1.replace("'v1'", "'v2'");
+  const ofp1 = computeNonComponentExportFingerprints(opaqueV1);
+  assert.ok(
+    nonComponentFingerprintsEqual(ofp1, computeNonComponentExportFingerprints(opaqueCompEdit)),
+    "component-only edit preserves fingerprint even with opaque init statement"
+  );
+  assert.ok(
+    !nonComponentFingerprintsEqual(ofp1, computeNonComponentExportFingerprints(opaqueCallEdit)),
+    "editing unrecognized top-level call must change non-component export fingerprint"
+  );
+  assert.ok(
+    !nonComponentFingerprintsEqual(ofp1, computeNonComponentExportFingerprints(opaqueCalleeEdit)),
+    "editing body of function invoked by opaque top-level call must change non-component export fingerprint"
+  );
+});
+
+test("wrapWithReactRefresh uses null-prototype maps so Object.prototype export names like toString do not collide", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-proto-key-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const rtPath = path.join(dir, "rt.mjs");
+  fs.writeFileSync(
+    rtPath,
+    [
+      "export const state = { updates: [] };",
+      "export function getRefreshReg() { return () => {}; }",
+      "export function validateRefreshBoundaryAndEnqueueUpdate(id, prev, next) {",
+      "  state.updates.push({",
+      "    prevProto: Object.getPrototypeOf(prev),",
+      "    nextProto: Object.getPrototypeOf(next),",
+      "    prevKeys: Object.keys(prev),",
+      "    nextKeys: Object.keys(next),",
+      "  });",
+      "  return undefined;",
+      "}",
+      "",
+    ].join("\n")
+  );
+
+  // Case A: Module initially exports only `App`, then adds `toString` non-component export in next reload.
+  const wrappedAdd = wrapWithReactRefresh(
+    "export function App() { return null; }\n",
+    "/dist/add-tostring.mjs",
+    { refreshRuntimeId: "./rt.mjs" }
+  );
+  assert.ok(wrappedAdd.includes("const __miresPrevComps = Object.create(null);"));
+  assert.ok(wrappedAdd.includes("const __miresPrevNonComps = Object.create(null);"));
+
+  const simAddPath = path.join(dir, "sim-add.mjs");
+  fs.writeFileSync(
+    simAddPath,
+    [
+      "let __acceptCb = null;",
+      "export const __invalidations = [];",
+      "const __mockHot = { accept(cb) { __acceptCb = cb; }, invalidate(msg) { __invalidations.push(msg); } };",
+      "export function __triggerAccept(next) { if (__acceptCb) __acceptCb(next); }",
+      wrappedAdd.replaceAll("import.meta.hot", "__mockHot"),
+    ].join("\n")
+  );
+
+  // Case B: Module exports `App` and `toString` constant, then removes or edits `toString`.
+  const wrappedExisting = wrapWithReactRefresh(
+    "export function App() { return null; }\nexport const toString = 'v1';\n",
+    "/dist/has-tostring.mjs",
+    { refreshRuntimeId: "./rt.mjs" }
+  );
+  const simExistingPath = path.join(dir, "sim-existing.mjs");
+  fs.writeFileSync(
+    simExistingPath,
+    [
+      "let __acceptCb = null;",
+      "export const __invalidations = [];",
+      "const __mockHot = { accept(cb) { __acceptCb = cb; }, invalidate(msg) { __invalidations.push(msg); } };",
+      "export function __triggerAccept(next) { if (__acceptCb) __acceptCb(next); }",
+      wrappedExisting.replaceAll("import.meta.hot", "__mockHot"),
+    ].join("\n")
+  );
+
+  const prevReg = globalThis.__miresRefreshRegister;
+  const prevSig = globalThis.__miresRefreshSig;
+  t.after(() => {
+    if (prevReg === undefined) delete globalThis.__miresRefreshRegister;
+    else globalThis.__miresRefreshRegister = prevReg;
+    if (prevSig === undefined) delete globalThis.__miresRefreshSig;
+    else globalThis.__miresRefreshSig = prevSig;
+  });
+
+  const rt = await import(pathToFileURL(rtPath).href);
+  const simAdd = await import(pathToFileURL(simAddPath).href);
+  const simExisting = await import(pathToFileURL(simExistingPath).href);
+
+  // Adding a non-component `toString` export MUST NOT collide with `Object.prototype.toString`.
+  simAdd.__triggerAccept({ App: () => null, toString: "newly-added" });
+  assert.equal(simAdd.__invalidations.length, 1);
+  assert.match(simAdd.__invalidations[0], /toString/);
+  assert.equal(rt.state.updates[0].prevProto, null);
+  assert.equal(rt.state.updates[0].nextProto, null);
+  assert.ok(rt.state.updates[0].nextKeys.includes("toString"));
+
+  // Keeping `toString` unchanged preserves Fast Refresh.
+  simExisting.__triggerAccept({ App: () => null, toString: "v1" });
+  assert.deepEqual(simExisting.__invalidations, []);
+
+  // Removing `toString` from `__nextExports` MUST invalidate (not match `Object.prototype.toString`).
+  simExisting.__triggerAccept({ App: () => null });
+  assert.equal(simExisting.__invalidations.length, 1);
+  assert.match(simExisting.__invalidations[0], /toString/);
+});
+
+test("wrapWithReactRefresh honors precomputed nonComponentFingerprints (including explicit null) without re-lexing", () => {
+  const sample = [
+    "export function App() { return null; }",
+    "export function loader() { return 1; }",
+    "",
+  ].join("\n");
+
+  const precomputed = Object.assign(Object.create(null), { loader: "deadbeef_precomputed" });
+  const wrappedWithPre = wrapWithReactRefresh(sample, "/dist/pre.mjs", {
+    components: [{ localName: "App", exportName: "App" }],
+    nonComponentExports: [{ localName: "loader", exportName: "loader" }],
+    hasOpaqueNonComponentExports: false,
+    componentFactories: [],
+    nonComponentFingerprints: precomputed,
+  });
+  assert.ok(
+    wrappedWithPre.includes('{"loader":"deadbeef_precomputed"}'),
+    `expected precomputed fingerprints to be embedded verbatim:\n${wrappedWithPre}`
+  );
+
+  // Explicit `nonComponentFingerprints: null` must be honored as `null` rather than re-computed.
+  const wrappedWithNull = wrapWithReactRefresh(sample, "/dist/pre-null.mjs", {
+    components: [{ localName: "App", exportName: "App" }],
+    nonComponentExports: [{ localName: "loader", exportName: "loader" }],
+    hasOpaqueNonComponentExports: false,
+    componentFactories: [],
+    nonComponentFingerprints: null,
+  });
+  assert.ok(
+    wrappedWithNull.includes("const __miresOwnNonCompDigests = null;"),
+    `expected explicit null nonComponentFingerprints to emit null:\n${wrappedWithNull}`
+  );
+});
+
+test("unloaded module in Vite moduleGraph inspects disk metadata and fails closed for mixed or non-component modules", async (t) => {
+  const fx = createFixtureDir(t);
+  // Mixed module on disk that has NEVER been passed through `plugin.load()`.
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export function App() { return jsx('div', {}); }",
+      "export async function loader() { return 1; }",
+      "",
+    ].join("\n")
+  );
+  const reactReport = {
+    ...fx.report,
+    chunks: [],
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+
+  const watcher = new EventEmitter();
+  watcher.add = () => {};
+  const wsPayloads = [];
+  const entryMod = { id: fx.entryPath, file: fx.entryPath, url: "/@fs/dist/demo.mjs", importers: new Set() };
+  const modules = new Map([[fx.entryPath, entryMod]]);
+
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    debounceMs: 10,
+    execBuild: async () => reactReport,
+  });
+  plugin.configResolved({ command: "serve", root: fx.root });
+  plugin.configureServer({
+    watcher,
+    moduleGraph: {
+      getModuleById: (id) => modules.get(id),
+      getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+      invalidateModule() {},
+    },
+    ws: { send: (p) => wsPayloads.push(p) },
+    config: { logger: { error() {} } },
+  });
+  await plugin.buildStart.call({});
+
+  // Unloaded mixed module must NOT unconditionally be treated as a pure Refresh boundary.
+  watcher.emit("change", fx.libRs);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(wsPayloads, [{ type: "full-reload", path: "*" }]);
+  plugin.closeWatcher();
+});
+
 test("selective .parts/*.mjs invalidation skips unchanged partitions, invalidates dirty parts, and propagates non-boundary dirty parts to boundary importers", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-selective-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2726,7 +3585,3 @@ test("Vite HMR caches inspectReactRefreshTargets and raw module text between reb
     httpServer.emit("close");
   }
 });
-
-
-
-

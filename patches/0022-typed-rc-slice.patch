@@ -1,5 +1,31 @@
 --- a/library/alloc/src/rcs/arc.rs
 +++ b/library/alloc/src/rcs/arc.rs
+@@ -1350,11 +1350,11 @@
+     pub fn new_zeroed_slice(len: usize) -> Arc<[mem::MaybeUninit<T>]> {
+         // ignore-tidy-undocumented-unsafe
+         unsafe {
+             Arc::from_ptr(Arc::allocate_for_layout(
+                 Layout::array::<T>(len).unwrap(),
+                 |layout| Global.allocate_zeroed(layout),
+-                |mem| mem.cast::<T>().cast_slice(len) as *mut ArcInner<[mem::MaybeUninit<T>]>,
++                |mem| mem.cast_slice(len) as *mut ArcInner<[mem::MaybeUninit<T>]>,
+             ))
+         }
+     }
+ }
+@@ -1422,11 +1422,11 @@
+         unsafe {
+             Arc::from_ptr_in(
+                 Arc::allocate_for_layout(
+                     Layout::array::<T>(len).unwrap(),
+                     |layout| alloc.allocate_zeroed(layout),
+-                    |mem| mem.cast::<T>().cast_slice(len) as *mut ArcInner<[mem::MaybeUninit<T>]>,
++                    |mem| mem.cast_slice(len) as *mut ArcInner<[mem::MaybeUninit<T>]>,
+                 ),
+                 alloc,
+             )
+         }
+     }
 @@ -2269,10 +2269,17 @@
      #[must_use]
      #[stable(feature = "ptr_eq", since = "1.17.0")]
@@ -39,7 +65,7 @@
 +        Arc::<[T]>::allocate_for_layout(
 +            Layout::array::<T>(len).unwrap(),
 +            |layout| Global.allocate(layout),
-+            |mem| mem.cast::<T>().cast_slice(len) as *mut ArcInner<[T]>,
++            |mem| mem.cast_slice(len) as *mut ArcInner<[T]>,
 +        )
 +    }
 +}
@@ -57,8 +83,9 @@
 +            Arc::allocate_for_layout(
                  Layout::array::<T>(len).unwrap(),
 -                |layout| Global.allocate(layout),
+-                |mem| mem.cast::<T>().cast_slice(len) as *mut ArcInner<[T]>,
 +                |layout| self.allocate(layout),
-                 |mem| mem.cast::<T>().cast_slice(len) as *mut ArcInner<[T]>,
++                |mem| mem.cast_slice(len) as *mut ArcInner<[T]>,
              )
          }
 +    }
@@ -260,6 +287,32 @@
      /// Upgrade this into a normal [`Arc`].
 --- a/library/alloc/src/rcs/rc.rs
 +++ b/library/alloc/src/rcs/rc.rs
+@@ -1191,11 +1191,11 @@
+     pub fn new_zeroed_slice(len: usize) -> Rc<[mem::MaybeUninit<T>]> {
+         // ignore-tidy-undocumented-unsafe
+         unsafe {
+             Rc::from_ptr(Rc::allocate_for_layout(
+                 Layout::array::<T>(len).unwrap(),
+                 |layout| Global.allocate_zeroed(layout),
+-                |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[mem::MaybeUninit<T>]>,
++                |mem| mem.cast_slice(len) as *mut RcInner<[mem::MaybeUninit<T>]>,
+             ))
+         }
+     }
+ }
+@@ -1262,11 +1262,11 @@
+         unsafe {
+             Rc::from_ptr_in(
+                 Rc::allocate_for_layout(
+                     Layout::array::<T>(len).unwrap(),
+                     |layout| alloc.allocate_zeroed(layout),
+-                    |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[mem::MaybeUninit<T>]>,
++                    |mem| mem.cast_slice(len) as *mut RcInner<[mem::MaybeUninit<T>]>,
+                 ),
+                 alloc,
+             )
+         }
+     }
 @@ -2171,8 +2171,15 @@
      #[inline]
      #[stable(feature = "ptr_eq", since = "1.17.0")]
@@ -297,7 +350,7 @@
 +        Rc::<[T]>::allocate_for_layout(
 +            Layout::array::<T>(len).unwrap(),
 +            |layout| Global.allocate(layout),
-+            |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
++            |mem| mem.cast_slice(len) as *mut RcInner<[T]>,
 +        )
 +    }
 +}
@@ -315,8 +368,9 @@
 +            Rc::<[T]>::allocate_for_layout(
                  Layout::array::<T>(len).unwrap(),
 -                |layout| Global.allocate(layout),
+-                |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
 +                |layout| self.allocate(layout),
-                 |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
++                |mem| mem.cast_slice(len) as *mut RcInner<[T]>,
              )
          }
      }

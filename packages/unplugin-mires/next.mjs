@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
   createMiresBuildSession,
   DEFAULT_VIRTUAL_ID,
   normalizeVirtualId,
+  resolveCargoMiresCommand,
   resolveFrom,
   toPosixRelativeImport,
 } from "./core.mjs";
@@ -38,6 +40,49 @@ function sanitizeSentinelSegment(raw) {
     .replace(/^virtual:/, "")
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+function buildSafeTurbopackCrateKey(resolvedCrateDir, pkgName, virtualId) {
+  const baseRaw =
+    typeof pkgName === "string" && pkgName.trim().length > 0
+      ? pkgName.trim()
+      : path.basename(resolvedCrateDir);
+  const safeBase = sanitizeSentinelSegment(baseRaw) || "crate";
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${canonicalPath(resolvedCrateDir)}\0${pkgName ?? ""}\0${virtualId}`)
+    .digest("hex")
+    .slice(0, 8);
+  return `${safeBase}-${digest}`;
+}
+
+function resolveTurbopackOutDir(projectRoot, resolvedCrateDir, normalized, virtualId) {
+  if (typeof normalized.outDir === "string" && normalized.outDir.trim().length > 0) {
+    return normalized.outDir;
+  }
+  const envTargetDir =
+    normalized.env &&
+    typeof normalized.env === "object" &&
+    typeof normalized.env.CARGO_TARGET_DIR === "string"
+      ? normalized.env.CARGO_TARGET_DIR
+      : process.env.CARGO_TARGET_DIR;
+  const configuredTargetDir =
+    typeof normalized.targetDir === "string" && normalized.targetDir.trim().length > 0
+      ? resolveFrom(resolvedCrateDir, normalized.targetDir.trim())
+      : typeof envTargetDir === "string" && envTargetDir.trim().length > 0
+        ? resolveFrom(resolvedCrateDir, envTargetDir.trim())
+        : null;
+  const targetDirOutsideRoot =
+    configuredTargetDir !== null && !isPathInsideOrEqualDir(projectRoot, configuredTargetDir);
+  if (!isPathInsideOrEqualDir(projectRoot, resolvedCrateDir) || targetDirOutsideRoot) {
+    const safeCrateKey = buildSafeTurbopackCrateKey(
+      resolvedCrateDir,
+      normalized.package,
+      virtualId
+    );
+    return path.join(projectRoot, "target", "mires-turbopack", "out", safeCrateKey);
+  }
+  return undefined;
 }
 
 function canonicalPath(targetPath) {
@@ -711,12 +756,22 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
   const resolvedCrateDir = normalized.crateDir
     ? path.resolve(projectRoot, normalized.crateDir)
     : projectRoot;
+  const effectiveOutDir = resolveTurbopackOutDir(
+    projectRoot,
+    resolvedCrateDir,
+    normalized,
+    virtualId
+  );
 
   const sessionOptions = {
     ...normalized,
+    ...(normalized.useClient === undefined
+      ? { useClientDefault: normalized.useClientDefault ?? "auto" }
+      : {}),
     crateDir: resolvedCrateDir,
     projectRoot,
     profile: resolvedProfile,
+    ...(effectiveOutDir !== undefined ? { outDir: effectiveOutDir } : {}),
   };
 
   const session = createMiresBuildSession(sessionOptions, {
@@ -917,21 +972,46 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
     }
   }
 
+  const hasExplicitCargoMiresBin =
+    (typeof normalized.cargoMiresBin === "string" && normalized.cargoMiresBin.trim().length > 0) ||
+    (Array.isArray(normalized.cargoMiresBin) && normalized.cargoMiresBin.length > 0);
+  const hasExplicitCargoMiresAlias =
+    (typeof normalized.cargoMires === "string" && normalized.cargoMires.trim().length > 0) ||
+    (Array.isArray(normalized.cargoMires) && normalized.cargoMires.length > 0);
+  let effectiveCargoMiresBin;
+  if (hasExplicitCargoMiresBin) {
+    effectiveCargoMiresBin = normalized.cargoMiresBin;
+  } else if (hasExplicitCargoMiresAlias) {
+    effectiveCargoMiresBin = normalized.cargoMires;
+  } else {
+    const resolvedCli = resolveCargoMiresCommand({
+      ...normalized,
+      crateDir: resolvedCrateDir,
+      projectRoot,
+    });
+    if (!resolvedCli.allowCargoFallback) {
+      effectiveCargoMiresBin =
+        resolvedCli.args.length > 0
+          ? [resolvedCli.command, ...resolvedCli.args]
+          : resolvedCli.command;
+    }
+  }
+
   const loaderOptions = compactDefined({
     crateDir: resolvedCrateDir,
+    projectRoot,
     manifestPath: normalized.manifestPath,
     package: normalized.package,
     profile: resolvedProfile,
-    outDir: normalized.outDir,
+    outDir: effectiveOutDir,
     targetDir: normalized.targetDir,
     miresRoot: normalized.miresRoot,
-    cargoMiresBin:
-      typeof normalized.cargoMiresBin === "string" || Array.isArray(normalized.cargoMiresBin)
-        ? normalized.cargoMiresBin
-        : undefined,
+    cargoMiresBin: effectiveCargoMiresBin,
     emitDts: normalized.emitDts,
     sourceMap: normalized.sourceMap,
-    useClient: normalized.useClient ?? "auto",
+    useClient: normalized.useClient,
+    useClientDefault:
+      normalized.useClient === undefined ? (normalized.useClientDefault ?? "auto") : undefined,
     cfgs: normalized.cfgs,
     runtime: normalized.runtime,
     shimModule: normalized.shimModule,
@@ -999,9 +1079,12 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
 export function withMires(nextConfig = {}, miresOptions = {}) {
   const userWebpack = typeof nextConfig.webpack === "function" ? nextConfig.webpack : null;
   const sessionsByKey = new Map();
+  const normalized = normalizeNextMiresOptions(miresOptions);
   const effectiveOptions = {
-    useClient: "auto",
-    ...normalizeNextMiresOptions(miresOptions),
+    ...normalized,
+    ...(normalized.useClient === undefined
+      ? { useClientDefault: normalized.useClientDefault ?? "auto" }
+      : {}),
   };
 
   if (process.env.TURBOPACK) {
@@ -1110,10 +1193,25 @@ export function createWithMires(miresOptions = {}) {
 export function getMiresTurbopackAliases(miresOptions = {}) {
   const normalized = normalizeNextMiresOptions(miresOptions);
   const projectRoot = path.resolve(normalized.projectRoot ?? process.cwd());
+  const virtualId = normalizeVirtualId(normalized.virtualId, "next-plugin-mires");
+  const resolvedCrateDir = normalized.crateDir
+    ? path.resolve(projectRoot, normalized.crateDir)
+    : projectRoot;
+  const effectiveOutDir = resolveTurbopackOutDir(
+    projectRoot,
+    resolvedCrateDir,
+    normalized,
+    virtualId
+  );
   const session = createMiresBuildSession(
     {
       ...normalized,
+      ...(normalized.useClient === undefined
+        ? { useClientDefault: normalized.useClientDefault ?? "auto" }
+        : {}),
+      crateDir: resolvedCrateDir,
       projectRoot,
+      ...(effectiveOutDir !== undefined ? { outDir: effectiveOutDir } : {}),
     },
     {
       label: "next-plugin-mires",

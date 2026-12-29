@@ -369,12 +369,31 @@ export class MiresWebpackPlugin {
               }
               return;
             }
+            const issuer = resolveData?.contextInfo?.issuer;
             if (request.startsWith("./") || request.startsWith("../")) {
-              const issuer = resolveData?.contextInfo?.issuer;
               if (typeof issuer === "string" && issuer.length > 0) {
                 const localTarget = session.resolveRelativeLocalAsset(request, issuer);
                 if (localTarget) {
                   resolveData.request = localTarget;
+                }
+              }
+              return;
+            }
+            if (typeof issuer === "string" && issuer.length > 0) {
+              const projectRoot = session.getProjectRoot();
+              if (
+                projectRoot &&
+                session.shouldReanchorBareImport(request, issuer) &&
+                !session.canResolveBareInCrate(request, issuer)
+              ) {
+                const issuerDir =
+                  typeof resolveData?.context === "string" && resolveData.context.length > 0
+                    ? resolveData.context
+                    : path.dirname(issuer);
+                const resolvableInProject = session.canResolveBareFromDir(request, projectRoot);
+                const resolvableFromIssuer = session.canResolveBareFromDir(request, issuerDir);
+                if (resolvableInProject || !resolvableFromIssuer) {
+                  resolveData.context = projectRoot;
                 }
               }
             }

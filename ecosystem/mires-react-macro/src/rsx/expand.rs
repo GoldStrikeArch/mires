@@ -5,7 +5,9 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Expr, Ident};
 
-use crate::props_common::{strip_raw_ident, MAX_INLINE_OBJ_ENTRIES};
+use crate::props_common::{
+    is_single_arg_closure_expr, is_zero_arg_closure_expr, strip_raw_ident, MAX_INLINE_OBJ_ENTRIES,
+};
 
 use super::ast::{
     AttrValue, ComponentAttr, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue,
@@ -99,67 +101,55 @@ fn expand_html_event_value<E: NodeExpander>(
     }
 }
 
-enum ExpandedHtmlAttr<'a> {
-    Spread(TokenStream),
-    Entry(&'a str, TokenStream),
-}
-
-fn expand_html_attr<'a, E: NodeExpander>(
+fn expand_non_spread_html_attr<'a, E: NodeExpander>(
     attr: &'a HtmlAttr,
     expander: &mut E,
-) -> ExpandedHtmlAttr<'a> {
+) -> (&'a str, TokenStream) {
     match attr {
-        HtmlAttr::Spread(expr) => ExpandedHtmlAttr::Spread(expander.expand_expr(expr)),
+        HtmlAttr::Spread(_) => unreachable!("spread handled above"),
         HtmlAttr::Prop { js_name, value } => {
-            ExpandedHtmlAttr::Entry(js_name, expand_html_prop_value(js_name, value, expander))
+            (js_name, expand_html_prop_value(js_name, value, expander))
         }
         HtmlAttr::Event {
             js_name,
             event_kind,
             handler,
-        } => ExpandedHtmlAttr::Entry(
+        } => (
             js_name,
             expand_html_event_value(*event_kind, handler, expander),
         ),
     }
 }
 
-enum ExpandedChildren {
-    Empty,
-    Inline(TokenStream),
-    OverflowSlice(Vec<TokenStream>),
-}
-
 fn expand_html_children<E: NodeExpander>(
     children: &[RsxChild],
     expander: &mut E,
-) -> ExpandedChildren {
+) -> Option<TokenStream> {
     match children {
-        [] => ExpandedChildren::Empty,
-        [single] => ExpandedChildren::Inline(expand_child_node_val(single, expander)),
+        [] => None,
+        [single] => Some(expand_child_node_val(single, expander)),
         many if many.len() <= MAX_INLINE_ARRAY_CHILDREN => {
-            ExpandedChildren::Inline(expand_inline_children_array(many, expander))
+            Some(expand_inline_children_array(many, expander))
         }
-        many => ExpandedChildren::OverflowSlice(
-            many.iter()
-                .map(|c| expand_child_into_react_node(c, expander))
-                .collect(),
-        ),
+        many => {
+            let child_exprs = many
+                .iter()
+                .map(|c| expand_child_into_react_node(c, expander));
+            Some(quote! {
+                ::mires_react::__private::node_val(
+                    ::mires_react::__private::children_from_slice(&[#(#child_exprs),*])
+                )
+            })
+        }
     }
 }
 
-fn emit_props_children_stmt(props_ident: &Ident, children: &ExpandedChildren) -> TokenStream {
+fn emit_props_children_stmt(props_ident: &Ident, children: Option<TokenStream>) -> TokenStream {
     match children {
-        ExpandedChildren::Empty => quote! {},
-        ExpandedChildren::Inline(val) => {
+        None => quote! {},
+        Some(val) => {
             quote! { ::mires_react::__private::prop_set(&#props_ident, "children", #val); }
         }
-        ExpandedChildren::OverflowSlice(child_exprs) => quote! {
-            ::mires_react::__private::props_set_children_slice(
-                &#props_ident,
-                &[#(#child_exprs),*],
-            );
-        },
     }
 }
 
@@ -197,20 +187,58 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
 
     if has_spread {
         let props_ident = Ident::new("__mires_props", Span::mixed_site());
-        let attr_stmts: Vec<TokenStream> = el
-            .attrs
+        // Batch leading unique static-key attributes before the first spread into a single
+        // `objN(...)` JS object literal, preserving exact source evaluation and override order.
+        let mut leading_entries: Vec<(&str, TokenStream)> = Vec::new();
+        let mut seen_leading_keys: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        let mut split_idx = 0usize;
+        for (idx, attr) in el.attrs.iter().enumerate() {
+            if leading_entries.len() >= MAX_INLINE_OBJ_ENTRIES {
+                break;
+            }
+            let js_name = match attr {
+                HtmlAttr::Prop { js_name, .. } | HtmlAttr::Event { js_name, .. } => {
+                    js_name.as_str()
+                }
+                HtmlAttr::Spread(_) => break,
+            };
+            if !seen_leading_keys.insert(js_name) {
+                break;
+            }
+            leading_entries.push(expand_non_spread_html_attr(attr, expander));
+            split_idx = idx + 1;
+        }
+        let init_props = build_obj_literal(&leading_entries);
+        let attr_stmts: Vec<TokenStream> = el.attrs[split_idx..]
             .iter()
-            .map(|attr| match expand_html_attr(attr, expander) {
-                ExpandedHtmlAttr::Spread(spread_tokens) => quote! {
-                    ::mires_react::__private::props_assign(&#props_ident, #spread_tokens);
-                },
-                ExpandedHtmlAttr::Entry(js_name, v) => quote! {
-                    ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
-                },
+            .map(|attr| match attr {
+                HtmlAttr::Spread(expr) => {
+                    let spread_tokens = expander.expand_expr(expr);
+                    quote! {
+                        ::mires_react::__private::props_assign(&#props_ident, #spread_tokens);
+                    }
+                }
+                HtmlAttr::Prop { js_name, value } => {
+                    let v = expand_html_prop_value(js_name, value, expander);
+                    quote! {
+                        ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
+                    }
+                }
+                HtmlAttr::Event {
+                    js_name,
+                    event_kind,
+                    handler,
+                } => {
+                    let v = expand_html_event_value(*event_kind, handler, expander);
+                    quote! {
+                        ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
+                    }
+                }
             })
             .collect();
         let children_stmt =
-            emit_props_children_stmt(&props_ident, &expand_html_children(&el.children, expander));
+            emit_props_children_stmt(&props_ident, expand_html_children(&el.children, expander));
         let jsx_call = emit_html_jsx_call(
             &el.tag,
             quote! { #props_ident },
@@ -220,7 +248,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         );
         return quote! {{
             #key_stmt
-            let #props_ident = ::mires_react::__private::obj0();
+            let #props_ident = #init_props;
             #(#attr_stmts)*
             #children_stmt
             #jsx_call
@@ -250,18 +278,13 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
             direct_el_ref = Some(el_ref);
             continue;
         }
-        match expand_html_attr(attr, expander) {
-            ExpandedHtmlAttr::Entry(js_name, val) => {
-                if single_ref_pos.is_some_and(|rp| idx < rp) {
-                    let pre_ident =
-                        format_ident!("__mires_pre_prop_{idx}", span = Span::mixed_site());
-                    pre_stmts.push(quote! { let #pre_ident = #val; });
-                    entries.push((js_name, quote! { #pre_ident }));
-                } else {
-                    entries.push((js_name, val));
-                }
-            }
-            ExpandedHtmlAttr::Spread(_) => unreachable!("spread handled above"),
+        let (js_name, val) = expand_non_spread_html_attr(attr, expander);
+        if single_ref_pos.is_some_and(|rp| idx < rp) {
+            let pre_ident = format_ident!("__mires_pre_prop_{idx}", span = Span::mixed_site());
+            pre_stmts.push(quote! { let #pre_ident = #val; });
+            entries.push((js_name, quote! { #pre_ident }));
+        } else {
+            entries.push((js_name, val));
         }
     }
 
@@ -271,16 +294,11 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         None => HtmlRefMode::None,
     };
 
-    let overflow_children = match expand_html_children(&el.children, expander) {
-        ExpandedChildren::Empty => None,
-        ExpandedChildren::Inline(val) => {
-            entries.push(("children", val));
-            None
-        }
-        overflow @ ExpandedChildren::OverflowSlice(_) => Some(overflow),
-    };
+    if let Some(children_val) = expand_html_children(&el.children, expander) {
+        entries.push(("children", children_val));
+    }
 
-    if entries.len() <= MAX_INLINE_OBJ_ENTRIES && overflow_children.is_none() {
+    if entries.len() <= MAX_INLINE_OBJ_ENTRIES {
         let props_expr = build_obj_literal(&entries);
         let jsx_call = emit_html_jsx_call(&el.tag, props_expr, many_children, ref_mode, key_arg);
         return if key_stmt.is_some() || !pre_stmts.is_empty() {
@@ -302,9 +320,6 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
             ::mires_react::__private::prop_set(&#props_ident, #k, #v);
         }
     });
-    let overflow_children_stmt = overflow_children
-        .as_ref()
-        .map(|children| emit_props_children_stmt(&props_ident, children));
     let jsx_call = emit_html_jsx_call(
         &el.tag,
         quote! { #props_ident },
@@ -318,7 +333,6 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         #(#pre_stmts)*
         let #props_ident = #init_props;
         #(#overflow_prop_stmts)*
-        #overflow_children_stmt
         #jsx_call
     }}
 }
@@ -394,30 +408,20 @@ fn emit_html_jsx_call(
 }
 
 fn expand_fragment<E: NodeExpander>(frag: &Fragment, expander: &mut E) -> TokenStream {
-    let expanded = expand_html_children(&frag.children, expander);
-    match expanded {
-        ExpandedChildren::Empty => quote! {
+    match expand_html_children(&frag.children, expander) {
+        None => quote! {
             ::mires_react::__private::jsx_fragment_unkeyed(::mires_react::__private::obj0())
         },
-        ExpandedChildren::Inline(val) if frag.children.len() == 1 => quote! {
+        Some(val) if frag.children.len() == 1 => quote! {
             ::mires_react::__private::jsx_fragment_unkeyed(
                 ::mires_react::__private::obj1("children", #val)
             )
         },
-        ExpandedChildren::Inline(val) => quote! {
+        Some(val) => quote! {
             ::mires_react::__private::jsxs_fragment_unkeyed(
                 ::mires_react::__private::obj1("children", #val)
             )
         },
-        overflow @ ExpandedChildren::OverflowSlice(_) => {
-            let props_ident = Ident::new("__mires_props", Span::mixed_site());
-            let children_stmt = emit_props_children_stmt(&props_ident, &overflow);
-            quote! {{
-                let #props_ident = ::mires_react::__private::obj0();
-                #children_stmt
-                ::mires_react::__private::jsxs_fragment_unkeyed(#props_ident)
-            }}
-        }
     }
 }
 
@@ -435,6 +439,26 @@ fn expand_component_props<E: NodeExpander>(
     expand_component_props_inner(comp, None, expander)
 }
 
+fn wrap_lit_children_probe(
+    builder_expr: TokenStream,
+    lit: &syn::LitStr,
+    tail: TokenStream,
+) -> TokenStream {
+    let b_ident = Ident::new("__mires_b", Span::mixed_site());
+    let c_ident = Ident::new("__mires_c", Span::mixed_site());
+    let probe_call = quote_spanned! { lit.span() => #b_ident.__mires_lit_children_probe() };
+    let conv_call = quote_spanned! { lit.span() => .into_lit_child(#lit) };
+    let set_call = quote_spanned! { lit.span() => #b_ident.__mires_lit_children(#c_ident) };
+    quote! {
+        match #builder_expr {
+            #b_ident => {
+                let #c_ident = #probe_call #conv_call;
+                #set_call #tail
+            }
+        }
+    }
+}
+
 fn expand_component_props_inner<E: NodeExpander>(
     comp: &ComponentElement,
     custom_children: Option<TokenStream>,
@@ -442,35 +466,62 @@ fn expand_component_props_inner<E: NodeExpander>(
 ) -> TokenStream {
     let path = &comp.path;
     let turbofish = comp.turbofish.as_ref();
-    let prop_calls: Vec<TokenStream> = comp
-        .attrs
-        .iter()
-        .map(|attr| match attr {
+    let mut builder_expr = quote! { #path::__mires_props_builder #turbofish() };
+    for attr in &comp.attrs {
+        match attr {
             ComponentAttr::Prop(prop) => {
                 let ident = &prop.ident;
                 match &prop.value {
                     AttrValue::Lit(lit) => {
                         let raw = strip_raw_ident(ident);
-                        let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
-                        quote_spanned! { lit.span() => .#lit_setter(#lit) }
+                        if raw == "children" {
+                            builder_expr = wrap_lit_children_probe(builder_expr, lit, quote! {});
+                        } else {
+                            let call = quote_spanned! { lit.span() => .#ident(#lit) };
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_lit_builder(#builder_expr) #call
+                            };
+                        }
                     }
                     AttrValue::Expr(expr) => {
                         let expr_tokens = expander.expand_expr(expr);
-                        quote! { .#ident(#expr_tokens) }
+                        if is_single_arg_closure_expr(expr) {
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_closure_builder(#builder_expr) .#ident(#expr_tokens)
+                            };
+                        } else if is_zero_arg_closure_expr(expr) {
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_closure0_builder(#builder_expr) .#ident(#expr_tokens)
+                            };
+                        } else {
+                            builder_expr = quote! { #builder_expr .#ident(#expr_tokens) };
+                        }
                     }
-                    AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
+                    AttrValue::BoolTrue(span) => {
+                        let call = quote_spanned! { *span => .#ident(true) };
+                        builder_expr = quote! { #builder_expr #call };
+                    }
                 }
             }
             ComponentAttr::DataOrAria { js_name, value } => {
                 let val_tokens = expand_html_attr_value(value, expander);
-                quote! { .__mires_attr(#js_name, ::mires_react::__private::prop_val(#val_tokens)) }
+                builder_expr = quote! {
+                    #builder_expr .__mires_attr(#js_name, ::mires_react::__private::prop_val(#val_tokens))
+                };
             }
             ComponentAttr::Spread(expr) => {
                 let expr_tokens = expander.expand_expr(expr);
-                quote! { .__mires_spread(#expr_tokens) }
+                builder_expr = quote! { #builder_expr .__mires_spread(#expr_tokens) };
             }
-        })
-        .collect();
+        }
+    }
+
+    let build_call = quote_spanned! { path.span() => .build() };
+    if custom_children.is_none() {
+        if let [RsxChild::Text(lit)] = comp.children.as_slice() {
+            return wrap_lit_children_probe(builder_expr, lit, build_call);
+        }
+    }
 
     let children_call = if let Some(ch_expr) = custom_children {
         quote! { .children(#ch_expr) }
@@ -482,10 +533,8 @@ fn expand_component_props_inner<E: NodeExpander>(
         expand_component_children(&comp.children, expander)
     };
 
-    let build_call = quote_spanned! { path.span() => .build() };
     quote! {
-        #path::__mires_props_builder #turbofish()
-            #(#prop_calls)*
+        #builder_expr
             #children_call
             #build_call
     }
@@ -497,6 +546,9 @@ fn expand_component_children<E: NodeExpander>(
 ) -> TokenStream {
     match children {
         [] => quote! {},
+        [RsxChild::Text(_)] => {
+            unreachable!("single literal text children are lowered via wrap_lit_children_probe")
+        }
         [single] => {
             let child_expr = expand_child_into_react_node(single, expander);
             quote! { .children(#child_expr) }

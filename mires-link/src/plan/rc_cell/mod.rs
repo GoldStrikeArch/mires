@@ -38,7 +38,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{Func, VerifiedFunc};
 use mires_jsast::{jsast, ptr};
-use mires_object::jir::semantic::{Body, BodySemantic, StandardOperation, VtableMethod};
+use mires_object::jir::semantic::{
+    Body, BodySemantic, DefinitionId, ItemId, StandardOperation, VtableMethod,
+};
 use mires_object::jir::types::TypeId;
 
 use crate::item::{JsName, LinkItem};
@@ -50,9 +52,13 @@ use mires_runtime::rt_helper::ShimHelper;
 
 use self::audit::{
     audit_const_tree, func_calls_zeroed_alloc, ActivePlanView, AuditDisqualifications, CallEffects,
-    CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
+    CellFnPtrIndex, CellVtableIndex, RcCellAuditCx, RcCellAuditor, RcCellTypeMemo, ReachabilityCx,
 };
-use self::discover::{discover_candidates, payload_is_drop_free, Discovery};
+pub(crate) use self::audit::{func_returns_never, live_blocks_with_const_switches};
+use self::discover::{
+    discover_candidates, dyn_ty_is_noop_drop, payload_is_drop_free_with_dyn,
+    rc_ty_from_committed_std_op, Discovery,
+};
 
 /// Exact JS encoding of `Result::Ok(val)` (variant 0) for a `Mutex`/`RwLock` method whose return
 /// type is `LockResult<T>` or `TryLockResult<T>`, matching `plan::enum_repr`.
@@ -320,6 +326,7 @@ pub(super) enum RcOpKind {
     FromString,
     SameAlloc,
     PtrEq,
+    AsPtr,
     StrongCount,
     GetMut,
     MakeMut,
@@ -331,7 +338,7 @@ impl RcOpKind {
         match self {
             Self::New => Some(StandardOperation::RcNew),
             Self::Clone => Some(StandardOperation::RcClone),
-            Self::Deref => Some(StandardOperation::RcDeref),
+            Self::Deref | Self::AsPtr => Some(StandardOperation::RcDeref),
             Self::Drop => Some(StandardOperation::RcDrop),
             Self::FromVec => Some(StandardOperation::RcFromVec),
             Self::FromSliceCopy => Some(StandardOperation::RcFromSliceCopy),
@@ -472,6 +479,9 @@ pub(super) struct RcCandidate {
     pub(super) rc_direct: bool,
     pub(super) payload_ty: TypeId,
     pub(super) payload_kind: RcPayloadKind,
+    /// Present iff `payload_ty` (peeled) is a CHA-verified drop-free `TypeKind::Dynamic`
+    /// principal trait eligible strictly for `RcTier::Free` (`rcfree`).
+    pub(super) dyn_principal: Option<DefinitionId>,
     pub(super) payload_needs_drop: bool,
     pub(super) elem_drop_glue: Option<JsName>,
     /// Whether this `Rc<T>` / `Arc<T>` may store `$rc` directly on the indirect `Struct`/`Enum`
@@ -624,6 +634,9 @@ pub(crate) fn build_rc_same_alloc_expr(
         | RcPayloadKind::Slice {
             elem_utf16_str: true,
             ..
+        }
+        | RcPayloadKind::Slice {
+            elem_zst: false, ..
         } => direct_eq,
         RcPayloadKind::Sized {
             indirect: false, ..
@@ -908,8 +921,12 @@ fn build_rc_counted_native_body(
                 statements: stmts,
             }
         }
-        RcOpKind::FromVec | RcOpKind::FromSliceCopy | RcOpKind::FromStr | RcOpKind::FromString => {
-            unreachable!("invariant: unsized Rc op cannot commit as rc_counted")
+        RcOpKind::FromVec
+        | RcOpKind::FromSliceCopy
+        | RcOpKind::FromStr
+        | RcOpKind::FromString
+        | RcOpKind::AsPtr => {
+            unreachable!("invariant: rcfree-only Rc op cannot commit as rc_counted")
         }
     }
 }
@@ -1039,7 +1056,7 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 jsast::object_of(vec![("ptr", jsast::member(arg0, "ptr"))])
             })],
         },
-        RcOpKind::Deref => NativeBody {
+        RcOpKind::Deref | RcOpKind::AsPtr => NativeBody {
             parameters: vec![p0],
             statements: vec![jsast::ret(if cand.rc_direct {
                 jsast::index(ptr::slot_buf(arg0.clone()), ptr::slot_off(arg0))
@@ -1168,6 +1185,9 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 | RcPayloadKind::Slice {
                     elem_utf16_str: true,
                     ..
+                }
+                | RcPayloadKind::Slice {
+                    elem_zst: false, ..
                 } => {
                     vec![jsast::ret(build_rc_same_alloc_expr(
                         &cand.payload_kind,
@@ -1179,6 +1199,7 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                     indirect: false, ..
                 }
                 | RcPayloadKind::Slice {
+                    elem_zst: true,
                     elem_utf16_str: false,
                     ..
                 } => vec![
@@ -1345,22 +1366,40 @@ fn screen_drop_freeness(
             demoted = true;
             continue;
         };
-        let is_drop_free = !cand.payload_needs_drop
-            || payload_is_drop_free(
+        let is_drop_free = if cand.dyn_principal.is_some() {
+            dyn_ty_is_noop_drop(
                 &interns.types,
                 cand.payload_ty,
-                active_rcfree,
-                committed_native_types,
-                default_allocator,
                 heap,
-            );
+                &discovery.local_noop_drop_dyn,
+            )
+        } else {
+            !cand.payload_needs_drop
+                || payload_is_drop_free_with_dyn(
+                    &interns.types,
+                    cand.payload_ty,
+                    active_rcfree,
+                    committed_native_types,
+                    default_allocator,
+                    heap,
+                    &discovery.local_noop_drop_dyn,
+                    &discovery.local_count_observed_rc,
+                )
+        };
         match tier {
             RcTier::Free => {
                 if !is_drop_free {
-                    let can_demote_counted = matches!(
-                        cand.payload_kind,
-                        RcPayloadKind::Sized { indirect, zst } if !(indirect && zst)
-                    ) && cand.elem_drop_glue.is_some();
+                    let has_free_only_op = discovery
+                        .supported_rc_items
+                        .values()
+                        .any(|i| i.rc_ty == rc_ty && i.op == RcOpKind::AsPtr);
+                    let can_demote_counted = !has_free_only_op
+                        && cand.dyn_principal.is_none()
+                        && matches!(
+                            cand.payload_kind,
+                            RcPayloadKind::Sized { indirect, zst } if !(indirect && zst)
+                        )
+                        && cand.elem_drop_glue.is_some();
                     if can_demote_counted {
                         cand.state = RcPlanState::Active(RcTier::Counted);
                     } else {
@@ -1397,13 +1436,15 @@ fn screen_drop_freeness(
             .filter_map(|(n, _)| table.get(n)?.jir.interns())
             .find(|interns| interns.types.get(cand.payload_ty).is_some());
         if let Some(interns) = sample_types {
-            if payload_is_drop_free(
+            if payload_is_drop_free_with_dyn(
                 &interns.types,
                 cand.payload_ty,
                 active_rcfree,
                 committed_native_types,
                 default_allocator,
                 heap,
+                &discovery.local_noop_drop_dyn,
+                &discovery.local_count_observed_rc,
             ) {
                 cell_drop_is_noop.insert(cell_ty);
                 continue;
@@ -1422,6 +1463,10 @@ fn screen_drop_freeness(
     (rc_counted_drop_is_noop, cell_drop_is_noop, demoted)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "audits every reachable item (functions, statics, vtables) plus fail-closed checks on Rc<str>::ptr_eq and Rc::as_ptr"
+)]
 fn audit_reachable_iteration<F: Borrow<Func>>(
     audit_cx: &RcCellAuditCx<'_>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1445,10 +1490,19 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
         let b_item = disq.cell.len();
 
         if item.linkage.is_exported() || item.linkage.is_root() {
+            if view.discovery.rc_str_ptr_eq_items.contains(name)
+                || view.discovery.rc_as_ptr_items.contains(name)
+            {
+                if let Some(info) = view.discovery.supported_rc_items.get(name) {
+                    if view.active_rc.contains(&info.rc_ty) {
+                        disq.rc.insert(info.rc_ty);
+                    }
+                }
+            }
             if let Some(body) = item.jir.body_ref() {
                 if let Some(sig) = body.fn_signature() {
                     for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
-                        type_memo.collect_mentioned_targets(types, ty, view, &mut disq);
+                        type_memo.collect_exported_sig_targets(types, ty, view, &mut disq);
                     }
                 } else if let Some(st) = body.as_static() {
                     type_memo.collect_mentioned_targets(types, st.ty, view, &mut disq);
@@ -1495,6 +1549,7 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                                 interns,
                                 audit_cx.reachable,
                                 view,
+                                true,
                                 &mut type_memo,
                                 &mut disq,
                             );
@@ -1517,6 +1572,36 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                             {
                                 if view.active_cell.contains(&owner) {
                                     disq.cell.insert(owner);
+                                }
+                            }
+                            if let Some(&(owner, _)) =
+                                view.discovery.guard_option_to_cell.get(&vt.concrete)
+                            {
+                                if view.active_cell.contains(&owner) {
+                                    disq.cell.insert(owner);
+                                }
+                            }
+                            if let Some(&(owner, _)) =
+                                view.discovery.guard_ref_option_to_cell.get(&vt.concrete)
+                            {
+                                if view.active_cell.contains(&owner) {
+                                    disq.cell.insert(owner);
+                                }
+                            }
+                            if let Some(&owner) =
+                                view.discovery.guard_both_result_to_cell.get(&vt.concrete)
+                            {
+                                if view.active_cell.contains(&owner) {
+                                    disq.cell.insert(owner);
+                                }
+                            }
+                            if let Some(&owners) =
+                                view.discovery.guard_mixed_result_to_cell.get(&vt.concrete)
+                            {
+                                for owner in owners.into_iter().flatten() {
+                                    if view.active_cell.contains(&owner) {
+                                        disq.cell.insert(owner);
+                                    }
                                 }
                             }
                             let method_ok = |s: &str| {
@@ -1543,7 +1628,22 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                                 }) && vt.methods.iter().all(|m| match m {
                                     VtableMethod::Vacant | VtableMethod::TraitVPtr(_) => true,
                                     VtableMethod::Method(r) => {
-                                        interns.str(r.link_name).is_some_and(method_ok)
+                                        if let Some(s) = interns.str(r.link_name) {
+                                            if view.discovery.rc_str_ptr_eq_items.contains(s)
+                                                || view.discovery.rc_as_ptr_items.contains(s)
+                                            {
+                                                if let Some(info) =
+                                                    view.discovery.supported_rc_items.get(s)
+                                                {
+                                                    if view.active_rc.contains(&info.rc_ty) {
+                                                        disq.rc.insert(info.rc_ty);
+                                                    }
+                                                }
+                                            }
+                                            method_ok(s)
+                                        } else {
+                                            false
+                                        }
                                     }
                                 });
                             if !all_ok {
@@ -1607,6 +1707,83 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
         .run();
     }
 
+    // Fail closed for any reachable `Rc<str>::ptr_eq` / `Arc<str>::ptr_eq` item that either:
+    // (a) is referenced by a reachable non-audited item (e.g. opaque fallback/JS body/static/vtable),
+    //     or
+    // (b) was never observed at a verified `PartialEq` shortcut call site in an audited SSA body.
+    if !view.discovery.rc_str_ptr_eq_items.is_empty() {
+        for name in audit_cx.reachable {
+            let Some(item) = audit_cx.table.get(name) else {
+                continue;
+            };
+            let is_active_rc_item = view
+                .discovery
+                .supported_rc_items
+                .get(name)
+                .is_some_and(|info| view.active_rc.contains(&info.rc_ty));
+            if !is_active_rc_item && !audit_cx.audited_ssa_fns.contains(name) {
+                for r in &item.refs {
+                    if view.discovery.rc_str_ptr_eq_items.contains(r) {
+                        if let Some(info) = view.discovery.supported_rc_items.get(r) {
+                            if view.active_rc.contains(&info.rc_ty) {
+                                disq.rc.insert(info.rc_ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for peq_name in &view.discovery.rc_str_ptr_eq_items {
+            if audit_cx.reachable.contains(peq_name)
+                && !disq.verified_rc_str_ptr_eq_items.contains(peq_name)
+            {
+                if let Some(info) = view.discovery.supported_rc_items.get(peq_name) {
+                    if view.active_rc.contains(&info.rc_ty) {
+                        disq.rc.insert(info.rc_ty);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail closed for any reachable `Rc::as_ptr` / `Arc::as_ptr` item referenced by a reachable
+    // non-audited item (e.g. opaque fallback/JS body/static/vtable) or never observed at a
+    // verified identity-only call site.
+    if !view.discovery.rc_as_ptr_items.is_empty() {
+        for name in audit_cx.reachable {
+            let Some(item) = audit_cx.table.get(name) else {
+                continue;
+            };
+            let is_active_rc_item = view
+                .discovery
+                .supported_rc_items
+                .get(name)
+                .is_some_and(|info| view.active_rc.contains(&info.rc_ty));
+            if !is_active_rc_item && !audit_cx.audited_ssa_fns.contains(name) {
+                for r in &item.refs {
+                    if view.discovery.rc_as_ptr_items.contains(r) {
+                        if let Some(info) = view.discovery.supported_rc_items.get(r) {
+                            if view.active_rc.contains(&info.rc_ty) {
+                                disq.rc.insert(info.rc_ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ap_name in &view.discovery.rc_as_ptr_items {
+            if audit_cx.reachable.contains(ap_name)
+                && !disq.verified_rc_as_ptr_items.contains(ap_name)
+            {
+                if let Some(info) = view.discovery.supported_rc_items.get(ap_name) {
+                    if view.active_rc.contains(&info.rc_ty) {
+                        disq.rc.insert(info.rc_ty);
+                    }
+                }
+            }
+        }
+    }
+
     disq
 }
 
@@ -1648,7 +1825,10 @@ fn commit_rc_candidates(
                     outcome.bodies.insert(name.clone(), body);
                     outcome.touched.insert(name.clone());
                     touched_set.insert(name.clone());
-                    if let Some(std_op) = info.op.as_std_op() {
+                    let inline_std_op = info.op.as_std_op().or_else(|| {
+                        (info.op == RcOpKind::DropGlue).then_some(StandardOperation::RcDrop)
+                    });
+                    if let Some(std_op) = inline_std_op {
                         let (payload_indirect, payload_zst) = match cand.payload_kind {
                             RcPayloadKind::Sized { indirect, zst } => (indirect, zst),
                             RcPayloadKind::Slice { .. }
@@ -1741,8 +1921,9 @@ fn commit_rc_candidates(
                             RcOpKind::FromVec
                             | RcOpKind::FromSliceCopy
                             | RcOpKind::FromStr
-                            | RcOpKind::FromString => {
-                                unreachable!("invariant: unsized Rc op cannot commit as rc_counted")
+                            | RcOpKind::FromString
+                            | RcOpKind::AsPtr => {
+                                unreachable!("invariant: unsized/free-only Rc op cannot commit as rc_counted")
                             }
                         };
                         outcome.rc_cell_ops.insert(
@@ -1882,8 +2063,75 @@ fn commit_cell_candidates(
     }
 }
 
+/// Returns `true` when unpeeled `ty` (`Rc<T, Global>` or `Arc<T, Global>`) is committed strictly
+/// to zero-refcount `rcfree` (never `rc_counted`) in `rc_cell_ops`.
+pub(crate) fn is_rcfree_committed_ty(
+    rc_cell_ops: Option<&BTreeMap<JsName, RcCellInlineOp>>,
+    items: &crate::lower::js::host::ItemIndex,
+    table: &mires_object::jir::types::TypeTable,
+    ty: TypeId,
+) -> bool {
+    let Some(rc_cell_ops) = rc_cell_ops else {
+        return false;
+    };
+    if rc_cell_ops.is_empty() || !crate::analysis::heap::is_global_rc_or_arc_ty(table, ty) {
+        return false;
+    }
+    for entry in items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        if !inline
+            .rc_payload
+            .as_ref()
+            .is_some_and(RcPayloadKind::is_rcfree)
+        {
+            continue;
+        }
+        if rc_ty_from_committed_std_op(inline.op, &entry.arguments, entry.result, table) == Some(ty)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when unpeeled `ty` (`Rc<T, Global>` or `Arc<T, Global>`) is committed to
+/// `plan::rc_cell` (`rcfree` or `rc_counted`) in `rc_cell_ops`, taking precedence over universal
+/// `NativeRc` lowering.
+pub(crate) fn is_rc_cell_committed_ty(
+    rc_cell_ops: Option<&BTreeMap<JsName, RcCellInlineOp>>,
+    items: &crate::lower::js::host::ItemIndex,
+    table: &mires_object::jir::types::TypeTable,
+    ty: TypeId,
+) -> bool {
+    let Some(rc_cell_ops) = rc_cell_ops else {
+        return false;
+    };
+    if rc_cell_ops.is_empty() || !crate::analysis::heap::is_global_rc_or_arc_ty(table, ty) {
+        return false;
+    }
+    for entry in items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        if inline.rc_payload.is_none() {
+            continue;
+        }
+        if rc_ty_from_committed_std_op(inline.op, &entry.arguments, entry.result, table) == Some(ty)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs the joint `cell_form` + `rcfree` whole-type planner and commits surviving `Rc`/`Arc` and
 /// `RefCell`/`Mutex`/`RwLock` replacements directly into `outcome`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "joint rcfree/rc_counted/cell_form monotone fixpoint orchestration and commitment"
+)]
 pub(crate) fn plan_and_commit<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1907,6 +2155,26 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
     );
     if discovery.rc_candidates.is_empty() && discovery.cell_candidates.is_empty() {
         return;
+    }
+
+    // Build deterministic unique `ItemId -> JsName` index over `live` items so `HostBox::with_ref` /
+    // `with_mut` closure targets resolve statically (`None` marks ambiguity and fails closed).
+    let mut item_id_to_name: BTreeMap<ItemId, Option<JsName>> = BTreeMap::new();
+    for name in live {
+        if let Some(id) = table
+            .get(name)
+            .and_then(|it| it.jir.body_ref())
+            .map(|b| b.item())
+        {
+            item_id_to_name
+                .entry(id)
+                .and_modify(|slot| {
+                    if slot.as_ref() != Some(name) {
+                        *slot = None;
+                    }
+                })
+                .or_insert_with(|| Some(name.clone()));
+        }
     }
 
     // Joint monotone fixpoint over `rc_candidates` (`Free` -> `Counted` -> `Declined`) and
@@ -1937,6 +2205,17 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             break (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         }
 
+        // 0. Coinductively re-solve local drop-free `dyn Trait` principals/types against the
+        //    current `active_rcfree` and `committed_native_types` sets (monotonically shrinking).
+        discovery.local_noop_drop_dyn = discovery.local_noop_drop_dyn_graph.solve(
+            table,
+            &active_rcfree,
+            &outcome.committed_native_types,
+            default_allocator,
+            cx.heap,
+            &discovery.local_count_observed_rc,
+        );
+
         // 1. Coinductive payload drop-free check for active `Rc`/`Arc` and cell drop elision.
         let (rc_counted_drop_is_noop, cell_drop_is_noop, mut demoted) = screen_drop_freeness(
             table,
@@ -1947,6 +2226,53 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             cx.heap,
         );
         if demoted {
+            continue;
+        }
+
+        // 2. Reachability excluding active `Rc`/cell bodies and committed `outcome.bodies` / `ssa_bodies`.
+        let reachable = {
+            let view = ActivePlanView {
+                discovery: &discovery,
+                active_rc: &active_rc,
+                active_rc_counted: &active_rc_counted,
+                active_cell: &active_cell,
+            };
+            let reach_cx = ReachabilityCx {
+                table,
+                funcs,
+                live,
+                cx,
+                default_allocator,
+                active_rcfree: &active_rcfree,
+                committed_native_types: &outcome.committed_native_types,
+                existing_bodies: &outcome.bodies,
+                existing_ssa_bodies: &outcome.ssa_bodies,
+                item_id_to_name: &item_id_to_name,
+                view,
+                rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
+                cell_drop_is_noop: &cell_drop_is_noop,
+            };
+            reach_cx.reachable_excluding_active()
+        };
+
+        // Any active `Rc` candidate with zero reachable `SupportedRcItem`s will not commit ops
+        // into `rc_cell_ops` (which would break `is_rcfree_committed_ty` for coercions targeting
+        // it). Decline it now so coupled `Rc<Concrete> -> Rc<dyn Trait>` coercions stay aligned.
+        let mut reachable_rc_tys: BTreeSet<TypeId> = BTreeSet::new();
+        for name in &reachable {
+            if let Some(info) = discovery.supported_rc_items.get(name) {
+                reachable_rc_tys.insert(info.rc_ty);
+            }
+        }
+        let mut pruned_empty_rc = false;
+        for (&rc_ty, cand) in &mut discovery.rc_candidates {
+            if cand.state.is_active() && !reachable_rc_tys.contains(&rc_ty) {
+                cand.state =
+                    RcPlanState::Declined("legality.rc-no-reachable-ops no reachable Rc/Arc ops");
+                pruned_empty_rc = true;
+            }
+        }
+        if pruned_empty_rc {
             continue;
         }
 
@@ -1961,46 +2287,89 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             funcs,
             live,
             cx,
+            default_allocator,
+            active_rcfree: &active_rcfree,
+            committed_native_types: &outcome.committed_native_types,
             existing_bodies: &outcome.bodies,
             existing_ssa_bodies: &outcome.ssa_bodies,
+            item_id_to_name: &item_id_to_name,
             view,
             rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
             cell_drop_is_noop: &cell_drop_is_noop,
         };
 
-        // 2. Reachability excluding active `Rc`/cell bodies and committed `outcome.bodies` / `ssa_bodies`.
-        let reachable = reach_cx.reachable_excluding_active();
-
-        // 3. Closed-world vtable index + interprocedural call-effect summary (only needed when at
-        //    least one cell is active).
+        // 3. Closed-world vtable + fn-ptr indices and interprocedural call-effect summary (only
+        //    needed when at least one cell is active).
         let has_custom_panic_hook = reach_cx.program_has_custom_panic_hook(&reachable);
-        let has_unwinding_panic = !active_cell.is_empty() && reach_cx.program_has_unwinding_panic();
-        let (vtable_idx, effects) = if active_cell.is_empty() {
-            (CellVtableIndex::default(), CallEffects::default())
+        let has_unwinding_panic =
+            !active_cell.is_empty() && reach_cx.program_has_unwinding_panic(has_custom_panic_hook);
+        let (vtable_idx, fn_ptr_idx, effects) = if active_cell.is_empty() {
+            (
+                CellVtableIndex::default(),
+                CellFnPtrIndex::default(),
+                CallEffects::default(),
+            )
         } else {
-            let vtable_idx = reach_cx.build_vtable_index(&reachable);
+            let vtable_idx = reach_cx.build_vtable_index(&reachable, has_custom_panic_hook);
+            let fn_ptr_idx = reach_cx.build_fn_ptr_index(&reachable, has_custom_panic_hook);
             let effects = reach_cx.compute_call_effects(
                 &reachable,
                 default_allocator,
                 &vtable_idx,
+                &fn_ptr_idx,
                 has_custom_panic_hook,
                 has_unwinding_panic,
             );
-            (vtable_idx, effects)
+            (vtable_idx, fn_ptr_idx, effects)
         };
 
-        // 4. Audit every reachable item.
+        // 4. Collect the set of reachable items whose SSA body will be audited in this iteration
+        //    (used to verify concrete `Placeholder` formatters such as `<Rc<T> as Display>::fmt`),
+        //    then audit every reachable item.
+        let audited_ssa_fns: BTreeSet<JsName> = reachable
+            .iter()
+            .filter(|name| {
+                let Some(item) = table.get(*name) else {
+                    return false;
+                };
+                if item.jir.interns().is_none()
+                    || discovery
+                        .supported_rc_items
+                        .get(*name)
+                        .is_some_and(|info| active_rc.contains(&info.rc_ty))
+                    || discovery
+                        .supported_cell_items
+                        .get(*name)
+                        .is_some_and(|info| active_cell.contains(&info.cell_ty))
+                    || outcome.bodies.contains_key(*name)
+                    || crate::analysis::heap::is_dead_native_hook_item(cx.heap, item)
+                    || crate::analysis::heap::native_vec_drop_glue_elem(cx.heap, item).is_some()
+                {
+                    return false;
+                }
+                outcome.ssa_bodies.contains_key(*name)
+                    || funcs.get(*name).is_some_and(Result::is_ok)
+            })
+            .cloned()
+            .collect();
         let audit_cx = RcCellAuditCx {
             default_allocator,
             table,
             reachable: &reachable,
+            audited_ssa_fns: &audited_ssa_fns,
+            active_rcfree: &active_rcfree,
+            committed_native_types: &outcome.committed_native_types,
+            committed_map_bodies: &outcome.bodies,
+            committed_map_proofs: &outcome.committed_map_proofs,
             heap: cx.heap,
             drop_glue: cx.drop_glue,
+            item_id_to_name: &item_id_to_name,
             has_custom_panic_hook,
             view,
             rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
             effects: &effects,
             vtable_idx: &vtable_idx,
+            fn_ptr_idx: &fn_ptr_idx,
             explain: crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr),
         };
         let disq = audit_reachable_iteration(&audit_cx, funcs, outcome);
@@ -2037,5 +2406,23 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         &final_rc_counted_drop_noop,
         outcome,
     );
+    if crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr) {
+        let mut free_n = 0usize;
+        let mut counted_n = 0usize;
+        let mut declined_n = 0usize;
+        for (&ty, c) in &discovery.rc_candidates {
+            match c.state {
+                RcPlanState::Active(RcTier::Free) => free_n += 1,
+                RcPlanState::Active(RcTier::Counted) => counted_n += 1,
+                RcPlanState::Declined(reason) => {
+                    declined_n += 1;
+                    eprintln!("[rc_cell.rc] declined rc#{:016x}: {reason}", ty.0 as u64);
+                }
+            }
+        }
+        eprintln!(
+            "[rc_cell] summary: rcfree={free_n} rc_counted={counted_n} rc_declined={declined_n}"
+        );
+    }
     commit_cell_candidates(&discovery, &final_reachable, &final_cell_drop_noop, outcome);
 }

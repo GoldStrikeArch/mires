@@ -16,9 +16,11 @@ use crate::error::{MiresError, Result};
 use super::types::{
     normalize_reexport_crate, parse_cfg_spec, parse_chunk_spec, BuildOverrides, CargoSelection,
     Command, MessageFormat, ProfileSelection, ScaffoldMode, SharedCompileOptions, TargetSelection,
+    UseClientMode,
 };
 use build::{
-    parse_build_or_watch, parse_check, parse_compile, parse_link, parse_sysroot, parse_test,
+    parse_build_or_watch, parse_check, parse_compile, parse_link, parse_pack, parse_sysroot,
+    parse_test,
 };
 use commands::{
     parse_add, parse_bindgen, parse_doctor, parse_scaffold, parse_setup, parse_toolchain,
@@ -55,6 +57,7 @@ where
             parse_build_or_watch("build", true, rest),
             Command::Build,
         ),
+        "pack" => finish_subcommand("pack", parse_pack(rest), Command::Pack),
         "check" => finish_subcommand("check", parse_check(rest), Command::Check),
         "compile" => finish_subcommand("compile", parse_compile(rest), Command::Compile),
         "link" => finish_subcommand("link", parse_link(rest), Command::Link),
@@ -82,7 +85,7 @@ where
         "types" => finish_subcommand("types", parse_types(rest), Command::Types),
         "doctor" => finish_subcommand("doctor", parse_doctor(rest), Command::Doctor),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `new`, `init`, `add`, `build`, `check`, `types`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
+            "unknown subcommand `{other}` (expected `new`, `init`, `add`, `build`, `pack`, `check`, `types`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, `bindgen`, or `doctor`)"
         ))),
     }
 }
@@ -459,7 +462,9 @@ pub(super) enum EmitFlag {
     Dts(bool),
     SourceMap(bool),
     BoundaryChecks(bool),
-    UseClient(bool),
+    UseClient,
+    UseClientDefault,
+    NoUseClient,
     Npm(bool),
     Reexport,
     Chunk,
@@ -467,6 +472,7 @@ pub(super) enum EmitFlag {
     DiscoverChunks,
     MessageFormat,
     ReactReport,
+    Verify,
 }
 
 impl EmitFlag {
@@ -486,8 +492,9 @@ impl EmitFlag {
             "--no-source-map" => Some(Self::SourceMap(false)),
             "--boundary-checks" => Some(Self::BoundaryChecks(true)),
             "--no-boundary-checks" => Some(Self::BoundaryChecks(false)),
-            "--use-client" => Some(Self::UseClient(true)),
-            "--no-use-client" => Some(Self::UseClient(false)),
+            "--use-client" => Some(Self::UseClient),
+            "--use-client-default" => Some(Self::UseClientDefault),
+            "--no-use-client" => Some(Self::NoUseClient),
             "--npm" => Some(Self::Npm(true)),
             "--no-npm" => Some(Self::Npm(false)),
             "--reexport" => Some(Self::Reexport),
@@ -496,6 +503,7 @@ impl EmitFlag {
             "--discover-chunks" => Some(Self::DiscoverChunks),
             "--message-format" => Some(Self::MessageFormat),
             "--react-report" => Some(Self::ReactReport),
+            "--verify" => Some(Self::Verify),
             _ => None,
         }
     }
@@ -559,9 +567,28 @@ impl EmitFlag {
                 reject_value(flag, inline_value)?;
                 emit.boundary_checks = Some(on);
             }
-            Self::UseClient(on) => {
+            Self::UseClient => {
+                let mode = match inline_value {
+                    None => UseClientMode::Always,
+                    Some(raw) => UseClientMode::parse(raw).ok_or_else(|| {
+                        MiresError::Cli(format!(
+                            "invalid value `{raw}` for `{flag}` (expected `auto`, `always`, `true`, `false`, or `off`)"
+                        ))
+                    })?,
+                };
+                emit.use_client = Some(mode);
+            }
+            Self::UseClientDefault => {
+                emit.use_client_default = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    UseClientMode::parse,
+                    "`auto`, `always`, `true`, `false`, or `off`",
+                )?);
+            }
+            Self::NoUseClient => {
                 reject_value(flag, inline_value)?;
-                emit.use_client = Some(on);
+                emit.use_client = Some(UseClientMode::Off);
             }
             Self::Npm(on) => {
                 reject_value(flag, inline_value)?;
@@ -603,6 +630,10 @@ impl EmitFlag {
             Self::ReactReport => {
                 reject_value(flag, inline_value)?;
                 emit.react_report = true;
+            }
+            Self::Verify => {
+                reject_value(flag, inline_value)?;
+                emit.verify = true;
             }
         }
         Ok(())

@@ -532,7 +532,7 @@ jobs:
     needs: publish
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_registries == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: release
     permissions:
       contents: read
@@ -576,7 +576,7 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-          for pkg_json in packages/unplugin-mires/package.json packages/vite-plugin-mires/package.json; do
+          for pkg_json in packages/unplugin-mires/package.json packages/vite-plugin-mires/package.json packages/mires-cli/package.json; do
             pkg_ver=$(node -p "JSON.parse(require('node:fs').readFileSync('${pkg_json}','utf8')).version")
             if [ "${pkg_ver}" != "${version}" ]; then
               echo "::error::${pkg_json} has version=${pkg_ver}, expected ${version}" >&2
@@ -584,7 +584,33 @@ jobs:
             fi
           done
 
-          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
+          vite_unplugin_dep=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/vite-plugin-mires/package.json","utf8")).dependencies?.["unplugin-mires"] ?? ""')
+          if [ "${vite_unplugin_dep}" != "^${version}" ]; then
+            echo "::error::packages/vite-plugin-mires/package.json dependencies[\"unplugin-mires\"] is ${vite_unplugin_dep}, expected ^${version}" >&2
+            exit 1
+          fi
+
+          node packages/mires-cli/stage-platform-packages.mjs --check --version "${version}"
+          node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs packages/mires-cli/test.mjs
+
+      - name: Download release CLI archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Stage @mires/cli platform packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          node packages/mires-cli/stage-platform-packages.mjs \
+            --version "${VERSION}" \
+            --assets-dir release-assets \
+            --out-dir staged-cli-packages \
+            --check
 
       - name: Publish npm packages via OIDC Trusted Publishing
         shell: bash
@@ -597,7 +623,7 @@ jobs:
           publish_npm_pkg() {
             local dir="$1"
             local name="$2"
-            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+            if npm view "${name}@${VERSION}" version </dev/null >/dev/null 2>&1; then
               echo "Skipping ${name}@${VERSION} (already published on npm)"
               return 0
             fi
@@ -606,14 +632,43 @@ jobs:
             if [[ "${VERSION}" == *-* ]]; then
               tag_args=(--tag next)
             fi
-            (cd "${dir}" && npm publish --access public --provenance "${tag_args[@]}")
+            (cd "${dir}" && npm publish --access public --provenance "${tag_args[@]}" < /dev/null)
+          }
+
+          wait_for_npm_pkg() {
+            local name="$1"
+            for attempt in $(seq 1 12); do
+              if npm view "${name}@${VERSION}" version </dev/null >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::warning::Timed out waiting for ${name}@${VERSION} visibility on npm; continuing"
           }
 
           publish_npm_pkg packages/unplugin-mires unplugin-mires
-          for attempt in $(seq 1 12); do
-            if npm view "unplugin-mires@${VERSION}" version >/dev/null 2>&1; then
-              break
-            fi
-            sleep 5
-          done
+          wait_for_npm_pkg unplugin-mires
           publish_npm_pkg packages/vite-plugin-mires vite-plugin-mires
+
+          # Publish all 6 platform binary packages before @mires/cli so optionalDependencies exist immediately.
+          while IFS=$'\t' read -r pkg_dir pkg_name; do
+            publish_npm_pkg "${pkg_dir}" "${pkg_name}"
+          done < <(node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("staged-cli-packages/staged-packages.json", "utf8"));
+            for (const p of m.packages) {
+              process.stdout.write(`${p.dir}\t${p.name}\n`);
+            }
+          ')
+
+          while IFS=$'\t' read -r _pkg_dir pkg_name; do
+            wait_for_npm_pkg "${pkg_name}"
+          done < <(node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("staged-cli-packages/staged-packages.json", "utf8"));
+            for (const p of m.packages) {
+              process.stdout.write(`${p.dir}\t${p.name}\n`);
+            }
+          ')
+
+          publish_npm_pkg packages/mires-cli @mires/cli

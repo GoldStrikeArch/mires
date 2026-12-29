@@ -3,10 +3,12 @@
 use std::collections::BTreeSet;
 
 use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, Root, ValueId};
-use mires_object::jir::interns::{Interns, StrId};
-use mires_object::jir::semantic::{CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{
+    CastKind, ConstTree, DefinitionId, DirectItemRef, DropGlue, GlobalReference,
+};
 use mires_object::jir::types::{
-    AdtKind, FieldKey, IntWidth, TypeId, TypeKind, TypeTable, TypeWalk,
+    AdtKind, FieldKey, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable, TypeWalk,
 };
 
 use crate::item::JsName;
@@ -331,14 +333,158 @@ pub(crate) fn projected_place_ty(
     Some(cur)
 }
 
+/// Whether `ty` is an owned standard-library `Box<T, A>` (`RepresentationCandidate::Box`).
+#[inline]
+pub(super) fn is_owned_box_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table
+        .get(ty)
+        .is_some_and(|d| d.candidate() == RepresentationCandidate::Box)
+}
+
+/// Whether `ty` is an owned standard-library heap container whose internal `NonNull`/raw pointers
+/// always address a separate heap allocation rather than a borrowed caller slot.
+#[inline]
+pub(super) fn is_owning_heap_container_ty(table: &TypeTable, ty: TypeId) -> bool {
+    table.get(ty).is_some_and(|d| {
+        matches!(
+            d.candidate(),
+            RepresentationCandidate::Box
+                | RepresentationCandidate::Vec
+                | RepresentationCandidate::String
+                | RepresentationCandidate::BTreeMap
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+        )
+    })
+}
+
+/// Whether a by-value `ty` may transitively hold a caller-tracked reference/pointer (stopping at
+/// separate owned heap allocations for stdlib containers like `String`, `Vec<T>`, `Box<T>`,
+/// `Rc<T>`, `Arc<T>`, `BTreeMap<K, V>`, `RefCell<T>`, `Mutex<T>`, `RwLock<T>` and instead
+/// inspecting only their public generic type arguments).
+///
+/// Soundness: internal raw pointers of these owning containers only point to separate heap
+/// allocations (and direct `OpKind::Aggregate` / `from_raw*` construction of these containers from
+/// a tracked reference fails closed in [`aggregate_track_state`] / `CallSemantic::RawParts`).
+/// Containers whose payload type arguments themselves may contain references/pointers/trait
+/// objects (e.g. `Rc<&'a T>`, `Vec<&'a T>`, `Box<dyn Trait>`) still return `true` (fail closed),
+/// as do all borrow guards (`Ref`, `RefMut`, `MutexGuard`, `RwLockReadGuard`, `RwLockWriteGuard`),
+/// user raw-pointer structs, function pointers, and opaque/foreign types.
+pub(crate) fn ty_may_contain_tracked_ref(table: &TypeTable, ty: TypeId) -> bool {
+    let mut stack = vec![ty];
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        let Some(desc) = table.get(cur) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::FnDef { .. } => {}
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            TypeKind::Adt { kind, args, .. } => match desc.candidate() {
+                RepresentationCandidate::String => {
+                    stack.extend(args.iter().copied());
+                }
+                RepresentationCandidate::Box
+                | RepresentationCandidate::Vec
+                | RepresentationCandidate::BTreeMap
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::RefCell
+                | RepresentationCandidate::Mutex
+                | RepresentationCandidate::RwLock => {
+                    if args.is_empty() {
+                        return true;
+                    }
+                    stack.extend(args.iter().copied());
+                }
+                RepresentationCandidate::RefCellRef
+                | RepresentationCandidate::RefCellRefMut
+                | RepresentationCandidate::MutexGuard
+                | RepresentationCandidate::RwLockReadGuard
+                | RepresentationCandidate::RwLockWriteGuard => {
+                    return true;
+                }
+                RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => {
+                    match kind {
+                        AdtKind::Opaque => return true,
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            stack.extend(fields.iter().map(|f| f.ty));
+                        }
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                stack.extend(v.fields.iter().map(|f| f.ty));
+                            }
+                        }
+                    }
+                }
+            },
+            TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Opaque
+            | TypeKind::Foreign(_) => {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `Some(1u64 << field)` when `ty` (unpeeled) is a non-union, non-enum product aggregate
+/// (`Struct`, `Tuple`, `Closure`, or `CoroutineClosure`, excluding stdlib owning heap containers)
+/// whose fields are disjoint and `field < 64`.
+#[inline]
+pub(super) fn product_field_bit(table: &TypeTable, ty: TypeId, field: u32) -> Option<u64> {
+    if field >= 64 || is_owning_heap_container_ty(table, ty) {
+        return None;
+    }
+    match table.get(ty).map(|d| &d.kind) {
+        Some(
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            }
+            | TypeKind::Tuple(_)
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. },
+        ) => Some(1u64 << field),
+        _ => None,
+    }
+}
+
 /// Classifies an `OpKind::Aggregate { ty, .. }` construction containing a tracked value.
-/// Returns `None` for fat-pointer constructors (`RawPointer` / `Reference`) and other opaque kinds.
+/// Returns `None` for fat-pointer constructors (`RawPointer` / `Reference`), owning heap container
+/// constructors (e.g. inlined `Box::from_raw`/`Rc::from_raw`/`Vec::from_raw_parts`), and other
+/// opaque kinds.
 #[inline]
 pub(crate) fn aggregate_track_state(
     table: &TypeTable,
     ty: TypeId,
     input_state: AddrTrackState,
 ) -> Option<AddrTrackState> {
+    if is_owning_heap_container_ty(table, ty) {
+        return None;
+    }
     match table.get(ty).map(|d| &d.kind) {
         Some(TypeKind::Adt { .. }) => {
             if input_state == AddrTrackState::DirectRef && is_ref_or_raw_ptr(table, ty) {
@@ -347,7 +493,9 @@ pub(crate) fn aggregate_track_state(
                 Some(AddrTrackState::WrappedInAgg)
             }
         }
-        Some(TypeKind::Tuple(_) | TypeKind::Closure { .. }) => Some(AddrTrackState::WrappedInAgg),
+        Some(TypeKind::Tuple(_) | TypeKind::Closure { .. } | TypeKind::CoroutineClosure { .. }) => {
+            Some(AddrTrackState::WrappedInAgg)
+        }
         _ => None,
     }
 }
@@ -629,9 +777,10 @@ pub(super) fn is_core_fmt_placeholder(
 #[derive(Clone, Copy)]
 pub(super) enum CellDropRef {
     Direct {
-        link_name: StrId,
+        drop_ref: DirectItemRef,
         derefs: usize,
         need_deep: bool,
+        first_field_bit: Option<u64>,
     },
     Indirect,
 }
@@ -639,8 +788,10 @@ pub(super) enum CellDropRef {
 #[derive(Default)]
 pub(super) struct CellAddrUses {
     pub(super) loads: Vec<ValueId>,
-    pub(super) views: Vec<(ValueId, usize, bool)>,
+    pub(super) views: Vec<(ValueId, usize, bool, Option<u64>)>,
     pub(super) drops: Vec<CellDropRef>,
+    pub(super) store_count: u32,
+    pub(super) first_store: Option<ValueId>,
 }
 
 pub(super) struct FuncAddrAux<'a> {
@@ -662,6 +813,14 @@ impl<'a> FuncAddrAux<'a> {
                     }
                 }
                 match &op.kind {
+                    OpKind::CellStore { cell, v } => {
+                        if let Some(cu) = cell_uses.get_mut(cell.0 as usize) {
+                            cu.store_count = cu.store_count.saturating_add(1);
+                            if cu.first_store.is_none() {
+                                cu.first_store = Some(*v);
+                            }
+                        }
+                    }
                     OpKind::CellLoad(cell) => {
                         if let (Some(res), Some(cu)) =
                             (op.result, cell_uses.get_mut(cell.0 as usize))
@@ -683,11 +842,18 @@ impl<'a> FuncAddrAux<'a> {
                             (op.result, cell_uses.get_mut(cell.0 as usize))
                         {
                             let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            let first_field_bit = match path.first() {
+                                Some(Proj::Field { field, .. }) => func
+                                    .cells
+                                    .get(*cell)
+                                    .and_then(|c| product_field_bit(table, c.ty, *field)),
+                                _ => None,
+                            };
                             let needs_track = func.ty(res).is_none_or(|r_ty| {
                                 value::pointee_of(table, table.peeled(r_ty))
-                                    .is_none_or(|pt| ty_may_contain_ptr(table, pt))
+                                    .is_none_or(|pt| ty_may_contain_tracked_ref(table, pt))
                             });
-                            cu.views.push((res, derefs, needs_track));
+                            cu.views.push((res, derefs, needs_track, first_field_bit));
                         }
                     }
                     OpKind::Drop {
@@ -701,18 +867,26 @@ impl<'a> FuncAddrAux<'a> {
                                 DropGlue::Direct(drop_ref) => {
                                     let derefs =
                                         path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                    let first_field_bit = match path.first() {
+                                        Some(Proj::Field { field, .. }) => func
+                                            .cells
+                                            .get(*cell)
+                                            .and_then(|c| product_field_bit(table, c.ty, *field)),
+                                        _ => None,
+                                    };
                                     let need_deep = if derefs == 0 {
                                         match projected_place_ty(func, table, *root, path) {
-                                            Some(dt) => ty_may_contain_ptr(table, dt),
+                                            Some(dt) => ty_may_contain_tracked_ref(table, dt),
                                             None => true,
                                         }
                                     } else {
                                         false
                                     };
                                     cu.drops.push(CellDropRef::Direct {
-                                        link_name: drop_ref.link_name,
+                                        drop_ref: *drop_ref,
                                         derefs,
                                         need_deep,
+                                        first_field_bit,
                                     });
                                 }
                                 DropGlue::Dynamic => cu.drops.push(CellDropRef::Indirect),
@@ -749,6 +923,13 @@ pub(super) fn resolve_formatter_fn_name(
         let op = aux.defs.get(v.0 as usize).copied().flatten()?;
         match &op.kind {
             OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            OpKind::CellLoad(cell) => {
+                let cu = aux.cell_uses.get(cell.0 as usize)?;
+                if cu.store_count != 1 || !cu.views.is_empty() {
+                    return None;
+                }
+                v = cu.first_store?;
+            }
             OpKind::Cast {
                 kind:
                     CastKind::Transmute

@@ -3536,7 +3536,7 @@ mod tests {
                 dts: true,
                 source_map: true,
                 boundary_checks: true,
-                use_client: false,
+                use_client: crate::cli::UseClientMode::Off,
                 npm: None,
                 panic: PanicMode::Abort,
                 panic_fmt: PanicFmt::Full,

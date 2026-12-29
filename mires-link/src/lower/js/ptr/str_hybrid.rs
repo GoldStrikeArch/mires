@@ -536,6 +536,7 @@ mod tests {
                 peeled: unit,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         let item = ItemId {
@@ -614,6 +615,7 @@ mod tests {
                 peeled: unit,
                 byte_element: false,
                 shape: mires_object::jir::types::JsShape::Plain,
+                is_freeze: false,
             },
         });
         let item = ItemId {

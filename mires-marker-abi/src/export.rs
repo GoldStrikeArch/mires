@@ -20,6 +20,22 @@ pub const EXPORT_UNCHECKED_CHUNK_PREFIX: &str = "mires.export.unchecked.v1.chunk
 /// Prefix for raw (`#[js_export(raw)]`) items that declare an automatic code-split chunk.
 pub const RAW_CHUNK_PREFIX: &str = "mires.chunk.v1.";
 
+/// `link_section` emitted by `#[js_export(raw, client)]` when no explicit chunk is set.
+pub const RAW_CLIENT_SECTION: &str = "mires.client.v1";
+
+/// Trailing suffix appended to `#[js_export]` `link_section` literals to mark an export as
+/// client-only (`#[js_export(client)]`) for automatic RSC client/server boundary splitting.
+///
+/// Unambiguous with every valid [`ChunkName`] because `.` is forbidden inside chunk names.
+pub const EXPORT_CLIENT_SUFFIX: &str = ".client";
+
+/// Marker stored inside `mires_object::Linkage::Exported { chunk }` to carry `#[js_export(client)]`
+/// without altering the object wire format.
+///
+/// Either stored verbatim (`".client"`) when no explicit chunk is declared, or appended as a
+/// suffix (`"<chunk>.client"`) when combined with `#[js_export(chunk = "...")]`.
+pub const LINKAGE_CLIENT_MARKER: &str = ".client";
+
 /// Internal `link_section` emitted for the return-marshaling helper of `#[js_export] async fn`.
 pub const EXPORT_OUT_SECTION: &str = "mires.export.out.v1";
 
@@ -39,6 +55,12 @@ pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
 /// TypeScript `import type ...;` clause (without leading `import type ` or trailing `;`) across
 /// crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_IMPORT_CONST_NAME: &str = "__MIRES_TS_IMPORT";
+
+/// Hidden associated constant name marking a 1-parameter generic callback wrapper struct (e.g.
+/// `mires_react::Callback<T>`) so `backend/src/dts.rs` emits a TypeScript function signature
+/// `(arg: T) => void` (or `() => void` when `T = ()`, or spread tuple parameters when paired
+/// with explicit `args(...)` names) without matching crate or type names syntactically.
+pub const EXPORT_AS_CALLBACK_CONST_NAME: &str = "__MIRES_EXPORT_AS_CALLBACK";
 
 /// Hidden associated constant name emitted by `#[js_export]` on structs and enums carrying the
 /// unified JS marshaling schema (tag key, variant renames, field renames, and field flags).
@@ -124,6 +146,58 @@ pub const JS_RESERVED_WORDS: &[&str] = &[
 #[must_use]
 pub fn is_js_reserved_word(ident: &str) -> bool {
     JS_RESERVED_WORDS.binary_search(&ident).is_ok()
+}
+
+/// Returns `true` if `ident` cannot be used as a strict-mode JavaScript function parameter name
+/// (all [`JS_RESERVED_WORDS`] plus strict-mode restricted bindings `arguments` and `eval`).
+#[must_use]
+pub fn is_js_param_reserved_word(ident: &str) -> bool {
+    is_js_reserved_word(ident) || matches!(ident, "arguments" | "eval")
+}
+
+/// Returns `true` if `name` is a valid non-reserved JavaScript/TypeScript callback parameter
+/// identifier (`[A-Za-z_$][A-Za-z0-9_$]*` and not rejected by [`is_js_param_reserved_word`]).
+#[must_use]
+pub fn is_valid_js_param_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let syntax_ok = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    syntax_ok && !is_js_param_reserved_word(name)
+}
+
+/// Returns `true` if `ident` is reserved as an auto-derived TypeScript callback parameter name
+/// (all strict JS parameter reserved words plus contextual/TS keywords `async`, `type`, and
+/// `undefined`).
+#[must_use]
+pub fn is_ts_default_param_reserved_word(ident: &str) -> bool {
+    is_js_param_reserved_word(ident) || matches!(ident, "async" | "type" | "undefined")
+}
+
+/// Converts a named Rust ADT type identifier (e.g. `User`, `MouseEvent`, `ClickPayload`) into a
+/// `lowerCamelCase` TypeScript callback parameter name, falling back to `"value"` when the
+/// result would be empty, non-identifier, or a JS/TS reserved word.
+#[must_use]
+pub fn default_callback_param_name_from_type_name(type_name: &str) -> String {
+    let clean = type_name.strip_prefix("r#").unwrap_or(type_name);
+    let words = split_ident_words(clean);
+    if words.is_empty() {
+        return "value".to_owned();
+    }
+    let mut out = String::with_capacity(clean.len());
+    for (idx, word) in words.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&word.to_ascii_lowercase());
+        } else {
+            push_title_word(&mut out, word);
+        }
+    }
+    if is_valid_js_param_ident(&out) && !is_ts_default_param_reserved_word(&out) {
+        out
+    } else {
+        "value".to_owned()
+    }
 }
 
 /// Kind of exported helper symbol belonging to a `#[js_export] impl ClassName` block.
@@ -673,14 +747,21 @@ impl fmt::Display for ChunkName {
 
 /// Decoded meaning of a `#[js_export]` `link_section`.
 ///
-/// Every variant is encodable: a raw export with no chunk emits no `link_section`, so the
-/// unencodable `{ marshal: false, chunk: None }` state is unrepresentable.
+/// Every variant is encodable: a raw non-client export with no chunk emits no `link_section`, so
+/// the unencodable `{ marshal: false, client: false, chunk: None }` state is unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportSection {
     /// Marshaled export with no code-split chunk (`mires.export.v1`).
     MarshalOnly,
     /// Marshaled export with boundary validation explicitly disabled (`mires.export.unchecked.v1`).
     MarshalUnchecked,
+    /// Marshaled client-pinned export with no code-split chunk (`mires.export.v1.client`).
+    MarshalClient,
+    /// Marshaled client-pinned export with boundary validation explicitly disabled
+    /// (`mires.export.unchecked.v1.client`).
+    MarshalUncheckedClient,
+    /// Raw client-pinned export with no code-split chunk (`mires.client.v1`).
+    RawClient,
     /// Code-split chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
     Chunk {
         /// Validated chunk name.
@@ -693,6 +774,18 @@ pub enum ExportSection {
         /// Validated chunk name.
         name: ChunkName,
     },
+    /// Code-split client-pinned chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
+    ChunkClient {
+        /// Validated chunk name.
+        name: ChunkName,
+        /// Whether JS↔Rust boundary marshaling wraps this export.
+        marshal: bool,
+    },
+    /// Code-split client-pinned marshaled chunk entry with boundary validation explicitly disabled.
+    ChunkUncheckedClient {
+        /// Validated chunk name.
+        name: ChunkName,
+    },
 }
 
 impl ExportSection {
@@ -700,7 +793,7 @@ impl ExportSection {
     /// no chunk).
     #[must_use]
     pub fn from_parts(marshal: bool, chunk: Option<ChunkName>) -> Option<Self> {
-        Self::from_parts_checked(marshal, false, chunk)
+        Self::from_parts_with_client(marshal, false, false, chunk)
     }
 
     /// Builds an [`ExportSection`] taking an explicit `unchecked` opt-out flag (`None` for raw
@@ -711,12 +804,29 @@ impl ExportSection {
         unchecked: bool,
         chunk: Option<ChunkName>,
     ) -> Option<Self> {
-        match (marshal, unchecked, chunk) {
-            (true, false, None) => Some(Self::MarshalOnly),
-            (true, true, None) => Some(Self::MarshalUnchecked),
-            (true, true, Some(name)) => Some(Self::ChunkUnchecked { name }),
-            (marshal, _, Some(name)) => Some(Self::Chunk { name, marshal }),
-            (false, _, None) => None,
+        Self::from_parts_with_client(marshal, unchecked, false, chunk)
+    }
+
+    /// Builds an [`ExportSection`] taking explicit `unchecked` and `client` flags (`None` for raw
+    /// non-client exports with no chunk).
+    #[must_use]
+    pub fn from_parts_with_client(
+        marshal: bool,
+        unchecked: bool,
+        client: bool,
+        chunk: Option<ChunkName>,
+    ) -> Option<Self> {
+        match (marshal, unchecked, client, chunk) {
+            (true, false, false, None) => Some(Self::MarshalOnly),
+            (true, true, false, None) => Some(Self::MarshalUnchecked),
+            (true, false, true, None) => Some(Self::MarshalClient),
+            (true, true, true, None) => Some(Self::MarshalUncheckedClient),
+            (false, _, true, None) => Some(Self::RawClient),
+            (true, true, false, Some(name)) => Some(Self::ChunkUnchecked { name }),
+            (true, true, true, Some(name)) => Some(Self::ChunkUncheckedClient { name }),
+            (marshal, _, false, Some(name)) => Some(Self::Chunk { name, marshal }),
+            (marshal, _, true, Some(name)) => Some(Self::ChunkClient { name, marshal }),
+            (false, _, false, None) => None,
         }
     }
 
@@ -724,8 +834,14 @@ impl ExportSection {
     #[must_use]
     pub const fn is_marshaled(&self) -> bool {
         match self {
-            Self::MarshalOnly | Self::MarshalUnchecked | Self::ChunkUnchecked { .. } => true,
-            Self::Chunk { marshal, .. } => *marshal,
+            Self::MarshalOnly
+            | Self::MarshalUnchecked
+            | Self::MarshalClient
+            | Self::MarshalUncheckedClient
+            | Self::ChunkUnchecked { .. }
+            | Self::ChunkUncheckedClient { .. } => true,
+            Self::RawClient => false,
+            Self::Chunk { marshal, .. } | Self::ChunkClient { marshal, .. } => *marshal,
         }
     }
 
@@ -733,15 +849,42 @@ impl ExportSection {
     /// (`#[js_export(unchecked)]`).
     #[must_use]
     pub const fn is_unchecked(&self) -> bool {
-        matches!(self, Self::MarshalUnchecked | Self::ChunkUnchecked { .. })
+        matches!(
+            self,
+            Self::MarshalUnchecked
+                | Self::MarshalUncheckedClient
+                | Self::ChunkUnchecked { .. }
+                | Self::ChunkUncheckedClient { .. }
+        )
+    }
+
+    /// Whether this export is explicitly pinned as a React Client Component boundary export
+    /// (`#[js_export(client)]`).
+    #[must_use]
+    pub const fn is_client(&self) -> bool {
+        matches!(
+            self,
+            Self::MarshalClient
+                | Self::MarshalUncheckedClient
+                | Self::RawClient
+                | Self::ChunkClient { .. }
+                | Self::ChunkUncheckedClient { .. }
+        )
     }
 
     /// Borrows the declared chunk name, if any.
     #[must_use]
     pub const fn chunk(&self) -> Option<&ChunkName> {
         match self {
-            Self::MarshalOnly | Self::MarshalUnchecked => None,
-            Self::Chunk { name, .. } | Self::ChunkUnchecked { name } => Some(name),
+            Self::MarshalOnly
+            | Self::MarshalUnchecked
+            | Self::MarshalClient
+            | Self::MarshalUncheckedClient
+            | Self::RawClient => None,
+            Self::Chunk { name, .. }
+            | Self::ChunkUnchecked { name }
+            | Self::ChunkClient { name, .. }
+            | Self::ChunkUncheckedClient { name } => Some(name),
         }
     }
 
@@ -749,9 +892,22 @@ impl ExportSection {
     #[must_use]
     pub fn into_chunk(self) -> Option<ChunkName> {
         match self {
-            Self::MarshalOnly | Self::MarshalUnchecked => None,
-            Self::Chunk { name, .. } | Self::ChunkUnchecked { name } => Some(name),
+            Self::MarshalOnly
+            | Self::MarshalUnchecked
+            | Self::MarshalClient
+            | Self::MarshalUncheckedClient
+            | Self::RawClient => None,
+            Self::Chunk { name, .. }
+            | Self::ChunkUnchecked { name }
+            | Self::ChunkClient { name, .. }
+            | Self::ChunkUncheckedClient { name } => Some(name),
         }
+    }
+
+    /// Encodes the chunk and client boundary target for `mires_object::Linkage::Exported`.
+    #[must_use]
+    pub fn encode_linkage_target(&self) -> Option<String> {
+        encode_linkage_chunk_meta(self.chunk(), self.is_client())
     }
 
     /// Encodes this section into its canonical `link_section` wire literal.
@@ -760,6 +916,11 @@ impl ExportSection {
         match self {
             Self::MarshalOnly => EXPORT_MARSHAL_SECTION.to_owned(),
             Self::MarshalUnchecked => EXPORT_UNCHECKED_SECTION.to_owned(),
+            Self::MarshalClient => format!("{EXPORT_MARSHAL_SECTION}{EXPORT_CLIENT_SUFFIX}"),
+            Self::MarshalUncheckedClient => {
+                format!("{EXPORT_UNCHECKED_SECTION}{EXPORT_CLIENT_SUFFIX}")
+            }
+            Self::RawClient => RAW_CLIENT_SECTION.to_owned(),
             Self::Chunk {
                 name,
                 marshal: true,
@@ -769,7 +930,64 @@ impl ExportSection {
                 marshal: false,
             } => format!("{RAW_CHUNK_PREFIX}{name}"),
             Self::ChunkUnchecked { name } => format!("{EXPORT_UNCHECKED_CHUNK_PREFIX}{name}"),
+            Self::ChunkClient {
+                name,
+                marshal: true,
+            } => format!("{EXPORT_CHUNK_PREFIX}{name}{EXPORT_CLIENT_SUFFIX}"),
+            Self::ChunkClient {
+                name,
+                marshal: false,
+            } => format!("{RAW_CHUNK_PREFIX}{name}{EXPORT_CLIENT_SUFFIX}"),
+            Self::ChunkUncheckedClient { name } => {
+                format!("{EXPORT_UNCHECKED_CHUNK_PREFIX}{name}{EXPORT_CLIENT_SUFFIX}")
+            }
         }
+    }
+}
+
+/// Decoded chunk name and `#[js_export(client)]` flag carried in `Linkage::Exported { chunk }`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LinkageChunkMeta<'a> {
+    /// Declared manual code-split chunk name, if any.
+    pub chunk: Option<&'a str>,
+    /// Whether the export carried `#[js_export(client)]`.
+    pub is_client: bool,
+}
+
+/// Encodes an optional chunk name and `is_client` flag into the wire string stored in
+/// `Linkage::Exported { chunk }`.
+#[must_use]
+pub fn encode_linkage_chunk_meta(chunk: Option<&ChunkName>, is_client: bool) -> Option<String> {
+    match (chunk, is_client) {
+        (None, false) => None,
+        (Some(name), false) => Some(name.as_str().to_owned()),
+        (None, true) => Some(LINKAGE_CLIENT_MARKER.to_owned()),
+        (Some(name), true) => Some(format!("{name}{LINKAGE_CLIENT_MARKER}")),
+    }
+}
+
+/// Decodes the raw `Linkage::Exported { chunk }` string into its typed chunk name and
+/// `#[js_export(client)]` flag.
+#[must_use]
+pub fn decode_linkage_chunk_meta(raw: Option<&str>) -> LinkageChunkMeta<'_> {
+    let Some(raw) = raw else {
+        return LinkageChunkMeta::default();
+    };
+    if raw == LINKAGE_CLIENT_MARKER {
+        return LinkageChunkMeta {
+            chunk: None,
+            is_client: true,
+        };
+    }
+    if let Some(chunk) = raw.strip_suffix(LINKAGE_CLIENT_MARKER) {
+        return LinkageChunkMeta {
+            chunk: (!chunk.is_empty()).then_some(chunk),
+            is_client: true,
+        };
+    }
+    LinkageChunkMeta {
+        chunk: (!raw.is_empty()).then_some(raw),
+        is_client: false,
     }
 }
 
@@ -788,28 +1006,61 @@ pub fn encode_export_section(section: &ExportSection) -> String {
 /// Decodes a `#[js_export]` `link_section` emitted by [`encode_export_section`].
 #[must_use]
 pub fn parse_export_section(section: &str) -> Option<ExportSection> {
-    if section == EXPORT_MARSHAL_SECTION {
-        return Some(ExportSection::MarshalOnly);
+    if section == RAW_CLIENT_SECTION {
+        return Some(ExportSection::RawClient);
     }
-    if section == EXPORT_UNCHECKED_SECTION {
-        return Some(ExportSection::MarshalUnchecked);
-    }
-    if let Some(rest) = section.strip_prefix(EXPORT_UNCHECKED_CHUNK_PREFIX) {
-        let name = ChunkName::parse(rest).ok()?;
-        return Some(ExportSection::ChunkUnchecked { name });
-    }
-    if let Some(rest) = section.strip_prefix(EXPORT_CHUNK_PREFIX) {
-        let name = ChunkName::parse(rest).ok()?;
-        return Some(ExportSection::Chunk {
-            name,
-            marshal: true,
+    let (base, is_client) = match section.strip_suffix(EXPORT_CLIENT_SUFFIX) {
+        Some(base) => (base, true),
+        None => (section, false),
+    };
+    if base == EXPORT_MARSHAL_SECTION {
+        return Some(if is_client {
+            ExportSection::MarshalClient
+        } else {
+            ExportSection::MarshalOnly
         });
     }
-    if let Some(rest) = section.strip_prefix(RAW_CHUNK_PREFIX) {
+    if base == EXPORT_UNCHECKED_SECTION {
+        return Some(if is_client {
+            ExportSection::MarshalUncheckedClient
+        } else {
+            ExportSection::MarshalUnchecked
+        });
+    }
+    if let Some(rest) = base.strip_prefix(EXPORT_UNCHECKED_CHUNK_PREFIX) {
         let name = ChunkName::parse(rest).ok()?;
-        return Some(ExportSection::Chunk {
-            name,
-            marshal: false,
+        return Some(if is_client {
+            ExportSection::ChunkUncheckedClient { name }
+        } else {
+            ExportSection::ChunkUnchecked { name }
+        });
+    }
+    if let Some(rest) = base.strip_prefix(EXPORT_CHUNK_PREFIX) {
+        let name = ChunkName::parse(rest).ok()?;
+        return Some(if is_client {
+            ExportSection::ChunkClient {
+                name,
+                marshal: true,
+            }
+        } else {
+            ExportSection::Chunk {
+                name,
+                marshal: true,
+            }
+        });
+    }
+    if let Some(rest) = base.strip_prefix(RAW_CHUNK_PREFIX) {
+        let name = ChunkName::parse(rest).ok()?;
+        return Some(if is_client {
+            ExportSection::ChunkClient {
+                name,
+                marshal: false,
+            }
+        } else {
+            ExportSection::Chunk {
+                name,
+                marshal: false,
+            }
         });
     }
     None
@@ -920,6 +1171,26 @@ pub struct ExportVariantFieldWire {
     pub field: ExportFieldWire,
 }
 
+/// Explicit JavaScript/TypeScript callback parameter names for one struct field inside
+/// [`ExportSchemaWire::Struct`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportFieldArgNamesWire {
+    /// Rust field identifier (with any leading `r#` stripped, or `"0"`, `"1"`, ... for tuple fields).
+    pub rust_field: String,
+    /// Explicit JS/TS callback parameter names in positional order.
+    pub arg_names: Vec<String>,
+}
+
+/// Explicit JavaScript/TypeScript callback parameter names for one enum-variant field inside
+/// [`ExportSchemaWire::Enum`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportVariantFieldArgNamesWire {
+    /// Rust variant identifier (with any leading `r#` stripped).
+    pub variant: String,
+    /// Field callback parameter names.
+    pub field: ExportFieldArgNamesWire,
+}
+
 /// Unified struct/enum JS marshaling schema carried across crate boundaries via
 /// [`EXPORT_SCHEMA_CONST_NAME`], [`TO_JS_SCHEMA_CONST_NAME`], or [`FROM_JS_SCHEMA_CONST_NAME`].
 ///
@@ -931,14 +1202,17 @@ pub enum ExportSchemaWire {
     /// No schema overrides (`""` on the wire).
     #[default]
     Empty,
-    /// Struct type rename and field overrides.
+    /// Struct type rename, field overrides, and explicit callback parameter names.
     Struct {
         /// Optional custom TypeScript/JS type name (`#[js_export(name = "..")]`).
         js_name: Option<String>,
         /// Per-field JavaScript property renames and behavioral flags.
         fields: Vec<ExportFieldWire>,
+        /// Per-field explicit callback parameter names (`#[js(arg = "..")]` / `#[js(args(..))]`).
+        field_arg_names: Vec<ExportFieldArgNamesWire>,
     },
-    /// Enum type rename, discriminant tag, variant renames, and variant-scoped field overrides.
+    /// Enum type rename, discriminant tag, variant renames, variant-scoped field overrides, and
+    /// explicit callback parameter names.
     Enum {
         /// Optional custom TypeScript/JS type name (`#[js_export(name = "..")]`).
         js_name: Option<String>,
@@ -948,6 +1222,8 @@ pub enum ExportSchemaWire {
         variants: Vec<ExportVariantWire>,
         /// Per-variant-field JavaScript property renames and behavioral flags.
         fields: Vec<ExportVariantFieldWire>,
+        /// Per-variant-field explicit callback parameter names (`#[js(arg = "..")]` / `#[js(args(..))]`).
+        field_arg_names: Vec<ExportVariantFieldArgNamesWire>,
     },
 }
 
@@ -955,20 +1231,39 @@ impl ExportSchemaWire {
     /// Builds a normalized struct schema (`Empty` when `fields` has no effective entries).
     #[must_use]
     pub fn for_struct(fields: Vec<ExportFieldWire>) -> Self {
-        Self::for_struct_named(None, fields)
+        Self::for_struct_with_arg_names(None, fields, Vec::new())
     }
 
     /// Builds a normalized struct schema with an optional custom JS/TS type name.
     #[must_use]
     pub fn for_struct_named(js_name: Option<String>, fields: Vec<ExportFieldWire>) -> Self {
+        Self::for_struct_with_arg_names(js_name, fields, Vec::new())
+    }
+
+    /// Builds a normalized struct schema with optional custom JS/TS type name, field overrides,
+    /// and explicit callback parameter names.
+    #[must_use]
+    pub fn for_struct_with_arg_names(
+        js_name: Option<String>,
+        fields: Vec<ExportFieldWire>,
+        field_arg_names: Vec<ExportFieldArgNamesWire>,
+    ) -> Self {
         let fields: Vec<ExportFieldWire> = fields
             .into_iter()
             .filter(|f| f.js_name.is_some() || !f.flags.is_empty())
             .collect();
-        if js_name.is_none() && fields.is_empty() {
+        let field_arg_names: Vec<ExportFieldArgNamesWire> = field_arg_names
+            .into_iter()
+            .filter(|f| !f.arg_names.is_empty())
+            .collect();
+        if js_name.is_none() && fields.is_empty() && field_arg_names.is_empty() {
             Self::Empty
         } else {
-            Self::Struct { js_name, fields }
+            Self::Struct {
+                js_name,
+                fields,
+                field_arg_names,
+            }
         }
     }
 
@@ -979,7 +1274,7 @@ impl ExportSchemaWire {
         variants: Vec<ExportVariantWire>,
         fields: Vec<ExportVariantFieldWire>,
     ) -> Self {
-        Self::for_enum_named(None, tag, variants, fields)
+        Self::for_enum_with_arg_names(None, tag, variants, fields, Vec::new())
     }
 
     /// Builds a normalized enum schema with an optional custom JS/TS type name.
@@ -990,11 +1285,33 @@ impl ExportSchemaWire {
         variants: Vec<ExportVariantWire>,
         fields: Vec<ExportVariantFieldWire>,
     ) -> Self {
+        Self::for_enum_with_arg_names(js_name, tag, variants, fields, Vec::new())
+    }
+
+    /// Builds a normalized enum schema with optional custom JS/TS type name, tag, variant renames,
+    /// variant-scoped field overrides, and explicit callback parameter names.
+    #[must_use]
+    pub fn for_enum_with_arg_names(
+        js_name: Option<String>,
+        tag: Option<String>,
+        variants: Vec<ExportVariantWire>,
+        fields: Vec<ExportVariantFieldWire>,
+        field_arg_names: Vec<ExportVariantFieldArgNamesWire>,
+    ) -> Self {
         let fields: Vec<ExportVariantFieldWire> = fields
             .into_iter()
             .filter(|f| f.field.js_name.is_some() || !f.field.flags.is_empty())
             .collect();
-        if js_name.is_none() && tag.is_none() && variants.is_empty() && fields.is_empty() {
+        let field_arg_names: Vec<ExportVariantFieldArgNamesWire> = field_arg_names
+            .into_iter()
+            .filter(|f| !f.field.arg_names.is_empty())
+            .collect();
+        if js_name.is_none()
+            && tag.is_none()
+            && variants.is_empty()
+            && fields.is_empty()
+            && field_arg_names.is_empty()
+        {
             Self::Empty
         } else {
             Self::Enum {
@@ -1002,22 +1319,35 @@ impl ExportSchemaWire {
                 tag,
                 variants,
                 fields,
+                field_arg_names,
             }
         }
     }
 
-    /// Whether this schema has no type rename, tag, variant renames, or field overrides.
+    /// Whether this schema has no type rename, tag, variant renames, field overrides, or callback
+    /// parameter names.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Empty => true,
-            Self::Struct { js_name, fields } => js_name.is_none() && fields.is_empty(),
+            Self::Struct {
+                js_name,
+                fields,
+                field_arg_names,
+            } => js_name.is_none() && fields.is_empty() && field_arg_names.is_empty(),
             Self::Enum {
                 js_name,
                 tag,
                 variants,
                 fields,
-            } => js_name.is_none() && tag.is_none() && variants.is_empty() && fields.is_empty(),
+                field_arg_names,
+            } => {
+                js_name.is_none()
+                    && tag.is_none()
+                    && variants.is_empty()
+                    && fields.is_empty()
+                    && field_arg_names.is_empty()
+            }
         }
     }
 
@@ -1078,6 +1408,34 @@ impl ExportSchemaWire {
     pub fn field_flags(&self, variant: Option<&str>, rust_field: &str) -> ExportFieldFlags {
         self.field(variant, rust_field)
             .map_or(ExportFieldFlags::NONE, |f| f.flags)
+    }
+
+    /// Looks up explicit JavaScript/TypeScript callback parameter names for `(variant, rust_field)`.
+    #[must_use]
+    pub fn field_arg_names(&self, variant: Option<&str>, rust_field: &str) -> Option<&[String]> {
+        match (self, variant) {
+            (
+                Self::Struct {
+                    field_arg_names, ..
+                },
+                None,
+            ) => field_arg_names
+                .iter()
+                .find(|f| f.rust_field == rust_field)
+                .filter(|f| !f.arg_names.is_empty())
+                .map(|f| f.arg_names.as_slice()),
+            (
+                Self::Enum {
+                    field_arg_names, ..
+                },
+                Some(var),
+            ) => field_arg_names
+                .iter()
+                .find(|f| f.variant == var && f.field.rust_field == rust_field)
+                .filter(|f| !f.field.arg_names.is_empty())
+                .map(|f| f.field.arg_names.as_slice()),
+            _ => None,
+        }
     }
 }
 
@@ -1159,13 +1517,36 @@ fn write_field_line(out: &mut String, variant: Option<&str>, f: &ExportFieldWire
     }
 }
 
+fn write_arg_names_line(out: &mut String, variant: Option<&str>, f: &ExportFieldArgNamesWire) {
+    if f.arg_names.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("a\t");
+    if let Some(var) = variant {
+        escape_schema_token(var, out);
+    }
+    out.push('\t');
+    escape_schema_token(&f.rust_field, out);
+    for arg in &f.arg_names {
+        out.push('\t');
+        escape_schema_token(arg, out);
+    }
+}
+
 /// Encodes an [`ExportSchemaWire`] into a lossless, deterministic, line-oriented string constant.
 #[must_use]
 pub fn encode_export_schema(schema: &ExportSchemaWire) -> String {
     let mut out = String::new();
     match schema {
         ExportSchemaWire::Empty => {}
-        ExportSchemaWire::Struct { js_name, fields } => {
+        ExportSchemaWire::Struct {
+            js_name,
+            fields,
+            field_arg_names,
+        } => {
             if let Some(name) = js_name {
                 out.push_str("ns\t");
                 escape_schema_token(name, &mut out);
@@ -1173,12 +1554,16 @@ pub fn encode_export_schema(schema: &ExportSchemaWire) -> String {
             for f in fields {
                 write_field_line(&mut out, None, f);
             }
+            for a in field_arg_names {
+                write_arg_names_line(&mut out, None, a);
+            }
         }
         ExportSchemaWire::Enum {
             js_name,
             tag,
             variants,
             fields,
+            field_arg_names,
         } => {
             if let Some(name) = js_name {
                 out.push_str("ne\t");
@@ -1202,6 +1587,9 @@ pub fn encode_export_schema(schema: &ExportSchemaWire) -> String {
             }
             for f in fields {
                 write_field_line(&mut out, Some(&f.variant), &f.field);
+            }
+            for a in field_arg_names {
+                write_arg_names_line(&mut out, Some(&a.variant), &a.field);
             }
         }
     }
@@ -1273,6 +1661,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                         schema = ExportSchemaWire::Struct {
                             js_name: Some(name_val),
                             fields: Vec::new(),
+                            field_arg_names: Vec::new(),
                         };
                     }
                     ExportSchemaWire::Struct { js_name, .. } => {
@@ -1293,6 +1682,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                             tag: None,
                             variants: Vec::new(),
                             fields: Vec::new(),
+                            field_arg_names: Vec::new(),
                         };
                     }
                     ExportSchemaWire::Enum { js_name, .. } => {
@@ -1313,6 +1703,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                             tag: Some(tag_val),
                             variants: Vec::new(),
                             fields: Vec::new(),
+                            field_arg_names: Vec::new(),
                         };
                     }
                     ExportSchemaWire::Enum { tag, .. } => {
@@ -1336,6 +1727,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                             tag: None,
                             variants: vec![entry],
                             fields: Vec::new(),
+                            field_arg_names: Vec::new(),
                         };
                     }
                     ExportSchemaWire::Enum { variants, .. } => variants.push(entry),
@@ -1361,6 +1753,7 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                             schema = ExportSchemaWire::Struct {
                                 js_name: None,
                                 fields: vec![field],
+                                field_arg_names: Vec::new(),
                             };
                         }
                         ExportSchemaWire::Struct { fields, .. } => fields.push(field),
@@ -1376,9 +1769,86 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
                                 tag: None,
                                 variants: Vec::new(),
                                 fields: vec![vfield],
+                                field_arg_names: Vec::new(),
                             };
                         }
                         ExportSchemaWire::Enum { fields, .. } => fields.push(vfield),
+                        ExportSchemaWire::Struct { .. } => return None,
+                    }
+                }
+            }
+            ["a", raw_var, raw_field, raw_args @ ..] if !raw_args.is_empty() => {
+                if raw_field.is_empty() {
+                    return None;
+                }
+                let rust_field = unescape_schema_token(raw_field)?;
+                if rust_field.is_empty() {
+                    return None;
+                }
+                let mut arg_names = Vec::with_capacity(raw_args.len());
+                for raw_arg in raw_args {
+                    if raw_arg.is_empty() {
+                        return None;
+                    }
+                    let arg = unescape_schema_token(raw_arg)?;
+                    if arg.is_empty() {
+                        return None;
+                    }
+                    arg_names.push(arg);
+                }
+                let entry = ExportFieldArgNamesWire {
+                    rust_field,
+                    arg_names,
+                };
+                if raw_var.is_empty() {
+                    match &mut schema {
+                        ExportSchemaWire::Empty => {
+                            schema = ExportSchemaWire::Struct {
+                                js_name: None,
+                                fields: Vec::new(),
+                                field_arg_names: vec![entry],
+                            };
+                        }
+                        ExportSchemaWire::Struct {
+                            field_arg_names, ..
+                        } => {
+                            if field_arg_names
+                                .iter()
+                                .any(|existing| existing.rust_field == entry.rust_field)
+                            {
+                                return None;
+                            }
+                            field_arg_names.push(entry);
+                        }
+                        ExportSchemaWire::Enum { .. } => return None,
+                    }
+                } else {
+                    let variant = unescape_schema_token(raw_var)?;
+                    let ventry = ExportVariantFieldArgNamesWire {
+                        variant,
+                        field: entry,
+                    };
+                    match &mut schema {
+                        ExportSchemaWire::Empty => {
+                            schema = ExportSchemaWire::Enum {
+                                js_name: None,
+                                tag: None,
+                                variants: Vec::new(),
+                                fields: Vec::new(),
+                                field_arg_names: vec![ventry],
+                            };
+                        }
+                        ExportSchemaWire::Enum {
+                            field_arg_names, ..
+                        } => {
+                            if field_arg_names.iter().any(|existing| {
+                                existing.variant == ventry.variant
+                                    && existing.field.rust_field == ventry.field.rust_field
+                            }) {
+                                return None;
+                            }
+                            field_arg_names.push(ventry);
+                        }
                         ExportSchemaWire::Struct { .. } => return None,
                     }
                 }
@@ -1451,8 +1921,53 @@ mod tests {
             let encoded = encode_export_section(&section);
             assert_eq!(parse_export_section(&encoded), Some(section.clone()));
             assert_eq!(section.is_marshaled(), marshal);
+            assert!(!section.is_client());
             assert_eq!(section.chunk().map(ChunkName::as_str), Some("counter-1"));
         }
+
+        // Client-pinned export sections and linkage target encoding round-trip cleanly.
+        for (marshal, unchecked, client, chunk) in [
+            (true, false, true, None),
+            (true, true, true, None),
+            (false, false, true, None),
+            (true, false, true, Some(chunk_name.clone())),
+            (true, true, true, Some(chunk_name.clone())),
+            (false, false, true, Some(chunk_name)),
+        ] {
+            let section =
+                ExportSection::from_parts_with_client(marshal, unchecked, client, chunk.clone())
+                    .expect("client export section");
+            let encoded = section.encode();
+            assert_eq!(parse_export_section(&encoded), Some(section.clone()));
+            assert_eq!(section.is_marshaled(), marshal);
+            assert_eq!(section.is_unchecked(), unchecked);
+            assert!(section.is_client());
+            assert_eq!(section.chunk(), chunk.as_ref());
+
+            let linkage_target = section.encode_linkage_target();
+            let decoded = decode_linkage_chunk_meta(linkage_target.as_deref());
+            assert_eq!(
+                decoded,
+                LinkageChunkMeta {
+                    chunk: chunk.as_ref().map(ChunkName::as_str),
+                    is_client: true,
+                }
+            );
+        }
+        assert_eq!(
+            decode_linkage_chunk_meta(Some("modal")),
+            LinkageChunkMeta {
+                chunk: Some("modal"),
+                is_client: false,
+            }
+        );
+        assert_eq!(
+            decode_linkage_chunk_meta(None),
+            LinkageChunkMeta {
+                chunk: None,
+                is_client: false,
+            }
+        );
     }
 
     #[test]
@@ -1478,9 +1993,15 @@ mod tests {
 
         assert_eq!(parse_export_section("mires.export.v1.chunk."), None);
         assert_eq!(parse_export_section("mires.export.v1.chunk.a.b"), None);
+        assert_eq!(parse_export_section("mires.export.v1.chunk..client"), None);
+        assert_eq!(
+            parse_export_section("mires.export.v1.chunk.a.b.client"),
+            None
+        );
         assert_eq!(parse_export_section("mires.chunk.v1."), None);
         assert_eq!(parse_export_section("mires.chunk.v1.shared.foo"), None);
         assert_eq!(parse_export_section("mires.export.out.v1"), None);
+        assert_eq!(parse_export_section("mires.export.out.v1.client"), None);
     }
 
     #[test]
@@ -1872,6 +2393,15 @@ mod tests {
             "f\t\tx\tX\t\nv\tA\ta",
             "f\t\tx\tX\t\nf\tA\ty\tY\t",
             "f\tA\ty\tY\t\nf\t\tx\tX\t",
+            "a\t\ton_click",
+            "a\t\t\tnext",
+            "a\t\ton_click\t",
+            "a\t\ton_click\ta\t",
+            "a\t\ton_click\ta\na\t\ton_click\tb",
+            "a\tClick\ton_click\ta\na\tClick\ton_click\tb",
+            "a\t\ton_click\ta\nt\tkind",
+            "t\tkind\na\t\ton_click\ta",
+            "f\t\tx\tX\t\na\tClick\ton_click\ta",
         ] {
             assert_eq!(
                 parse_export_schema(bad),
@@ -1879,5 +2409,103 @@ mod tests {
                 "invalid schema `{bad}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn round_trips_callback_arg_names_and_validates_default_param_names() {
+        let struct_schema = ExportSchemaWire::for_struct_with_arg_names(
+            None,
+            vec![ExportFieldWire {
+                rust_field: "on_change".to_owned(),
+                js_name: Some("onChange".to_owned()),
+                flags: ExportFieldFlags::NONE,
+            }],
+            vec![
+                ExportFieldArgNamesWire {
+                    rust_field: "on_change".to_owned(),
+                    arg_names: vec!["nextCount".to_owned()],
+                },
+                ExportFieldArgNamesWire {
+                    rust_field: "on_range".to_owned(),
+                    arg_names: vec!["min".to_owned(), "max".to_owned()],
+                },
+            ],
+        );
+        let encoded = encode_export_schema(&struct_schema);
+        let decoded = parse_export_schema(&encoded).expect("struct callback args parse");
+        assert_eq!(decoded, struct_schema);
+        assert_eq!(
+            decoded.field_arg_names(None, "on_change"),
+            Some(&["nextCount".to_owned()][..])
+        );
+        assert_eq!(
+            decoded.field_arg_names(None, "on_range"),
+            Some(&["min".to_owned(), "max".to_owned()][..])
+        );
+        assert_eq!(decoded.field_arg_names(None, "missing"), None);
+
+        let enum_schema = ExportSchemaWire::for_enum_with_arg_names(
+            None,
+            Some("kind".to_owned()),
+            Vec::new(),
+            Vec::new(),
+            vec![ExportVariantFieldArgNamesWire {
+                variant: "Move".to_owned(),
+                field: ExportFieldArgNamesWire {
+                    rust_field: "handler".to_owned(),
+                    arg_names: vec!["x".to_owned(), "y".to_owned()],
+                },
+            }],
+        );
+        let encoded_enum = encode_export_schema(&enum_schema);
+        let decoded_enum = parse_export_schema(&encoded_enum).expect("enum callback args parse");
+        assert_eq!(decoded_enum, enum_schema);
+        assert_eq!(
+            decoded_enum.field_arg_names(Some("Move"), "handler"),
+            Some(&["x".to_owned(), "y".to_owned()][..])
+        );
+        assert_eq!(decoded_enum.field_arg_names(Some("Other"), "handler"), None);
+
+        assert!(is_valid_js_param_ident("nextCount"));
+        assert!(is_valid_js_param_ident("$val_0"));
+        assert!(!is_valid_js_param_ident(""));
+        assert!(!is_valid_js_param_ident("1abc"));
+        assert!(!is_valid_js_param_ident("a-b"));
+        assert!(!is_valid_js_param_ident("class"));
+        assert!(!is_valid_js_param_ident("default"));
+        assert!(!is_valid_js_param_ident("return"));
+        assert!(!is_valid_js_param_ident("arguments"));
+        assert!(!is_valid_js_param_ident("eval"));
+
+        assert_eq!(default_callback_param_name_from_type_name("User"), "user");
+        assert_eq!(
+            default_callback_param_name_from_type_name("MouseEvent"),
+            "mouseEvent"
+        );
+        assert_eq!(
+            default_callback_param_name_from_type_name("ClickPayload"),
+            "clickPayload"
+        );
+        assert_eq!(
+            default_callback_param_name_from_type_name("HTMLElement"),
+            "htmlElement"
+        );
+        assert_eq!(default_callback_param_name_from_type_name("Class"), "value");
+        assert_eq!(
+            default_callback_param_name_from_type_name("Default"),
+            "value"
+        );
+        assert_eq!(default_callback_param_name_from_type_name("Type"), "value");
+        assert_eq!(default_callback_param_name_from_type_name("Async"), "value");
+        assert_eq!(
+            default_callback_param_name_from_type_name("Arguments"),
+            "value"
+        );
+        assert_eq!(default_callback_param_name_from_type_name("Eval"), "value");
+        assert_eq!(
+            default_callback_param_name_from_type_name("Undefined"),
+            "value"
+        );
+        assert_eq!(default_callback_param_name_from_type_name("___"), "value");
     }
 }

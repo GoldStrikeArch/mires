@@ -209,12 +209,28 @@ fn find_callable_box_new_site(
             return None;
         };
         match call_host_intrinsic(op, interns) {
-            Some(HostIntrinsic::Erase | HostIntrinsic::Read) if args.len() == 1 => {
+            Some(
+                HostIntrinsic::Erase
+                | HostIntrinsic::Read
+                | HostIntrinsic::RawToJs
+                | HostIntrinsic::RawFromJs
+                | HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs,
+            ) if args.len() == 1 => {
                 cur = args[0];
             }
             Some(HostIntrinsic::BoxNew) if args.len() == 1 => {
                 return is_callable_box_payload(types, func.values[args[0]].ty)
                     .then_some((bi, oi, cur, None));
+            }
+            Some(
+                HostIntrinsic::Callback0
+                | HostIntrinsic::Callback1
+                | HostIntrinsic::Callback2
+                | HostIntrinsic::Callback3
+                | HostIntrinsic::Callback4,
+            ) if args.len() == 1 => {
+                return Some((bi, oi, cur, None));
             }
             None if matches!(semantic, CallSemantic::Ordinary)
                 && args.len() == 1

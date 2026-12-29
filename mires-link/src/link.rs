@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
@@ -40,6 +40,7 @@ pub(crate) mod thin_lto;
 )]
 pub(crate) use chunks::has_discovered_chunks;
 pub(crate) use chunks::is_chunked;
+pub(crate) use chunks::DevirtWorldPolicy;
 pub(crate) use emit::is_namer_name;
 pub(crate) use emit::EmittedItem;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
@@ -64,12 +65,65 @@ use statics::{InitializedItem, Placed};
 /// The name the runtime shim is bound to. Emitted calls are `__rt.<symbol>(...)`, in either mode.
 pub(crate) const SHIM_NAMESPACE: &str = "__rt";
 
+/// Per-invocation linker options that live outside `mires_object::opts::Opts`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinkRunOptions<'a> {
+    pub(crate) test_main: Option<&'a str>,
+    pub(crate) caches: Option<&'a crate::daemon::LinkCaches>,
+    pub(crate) rsc_split: crate::env::RscSplitMode,
+    pub(crate) rsc_client_specifiers: &'a BTreeSet<String>,
+    pub(crate) rsc_local_dirs: &'a [PathBuf],
+}
+
 /// Runs one link step. Returns the number of errors reported.
 ///
 /// The whole of `mires-link` hangs off this: the manifest names the objects, the rlibs, the output
 /// and the options, and nothing else about the compilation is visible from here.
 pub fn run(manifest: &Manifest) -> u32 {
-    run_with_caches(manifest, None, None)
+    run_with_rsc_split(manifest, None)
+}
+
+/// Runs one link step with an optional explicit `--rsc-split` override (falling back to
+/// `MIRES_RSC_SPLIT` from the environment when `None`).
+pub fn run_with_rsc_split(manifest: &Manifest, rsc_split: Option<bool>) -> u32 {
+    run_with_rsc_config(manifest, rsc_split, &[])
+}
+
+/// Runs one link step with optional explicit `--rsc-split` and extra client module specifiers
+/// (merged with `MIRES_RSC_CLIENT_SPECIFIERS` / `MIRES_RSC_LOCAL_DIRS` from the environment).
+pub fn run_with_rsc_config(
+    manifest: &Manifest,
+    rsc_split: Option<bool>,
+    extra_client_specifiers: &[String],
+) -> u32 {
+    let mut rsc_client_specifiers = match crate::env::rsc_client_specifiers() {
+        Ok(specs) => specs,
+        Err(err) => {
+            let dcx = Sink::new();
+            dcx.err(err);
+            return dcx.errors();
+        }
+    };
+    rsc_client_specifiers.extend(
+        extra_client_specifiers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+    let rsc_local_dirs = crate::env::rsc_local_dirs();
+    run_with_options(
+        manifest,
+        LinkRunOptions {
+            test_main: None,
+            caches: None,
+            rsc_split: rsc_split
+                .map(crate::env::RscSplitMode::from_bool)
+                .unwrap_or_else(crate::env::rsc_split_mode),
+            rsc_client_specifiers: &rsc_client_specifiers,
+            rsc_local_dirs: &rsc_local_dirs,
+        },
+    )
 }
 
 /// Returns `true` only for one-shot CLI links (`mires-link --manifest` / `--link`, never `--daemon`
@@ -80,41 +134,69 @@ fn should_skip_cli_exit_cleanup(dcx: &Sink, caches: Option<&crate::daemon::LinkC
 }
 
 /// Runs one link step with an optional resolved test harness `main` symbol.
-///
-/// When `test_main` is `Some(sym)`, the linker pins `sym` so minification cannot rename it and
-/// synthesizes `export function main() { return <sym>(); }` on ES module outputs before finalizing
-/// the artifact manifest.
+#[cfg(test)]
 pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -> u32 {
-    run_with_caches(manifest, test_main, None)
+    let empty_specs = BTreeSet::new();
+    run_with_options(
+        manifest,
+        LinkRunOptions {
+            test_main,
+            caches: None,
+            rsc_split: crate::env::RscSplitMode::Off,
+            rsc_client_specifiers: &empty_specs,
+            rsc_local_dirs: &[],
+        },
+    )
+}
+
+/// Runs one link step with explicit per-invocation options (test-harness `main`, daemon caches,
+/// and automatic RSC client/server splitting).
+pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>) -> u32 {
+    run_with_options_impl(manifest, run_opts, false).0
 }
 
 /// Runs one link step with an optional test harness `main` symbol and explicit in-RAM daemon
 /// caches ([`crate::daemon::LinkCaches`]).
+#[cfg(test)]
 pub(crate) fn run_with_caches(
     manifest: &Manifest,
     test_main: Option<&str>,
     caches: Option<&crate::daemon::LinkCaches>,
 ) -> u32 {
-    run_with_caches_impl(manifest, test_main, caches, false).0
+    let empty_specs = BTreeSet::new();
+    run_with_options_impl(
+        manifest,
+        LinkRunOptions {
+            test_main,
+            caches,
+            rsc_split: crate::env::RscSplitMode::Off,
+            rsc_client_specifiers: &empty_specs,
+            rsc_local_dirs: &[],
+        },
+        false,
+    )
+    .0
 }
 
 /// Runs one link step inside `mires-link --daemon`, returning `(error_count, captured_stderr)` so
 /// linker diagnostics, warnings, witness/React/selfcheck reports, and `MIRES_COST_PROFILE=1`
 /// output are forwarded back to the client in `DaemonResponse`.
-pub(crate) fn run_for_daemon(
-    manifest: &Manifest,
-    test_main: Option<&str>,
-    caches: &crate::daemon::LinkCaches,
-) -> (u32, String) {
-    run_with_caches_impl(manifest, test_main, Some(caches), true)
+pub(crate) fn run_for_daemon(manifest: &Manifest, run_opts: LinkRunOptions<'_>) -> (u32, String) {
+    run_with_options_impl(manifest, run_opts, true)
 }
 
-fn run_with_caches_impl(
+fn run_with_options_impl(
     manifest: &Manifest,
-    test_main: Option<&str>,
-    caches: Option<&crate::daemon::LinkCaches>,
+    run_opts: LinkRunOptions<'_>,
     capture_stderr: bool,
 ) -> (u32, String) {
+    let LinkRunOptions {
+        test_main,
+        caches,
+        rsc_split,
+        rsc_client_specifiers,
+        rsc_local_dirs,
+    } = run_opts;
     let profile_session = crate::profile::begin_link();
     let total_scope = crate::profile::scope("link.total");
     let dcx = if capture_stderr {
@@ -181,7 +263,21 @@ fn run_with_caches_impl(
 
     match manifest.output.as_deref() {
         Some(path) => {
-            let program = emit(&dcx, opts, &sources, inputs, Some(path), test_main, caches);
+            let program = emit(
+                &dcx,
+                opts,
+                &sources,
+                inputs,
+                Some(path),
+                &manifest.crate_name,
+                LinkRunOptions {
+                    test_main,
+                    caches,
+                    rsc_split,
+                    rsc_client_specifiers,
+                    rsc_local_dirs,
+                },
+            );
             let _write_scope = crate::profile::scope("link.write_out");
             if let Err(err) = fs::write(path, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
@@ -192,7 +288,21 @@ fn run_with_caches_impl(
         }
         // Nothing to hang a `.map` off: a program on stdout has no path to name one after.
         None => {
-            let program = emit(&dcx, opts, &sources, inputs, None, test_main, caches);
+            let program = emit(
+                &dcx,
+                opts,
+                &sources,
+                inputs,
+                None,
+                &manifest.crate_name,
+                LinkRunOptions {
+                    test_main,
+                    caches,
+                    rsc_split,
+                    rsc_client_specifiers,
+                    rsc_local_dirs,
+                },
+            );
             print!("{program}");
             if should_skip_cli_exit_cleanup(&dcx, caches) {
                 std::mem::forget(program);
@@ -231,8 +341,8 @@ fn emit(
     sources: &BTreeMap<String, String>,
     inputs: LinkInputs,
     path: Option<&Path>,
-    test_main: Option<&str>,
-    caches: Option<&crate::daemon::LinkCaches>,
+    crate_name: &str,
+    run_opts: LinkRunOptions<'_>,
 ) -> String {
     resolve_with_inputs(
         dcx,
@@ -241,9 +351,13 @@ fn emit(
         inputs,
         ResolveTarget {
             label: "program",
+            crate_name,
             path,
-            test_main,
-            caches,
+            test_main: run_opts.test_main,
+            caches: run_opts.caches,
+            rsc_split: run_opts.rsc_split,
+            rsc_client_specifiers: run_opts.rsc_client_specifiers,
+            rsc_local_dirs: run_opts.rsc_local_dirs,
         },
     )
 }
@@ -1115,6 +1229,7 @@ pub(super) enum FinalizedStep {
 enum FinalizedEmitPlan<'a> {
     SingleUnit {
         output: Option<&'a Path>,
+        use_client: bool,
         layout: Vec<FinalizedStep>,
         stubs: Vec<EmittedItem>,
         test_main: Option<&'a str>,
@@ -1135,6 +1250,7 @@ enum FinalizedEmitPlan<'a> {
     },
     DevEsm {
         out_path: &'a Path,
+        use_client: bool,
         layout: Vec<FinalizedStep>,
         stubs: Vec<EmittedItem>,
         reachable: Vec<JsName>,
@@ -1156,10 +1272,11 @@ impl<'a> DedupedTable<'a> {
         dcx: &Sink,
         opts: &Opts,
         inputs: LinkInputs,
-        path: Option<&'a Path>,
-        test_main: Option<&'a str>,
-        caches: Option<&'a crate::daemon::LinkCaches>,
+        target: &ResolveTarget<'a>,
     ) -> Option<Self> {
+        let path = target.path;
+        let test_main = target.test_main;
+        let caches = target.caches;
         let mut conflicts = opts.jir_dump_conflicts().map(|_| Vec::new());
         let (mut table, cgu_map) = match inputs {
             LinkInputs::Raw {
@@ -1223,7 +1340,17 @@ impl<'a> DedupedTable<'a> {
                 }
             }
         }
-        let config = ResolvedLinkConfig::resolve(dcx, opts, &table, path, test_main)?;
+        let config = ResolvedLinkConfig::resolve_with_rsc(
+            dcx,
+            opts,
+            &table,
+            path,
+            test_main,
+            target.rsc_split,
+            target.crate_name,
+            target.rsc_client_specifiers,
+            target.rsc_local_dirs,
+        )?;
         insert_weak_fallbacks(&mut table, &config.opts);
         Some(Self {
             table,
@@ -1410,6 +1537,7 @@ impl<'a> SelectedLane<'a> {
                     &mut prog.core.table,
                     &prog.core.reachable,
                     &prog.core.config.opts,
+                    prog.core.config.devirt_policy,
                 );
                 prog.core.finish_lane(
                     dcx,
@@ -1430,6 +1558,7 @@ impl<'a> SelectedLane<'a> {
                     &mut prog.core.table,
                     &prog.core.reachable,
                     &prog.core.config.opts,
+                    prog.core.config.devirt_policy,
                 );
                 prog.core.finish_lane(
                     dcx,
@@ -1474,6 +1603,7 @@ impl<'a> SelectedLane<'a> {
                     &mut program.core.table,
                     &program.core.reachable,
                     &program.core.config.opts,
+                    program.core.config.devirt_policy,
                     cache_dir.as_deref(),
                     &program.core.cgu_map,
                     program.core.caches,
@@ -1917,15 +2047,25 @@ impl<'a> LoweredProgram<'a> {
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         }
 
-        let opts = self.config.opts;
+        // Reconcile RSC client/server export classification against the post-optimization,
+        // post-facade item graph so devirtualized/inlined hook calls move into the client chunk
+        // cleanly before single-vs-split layout and chunk planning.
+        self.config.reconcile_rsc_after_opt(dcx, &self.table, true);
+
+        let opts = self.config.opts.clone();
         let is_single = matches!(self.config.target, LinkTarget::Single { .. });
         let unit_test_main = if is_single {
             self.test_main.filter(|sym| self.table.contains_key(*sym))
         } else {
             None
         };
-        let is_dev_esm = matches!(self.config.target, LinkTarget::Single { output: Some(_) })
-            && opts.use_dev_modules()
+        let is_dev_esm = matches!(
+            self.config.target,
+            LinkTarget::Single {
+                output: Some(_),
+                ..
+            }
+        ) && opts.use_dev_modules()
             && opts.optimization_report().is_none();
 
         let mut precomputed_box_sym = if is_single
@@ -1980,6 +2120,7 @@ impl<'a> LoweredProgram<'a> {
             let _prof = crate::profile::scope("link.finalize.rereach");
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &opts);
             dedup.retain_reachable(&self.reachable);
+            self.config.reconcile_rsc_after_opt(dcx, &self.table, false);
         }
         if opts.needs_lane_telemetry() {
             self.lane_run.retain_reachable(&self.reachable);
@@ -1991,6 +2132,7 @@ impl<'a> LoweredProgram<'a> {
                 output,
                 shared_name,
                 chunks,
+                rsc_mode,
             } => {
                 debug_assert!(
                     self.test_main.is_none(),
@@ -2005,6 +2147,7 @@ impl<'a> LoweredProgram<'a> {
                     &self.cgu_map,
                     &shared_name,
                     &chunks,
+                    &rsc_mode,
                     label,
                 );
                 let table = convert_table_to_emitted(
@@ -2026,7 +2169,7 @@ impl<'a> LoweredProgram<'a> {
                     },
                 }
             }
-            LinkTarget::Single { output } => {
+            LinkTarget::Single { output, use_client } => {
                 let (stubs, layout) = finalize_single_unit_layout(
                     dcx,
                     &self.table,
@@ -2051,6 +2194,7 @@ impl<'a> LoweredProgram<'a> {
                         caches: self.caches,
                         plan: FinalizedEmitPlan::DevEsm {
                             out_path,
+                            use_client,
                             layout,
                             stubs,
                             reachable: self.reachable,
@@ -2094,6 +2238,7 @@ impl<'a> LoweredProgram<'a> {
                     caches: self.caches,
                     plan: FinalizedEmitPlan::SingleUnit {
                         output,
+                        use_client,
                         layout,
                         stubs,
                         test_main: unit_test_main,
@@ -2525,6 +2670,7 @@ impl FinalizedProgram<'_> {
         match plan {
             FinalizedEmitPlan::DevEsm {
                 out_path,
+                use_client,
                 layout,
                 stubs,
                 reachable,
@@ -2541,6 +2687,7 @@ impl FinalizedProgram<'_> {
                         layout: &layout,
                         out_path,
                         test_main,
+                        use_client,
                         caches,
                     })
                 });
@@ -2596,6 +2743,7 @@ impl FinalizedProgram<'_> {
             }
             FinalizedEmitPlan::SingleUnit {
                 output,
+                use_client,
                 layout,
                 stubs,
                 test_main,
@@ -2607,9 +2755,13 @@ impl FinalizedProgram<'_> {
                 pruned_dropped_items,
                 pruned_dropped_bytes,
             } => {
+                let dest = match output {
+                    Some(path) if use_client => UnitDest::ClientEntryFile(path.to_path_buf()),
+                    other => UnitDest::from_opt_path(other),
+                };
                 let unit = Unit {
                     label: label.to_owned(),
-                    dest: UnitDest::from_opt_path(output),
+                    dest,
                     items: ordered_items(&table, &layout, &stubs),
                     exports: BTreeSet::new(),
                     test_main,
@@ -2712,6 +2864,7 @@ fn resolve(
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
+    let empty_specs = BTreeSet::new();
     resolve_with_inputs(
         dcx,
         opts,
@@ -2723,18 +2876,117 @@ fn resolve(
         },
         ResolveTarget {
             label,
+            crate_name: label,
             path,
             test_main,
             caches: None,
+            rsc_split: crate::env::RscSplitMode::Off,
+            rsc_client_specifiers: &empty_specs,
+            rsc_local_dirs: &[],
+        },
+    )
+}
+
+#[cfg(test)]
+fn resolve_with_rsc_split(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    items: Vec<LinkItem>,
+    label: &str,
+    path: Option<&Path>,
+    rsc_split: bool,
+) -> String {
+    let empty_specs = BTreeSet::new();
+    resolve_with_rsc_mode_and_specs(
+        dcx,
+        opts,
+        sources,
+        items,
+        label,
+        path,
+        crate::env::RscSplitMode::from_bool(rsc_split),
+        &empty_specs,
+        &[],
+    )
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test harness mirrors ResolveTarget fields for RSC split tests"
+)]
+fn resolve_with_rsc_split_and_specs(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    items: Vec<LinkItem>,
+    label: &str,
+    path: Option<&Path>,
+    rsc_split: bool,
+    rsc_client_specifiers: &BTreeSet<String>,
+    rsc_local_dirs: &[PathBuf],
+) -> String {
+    resolve_with_rsc_mode_and_specs(
+        dcx,
+        opts,
+        sources,
+        items,
+        label,
+        path,
+        crate::env::RscSplitMode::from_bool(rsc_split),
+        rsc_client_specifiers,
+        rsc_local_dirs,
+    )
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test harness mirrors ResolveTarget fields for RSC split tests"
+)]
+fn resolve_with_rsc_mode_and_specs(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    items: Vec<LinkItem>,
+    label: &str,
+    path: Option<&Path>,
+    rsc_split: crate::env::RscSplitMode,
+    rsc_client_specifiers: &BTreeSet<String>,
+    rsc_local_dirs: &[PathBuf],
+) -> String {
+    resolve_with_inputs(
+        dcx,
+        opts,
+        sources,
+        LinkInputs::Raw {
+            items,
+            source_ranks: Vec::new(),
+            cgu_map: partition::CguPartitionMap::default(),
+        },
+        ResolveTarget {
+            label,
+            crate_name: label,
+            path,
+            test_main: None,
+            caches: None,
+            rsc_split,
+            rsc_client_specifiers,
+            rsc_local_dirs,
         },
     )
 }
 
 struct ResolveTarget<'a> {
     label: &'a str,
+    crate_name: &'a str,
     path: Option<&'a Path>,
     test_main: Option<&'a str>,
     caches: Option<&'a crate::daemon::LinkCaches>,
+    rsc_split: crate::env::RscSplitMode,
+    rsc_client_specifiers: &'a BTreeSet<String>,
+    rsc_local_dirs: &'a [PathBuf],
 }
 
 /// Whether partitioned ThinLTO linking is active for `opts`, honoring `MIRES_THIN_LTO=on|off`
@@ -2757,14 +3009,7 @@ fn resolve_with_inputs(
     target: ResolveTarget<'_>,
 ) -> String {
     let Some(deduped) = crate::profile::time("link.dedup_items", || {
-        DedupedTable::from_items(
-            dcx,
-            opts,
-            inputs,
-            target.path,
-            target.test_main,
-            target.caches,
-        )
+        DedupedTable::from_items(dcx, opts, inputs, &target)
     }) else {
         return String::new();
     };
@@ -4974,6 +5219,7 @@ assert.strictEqual(get_drops(), 2);
             output,
             shared_name,
             chunks,
+            rsc_mode,
         } = &cfg.target
         else {
             panic!("expected split target");
@@ -4985,6 +5231,7 @@ assert.strictEqual(get_drops(), 2);
             &partition::CguPartitionMap::default(),
             shared_name,
             chunks,
+            rsc_mode,
             "app",
         )
         .expect("plan split program");
@@ -5083,6 +5330,7 @@ assert.strictEqual(get_drops(), 2);
             output,
             shared_name,
             chunks,
+            rsc_mode,
         } = &cfg.target
         else {
             panic!("expected split target");
@@ -5095,6 +5343,7 @@ assert.strictEqual(get_drops(), 2);
             &partition::CguPartitionMap::default(),
             shared_name,
             chunks,
+            rsc_mode,
             "app",
         )
         .expect("plan split program");
@@ -7034,6 +7283,3655 @@ assert.strictEqual(get_drops(), 2);
             "node test_main React-DCE check failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn rsc_test_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mires-rsc-split-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn rsc_test_react_imports() -> (LinkItem, LinkItem) {
+        let mut react_use_state = duplicate(
+            "$__ext_useState",
+            "import { useState as $__ext_useState } from \"react\";\n",
+            Some(1),
+            Some(1),
+        );
+        react_use_state.kind = ItemKind::Import;
+        react_use_state.linkage = Linkage::fixed("$__ext_useState".into());
+        react_use_state.debug_path = "react".to_owned();
+
+        let mut react_jsx = duplicate(
+            "$__ext_jsx",
+            "import { jsx as $__ext_jsx } from \"react/jsx-runtime\";\n",
+            Some(2),
+            Some(2),
+        );
+        react_jsx.kind = ItemKind::Import;
+        react_jsx.linkage = Linkage::fixed("$__ext_jsx".into());
+        react_jsx.debug_path = "react/jsx-runtime".to_owned();
+        (react_use_state, react_jsx)
+    }
+
+    fn rsc_test_dts(
+        rust: &str,
+        params: Vec<mires_jsast::dts::DtsParam>,
+        ret: &str,
+    ) -> mires_jsast::dts::Dts {
+        mires_jsast::dts::Dts {
+            rust: rust.to_owned(),
+            params,
+            ret: ret.to_owned(),
+            throws: None,
+            docs: Vec::new(),
+            types: BTreeMap::new(),
+            type_imports: BTreeSet::new(),
+        }
+    }
+
+    fn rsc_test_base_opts() -> Opts {
+        Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::None)
+            .with_dts(true)
+            .with_source_map(true)
+    }
+
+    fn rsc_test_mixed_items() -> Vec<LinkItem> {
+        use mires_jsast::dts::{
+            try_encode_class_export, try_encode_default_export, ClassExportOp, DtsParam,
+        };
+
+        let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+        let mut ssr_imp = duplicate(
+            "$__ext_renderToString",
+            "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+            Some(3),
+            Some(3),
+        );
+        ssr_imp.kind = ItemKind::Import;
+        ssr_imp.linkage = Linkage::fixed("$__ext_renderToString".into());
+        ssr_imp.debug_path = "react-dom/server".to_owned();
+
+        let mut shared_state = duplicate(
+            "SHARED_STATE",
+            "let SHARED_STATE = { hits: 0 };\n",
+            Some(4),
+            Some(4),
+        );
+        shared_state.kind = ItemKind::Static;
+        shared_state.linkage = Linkage::internal();
+
+        let mut shared_bump = duplicate(
+            "shared_bump",
+            "function shared_bump(delta) { SHARED_STATE.hits += delta; return SHARED_STATE.hits; }\n",
+            Some(5),
+            Some(5),
+        );
+        shared_bump
+            .refs
+            .insert(JsName::new("SHARED_STATE".to_owned()));
+        shared_bump.linkage = Linkage::internal();
+
+        let mut compute_tax = duplicate(
+            "computeTax",
+            "function computeTax(amount) { return shared_bump(1) * 100 + amount; }\n",
+            Some(6),
+            Some(6),
+        );
+        compute_tax
+            .refs
+            .insert(JsName::new("shared_bump".to_owned()));
+        compute_tax.linkage = Linkage::exported("computeTax".into());
+        compute_tax.dts = Some(rsc_test_dts(
+            "pub fn compute_tax(amount: i32) -> i32",
+            vec![DtsParam {
+                name: "amount".to_owned(),
+                ty: "number".to_owned(),
+                optional: false,
+            }],
+            "number",
+        ));
+
+        let mut render_ssr = duplicate(
+            "renderSsr",
+            "function renderSsr() { return $__ext_renderToString($__ext_jsx('p', {})); }\n",
+            Some(7),
+            Some(7),
+        );
+        render_ssr
+            .refs
+            .insert(JsName::new("$__ext_renderToString".to_owned()));
+        render_ssr.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+        render_ssr.linkage = Linkage::exported("renderSsr".into());
+        render_ssr.dts = Some(rsc_test_dts(
+            "pub fn render_ssr() -> String",
+            Vec::new(),
+            "string",
+        ));
+
+        let mut counter_panel = duplicate(
+            "CounterPanel",
+            "function CounterPanel(step) { const s = $__ext_useState(shared_bump(step)); return $__ext_jsx('div', { count: s }); }\n",
+            Some(8),
+            Some(8),
+        );
+        counter_panel
+            .refs
+            .insert(JsName::new("$__ext_useState".to_owned()));
+        counter_panel
+            .refs
+            .insert(JsName::new("$__ext_jsx".to_owned()));
+        counter_panel
+            .refs
+            .insert(JsName::new("shared_bump".to_owned()));
+        counter_panel.linkage = Linkage::exported("CounterPanel".into());
+        counter_panel.map = crate::item::ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: Vec::new(),
+            segments: vec![crate::item::MapSegment {
+                line: 0,
+                col: 0,
+                source: 0,
+                src_line: 20,
+                src_col: 0,
+                name: None,
+            }],
+        };
+        counter_panel.dts = Some(rsc_test_dts(
+            "pub fn CounterPanel(step: i32) -> Element",
+            vec![DtsParam {
+                name: "step".to_owned(),
+                ty: "number".to_owned(),
+                optional: false,
+            }],
+            "unknown",
+        ));
+
+        let mut toggle = duplicate(
+            "Toggle",
+            "function Toggle() { return $__ext_jsx('button', {}); }\n",
+            Some(9),
+            Some(9),
+        );
+        toggle.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+        toggle.linkage = Linkage::exported("Toggle".into());
+        toggle.dts = Some(rsc_test_dts(
+            "pub fn Toggle() -> Element",
+            Vec::new(),
+            "unknown",
+        ));
+
+        let default_wire = try_encode_default_export("App").unwrap();
+        let mut default_app = duplicate(
+            &default_wire,
+            &format!("function {default_wire}() {{ return $__ext_jsx('main', {{}}); }}\n"),
+            Some(10),
+            Some(10),
+        );
+        default_app
+            .refs
+            .insert(JsName::new("$__ext_jsx".to_owned()));
+        default_app.linkage = Linkage::exported(JsName::new(default_wire));
+        default_app.dts = Some(rsc_test_dts(
+            "pub fn App() -> Element",
+            Vec::new(),
+            "unknown",
+        ));
+
+        let cls_ctor = try_encode_class_export("WidgetBox", ClassExportOp::Ctor).unwrap();
+        let mut widget_ctor = duplicate(
+            &cls_ctor,
+            &format!("function {cls_ctor}() {{ return $__ext_jsx('span', {{}}); }}\n"),
+            Some(11),
+            Some(11),
+        );
+        widget_ctor
+            .refs
+            .insert(JsName::new("$__ext_jsx".to_owned()));
+        widget_ctor.linkage = Linkage::exported(JsName::new(cls_ctor));
+        widget_ctor.dts = Some(rsc_test_dts(
+            "pub fn new() -> Self",
+            Vec::new(),
+            "WidgetBox",
+        ));
+
+        vec![
+            react_use_state,
+            react_jsx,
+            ssr_imp,
+            shared_state,
+            shared_bump,
+            compute_tax,
+            render_ssr,
+            counter_panel,
+            toggle,
+            default_app,
+            widget_ctor,
+        ]
+    }
+
+    #[test]
+    fn rsc_split_all_universal_and_all_client_emit_single_module() {
+        use mires_jsast::artifact::VerifiedManifest;
+        use mires_jsast::dts::DtsParam;
+
+        let dir = rsc_test_temp_dir("uniform");
+        let base_opts = rsc_test_base_opts();
+
+        // 1. All-Universal primary module: NO `.client.mjs`, NO `"use client";`.
+        {
+            let sub = dir.join("all_universal");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("pure_pkg.mjs");
+            let mut tax = duplicate(
+                "computeTax",
+                "function computeTax(x) { return x * 0.2; }\n",
+                Some(10),
+                Some(10),
+            );
+            tax.linkage = Linkage::exported("computeTax".into());
+            tax.dts = Some(rsc_test_dts(
+                "pub fn compute_tax(x: f64) -> f64",
+                vec![DtsParam {
+                    name: "x".to_owned(),
+                    ty: "number".to_owned(),
+                    optional: false,
+                }],
+                "number",
+            ));
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![tax],
+                "pure_pkg",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, js.as_bytes()).unwrap();
+            assert!(
+                !js.contains("use client"),
+                "pure module must not be client:\n{js}"
+            );
+            assert!(!sub.join("pure_pkg.client.mjs").exists());
+            assert!(!sub.join("shared.mjs").exists());
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("all-universal manifest verifies");
+        }
+
+        // 2. All-Client primary module: NO `.client.mjs` synthesized (zero extra files).
+        {
+            let sub = dir.join("all_client");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("ui_only.mjs");
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+            let mut panel = duplicate(
+                "CounterPanel",
+                "function CounterPanel() { return $__ext_jsx('div', { v: $__ext_useState(0) }); }\n",
+                Some(11),
+                Some(11),
+            );
+            panel.refs.insert(JsName::new("$__ext_useState".to_owned()));
+            panel.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            panel.linkage = Linkage::exported("CounterPanel".into());
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![react_use_state, react_jsx, panel],
+                "ui_only",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, js.as_bytes()).unwrap();
+            assert!(!sub.join("ui_only.client.mjs").exists());
+            assert!(!sub.join("shared.mjs").exists());
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "all-client primary module must emit leading use client:\n{js}"
+            );
+            assert!(js.contains("CounterPanel"));
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("all-client manifest verifies");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_mixed_barrel_emits_client_boundary_shared_state_unified_dts_and_runs_in_node() {
+        use mires_jsast::artifact::{EntryKind, VerifiedManifest};
+        use std::process::Command;
+
+        let dir = rsc_test_temp_dir("mixed");
+        let base_opts = rsc_test_base_opts();
+        let mixed_sources = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            (0..25)
+                .map(|i| format!("// line {i}\n"))
+                .collect::<String>(),
+        )]);
+
+        for (tag, opts) in [
+            ("mixed_dev_esm", base_opts.clone().with_dev_modules(true)),
+            (
+                "mixed_release_min",
+                base_opts
+                    .with_minify(crate::opts::MinifyMode::All)
+                    .with_comments(false),
+            ),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("mixed_app.mjs");
+
+            let dcx = Sink::new();
+            let barrel_js = resolve_with_rsc_split(
+                &dcx,
+                &opts,
+                &mixed_sources,
+                rsc_test_mixed_items(),
+                "mixed_app",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected linker errors");
+            fs::write(&out_path, barrel_js.as_bytes()).unwrap();
+
+            // Primary barrel: NO `"use client"`, NO `export *`, explicit named + default re-exports.
+            assert!(
+                !barrel_js.starts_with("\"use client\"") && !barrel_js.starts_with("'use client'"),
+                "{tag}: primary barrel must not start with use client:\n{barrel_js}"
+            );
+            assert!(
+                !barrel_js.contains("export *"),
+                "{tag}: primary barrel must NEVER emit `export *`:\n{barrel_js}"
+            );
+            if opts.minify().is_enabled() {
+                assert!(
+                    barrel_js.contains(
+                        "export{CounterPanel,Toggle,WidgetBox}from\"./mixed_app.client.mjs\";"
+                    ),
+                    "{tag}: missing compact named re-exports:\n{barrel_js}"
+                );
+                assert!(
+                    barrel_js.contains("export{default}from\"./mixed_app.client.mjs\";"),
+                    "{tag}: missing compact default re-export:\n{barrel_js}"
+                );
+            } else {
+                assert!(
+                    barrel_js.contains(
+                        "export { CounterPanel, Toggle, WidgetBox } from \"./mixed_app.client.mjs\";"
+                    ),
+                    "{tag}: missing explicit named re-exports:\n{barrel_js}"
+                );
+                assert!(
+                    barrel_js.contains("export { default } from \"./mixed_app.client.mjs\";"),
+                    "{tag}: missing explicit default re-export:\n{barrel_js}"
+                );
+            }
+            assert!(
+                barrel_js.contains("renderSsr") && barrel_js.contains("react-dom/server"),
+                "{tag}: server export must stay on primary barrel:\n{barrel_js}"
+            );
+
+            // Synthesized client chunk starts with `"use client";\n` and has NO `react-dom/server`.
+            let client_path = sub.join("mixed_app.client.mjs");
+            assert!(client_path.is_file(), "{tag}: missing mixed_app.client.mjs");
+            let client_js = fs::read_to_string(&client_path).unwrap();
+            assert!(
+                client_js.starts_with("\"use client\";\n"),
+                "{tag}: client chunk must start with \"use client\";\\n:\n{client_js}"
+            );
+            assert!(
+                !client_js.contains("react-dom/server"),
+                "{tag}: client chunk must not import react-dom/server:\n{client_js}"
+            );
+            assert!(
+                client_js.contains("CounterPanel")
+                    && client_js.contains("Toggle")
+                    && client_js.contains("class WidgetBox"),
+                "{tag}: client chunk must own CounterPanel, Toggle, WidgetBox:\n{client_js}"
+            );
+
+            // Crate-prefixed shared chunk holds `shared_bump` and `SHARED_STATE` with NO `"use client"` and NO React.
+            assert!(
+                !sub.join("shared.mjs").exists(),
+                "{tag}: auto RSC split without user chunks must not write bare shared.mjs"
+            );
+            let shared_js = fs::read_to_string(sub.join("mixed_app.shared.mjs")).unwrap();
+            assert!(
+                !shared_js.contains("use client")
+                    && !shared_js.contains("from \"react\"")
+                    && !shared_js.contains("from \"react/jsx-runtime\""),
+                "{tag}: mixed_app.shared.mjs must be server-safe and free of React imports:\n{shared_js}"
+            );
+
+            // Source map on client chunk maps line 0 (`"use client";\n`) to `<mires generated>`
+            // and shifts `CounterPanel`'s Rust source mapping to its exact generated line index.
+            let client_map: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(sub.join("mixed_app.client.mjs.map")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(client_map["file"], "mixed_app.client.mjs");
+            let sources_arr = client_map["sources"].as_array().unwrap();
+            assert_eq!(sources_arr[0], "<mires generated>");
+            assert!(sources_arr.iter().any(|s| s == "src/lib.rs"));
+            let mappings = client_map["mappings"].as_str().unwrap();
+            let map_lines: Vec<&str> = mappings.split(';').collect();
+            assert_eq!(map_lines[0], "AAAA");
+            let counter_line = client_js
+                .lines()
+                .position(|line| line.contains("function CounterPanel("))
+                .expect("CounterPanel definition line in client_js");
+            assert!(counter_line >= 1);
+            assert_ne!(map_lines[counter_line], "AAAA");
+            assert_eq!(map_lines[counter_line - 1], "AAAA");
+
+            // Unified `.d.mts` on primary declares BOTH server/universal AND client exports.
+            assert!(!sub.join("mixed_app.client.d.mts").exists());
+            assert!(!sub.join("mixed_app.client.d.ts").exists());
+            let dts = fs::read_to_string(sub.join("mixed_app.d.mts")).unwrap();
+            for expected in [
+                "export declare function computeTax(",
+                "export declare function renderSsr(",
+                "export declare function CounterPanel(",
+                "export declare function Toggle(",
+                "export default function App(",
+                "export declare class WidgetBox",
+            ] {
+                assert!(
+                    dts.contains(expected),
+                    "{tag}: unified .d.mts missing `{expected}`:\n{dts}"
+                );
+            }
+
+            // Deployment manifest validates and verifies against exact on-disk bytes & SHA-256.
+            let verified = VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .unwrap_or_else(|err| panic!("{tag}: manifest verification failed: {err}"));
+            let doc = verified.manifest();
+            assert_eq!(doc.entries["mixed_app.client"].kind, EntryKind::Shared);
+            assert_eq!(
+                doc.entries["mixed_app.client"].program,
+                "mixed_app.client.mjs"
+            );
+            assert_eq!(
+                doc.artifacts["mixed_app.mjs"]
+                    .imports
+                    .get("./mixed_app.client.mjs"),
+                Some(&Some("mixed_app.client.mjs".to_owned()))
+            );
+            for exp in [
+                "computeTax",
+                "renderSsr",
+                "CounterPanel",
+                "Toggle",
+                "WidgetBox",
+                "default",
+            ] {
+                assert!(
+                    doc.artifacts["mixed_app.mjs"].exports.contains(exp),
+                    "{tag}: manifest primary exports missing `{exp}`"
+                );
+            }
+
+            // Execute in Node.js with stub `node_modules/{react,react-dom}` to verify ESM syntax,
+            // explicit re-exports, class synthesis, and single shared mutable static state.
+            let nm_react = sub.join("node_modules").join("react");
+            let nm_react_dom = sub.join("node_modules").join("react-dom");
+            fs::create_dir_all(&nm_react).unwrap();
+            fs::create_dir_all(&nm_react_dom).unwrap();
+            fs::write(
+                nm_react.join("package.json"),
+                r#"{"name":"react","type":"module","exports":{".":"./index.mjs","./jsx-runtime":"./jsx-runtime.mjs"}}"#,
+            )
+            .unwrap();
+            fs::write(
+                nm_react.join("index.mjs"),
+                "export function useState(v) { return v; }\n",
+            )
+            .unwrap();
+            fs::write(
+                nm_react.join("jsx-runtime.mjs"),
+                "export function jsx(tag, props) { return { tag, props }; }\n",
+            )
+            .unwrap();
+            fs::write(
+                nm_react_dom.join("package.json"),
+                r#"{"name":"react-dom","type":"module","exports":{"./server":"./server.mjs"}}"#,
+            )
+            .unwrap();
+            fs::write(
+                nm_react_dom.join("server.mjs"),
+                "export function renderToString(el) { return `<${el.tag}/>`; }\n",
+            )
+            .unwrap();
+
+            let runner = sub.join("verify_exec.mjs");
+            fs::write(
+                &runner,
+                "import assert from 'node:assert/strict';\n\
+                 import App, { computeTax, renderSsr, CounterPanel, Toggle, WidgetBox } from './mixed_app.mjs';\n\
+                 assert.equal(computeTax(5), 105);\n\
+                 assert.deepEqual(CounterPanel(2), { tag: 'div', props: { count: 3 } });\n\
+                 assert.equal(computeTax(7), 407);\n\
+                 assert.equal(renderSsr(), '<p/>');\n\
+                 assert.deepEqual(Toggle(), { tag: 'button', props: {} });\n\
+                 assert.deepEqual(App(), { tag: 'main', props: {} });\n\
+                 const wb = new WidgetBox();\n\
+                 assert.deepEqual(wb._ptr, { tag: 'span', props: {} });\n",
+            )
+            .unwrap();
+            let node_out = Command::new("node")
+                .arg(&runner)
+                .output()
+                .expect("spawn node");
+            assert!(
+                node_out.status.success(),
+                "{tag}: node execution failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&node_out.stdout),
+                String::from_utf8_lossy(&node_out.stderr)
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_mixed_with_manual_client_chunk_keeps_shared_chunk_react_free() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("manual_client");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("multi.mjs");
+        let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+        let mut shared_pure = duplicate(
+            "shared_pure",
+            "function shared_pure(x) { return x + 1; }\n",
+            Some(20),
+            Some(20),
+        );
+        shared_pure.linkage = Linkage::internal();
+
+        let mut shared_hook = duplicate(
+            "shared_hook",
+            "function shared_hook(x) { return $__ext_useState(shared_pure(x)); }\n",
+            Some(21),
+            Some(21),
+        );
+        shared_hook
+            .refs
+            .insert(JsName::new("$__ext_useState".to_owned()));
+        shared_hook
+            .refs
+            .insert(JsName::new("shared_pure".to_owned()));
+        shared_hook.linkage = Linkage::internal();
+
+        let mut pure_api = duplicate(
+            "pureApi",
+            "function pureApi(x) { return shared_pure(x); }\n",
+            Some(22),
+            Some(22),
+        );
+        pure_api.refs.insert(JsName::new("shared_pure".to_owned()));
+        pure_api.linkage = Linkage::exported("pureApi".into());
+
+        let mut primary_comp = duplicate(
+            "PrimaryComp",
+            "function PrimaryComp() { return $__ext_jsx('div', { v: shared_hook(1) }); }\n",
+            Some(23),
+            Some(23),
+        );
+        primary_comp
+            .refs
+            .insert(JsName::new("$__ext_jsx".to_owned()));
+        primary_comp
+            .refs
+            .insert(JsName::new("shared_hook".to_owned()));
+        primary_comp.linkage = Linkage::exported("PrimaryComp".into());
+
+        let mut modal_comp = duplicate(
+            "ModalComp",
+            "function ModalComp() { return $__ext_jsx('dialog', { v: shared_hook(2) }); }\n",
+            Some(24),
+            Some(24),
+        );
+        modal_comp.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+        modal_comp
+            .refs
+            .insert(JsName::new("shared_hook".to_owned()));
+        modal_comp.linkage = Linkage::exported("ModalComp".into()).with_chunk("modal".to_owned());
+
+        let dcx = Sink::new();
+        let js = resolve_with_rsc_split(
+            &dcx,
+            &base_opts,
+            &BTreeMap::new(),
+            vec![
+                react_use_state,
+                react_jsx,
+                shared_pure,
+                shared_hook,
+                pure_api,
+                primary_comp,
+                modal_comp,
+            ],
+            "multi",
+            Some(&out_path),
+            true,
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, js.as_bytes()).unwrap();
+        let shared_js = fs::read_to_string(dir.join("multi.shared.mjs")).unwrap();
+        assert!(
+            !dir.join("shared.mjs").exists(),
+            "RSC manual chunk build must namespace default shared chunk as multi.shared.mjs"
+        );
+        assert!(
+            !shared_js.contains("from \"react\"") && !shared_js.contains("shared_hook"),
+            "client-only shared_hook must live in multi.client.mjs, never taint multi.shared.mjs:\n{shared_js}"
+        );
+        let modal_js = fs::read_to_string(dir.join("modal.mjs")).unwrap();
+        assert!(
+            modal_js.contains("./multi.client.mjs"),
+            "manual client chunk should import client-only shared_hook from multi.client.mjs:\n{modal_js}"
+        );
+        VerifiedManifest::read_and_verify(&mires_jsast::artifact::manifest_path(&out_path), &dir)
+            .expect("mixed + manual client manifest verifies");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_classifies_release_direct_react_element_symbols_without_react_imports() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("release_direct_element");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("rel_app.mjs");
+
+        // Release `direct_element` helper: ZERO `react*` imports, only `Symbol.for("react.transitional.element")`.
+        let mut react_el_sym = duplicate(
+            "react_el_sym",
+            "const react_el_sym = Symbol.for(\"react.transitional.element\");\n",
+            Some(30),
+            Some(30),
+        );
+        react_el_sym.kind = ItemKind::Static;
+        react_el_sym.linkage = Linkage::internal();
+
+        let mut render_btn = duplicate(
+            "RenderBtn",
+            "function RenderBtn(label) { return { $$typeof: react_el_sym, type: 'button', key: null, ref: null, props: { children: label } }; }\n",
+            Some(31),
+            Some(31),
+        );
+        render_btn
+            .refs
+            .insert(JsName::new("react_el_sym".to_owned()));
+        render_btn.linkage = Linkage::exported("RenderBtn".into());
+
+        let mut format_greeting = duplicate(
+            "formatServerGreeting",
+            "function formatServerGreeting(name) { return `Hello ${name}`; }\n",
+            Some(32),
+            Some(32),
+        );
+        format_greeting.linkage = Linkage::exported("formatServerGreeting".into());
+
+        let mut ssr_imp = duplicate(
+            "$__ext_renderToString",
+            "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+            Some(33),
+            Some(33),
+        );
+        ssr_imp.kind = ItemKind::Import;
+        ssr_imp.linkage = Linkage::internal();
+        ssr_imp.debug_path = "react-dom/server".to_owned();
+
+        let mut render_ssr = duplicate(
+            "renderSsr",
+            "function renderSsr() { return $__ext_renderToString({ $$typeof: react_el_sym, type: 'p', key: null, ref: null, props: {} }); }\n",
+            Some(34),
+            Some(34),
+        );
+        render_ssr
+            .refs
+            .insert(JsName::new("$__ext_renderToString".to_owned()));
+        render_ssr
+            .refs
+            .insert(JsName::new("react_el_sym".to_owned()));
+        render_ssr.linkage = Linkage::exported("renderSsr".into());
+
+        let dcx = Sink::new();
+        let barrel_js = resolve_with_rsc_split(
+            &dcx,
+            &base_opts,
+            &BTreeMap::new(),
+            vec![
+                react_el_sym,
+                render_btn,
+                format_greeting,
+                ssr_imp,
+                render_ssr,
+            ],
+            "rel_app",
+            Some(&out_path),
+            true,
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, barrel_js.as_bytes()).unwrap();
+
+        let client_path = dir.join("rel_app.client.mjs");
+        assert!(
+            client_path.is_file(),
+            "release direct-element component must synthesize rel_app.client.mjs"
+        );
+        let client_js = fs::read_to_string(&client_path).unwrap();
+        assert!(
+            client_js.starts_with("\"use client\";\n") && client_js.contains("function RenderBtn("),
+            "RenderBtn must live in rel_app.client.mjs:\n{client_js}"
+        );
+        assert!(
+            !client_js.contains("react-dom/server") && !client_js.contains("formatServerGreeting"),
+            "server and universal exports must stay out of rel_app.client.mjs:\n{client_js}"
+        );
+        assert!(
+            barrel_js.contains("export { RenderBtn } from \"./rel_app.client.mjs\";")
+                && barrel_js.contains("function formatServerGreeting(")
+                && barrel_js.contains("function renderSsr("),
+            "barrel must keep pure universal + react-dom/server exports and re-export RenderBtn:\n{barrel_js}"
+        );
+        VerifiedManifest::read_and_verify(&mires_jsast::artifact::manifest_path(&out_path), &dir)
+            .expect("release direct-element RSC manifest verifies");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_two_manual_client_chunks_sharing_react_helper_keep_shared_chunk_react_free() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("two_manual_client_chunks");
+        let base_opts = rsc_test_base_opts();
+
+        // Case A: Mixed primary (`pureApi` + `PrimaryComp` which does NOT call `shared_dialog_hook`)
+        // plus two manual client chunks (`modal` + `drawer`) sharing `shared_dialog_hook`.
+        {
+            let sub = dir.join("with_primary_client");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("app.mjs");
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+            let mut shared_pure = duplicate(
+                "shared_pure",
+                "function shared_pure(x) { return x + 1; }\n",
+                Some(40),
+                Some(40),
+            );
+            shared_pure.linkage = Linkage::internal();
+
+            let mut shared_dialog_hook = duplicate(
+                "shared_dialog_hook",
+                "function shared_dialog_hook(x) { return $__ext_useState(shared_pure(x)); }\n",
+                Some(41),
+                Some(41),
+            );
+            shared_dialog_hook
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            shared_dialog_hook
+                .refs
+                .insert(JsName::new("shared_pure".to_owned()));
+            shared_dialog_hook.linkage = Linkage::internal();
+
+            let mut pure_api = duplicate(
+                "pureApi",
+                "function pureApi(x) { return shared_pure(x); }\n",
+                Some(42),
+                Some(42),
+            );
+            pure_api.refs.insert(JsName::new("shared_pure".to_owned()));
+            pure_api.linkage = Linkage::exported("pureApi".into());
+
+            let mut primary_comp = duplicate(
+                "PrimaryComp",
+                "function PrimaryComp() { return $__ext_jsx('span', {}); }\n",
+                Some(43),
+                Some(43),
+            );
+            primary_comp
+                .refs
+                .insert(JsName::new("$__ext_jsx".to_owned()));
+            primary_comp.linkage = Linkage::exported("PrimaryComp".into());
+
+            let mut modal_comp = duplicate(
+                "ModalComp",
+                "function ModalComp() { return $__ext_jsx('dialog', { v: shared_dialog_hook(1) }); }\n",
+                Some(44),
+                Some(44),
+            );
+            modal_comp.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            modal_comp
+                .refs
+                .insert(JsName::new("shared_dialog_hook".to_owned()));
+            modal_comp.linkage =
+                Linkage::exported("ModalComp".into()).with_chunk("modal".to_owned());
+
+            let mut drawer_comp = duplicate(
+                "DrawerComp",
+                "function DrawerComp() { return $__ext_jsx('aside', { v: shared_dialog_hook(2) }); }\n",
+                Some(45),
+                Some(45),
+            );
+            drawer_comp
+                .refs
+                .insert(JsName::new("$__ext_jsx".to_owned()));
+            drawer_comp
+                .refs
+                .insert(JsName::new("shared_dialog_hook".to_owned()));
+            drawer_comp.linkage =
+                Linkage::exported("DrawerComp".into()).with_chunk("drawer".to_owned());
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![
+                    react_use_state,
+                    react_jsx,
+                    shared_pure,
+                    shared_dialog_hook,
+                    pure_api,
+                    primary_comp,
+                    modal_comp,
+                    drawer_comp,
+                ],
+                "app",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, js.as_bytes()).unwrap();
+
+            let shared_js = fs::read_to_string(sub.join("app.shared.mjs")).unwrap();
+            assert!(!sub.join("shared.mjs").exists());
+            assert!(
+                !shared_js.contains("\"react\"") && !shared_js.contains("shared_dialog_hook"),
+                "app.shared.mjs must stay React-free when modal+drawer share a hook:\n{shared_js}"
+            );
+            let client_js = fs::read_to_string(sub.join("app.client.mjs")).unwrap();
+            assert!(
+                client_js.contains("function shared_dialog_hook("),
+                "shared_dialog_hook should move into app.client.mjs:\n{client_js}"
+            );
+            let modal_js = fs::read_to_string(sub.join("modal.mjs")).unwrap();
+            let drawer_js = fs::read_to_string(sub.join("drawer.mjs")).unwrap();
+            assert!(
+                modal_js.contains("./app.client.mjs") && drawer_js.contains("./app.client.mjs"),
+                "manual client chunks should import shared_dialog_hook from app.client.mjs"
+            );
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("manifest verifies");
+        }
+
+        // Case B: Pure-Universal primary (`pureApi` ONLY, no synthesized `.client.mjs`)
+        // plus two manual client chunks (`modal` + `drawer`) sharing `shared_dialog_hook`.
+        {
+            let sub = dir.join("universal_primary_only");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("app.mjs");
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+            let mut shared_pure = duplicate(
+                "shared_pure",
+                "function shared_pure(x) { return x + 1; }\n",
+                Some(46),
+                Some(46),
+            );
+            shared_pure.linkage = Linkage::internal();
+
+            let mut shared_dialog_hook = duplicate(
+                "shared_dialog_hook",
+                "function shared_dialog_hook(x) { return $__ext_useState(shared_pure(x)); }\n",
+                Some(47),
+                Some(47),
+            );
+            shared_dialog_hook
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            shared_dialog_hook
+                .refs
+                .insert(JsName::new("shared_pure".to_owned()));
+            shared_dialog_hook.linkage = Linkage::internal();
+
+            let mut pure_api = duplicate(
+                "pureApi",
+                "function pureApi(x) { return shared_pure(x); }\n",
+                Some(48),
+                Some(48),
+            );
+            pure_api.refs.insert(JsName::new("shared_pure".to_owned()));
+            pure_api.linkage = Linkage::exported("pureApi".into());
+
+            let mut modal_comp = duplicate(
+                "ModalComp",
+                "function ModalComp() { return $__ext_jsx('dialog', { v: shared_dialog_hook(1) }); }\n",
+                Some(49),
+                Some(49),
+            );
+            modal_comp.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            modal_comp
+                .refs
+                .insert(JsName::new("shared_dialog_hook".to_owned()));
+            modal_comp.linkage =
+                Linkage::exported("ModalComp".into()).with_chunk("modal".to_owned());
+
+            let mut drawer_comp = duplicate(
+                "DrawerComp",
+                "function DrawerComp() { return $__ext_jsx('aside', { v: shared_dialog_hook(2) }); }\n",
+                Some(50),
+                Some(50),
+            );
+            drawer_comp
+                .refs
+                .insert(JsName::new("$__ext_jsx".to_owned()));
+            drawer_comp
+                .refs
+                .insert(JsName::new("shared_dialog_hook".to_owned()));
+            drawer_comp.linkage =
+                Linkage::exported("DrawerComp".into()).with_chunk("drawer".to_owned());
+
+            let dcx = Sink::new();
+            let primary_js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![
+                    react_use_state,
+                    react_jsx,
+                    shared_pure,
+                    shared_dialog_hook,
+                    pure_api,
+                    modal_comp,
+                    drawer_comp,
+                ],
+                "app",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, primary_js.as_bytes()).unwrap();
+
+            let shared_js = fs::read_to_string(sub.join("app.shared.mjs")).unwrap();
+            assert!(!sub.join("shared.mjs").exists());
+            assert!(
+                !shared_js.contains("\"react\"") && !shared_js.contains("shared_dialog_hook"),
+                "app.shared.mjs must have zero react imports:\n{shared_js}"
+            );
+            assert!(
+                !primary_js.contains("\"react\"") && !primary_js.contains("shared.react"),
+                "pureApi primary module must not import react or shared.react:\n{primary_js}"
+            );
+            let shared_react_js = fs::read_to_string(sub.join("app.shared.react.mjs")).unwrap();
+            assert!(
+                shared_react_js.contains("function shared_dialog_hook(")
+                    && !shared_react_js.contains("use client"),
+                "app.shared.react.mjs should hold shared_dialog_hook without use client:\n{shared_react_js}"
+            );
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("manifest verifies");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_server_and_client_sharing_counter_with_universal_isolates_shared_and_avoids_client_proxy(
+    ) {
+        use mires_jsast::artifact::VerifiedManifest;
+        use std::process::Command;
+
+        let dir = rsc_test_temp_dir("server_client_universal_shared_react");
+        let base_opts = rsc_test_base_opts();
+
+        let write_react_stubs = |sub: &Path| {
+            let nm_react = sub.join("node_modules").join("react");
+            let nm_react_dom = sub.join("node_modules").join("react-dom");
+            fs::create_dir_all(&nm_react).unwrap();
+            fs::create_dir_all(&nm_react_dom).unwrap();
+            fs::write(
+                nm_react.join("package.json"),
+                r#"{"name":"react","type":"module","exports":{".":"./index.mjs","./jsx-runtime":"./jsx-runtime.mjs"}}"#,
+            )
+            .unwrap();
+            fs::write(
+                nm_react.join("index.mjs"),
+                "export function useState(v) { return v; }\n",
+            )
+            .unwrap();
+            fs::write(
+                nm_react.join("jsx-runtime.mjs"),
+                "export function jsx(tag, props) { return { tag, props }; }\n",
+            )
+            .unwrap();
+            fs::write(
+                nm_react_dom.join("package.json"),
+                r#"{"name":"react-dom","type":"module","exports":{"./server":"./server.mjs"}}"#,
+            )
+            .unwrap();
+            fs::write(
+                nm_react_dom.join("server.mjs"),
+                "export function renderToString(el) { return `<${el.tag}:${el.props.count}/>`; }\n",
+            )
+            .unwrap();
+        };
+
+        let make_items = |ssr_chunk: Option<&str>| {
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+            let mut ssr_imp = duplicate(
+                "$__ext_renderToString",
+                "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+                Some(60),
+                Some(60),
+            );
+            ssr_imp.kind = ItemKind::Import;
+            ssr_imp.linkage = Linkage::internal();
+            ssr_imp.debug_path = "react-dom/server".to_owned();
+
+            let mut shared_pure = duplicate(
+                "shared_pure",
+                "function shared_pure(x) { return x * 10; }\n",
+                Some(61),
+                Some(61),
+            );
+            shared_pure.linkage = Linkage::internal();
+
+            let mut compute_tax = duplicate(
+                "computeTax",
+                "function computeTax(x) { return shared_pure(x) + 1; }\n",
+                Some(62),
+                Some(62),
+            );
+            compute_tax
+                .refs
+                .insert(JsName::new("shared_pure".to_owned()));
+            compute_tax.linkage = Linkage::exported("computeTax".into());
+
+            let mut counter = duplicate(
+                "Counter",
+                "function Counter(step) { const n = $__ext_useState(shared_pure(step)); return $__ext_jsx('div', { count: n }); }\n",
+                Some(63),
+                Some(63),
+            );
+            counter
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            counter.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            counter.refs.insert(JsName::new("shared_pure".to_owned()));
+            counter.linkage = Linkage::exported("Counter".into());
+
+            let mut render_ssr = duplicate(
+                "renderSsr",
+                "function renderSsr(step) { return $__ext_renderToString(Counter(step)); }\n",
+                Some(64),
+                Some(64),
+            );
+            render_ssr
+                .refs
+                .insert(JsName::new("$__ext_renderToString".to_owned()));
+            render_ssr.refs.insert(JsName::new("Counter".to_owned()));
+            let mut ssr_linkage = Linkage::exported("renderSsr".into());
+            if let Some(chunk) = ssr_chunk {
+                ssr_linkage = ssr_linkage.with_chunk(chunk.to_owned());
+            }
+            render_ssr.linkage = ssr_linkage;
+
+            vec![
+                react_use_state,
+                react_jsx,
+                ssr_imp,
+                shared_pure,
+                compute_tax,
+                counter,
+                render_ssr,
+            ]
+        };
+
+        // Case 1: `computeTax` (Universal) + `Counter` (Client) on primary, `renderSsr` in `chunk = "ssr"`.
+        {
+            let sub = dir.join("ssr_chunk");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("pkg.mjs");
+
+            let dcx = Sink::new();
+            let barrel_js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                make_items(Some("ssr")),
+                "pkg",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, barrel_js.as_bytes()).unwrap();
+
+            let shared_js = fs::read_to_string(sub.join("pkg.shared.mjs")).unwrap();
+            let shared_react_js = fs::read_to_string(sub.join("pkg.shared.react.mjs")).unwrap();
+            let client_js = fs::read_to_string(sub.join("pkg.client.mjs")).unwrap();
+            let ssr_js = fs::read_to_string(sub.join("ssr.mjs")).unwrap();
+
+            assert!(!sub.join("shared.mjs").exists());
+            assert!(
+                !shared_js.contains("\"react\"") && !shared_js.contains("useState"),
+                "pkg.shared.mjs must have zero react imports:\n{shared_js}"
+            );
+            assert!(
+                !barrel_js.contains("\"react\"")
+                    && !barrel_js.contains("shared.react")
+                    && barrel_js.contains("export { Counter } from \"./pkg.client.mjs\";"),
+                "computeTax barrel must not import react or shared.react:\n{barrel_js}"
+            );
+            assert!(
+                !shared_react_js.contains("use client")
+                    && shared_react_js.contains("function Counter("),
+                "pkg.shared.react.mjs must own Counter without use client:\n{shared_react_js}"
+            );
+            assert!(
+                client_js.starts_with("\"use client\";\n")
+                    && client_js.contains("./pkg.shared.react.mjs")
+                    && client_js.contains("export { Counter };"),
+                "pkg.client.mjs must wrap Counter with use client via live re-export:\n{client_js}"
+            );
+            assert!(
+                ssr_js.contains("./pkg.shared.react.mjs") && !ssr_js.contains("./pkg.client.mjs"),
+                "ssr.mjs must import Counter from pkg.shared.react.mjs, never through pkg.client.mjs:\n{ssr_js}"
+            );
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("ssr_chunk manifest verifies");
+
+            write_react_stubs(&sub);
+            let runner = sub.join("verify.mjs");
+            fs::write(
+                &runner,
+                "import assert from 'node:assert/strict';\n\
+                 import { computeTax, Counter } from './pkg.mjs';\n\
+                 import { renderSsr } from './ssr.mjs';\n\
+                 assert.equal(computeTax(3), 31);\n\
+                 assert.deepEqual(Counter(4), { tag: 'div', props: { count: 40 } });\n\
+                 assert.equal(renderSsr(5), '<div:50/>');\n",
+            )
+            .unwrap();
+            let out = Command::new("node").arg(&runner).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Case 2: All three (`computeTax`, `Counter`, `renderSsr`) as primary exports on one barrel.
+        {
+            let sub = dir.join("all_primary");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("pkg.mjs");
+
+            let dcx = Sink::new();
+            let barrel_js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                make_items(None),
+                "pkg",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, barrel_js.as_bytes()).unwrap();
+
+            assert!(
+                !sub.join("shared.mjs").exists() && !sub.join("shared.react.mjs").exists(),
+                "auto RSC split without user chunks must use crate-prefixed shared chunks"
+            );
+            let shared_js = fs::read_to_string(sub.join("pkg.shared.mjs")).unwrap();
+            let shared_react_js = fs::read_to_string(sub.join("pkg.shared.react.mjs")).unwrap();
+            let client_js = fs::read_to_string(sub.join("pkg.client.mjs")).unwrap();
+
+            assert!(
+                !shared_js.contains("\"react\"") && !shared_js.contains("useState"),
+                "pkg.shared.mjs must remain 100% React-free:\n{shared_js}"
+            );
+            assert!(
+                !shared_react_js.contains("use client")
+                    && shared_react_js.contains("function Counter("),
+                "pkg.shared.react.mjs must own Counter without use client:\n{shared_react_js}"
+            );
+            assert!(
+                client_js.starts_with("\"use client\";\n")
+                    && client_js.contains("./pkg.shared.react.mjs")
+                    && client_js.contains("export { Counter };"),
+                "pkg.client.mjs must re-export Counter with use client:\n{client_js}"
+            );
+            assert!(
+                barrel_js.contains("import { Counter } from \"./pkg.shared.react.mjs\";")
+                    && !barrel_js.contains("import { Counter } from \"./pkg.client.mjs\";")
+                    && barrel_js.contains("export { Counter } from \"./pkg.client.mjs\";")
+                    && !barrel_js.contains("export { Counter,")
+                    && !barrel_js.contains(", Counter }"),
+                "primary barrel must call Counter from pkg.shared.react.mjs (never through use client) and only re-export Counter from pkg.client.mjs:\n{barrel_js}"
+            );
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("all_primary manifest verifies");
+
+            write_react_stubs(&sub);
+            let runner = sub.join("verify.mjs");
+            fs::write(
+                &runner,
+                "import assert from 'node:assert/strict';\n\
+                 import { computeTax, Counter, renderSsr } from './pkg.mjs';\n\
+                 assert.equal(computeTax(3), 31);\n\
+                 assert.deepEqual(Counter(4), { tag: 'div', props: { count: 40 } });\n\
+                 assert.equal(renderSsr(5), '<div:50/>');\n",
+            )
+            .unwrap();
+            let out = Command::new("node").arg(&runner).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_all_client_direct_react_element_emits_use_client_and_shifted_source_map() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("all_client_direct_element");
+        let base_opts = rsc_test_base_opts();
+        let sources = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            (0..25)
+                .map(|i| format!("// line {i}\n"))
+                .collect::<String>(),
+        )]);
+
+        let make_direct_btn = || {
+            let mut btn = duplicate(
+                "NoMemoBtn",
+                "function NoMemoBtn(label) {\n  return { $$typeof: Symbol[\"for\"](\"react.transitional.element\"), type: 'button', key: null, ref: null, props: { onClick: () => {}, children: label } };\n}\n",
+                Some(70),
+                Some(70),
+            );
+            btn.map = crate::item::ItemMap {
+                sources: vec!["src/lib.rs".to_owned()],
+                names: Vec::new(),
+                segments: vec![crate::item::MapSegment {
+                    line: 0,
+                    col: 0,
+                    source: 0,
+                    src_line: 10,
+                    src_col: 0,
+                    name: None,
+                }],
+            };
+            btn.linkage = Linkage::exported("NoMemoBtn".into());
+            btn.dts = Some(rsc_test_dts(
+                "pub fn NoMemoBtn(label: String) -> Element",
+                vec![mires_jsast::dts::DtsParam {
+                    name: "label".to_owned(),
+                    ty: "string".to_owned(),
+                    optional: false,
+                }],
+                "unknown",
+            ));
+            btn
+        };
+
+        // 1. Release / single-unit all-client crate with ZERO `"react"` imports emits
+        //    `"use client";\n`, shifted source map, `.d.mts`, and NO `.client.mjs`.
+        {
+            let sub = dir.join("release_single");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("btn_only.mjs");
+            let opts = base_opts
+                .clone()
+                .with_minify(crate::opts::MinifyMode::All)
+                .with_comments(false);
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &opts,
+                &sources,
+                vec![make_direct_btn()],
+                "btn_only",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            fs::write(&out_path, js.as_bytes()).unwrap();
+
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "all-client direct-element primary must emit use client:\n{js}"
+            );
+            assert!(!js.contains("from \"react\""));
+            assert!(!sub.join("btn_only.client.mjs").exists());
+            assert!(sub.join("btn_only.d.mts").is_file());
+
+            let map: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(sub.join("btn_only.mjs.map")).unwrap())
+                    .unwrap();
+            assert_eq!(map["file"], "btn_only.mjs");
+            let map_lines: Vec<&str> = map["mappings"].as_str().unwrap().split(';').collect();
+            assert_eq!(map_lines[0], "AAAA");
+            let btn_line = js
+                .lines()
+                .position(|line| line.contains("function NoMemoBtn("))
+                .expect("NoMemoBtn definition line");
+            assert!(btn_line >= 1);
+            assert_ne!(map_lines[btn_line], "AAAA");
+            assert_eq!(map_lines[btn_line - 1], "AAAA");
+
+            VerifiedManifest::read_and_verify(
+                &mires_jsast::artifact::manifest_path(&out_path),
+                &sub,
+            )
+            .expect("all-client direct-element manifest verifies");
+        }
+
+        // 2. Same crate under `--dev-esm` + `--rsc-split` also emits `"use client";\n`.
+        {
+            let sub = dir.join("dev_esm_single");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("btn_dev.mjs");
+            let opts = base_opts.clone().with_dev_modules(true);
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &opts,
+                &sources,
+                vec![make_direct_btn()],
+                "btn_dev",
+                Some(&out_path),
+                true,
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "dev-esm all-client direct-element entry must emit use client:\n{js}"
+            );
+        }
+
+        // 3. Same crate with `rsc_split = false` emits NO `"use client";`.
+        {
+            let sub = dir.join("rsc_off");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("btn_plain.mjs");
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_split(
+                &dcx,
+                &base_opts,
+                &sources,
+                vec![make_direct_btn()],
+                "btn_plain",
+                Some(&out_path),
+                false,
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(!js.contains("use client"));
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_manual_entry_chunks_tag_direct_react_client_but_never_server_or_universal() {
+        use mires_jsast::artifact::VerifiedManifest;
+
+        let dir = rsc_test_temp_dir("manual_entry_direct_element");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("site.mjs");
+        let sources = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            (0..25)
+                .map(|i| format!("// line {i}\n"))
+                .collect::<String>(),
+        )]);
+
+        let mut pure_api = duplicate(
+            "computeTax",
+            "function computeTax(x) { return x * 0.2; }\n",
+            Some(80),
+            Some(80),
+        );
+        pure_api.linkage = Linkage::exported("computeTax".into());
+
+        let mut modal = duplicate(
+            "ModalDialog",
+            "function ModalDialog(title) {\n  return { $$typeof: Symbol[\"for\"](\"react.transitional.element\"), type: 'dialog', key: null, ref: null, props: { title } };\n}\n",
+            Some(81),
+            Some(81),
+        );
+        modal.map = crate::item::ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: Vec::new(),
+            segments: vec![crate::item::MapSegment {
+                line: 0,
+                col: 0,
+                source: 0,
+                src_line: 14,
+                src_col: 0,
+                name: None,
+            }],
+        };
+        modal.linkage = Linkage::exported("ModalDialog".into()).with_chunk("modal".to_owned());
+        modal.dts = Some(rsc_test_dts(
+            "pub fn ModalDialog(title: String) -> Element",
+            vec![],
+            "unknown",
+        ));
+
+        let mut ssr_imp = duplicate(
+            "$__ext_renderToString",
+            "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+            Some(82),
+            Some(82),
+        );
+        ssr_imp.kind = ItemKind::Import;
+        ssr_imp.linkage = Linkage::internal();
+        ssr_imp.debug_path = "react-dom/server".to_owned();
+
+        let mut render_ssr = duplicate(
+            "renderSsr",
+            "function renderSsr() { return $__ext_renderToString({ $$typeof: Symbol[\"for\"](\"react.transitional.element\"), type: 'p', key: null, ref: null, props: {} }); }\n",
+            Some(83),
+            Some(83),
+        );
+        render_ssr
+            .refs
+            .insert(JsName::new("$__ext_renderToString".to_owned()));
+        render_ssr.linkage = Linkage::exported("renderSsr".into()).with_chunk("ssr".to_owned());
+
+        let mut util_fn = duplicate(
+            "formatMoney",
+            "function formatMoney(n) { return `$${n}`; }\n",
+            Some(84),
+            Some(84),
+        );
+        util_fn.linkage = Linkage::exported("formatMoney".into()).with_chunk("util".to_owned());
+
+        let dcx = Sink::new();
+        let primary_js = resolve_with_rsc_split(
+            &dcx,
+            &base_opts,
+            &sources,
+            vec![pure_api, modal, ssr_imp, render_ssr, util_fn],
+            "site",
+            Some(&out_path),
+            true,
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, primary_js.as_bytes()).unwrap();
+
+        // All-universal primary stays free of `"use client";`.
+        assert!(
+            !primary_js.contains("use client"),
+            "all-universal primary must not emit use client:\n{primary_js}"
+        );
+
+        // Manual client chunk with direct `"react.transitional.element"` (zero `"react"` imports)
+        // emits `"use client";\n`, shifted source map, and its own `.d.mts`.
+        let modal_js = fs::read_to_string(dir.join("modal.mjs")).unwrap();
+        assert!(
+            modal_js.starts_with("\"use client\";\n"),
+            "manual client entry chunk must emit use client:\n{modal_js}"
+        );
+        assert!(!modal_js.contains("from \"react\""));
+        assert!(dir.join("modal.d.mts").is_file());
+        let modal_map: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("modal.mjs.map")).unwrap()).unwrap();
+        let modal_map_lines: Vec<&str> =
+            modal_map["mappings"].as_str().unwrap().split(';').collect();
+        assert_eq!(modal_map_lines[0], "AAAA");
+        let modal_line = modal_js
+            .lines()
+            .position(|line| line.contains("function ModalDialog("))
+            .expect("ModalDialog definition line");
+        assert!(modal_line >= 1);
+        assert_ne!(modal_map_lines[modal_line], "AAAA");
+        assert_eq!(modal_map_lines[modal_line - 1], "AAAA");
+
+        // Server (`react-dom/server`) and universal manual chunks MUST NOT emit `"use client";`.
+        let ssr_js = fs::read_to_string(dir.join("ssr.mjs")).unwrap();
+        assert!(
+            !ssr_js.contains("use client"),
+            "server chunk must not emit use client:\n{ssr_js}"
+        );
+        let util_js = fs::read_to_string(dir.join("util.mjs")).unwrap();
+        assert!(
+            !util_js.contains("use client"),
+            "universal chunk must not emit use client:\n{util_js}"
+        );
+
+        VerifiedManifest::read_and_verify(&mires_jsast::artifact::manifest_path(&out_path), &dir)
+            .expect("manual entry RSC manifest verifies");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_two_workspace_crates_in_shared_out_dir_never_clobber_shared_or_runtime() {
+        use mires_jsast::artifact::VerifiedManifest;
+        use std::process::Command;
+
+        let shared_out = rsc_test_temp_dir("workspace_shared_out");
+        let base_opts = rsc_test_base_opts();
+
+        let build_crate_items = |tag: &str, factor: i32| {
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+            let mut helper = duplicate(
+                "shared_calc",
+                &format!("function shared_calc(x) {{ return x * {factor}; }}\n"),
+                Some(90),
+                Some(90),
+            );
+            helper.linkage = Linkage::internal();
+
+            let mut pure_fn = duplicate(
+                &format!("calc_{tag}"),
+                &format!("function calc_{tag}(x) {{ return shared_calc(x) + 1; }}\n"),
+                Some(91),
+                Some(91),
+            );
+            pure_fn.refs.insert(JsName::new("shared_calc".to_owned()));
+            pure_fn.linkage = Linkage::exported(JsName::new(format!("calc_{tag}")));
+
+            let mut comp = duplicate(
+                &format!("Panel_{tag}"),
+                &format!(
+                    "function Panel_{tag}(x) {{ return $__ext_jsx('div', {{ v: $__ext_useState(shared_calc(x)) }}); }}\n"
+                ),
+                Some(92),
+                Some(92),
+            );
+            comp.refs.insert(JsName::new("$__ext_useState".to_owned()));
+            comp.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            comp.refs.insert(JsName::new("shared_calc".to_owned()));
+            comp.linkage = Linkage::exported(JsName::new(format!("Panel_{tag}")));
+
+            vec![react_use_state, react_jsx, helper, pure_fn, comp]
+        };
+
+        let out_a = shared_out.join("crate_a.mjs");
+        let dcx_a = Sink::new();
+        let js_a = resolve_with_rsc_split(
+            &dcx_a,
+            &base_opts,
+            &BTreeMap::new(),
+            build_crate_items("a", 10),
+            "crate_a",
+            Some(&out_a),
+            true,
+        );
+        assert_eq!(dcx_a.errors(), 0);
+        fs::write(&out_a, js_a.as_bytes()).unwrap();
+
+        let out_b = shared_out.join("crate_b.mjs");
+        let dcx_b = Sink::new();
+        let js_b = resolve_with_rsc_split(
+            &dcx_b,
+            &base_opts,
+            &BTreeMap::new(),
+            build_crate_items("b", 100),
+            "crate_b",
+            Some(&out_b),
+            true,
+        );
+        assert_eq!(dcx_b.errors(), 0);
+        fs::write(&out_b, js_b.as_bytes()).unwrap();
+
+        // Neither crate wrote bare `shared.mjs` or `shared.runtime.mjs`.
+        assert!(!shared_out.join("shared.mjs").exists());
+        assert!(!shared_out.join("shared.runtime.mjs").exists());
+        assert!(shared_out.join("crate_a.shared.mjs").is_file());
+        assert!(shared_out.join("crate_a.client.mjs").is_file());
+        assert!(shared_out.join("crate_b.shared.mjs").is_file());
+        assert!(shared_out.join("crate_b.client.mjs").is_file());
+
+        // Both manifests remain 100% valid after building both crates into the same directory!
+        VerifiedManifest::read_and_verify(
+            &mires_jsast::artifact::manifest_path(&out_a),
+            &shared_out,
+        )
+        .expect("crate_a manifest must stay intact after crate_b builds into same out_dir");
+        VerifiedManifest::read_and_verify(
+            &mires_jsast::artifact::manifest_path(&out_b),
+            &shared_out,
+        )
+        .expect("crate_b manifest must verify");
+
+        // Execute both crates together in Node.js to confirm neither clobbered the other.
+        let nm_react = shared_out.join("node_modules").join("react");
+        fs::create_dir_all(&nm_react).unwrap();
+        fs::write(
+            nm_react.join("package.json"),
+            r#"{"name":"react","type":"module","exports":{".":"./index.mjs","./jsx-runtime":"./jsx-runtime.mjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            nm_react.join("index.mjs"),
+            "export const useState = (v) => v;\n",
+        )
+        .unwrap();
+        fs::write(
+            nm_react.join("jsx-runtime.mjs"),
+            "export const jsx = (tag, props) => ({ tag, props });\n",
+        )
+        .unwrap();
+
+        let runner = shared_out.join("run.mjs");
+        fs::write(
+            &runner,
+            "import assert from 'node:assert/strict';\n\
+             import { calc_a, Panel_a } from './crate_a.mjs';\n\
+             import { calc_b, Panel_b } from './crate_b.mjs';\n\
+             assert.equal(calc_a(3), 31);\n\
+             assert.deepEqual(Panel_a(3), { tag: 'div', props: { v: 30 } });\n\
+             assert.equal(calc_b(3), 301);\n\
+             assert.deepEqual(Panel_b(3), { tag: 'div', props: { v: 300 } });\n",
+        )
+        .unwrap();
+        let out = Command::new("node").arg(&runner).output().unwrap();
+        assert!(
+            out.status.success(),
+            "workspace co-located crates failed in node:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        fs::remove_dir_all(&shared_out).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_honors_js_export_client_local_use_client_modules_and_warns_on_untagged_external() {
+        let dir = rsc_test_temp_dir("client_pin_and_local_directive");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("store_app.mjs");
+
+        // Write a local JS/TSX module starting with `"use client";`.
+        let local_dir = dir.join("local_src");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::write(
+            local_dir.join("client_ctx.tsx"),
+            "// comment before directive\n\"use client\";\nexport function useCtx() { return 1; }\n",
+        )
+        .unwrap();
+
+        let mut imp_zustand = duplicate(
+            "$__ext_useStore",
+            "import { create as $__ext_useStore } from \"zustand\";\n",
+            Some(100),
+            Some(100),
+        );
+        imp_zustand.kind = ItemKind::Import;
+        imp_zustand.linkage = Linkage::internal();
+        imp_zustand.debug_path = "zustand".to_owned();
+
+        let mut imp_local_client = duplicate(
+            "$__ext_useCtx",
+            "import { useCtx as $__ext_useCtx } from \"./client_ctx\";\n",
+            Some(101),
+            Some(101),
+        );
+        imp_local_client.kind = ItemKind::Import;
+        imp_local_client.linkage = Linkage::internal();
+        imp_local_client.debug_path = "./client_ctx".to_owned();
+
+        let mut imp_query = duplicate(
+            "$__ext_useQuery",
+            "import { useQuery as $__ext_useQuery } from \"@tanstack/react-query\";\n",
+            Some(102),
+            Some(102),
+        );
+        imp_query.kind = ItemKind::Import;
+        imp_query.linkage = Linkage::internal();
+        imp_query.debug_path = "@tanstack/react-query".to_owned();
+
+        let mut pure_fn = duplicate(
+            "computeTotal",
+            "function computeTotal(x) { return x + 10; }\n",
+            Some(103),
+            Some(103),
+        );
+        pure_fn.linkage = Linkage::exported("computeTotal".into());
+
+        // Pinned with `#[js_export(client)]` -> must move into `store_app.client.mjs`.
+        let mut pinned_store = duplicate(
+            "usePinnedStore",
+            "function usePinnedStore() { return $__ext_useStore(); }\n",
+            Some(104),
+            Some(104),
+        );
+        pinned_store
+            .refs
+            .insert(JsName::new("$__ext_useStore".to_owned()));
+        pinned_store.linkage = Linkage::exported("usePinnedStore".into())
+            .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned());
+
+        // Calls local `"use client"` module -> automatically classified as Client!
+        let mut local_ctx_fn = duplicate(
+            "readClientCtx",
+            "function readClientCtx() { return $__ext_useCtx(); }\n",
+            Some(105),
+            Some(105),
+        );
+        local_ctx_fn
+            .refs
+            .insert(JsName::new("$__ext_useCtx".to_owned()));
+        local_ctx_fn.linkage = Linkage::exported("readClientCtx".into());
+
+        // Calls third-party `@tanstack/react-query` WITHOUT `#[js_export(client)]` -> stays in
+        // server barrel AND emits an actionable warning suggesting `#[js_export(client)]`.
+        let mut untagged_query = duplicate(
+            "fetchUntagged",
+            "function fetchUntagged() { return $__ext_useQuery(); }\n",
+            Some(106),
+            Some(106),
+        );
+        untagged_query
+            .refs
+            .insert(JsName::new("$__ext_useQuery".to_owned()));
+        untagged_query.linkage = Linkage::exported("fetchUntagged".into());
+
+        let dcx = Sink::new();
+        let empty_specs = BTreeSet::new();
+        let barrel_js = resolve_with_rsc_split_and_specs(
+            &dcx,
+            &base_opts,
+            &BTreeMap::new(),
+            vec![
+                imp_zustand,
+                imp_local_client,
+                imp_query,
+                pure_fn,
+                pinned_store,
+                local_ctx_fn,
+                untagged_query,
+            ],
+            "store_app",
+            Some(&out_path),
+            true,
+            &empty_specs,
+            &[local_dir],
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, barrel_js.as_bytes()).unwrap();
+
+        let client_js = fs::read_to_string(dir.join("store_app.client.mjs")).unwrap();
+        assert!(client_js.starts_with("\"use client\";\n"), "{client_js}");
+        assert!(
+            client_js.contains("usePinnedStore") && client_js.contains("readClientCtx"),
+            "both #[js_export(client)] and local \"use client\" exports must move to client chunk:\n{client_js}"
+        );
+        assert!(
+            !client_js.contains("computeTotal") && !client_js.contains("fetchUntagged"),
+            "pure and untagged exports stay on server barrel:\n{client_js}"
+        );
+        assert!(
+            barrel_js.contains(
+                "export { readClientCtx, usePinnedStore } from \"./store_app.client.mjs\";"
+            ),
+            "barrel must explicitly re-export client symbols:\n{barrel_js}"
+        );
+
+        let warnings = dcx.warning_messages();
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains("fetchUntagged")
+                    && w.contains("@tanstack/react-query")
+                    && w.contains("#[js_export(client)]")
+            }),
+            "expected actionable warning for untagged external export in server barrel, got: {warnings:?}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_reconcile_after_opt_moves_post_opt_hook_edge_into_client_chunk_and_checks_local_paths() {
+        let dir = rsc_test_temp_dir("post_opt_reconcile");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("dyn_app.mjs");
+
+        // 1. Simulate a trait-object / devirtualization scenario: pre-opt, `renderDyn` has NO
+        //    direct ref edge to `concreteHookImpl` (`useState`), so pre-opt `resolve_with_rsc`
+        //    initially sees zero client primary exports (`Single`) while keeping `is_chunked`
+        //    active because client-tainted `concreteHookImpl` exists in `table`.
+        //    Post-opt, devirtualization adds `renderDyn -> concreteHookImpl -> $__ext_useState`.
+        //    `reconcile_rsc_after_opt` must promote `Single` -> `Split` and move `renderDyn` into
+        //    `dyn_app.client.mjs` while keeping `serverHelper` free of React hooks!
+        let mut imp_use_state = duplicate(
+            "$__ext_useState",
+            "import { useState as $__ext_useState } from \"react\";\n",
+            Some(200),
+            Some(200),
+        );
+        imp_use_state.kind = ItemKind::Import;
+        imp_use_state.linkage = Linkage::internal();
+        imp_use_state.debug_path = "react".to_owned();
+
+        let mut concrete_hook_impl = duplicate(
+            "concreteHookImpl",
+            "function concreteHookImpl() { return $__ext_useState(0); }\n",
+            Some(201),
+            Some(201),
+        );
+        concrete_hook_impl
+            .refs
+            .insert(JsName::new("$__ext_useState".to_owned()));
+        concrete_hook_impl.linkage = Linkage::internal();
+
+        let mut server_helper = duplicate(
+            "serverHelper",
+            "function serverHelper(x) { return x + 1; }\n",
+            Some(202),
+            Some(202),
+        );
+        server_helper.linkage = Linkage::exported("serverHelper".into());
+
+        let mut render_dyn = duplicate(
+            "renderDyn",
+            "function renderDyn() { return 0; }\n",
+            Some(203),
+            Some(203),
+        );
+        render_dyn.linkage = Linkage::exported("renderDyn".into());
+
+        let mut table = BTreeMap::new();
+        for item in [imp_use_state, concrete_hook_impl, server_helper, render_dyn] {
+            table.insert(item.name.clone(), item);
+        }
+
+        let dcx = Sink::new();
+        let empty_specs = BTreeSet::new();
+        let mut cfg = ResolvedLinkConfig::resolve_with_rsc(
+            &dcx,
+            &base_opts,
+            &table,
+            Some(&out_path),
+            None,
+            crate::env::RscSplitMode::Auto,
+            "dyn_app",
+            &empty_specs,
+            &[],
+        )
+        .expect("pre-opt resolve_with_rsc must succeed");
+
+        assert!(
+            matches!(
+                cfg.target,
+                LinkTarget::Single {
+                    use_client: false,
+                    ..
+                }
+            ),
+            "pre-opt target should start Single before devirtualization edge is added"
+        );
+        assert!(
+            is_chunked(&cfg.opts, &table),
+            "pre-opt opts must stay chunk-safe when client-tainted impls exist alongside multiple primary exports"
+        );
+
+        // Post-opt devirtualization rewrites `renderDyn` to call `concreteHookImpl` directly.
+        {
+            let rd = table.get_mut("renderDyn").unwrap();
+            rd.js = "function renderDyn() { return concreteHookImpl(); }\n".to_owned();
+            rd.refs.insert(JsName::new("concreteHookImpl".to_owned()));
+        }
+
+        cfg.reconcile_rsc_after_opt(&dcx, &table, true);
+        let LinkTarget::Split {
+            output,
+            shared_name,
+            chunks,
+            rsc_mode,
+        } = &cfg.target
+        else {
+            panic!(
+                "post-opt reconcile must promote Single -> Split when one export gains useState"
+            );
+        };
+
+        let cgu_map = partition::CguPartitionMap::default();
+        let planned = chunks::plan_chunks(
+            &dcx,
+            &cfg.opts,
+            &table,
+            &cgu_map,
+            shared_name,
+            chunks,
+            rsc_mode,
+            "dyn_app",
+        )
+        .expect("plan_chunks must succeed");
+        let mut lex_facts = BTreeMap::new();
+        let mut root_item_ids = BTreeMap::new();
+        let emitted = convert_table_to_emitted(table, &cgu_map, &mut lex_facts, &mut root_item_ids);
+        let lane = compile::LaneRun::default();
+        let (printed, _) = write_chunks(WriteChunksInput {
+            dcx: &dcx,
+            opts: &cfg.opts,
+            sources: &BTreeMap::new(),
+            table: &emitted,
+            output,
+            shared_name,
+            planned: &planned,
+            label: "dyn_app",
+            lane: &lane,
+        })
+        .expect("write_chunks must succeed");
+        assert_eq!(dcx.errors(), 0);
+        assert!(
+            !printed.text.contains("from \"react\"") && !printed.text.starts_with("\"use client\""),
+            "server barrel must stay free of React hooks:\n{}",
+            printed.text
+        );
+        assert!(
+            printed
+                .text
+                .contains("export { renderDyn } from \"./dyn_app.client.mjs\";"),
+            "server barrel must re-export renderDyn from client chunk:\n{}",
+            printed.text
+        );
+        let client_js = fs::read_to_string(dir.join("dyn_app.client.mjs")).unwrap();
+        assert!(client_js.starts_with("\"use client\";\n"), "{client_js}");
+        assert!(client_js.contains("renderDyn"), "{client_js}");
+        assert!(!client_js.contains("serverHelper"), "{client_js}");
+
+        // 2. Normalized relative local specifier matching avoids bare-basename collisions AND
+        //    `#[js_export(client)]` + `react-dom/server` emits a diagnostic warning.
+        let out_path_2 = dir.join("spec_app.mjs");
+        let mut imp_client_norm = duplicate(
+            "$__ext_clientBtn",
+            "import { Btn as $__ext_clientBtn } from \"./ui/sub/../button.tsx\";\n",
+            Some(210),
+            Some(210),
+        );
+        imp_client_norm.kind = ItemKind::Import;
+        imp_client_norm.linkage = Linkage::internal();
+        imp_client_norm.debug_path = "./ui/sub/../button.tsx".to_owned();
+
+        let mut imp_other_btn = duplicate(
+            "$__ext_otherBtn",
+            "import { Btn as $__ext_otherBtn } from \"./server/button.tsx\";\n",
+            Some(211),
+            Some(211),
+        );
+        imp_other_btn.kind = ItemKind::Import;
+        imp_other_btn.linkage = Linkage::internal();
+        imp_other_btn.debug_path = "./server/button.tsx".to_owned();
+
+        let mut imp_ssr = duplicate(
+            "$__ext_renderToString",
+            "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+            Some(212),
+            Some(212),
+        );
+        imp_ssr.kind = ItemKind::Import;
+        imp_ssr.linkage = Linkage::internal();
+        imp_ssr.debug_path = "react-dom/server".to_owned();
+
+        let mut use_client_btn = duplicate(
+            "useClientBtn",
+            "function useClientBtn() { return $__ext_clientBtn(); }\n",
+            Some(213),
+            Some(213),
+        );
+        use_client_btn
+            .refs
+            .insert(JsName::new("$__ext_clientBtn".to_owned()));
+        use_client_btn.linkage = Linkage::exported("useClientBtn".into());
+
+        let mut use_other_btn = duplicate(
+            "useOtherBtn",
+            "function useOtherBtn() { return $__ext_otherBtn(); }\n",
+            Some(214),
+            Some(214),
+        );
+        use_other_btn
+            .refs
+            .insert(JsName::new("$__ext_otherBtn".to_owned()));
+        use_other_btn.linkage = Linkage::exported("useOtherBtn".into());
+
+        let mut conflicting_ssr_client = duplicate(
+            "badClientSsr",
+            "function badClientSsr(el) { return $__ext_renderToString(el); }\n",
+            Some(215),
+            Some(215),
+        );
+        conflicting_ssr_client
+            .refs
+            .insert(JsName::new("$__ext_renderToString".to_owned()));
+        conflicting_ssr_client.linkage = Linkage::exported("badClientSsr".into())
+            .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned());
+
+        let dcx2 = Sink::new();
+        let explicit_specs = BTreeSet::from(["./ui/button.tsx".to_owned()]);
+        let barrel2 = resolve_with_rsc_split_and_specs(
+            &dcx2,
+            &base_opts,
+            &BTreeMap::new(),
+            vec![
+                imp_client_norm,
+                imp_other_btn,
+                imp_ssr,
+                use_client_btn,
+                use_other_btn,
+                conflicting_ssr_client,
+            ],
+            "spec_app",
+            Some(&out_path_2),
+            true,
+            &explicit_specs,
+            &[],
+        );
+        assert_eq!(dcx2.errors(), 0);
+        // `./ui/sub/../button.tsx` matches `./ui/button.tsx` -> client chunk.
+        // `./server/button.tsx` has the same basename `button.tsx` but different relative path -> stays server!
+        // `badClientSsr` reaches `react-dom/server` despite `#[js_export(client)]` -> stays server + warns!
+        assert!(
+            barrel2.contains("export { useClientBtn } from \"./spec_app.client.mjs\";"),
+            "normalized ./ui/sub/../button.tsx must match ./ui/button.tsx:\n{barrel2}"
+        );
+        assert!(
+            !barrel2.contains("useOtherBtn } from \"./spec_app.client.mjs\""),
+            "same-basename ./server/button.tsx must NOT collide with ./ui/button.tsx:\n{barrel2}"
+        );
+        assert!(
+            !barrel2.contains("badClientSsr } from \"./spec_app.client.mjs\""),
+            "react-dom/server export must stay on server side:\n{barrel2}"
+        );
+        let warnings2 = dcx2.warning_messages();
+        assert!(
+            warnings2.iter().any(|w| {
+                w.contains("badClientSsr")
+                    && w.contains("#[js_export(client)]")
+                    && w.contains("react-dom/server")
+            }),
+            "expected warning for #[js_export(client)] reaching react-dom/server, got: {warnings2:?}"
+        );
+
+        // Verify post-opt promotion of `renderDyn` emitted a diagnostic warning in `dcx`.
+        let warnings1 = dcx.warning_messages();
+        assert!(
+            warnings1
+                .iter()
+                .any(|w| w.contains("renderDyn") && w.contains("post-optimization")),
+            "expected post-optimization promotion warning for renderDyn, got: {warnings1:?}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_always_primary_keeps_ui_plus_third_party_hook_as_use_client_and_isolates_manual_chunks()
+    {
+        let dir = rsc_test_temp_dir("always_primary_third_party_hooks");
+        let base_opts = rsc_test_base_opts();
+        let empty_specs = BTreeSet::new();
+
+        // 1. UI component (`react`) + third-party store hook (`zustand`/`swr`) under
+        //    `RscSplitMode::AlwaysPrimary` (`use-client = true`) MUST keep primary `"use client";`
+        //    and MUST NOT split the third-party hook out into a plain server barrel!
+        {
+            let sub = dir.join("ui_plus_zustand");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("store_ui.mjs");
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+            let mut zustand_imp = duplicate(
+                "$__ext_createStore",
+                "import { create as $__ext_createStore } from \"zustand\";\n",
+                Some(220),
+                Some(220),
+            );
+            zustand_imp.kind = ItemKind::Import;
+            zustand_imp.linkage = Linkage::internal();
+            zustand_imp.debug_path = "zustand".to_owned();
+
+            let mut dialog = duplicate(
+                "Dialog",
+                "function Dialog() { const [open] = $__ext_useState(false); return $__ext_jsx('dialog', { open }); }\n",
+                Some(221),
+                Some(221),
+            );
+            dialog
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            dialog.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            dialog.linkage = Linkage::exported("Dialog".into());
+
+            let mut use_store = duplicate(
+                "useAppStore",
+                "function useAppStore(sel) { return $__ext_createStore(sel); }\n",
+                Some(222),
+                Some(222),
+            );
+            use_store
+                .refs
+                .insert(JsName::new("$__ext_createStore".to_owned()));
+            use_store.linkage = Linkage::exported("useAppStore".into());
+
+            let dcx = Sink::new();
+            let js = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![react_use_state, react_jsx, zustand_imp, dialog, use_store],
+                "store_ui",
+                Some(&out_path),
+                crate::env::RscSplitMode::AlwaysPrimary,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(
+                js.starts_with("\"use client\";\n"),
+                "AlwaysPrimary must emit use client on UI + zustand primary:\n{js}"
+            );
+            assert!(
+                js.contains("function Dialog(") && js.contains("function useAppStore("),
+                "AlwaysPrimary must keep both Dialog and useAppStore in primary:\n{js}"
+            );
+            assert!(
+                !sub.join("store_ui.client.mjs").exists(),
+                "AlwaysPrimary must not synthesize store_ui.client.mjs for UI + zustand crate"
+            );
+        }
+
+        // 2. Under `AlwaysPrimary`, primary with `react-dom/server` + `Dialog` STILL splits so
+        //    SSR code never gets `"use client";`.
+        {
+            let sub = dir.join("ui_plus_ssr");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("ssr_ui.mjs");
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+            let mut ssr_imp = duplicate(
+                "$__ext_renderToString",
+                "import { renderToString as $__ext_renderToString } from \"react-dom/server\";\n",
+                Some(225),
+                Some(225),
+            );
+            ssr_imp.kind = ItemKind::Import;
+            ssr_imp.linkage = Linkage::internal();
+            ssr_imp.debug_path = "react-dom/server".to_owned();
+
+            let mut dialog = duplicate(
+                "Dialog",
+                "function Dialog() { const [open] = $__ext_useState(false); return $__ext_jsx('dialog', { open }); }\n",
+                Some(226),
+                Some(226),
+            );
+            dialog
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            dialog.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            dialog.linkage = Linkage::exported("Dialog".into());
+
+            let mut render_ssr = duplicate(
+                "renderSsr",
+                "function renderSsr() { return $__ext_renderToString({}); }\n",
+                Some(227),
+                Some(227),
+            );
+            render_ssr
+                .refs
+                .insert(JsName::new("$__ext_renderToString".to_owned()));
+            render_ssr.linkage = Linkage::exported("renderSsr".into());
+
+            let dcx = Sink::new();
+            let barrel = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![react_use_state, react_jsx, ssr_imp, dialog, render_ssr],
+                "ssr_ui",
+                Some(&out_path),
+                crate::env::RscSplitMode::AlwaysPrimary,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(
+                !barrel.starts_with("\"use client\""),
+                "primary with react-dom/server must stay server-safe under AlwaysPrimary:\n{barrel}"
+            );
+            assert!(sub.join("ssr_ui.client.mjs").is_file());
+        }
+
+        // 3. Under `AlwaysPrimary`, pure-Universal primary alongside an explicit manual client
+        //    chunk keeps primary plain (matching existing manual chunk isolation).
+        {
+            let sub = dir.join("manual_client_chunk");
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("man_ui.mjs");
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+
+            let mut pure_api = duplicate(
+                "serverOnly",
+                "function serverOnly(x) { return x * 2; }\n",
+                Some(228),
+                Some(228),
+            );
+            pure_api.linkage = Linkage::exported("serverOnly".into());
+
+            let mut widget = duplicate(
+                "Widget",
+                "function Widget() { const [n] = $__ext_useState(0); return $__ext_jsx('div', { n }); }\n",
+                Some(229),
+                Some(229),
+            );
+            widget
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            widget.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            widget.linkage = Linkage::exported("Widget".into()).with_chunk("widget".to_owned());
+
+            let dcx = Sink::new();
+            let primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &base_opts,
+                &BTreeMap::new(),
+                vec![react_use_state, react_jsx, pure_api, widget],
+                "man_ui",
+                Some(&out_path),
+                crate::env::RscSplitMode::AlwaysPrimary,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0);
+            assert!(
+                !primary.starts_with("\"use client\""),
+                "pure-server primary alongside manual client chunk must stay plain:\n{primary}"
+            );
+            let widget_js = fs::read_to_string(sub.join("widget.mjs")).unwrap();
+            assert!(widget_js.starts_with("\"use client\";\n"), "{widget_js}");
+        }
+
+        // 4. Two `use-client` crates with manual chunks in the same `out_dir` MUST emit
+        //    crate-namespaced `<crate>.shared.mjs` without overwriting each other's `shared.mjs`.
+        {
+            let shared_out = dir.join("two_manual_crates");
+            fs::create_dir_all(&shared_out).unwrap();
+            let make_manual_crate = |crate_label: &str, chunk_name: &str, base_id: u64| {
+                let (react_use_state, react_jsx) = rsc_test_react_imports();
+                let mut helper = duplicate(
+                    "shared_calc",
+                    &format!("function shared_calc(x) {{ return x + {base_id}; }}\n"),
+                    Some(base_id),
+                    Some(base_id),
+                );
+                helper.linkage = Linkage::internal();
+                let mut primary_fn = duplicate(
+                    "serverApi",
+                    "function serverApi(x) { return shared_calc(x); }\n",
+                    Some(base_id + 1),
+                    Some(base_id + 1),
+                );
+                primary_fn
+                    .refs
+                    .insert(JsName::new("shared_calc".to_owned()));
+                primary_fn.linkage = Linkage::exported("serverApi".into());
+                let mut chunk_comp = duplicate(
+                    "ClientChunk",
+                    "function ClientChunk() { const [n] = $__ext_useState(shared_calc(1)); return $__ext_jsx('div', { n }); }\n",
+                    Some(base_id + 2),
+                    Some(base_id + 2),
+                );
+                chunk_comp
+                    .refs
+                    .insert(JsName::new("$__ext_useState".to_owned()));
+                chunk_comp.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+                chunk_comp
+                    .refs
+                    .insert(JsName::new("shared_calc".to_owned()));
+                chunk_comp.linkage =
+                    Linkage::exported("ClientChunk".into()).with_chunk(chunk_name.to_owned());
+
+                let out_path = shared_out.join(format!("{crate_label}.mjs"));
+                let dcx = Sink::new();
+                let js = resolve_with_rsc_mode_and_specs(
+                    &dcx,
+                    &base_opts,
+                    &BTreeMap::new(),
+                    vec![react_use_state, react_jsx, helper, primary_fn, chunk_comp],
+                    crate_label,
+                    Some(&out_path),
+                    crate::env::RscSplitMode::Auto,
+                    &empty_specs,
+                    &[],
+                );
+                assert_eq!(dcx.errors(), 0);
+                fs::write(&out_path, js.as_bytes()).unwrap();
+            };
+
+            make_manual_crate("crate_one", "widget_a", 240);
+            make_manual_crate("crate_two", "widget_b", 250);
+
+            assert!(!shared_out.join("shared.mjs").exists());
+            let shared_one = fs::read_to_string(shared_out.join("crate_one.shared.mjs")).unwrap();
+            let shared_two = fs::read_to_string(shared_out.join("crate_two.shared.mjs")).unwrap();
+            assert!(shared_one.contains("240"), "{shared_one}");
+            assert!(shared_two.contains("250"), "{shared_two}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct RscDynParityCtx {
+        interns: std::sync::Arc<crate::jir::interns::Interns>,
+        trait_def: crate::jir::semantic::DefinitionId,
+        t_i32: crate::jir::semantic::TypeId,
+        t_fixed: crate::jir::semantic::TypeId,
+        t_hook: crate::jir::semantic::TypeId,
+        t_dyn: crate::jir::semantic::TypeId,
+        t_ref_dyn: crate::jir::semantic::TypeId,
+        t_ref_fixed: crate::jir::semantic::TypeId,
+        t_ref_hook: crate::jir::semantic::TypeId,
+        s_eval: crate::jir::interns::StrId,
+        s_fixed_compute: crate::jir::interns::StrId,
+        s_hook_compute: crate::jir::interns::StrId,
+        s_fixed_total: crate::jir::interns::StrId,
+        s_live_panel: crate::jir::interns::StrId,
+        s_use_state: crate::jir::interns::StrId,
+        s_jsx: crate::jir::interns::StrId,
+        s_vt_fixed: crate::jir::interns::StrId,
+        s_vt_hook: crate::jir::interns::StrId,
+    }
+
+    fn rsc_dyn_parity_ctx() -> RscDynParityCtx {
+        use crate::jir::interns::Interns;
+        use crate::jir::semantic::{DefinitionId, TypeId};
+        use crate::jir::types::{
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor,
+            TypeKind,
+        };
+        use mires_object::index_vec::IndexVec;
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+        let mut interns = Interns::new();
+        let s_eval = interns.intern_str("eval_pricer");
+        let s_fixed_compute = interns.intern_str("fixed_compute");
+        let s_hook_compute = interns.intern_str("hook_compute");
+        let s_fixed_total = interns.intern_str("fixedTotal");
+        let s_live_panel = interns.intern_str("LivePanel");
+        let s_use_state = interns.intern_str("$__ext_useState");
+        let s_jsx = interns.intern_str("$__ext_jsx");
+        let s_vt_fixed = interns.intern_str("vt_fixed");
+        let s_vt_hook = interns.intern_str("vt_hook");
+
+        let trait_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 9001,
+        };
+        let t_i32 = TypeId(1);
+        let t_fixed = TypeId(2);
+        let t_hook = TypeId(3);
+        let t_dyn = TypeId(4);
+        let t_ref_dyn = TypeId(5);
+        let t_ref_fixed = TypeId(6);
+        let t_ref_hook = TypeId(7);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_i32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_i32)
+            },
+        });
+        for (ty, hash) in [(t_fixed, 9002u64), (t_hook, 9003u64)] {
+            interns.intern_type(TypeDescriptor {
+                id: ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: crate::jir::types::NominalAbi::Rust,
+                    boundary: crate::jir::types::PinnedBoundary::None,
+                    kind: crate::jir::types::AdtKind::Struct {
+                        name: s_eval,
+                        fields: IndexVec::new(),
+                        meta: crate::jir::types::StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::zst(),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(ty)
+                },
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_dyn)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_dyn,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_dyn,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatDyn),
+                ..JsFacts::plain(t_ref_dyn)
+            },
+        });
+        for (ref_ty, pointee) in [(t_ref_fixed, t_fixed), (t_ref_hook, t_hook)] {
+            interns.intern_type(TypeDescriptor {
+                id: ref_ty,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Thin),
+                    ..JsFacts::plain(ref_ty)
+                },
+            });
+        }
+        RscDynParityCtx {
+            interns: Arc::new(interns),
+            trait_def,
+            t_i32,
+            t_fixed,
+            t_hook,
+            t_dyn,
+            t_ref_dyn,
+            t_ref_fixed,
+            t_ref_hook,
+            s_eval,
+            s_fixed_compute,
+            s_hook_compute,
+            s_fixed_total,
+            s_live_panel,
+            s_use_state,
+            s_jsx,
+            s_vt_fixed,
+            s_vt_hook,
+        }
+    }
+
+    struct RscDynCallerSpec<'a> {
+        name: &'a str,
+        sym: crate::jir::interns::StrId,
+        id: crate::jir::semantic::ItemId,
+        concrete_ty: crate::jir::semantic::TypeId,
+        ref_ty: crate::jir::semantic::TypeId,
+        vt_name: &'a str,
+        extra_jsx: bool,
+    }
+
+    impl RscDynParityCtx {
+        fn id_of(local_hash: u64) -> crate::jir::semantic::ItemId {
+            crate::jir::semantic::ItemId {
+                definition: crate::jir::semantic::DefinitionId {
+                    crate_id: 1,
+                    local_hash,
+                },
+                instantiation: 0,
+            }
+        }
+
+        fn item(
+            &self,
+            name: &str,
+            item_id: crate::jir::semantic::ItemId,
+            origin_sym: crate::jir::interns::StrId,
+            linkage: Linkage,
+            refs: BTreeSet<JsName>,
+            body: crate::jir::semantic::Body,
+        ) -> LinkItem {
+            use crate::item::LinkJir;
+            use crate::jir::origin::OriginTable;
+            use crate::jir::summary::{ItemSummary, ThinSummary};
+            use std::sync::Arc;
+
+            let kind = match &body {
+                crate::jir::semantic::Body::Function(_) => ItemKind::Fn,
+                crate::jir::semantic::Body::Vtable(_) => ItemKind::Vtable,
+                crate::jir::semantic::Body::Static(_) => ItemKind::Static,
+            };
+            let thin = ThinSummary::of(&body, &self.interns);
+            let deps: Vec<JsName> = refs.iter().cloned().collect();
+            let js_name = JsName::new(name.to_owned());
+            LinkItem {
+                name: js_name.clone(),
+                kind,
+                js: String::new(),
+                refs,
+                zombies: Vec::new(),
+                linkage: linkage.clone(),
+                debug_path: String::new(),
+                crate_name: "parity_app".to_owned(),
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                synthesized: None,
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(js_name, Some(item_id))
+                        .with_kind(kind)
+                        .with_linkage(linkage)
+                        .with_deps(deps)
+                        .with_thin(Some(thin)),
+                    body,
+                    OriginTable::empty(origin_sym),
+                    Arc::clone(&self.interns),
+                ),
+            }
+        }
+
+        fn caller(&self, spec: RscDynCallerSpec<'_>) -> LinkItem {
+            use crate::jir::origin::CallerLocation;
+            use crate::jir::semantic::{
+                AbiSignature, BasicBlock, BlockId, Body, BodySemantic, BorrowKind, Call,
+                CallSemantic, Callee, CastKind, Constant, DefinitionId, DirectItemRef, FnBody,
+                InlineHint, Local, LocalId, LocalRole, Operand, OperandKind, Place, Rvalue,
+                Signature, Statement, StatementKind, Terminator, TypeId, Unwind,
+            };
+            use mires_object::index_vec::IndexVec;
+
+            let local_place = |local: LocalId, ty: TypeId| Place {
+                local,
+                projection: Vec::new(),
+                ty,
+            };
+            let mut blocks = vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: local_place(LocalId(1), spec.concrete_ty),
+                            value: Rvalue::Use(Operand {
+                                ty: spec.concrete_ty,
+                                kind: OperandKind::Constant(Constant::ZeroSized),
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: local_place(LocalId(2), spec.ref_ty),
+                            value: Rvalue::Reference {
+                                kind: BorrowKind::Shared,
+                                place: local_place(LocalId(1), spec.concrete_ty),
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: local_place(LocalId(3), self.t_ref_dyn),
+                            value: Rvalue::Cast {
+                                kind: CastKind::PointerCoercion,
+                                value: Operand {
+                                    ty: spec.ref_ty,
+                                    kind: OperandKind::Move(local_place(LocalId(2), spec.ref_ty)),
+                                },
+                                result: self.t_ref_dyn,
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: Self::id_of(14),
+                        link_name: self.s_eval,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: self.t_ref_dyn,
+                        kind: OperandKind::Move(local_place(LocalId(3), self.t_ref_dyn)),
+                    }],
+                    destination: local_place(
+                        LocalId(if spec.extra_jsx { 4 } else { 0 }),
+                        self.t_i32,
+                    ),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            }];
+            let mut locals = vec![
+                Local {
+                    ty: self.t_i32,
+                    role: LocalRole::Return,
+                },
+                Local {
+                    ty: spec.concrete_ty,
+                    role: LocalRole::Temporary,
+                },
+                Local {
+                    ty: spec.ref_ty,
+                    role: LocalRole::Temporary,
+                },
+                Local {
+                    ty: self.t_ref_dyn,
+                    role: LocalRole::Temporary,
+                },
+            ];
+            if spec.extra_jsx {
+                locals.push(Local {
+                    ty: self.t_i32,
+                    role: LocalRole::Temporary,
+                });
+                blocks.push(BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 9998,
+                            },
+                            symbol: self.s_jsx,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            ty: self.t_i32,
+                            kind: OperandKind::Copy(local_place(LocalId(4), self.t_i32)),
+                        }],
+                        destination: local_place(LocalId(0), self.t_i32),
+                        target: Some(BlockId(2)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                    }),
+                });
+            }
+            blocks.push(BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            });
+            let body = Body::Function(FnBody {
+                item: spec.id,
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: self.t_i32,
+                    abi: AbiSignature {
+                        parameters: 0,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+                locals: IndexVec::from(locals),
+                blocks: IndexVec::from(blocks),
+            });
+            let mut refs = BTreeSet::from([
+                JsName::new("eval_pricer".to_owned()),
+                JsName::new(spec.vt_name.to_owned()),
+            ]);
+            if spec.extra_jsx {
+                refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            }
+            self.item(
+                spec.name,
+                spec.id,
+                spec.sym,
+                Linkage::exported(spec.name.into()),
+                refs,
+                body,
+            )
+        }
+
+        fn concrete_methods_and_vtables(&self) -> Vec<LinkItem> {
+            use crate::jir::origin::CallerLocation;
+            use crate::jir::semantic::{
+                AbiSignature, BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic, Callee,
+                Constant, DefinitionId, DirectItemRef, FnBody, InlineHint, Local, LocalId,
+                LocalRole, Operand, OperandKind, Place, Rvalue, Signature, Statement,
+                StatementKind, Terminator, TypeId, Unwind, VtableBody, VtableMethod,
+            };
+            use crate::jir::types::IntWidth;
+            use mires_object::index_vec::IndexVec;
+            use std::num::NonZeroU64;
+
+            let align1 = NonZeroU64::new(1).unwrap();
+            let local_place = |local: LocalId, ty: TypeId| Place {
+                local,
+                projection: Vec::new(),
+                ty,
+            };
+            let never_abi = AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::Never,
+            };
+            let fixed_compute = self.item(
+                "fixed_compute",
+                Self::id_of(10),
+                self.s_fixed_compute,
+                Linkage::internal(),
+                BTreeSet::new(),
+                Body::Function(FnBody {
+                    item: Self::id_of(10),
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![self.t_ref_fixed],
+                        result: self.t_i32,
+                        abi: never_abi,
+                    },
+                    locals: IndexVec::from(vec![
+                        Local {
+                            ty: self.t_i32,
+                            role: LocalRole::Return,
+                        },
+                        Local {
+                            ty: self.t_ref_fixed,
+                            role: LocalRole::Argument,
+                        },
+                    ]),
+                    blocks: IndexVec::from(vec![BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: local_place(LocalId(0), self.t_i32),
+                                value: Rvalue::Use(Operand {
+                                    ty: self.t_i32,
+                                    kind: OperandKind::Constant(Constant::Scalar {
+                                        bits: 42,
+                                        width: IntWidth::W32,
+                                    }),
+                                }),
+                            },
+                        }],
+                        terminator: Terminator::Return,
+                    }]),
+                }),
+            );
+            let hook_compute = self.item(
+                "hook_compute",
+                Self::id_of(11),
+                self.s_hook_compute,
+                Linkage::internal(),
+                BTreeSet::from([JsName::new("$__ext_useState".to_owned())]),
+                Body::Function(FnBody {
+                    item: Self::id_of(11),
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![self.t_ref_hook],
+                        result: self.t_i32,
+                        abi: never_abi,
+                    },
+                    locals: IndexVec::from(vec![
+                        Local {
+                            ty: self.t_i32,
+                            role: LocalRole::Return,
+                        },
+                        Local {
+                            ty: self.t_ref_hook,
+                            role: LocalRole::Argument,
+                        },
+                    ]),
+                    blocks: IndexVec::from(vec![
+                        BasicBlock {
+                            cleanup: false,
+                            statements: Vec::new(),
+                            terminator: Terminator::Call(Call {
+                                callee: Callee::Foreign {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 9999,
+                                    },
+                                    symbol: self.s_use_state,
+                                },
+                                semantic: CallSemantic::Ordinary,
+                                arguments: vec![Operand {
+                                    ty: self.t_i32,
+                                    kind: OperandKind::Constant(Constant::Scalar {
+                                        bits: 7,
+                                        width: IntWidth::W32,
+                                    }),
+                                }],
+                                destination: local_place(LocalId(0), self.t_i32),
+                                target: Some(BlockId(1)),
+                                unwind: Unwind::Continue,
+                                track_caller: CallerLocation::None,
+                            }),
+                        },
+                        BasicBlock {
+                            cleanup: false,
+                            statements: Vec::new(),
+                            terminator: Terminator::Return,
+                        },
+                    ]),
+                }),
+            );
+            let vt_fixed = self.item(
+                "vt_fixed",
+                Self::id_of(12),
+                self.s_vt_fixed,
+                Linkage::internal(),
+                BTreeSet::from([JsName::new("fixed_compute".to_owned())]),
+                Body::Vtable(VtableBody {
+                    item: Self::id_of(12),
+                    concrete: self.t_fixed,
+                    trait_ref: Some(self.trait_def),
+                    drop_in_place: None,
+                    size: 0,
+                    align: align1,
+                    methods: vec![VtableMethod::Method(DirectItemRef {
+                        item: Self::id_of(10),
+                        link_name: self.s_fixed_compute,
+                    })],
+                }),
+            );
+            let vt_hook = self.item(
+                "vt_hook",
+                Self::id_of(13),
+                self.s_vt_hook,
+                Linkage::internal(),
+                BTreeSet::from([JsName::new("hook_compute".to_owned())]),
+                Body::Vtable(VtableBody {
+                    item: Self::id_of(13),
+                    concrete: self.t_hook,
+                    trait_ref: Some(self.trait_def),
+                    drop_in_place: None,
+                    size: 0,
+                    align: align1,
+                    methods: vec![VtableMethod::Method(DirectItemRef {
+                        item: Self::id_of(11),
+                        link_name: self.s_hook_compute,
+                    })],
+                }),
+            );
+            vec![fixed_compute, hook_compute, vt_fixed, vt_hook]
+        }
+
+        fn eval_pricer(&self) -> LinkItem {
+            use crate::jir::origin::CallerLocation;
+            use crate::jir::semantic::{
+                AbiSignature, BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic, Callee,
+                FnBody, InlineHint, Local, LocalId, LocalRole, Operand, OperandKind, Place,
+                Signature, Terminator, TypeId, Unwind,
+            };
+            use mires_object::index_vec::IndexVec;
+
+            let local_place = |local: LocalId, ty: TypeId| Place {
+                local,
+                projection: Vec::new(),
+                ty,
+            };
+            self.item(
+                "eval_pricer",
+                Self::id_of(14),
+                self.s_eval,
+                Linkage::internal(),
+                BTreeSet::new(),
+                Body::Function(FnBody {
+                    item: Self::id_of(14),
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![self.t_ref_dyn],
+                        result: self.t_i32,
+                        abi: AbiSignature {
+                            parameters: 1,
+                            spread: None,
+                            caller_location: false,
+                            inline: InlineHint::Never,
+                        },
+                    },
+                    locals: IndexVec::from(vec![
+                        Local {
+                            ty: self.t_i32,
+                            role: LocalRole::Return,
+                        },
+                        Local {
+                            ty: self.t_ref_dyn,
+                            role: LocalRole::Argument,
+                        },
+                    ]),
+                    blocks: IndexVec::from(vec![
+                        BasicBlock {
+                            cleanup: false,
+                            statements: Vec::new(),
+                            terminator: Terminator::Call(Call {
+                                callee: Callee::Virtual {
+                                    slot: 3,
+                                    receiver: self.t_dyn,
+                                },
+                                semantic: CallSemantic::Ordinary,
+                                arguments: vec![Operand {
+                                    ty: self.t_ref_dyn,
+                                    kind: OperandKind::Copy(local_place(
+                                        LocalId(1),
+                                        self.t_ref_dyn,
+                                    )),
+                                }],
+                                destination: local_place(LocalId(0), self.t_i32),
+                                target: Some(BlockId(1)),
+                                unwind: Unwind::Continue,
+                                track_caller: CallerLocation::None,
+                            }),
+                        },
+                        BasicBlock {
+                            cleanup: false,
+                            statements: Vec::new(),
+                            terminator: Terminator::Return,
+                        },
+                    ]),
+                }),
+            )
+        }
+    }
+
+    fn rsc_dyn_parity_program_items() -> Vec<LinkItem> {
+        use crate::item::LinkJir;
+
+        let ctx = rsc_dyn_parity_ctx();
+        let (mut react_use_state, mut react_jsx) = rsc_test_react_imports();
+        react_use_state.jir = LinkJir::default();
+        react_jsx.jir = LinkJir::default();
+        let mut rt_item = duplicate("__rt", "", Some(90), Some(90));
+        rt_item.kind = ItemKind::Import;
+        rt_item.linkage = Linkage::internal();
+        rt_item.jir = LinkJir::default();
+
+        let mut items = vec![rt_item, react_use_state, react_jsx];
+        items.extend(ctx.concrete_methods_and_vtables());
+        items.push(ctx.eval_pricer());
+        items.push(ctx.caller(RscDynCallerSpec {
+            name: "fixedTotal",
+            sym: ctx.s_fixed_total,
+            id: RscDynParityCtx::id_of(15),
+            concrete_ty: ctx.t_fixed,
+            ref_ty: ctx.t_ref_fixed,
+            vt_name: "vt_fixed",
+            extra_jsx: false,
+        }));
+        items.push(ctx.caller(RscDynCallerSpec {
+            name: "LivePanel",
+            sym: ctx.s_live_panel,
+            id: RscDynParityCtx::id_of(16),
+            concrete_ty: ctx.t_hook,
+            ref_ty: ctx.t_ref_hook,
+            vt_name: "vt_hook",
+            extra_jsx: true,
+        }));
+        items
+    }
+
+    #[test]
+    fn rsc_split_dev_and_release_speed_agree_on_shared_dyn_dispatch_helper() {
+        use crate::opts::{ChunkExt, DiscoverChunks, Opts, Profile, RuntimeDelivery, ThinLtoMode};
+
+        let dir = rsc_test_temp_dir("dev_release_dyn_rsc_parity");
+        let empty_specs = BTreeSet::new();
+
+        for (tag, profile, thin_lto) in [
+            ("dev", Profile::Dev, ThinLtoMode::Off),
+            (
+                "release_speed_mono",
+                Profile::ReleaseSpeed,
+                ThinLtoMode::Off,
+            ),
+            ("release_speed_thin", Profile::ReleaseSpeed, ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("parity_app.mjs");
+            let opts = Opts::for_profile(profile)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let barrel = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                rsc_dyn_parity_program_items(),
+                "parity_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            assert!(
+                !barrel.starts_with("\"use client\""),
+                "{tag}: server barrel must not have use client:\n{barrel}"
+            );
+            assert!(
+                !barrel.contains("from \"react\""),
+                "{tag}: server barrel must not import react:\n{barrel}"
+            );
+            assert!(
+                barrel.contains("export { LivePanel } from \"./parity_app.client.mjs\";"),
+                "{tag}: LivePanel must be in client chunk:\n{barrel}"
+            );
+            assert!(
+                !barrel.contains("fixedTotal } from \"./parity_app.client.mjs\"")
+                    && !barrel.contains("fixedTotal,")
+                    && barrel.contains("function fixedTotal("),
+                "{tag}: fixedTotal must stay server-callable in the barrel (never moved to client chunk):\n{barrel}"
+            );
+            let shared_js = fs::read_to_string(sub.join("parity_app.shared.mjs")).unwrap();
+            assert!(
+                !shared_js.contains("from \"react\"") && !shared_js.contains("hook_compute"),
+                "{tag}: shared eval_pricer must not acquire speculative hook_compute PIC edge:\n{shared_js}"
+            );
+        }
+
+        // Control check: non-chunked `ReleaseSpeed` (`RscSplitMode::Off`) STILL emits vtable PIC
+        // for `eval_pricer` under both Monolithic and ThinLTO lanes, proving our test genuinely
+        // exercises the affected devirt/PIC path!
+        for (tag, thin_lto) in [
+            ("single_unit_mono", ThinLtoMode::Off),
+            ("single_unit_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("parity_app.mjs");
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let single_js = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                rsc_dyn_parity_program_items(),
+                "parity_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Off,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let eval_idx = single_js.find("function eval_pricer(").unwrap_or_else(|| {
+                panic!("{tag}: expected eval_pricer in single_js:\n{single_js}")
+            });
+            let eval_slice = &single_js[eval_idx..];
+            let eval_end = eval_slice[1..]
+                .find("\nfunction ")
+                .map_or(eval_slice.len(), |i| i + 1);
+            let eval_js = &eval_slice[..eval_end];
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: single-unit ReleaseSpeed eval_pricer should emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{single_js}"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn extract_js_function_slice<'a>(js: &'a str, fn_name: &str, tag: &str) -> &'a str {
+        let needle = format!("function {fn_name}(");
+        let idx = js
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{tag}: expected `{needle}` in output:\n{js}"));
+        let slice = &js[idx..];
+        let end = slice[1..]
+            .find("\nfunction ")
+            .map_or(slice.len(), |i| i + 1);
+        &slice[..end]
+    }
+
+    fn pure_dyn_two_vtable_program_items() -> Vec<LinkItem> {
+        use crate::item::LinkJir;
+        use crate::jir::semantic::{
+            AbiSignature, BasicBlock, Body, BodySemantic, Constant, FnBody, InlineHint, Local,
+            LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Signature, Statement,
+            StatementKind, Terminator,
+        };
+        use crate::jir::types::IntWidth;
+        use mires_object::index_vec::IndexVec;
+
+        let ctx = rsc_dyn_parity_ctx();
+        let mut rt_item = duplicate("__rt", "", Some(90), Some(90));
+        rt_item.kind = ItemKind::Import;
+        rt_item.linkage = Linkage::internal();
+        rt_item.jir = LinkJir::default();
+
+        // Replace `hook_compute` with a pure Rust concrete impl (no React import) so the whole
+        // program has zero React-client taint while retaining two live vtables (`vt_fixed`, `vt_hook`).
+        let mut concrete = ctx.concrete_methods_and_vtables();
+        let pure_second = ctx.item(
+            "hook_compute",
+            RscDynParityCtx::id_of(11),
+            ctx.s_hook_compute,
+            Linkage::internal(),
+            BTreeSet::new(),
+            Body::Function(FnBody {
+                item: RscDynParityCtx::id_of(11),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![ctx.t_ref_hook],
+                    result: ctx.t_i32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+                locals: IndexVec::from(vec![
+                    Local {
+                        ty: ctx.t_i32,
+                        role: LocalRole::Return,
+                    },
+                    Local {
+                        ty: ctx.t_ref_hook,
+                        role: LocalRole::Argument,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: ctx.t_i32,
+                            },
+                            value: Rvalue::Use(Operand {
+                                ty: ctx.t_i32,
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: 99,
+                                    width: IntWidth::W32,
+                                }),
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+            }),
+        );
+        concrete[1] = pure_second;
+
+        let mut items = vec![rt_item];
+        items.extend(concrete);
+        items.push(ctx.eval_pricer());
+        items.push(ctx.caller(RscDynCallerSpec {
+            name: "fixedTotal",
+            sym: ctx.s_fixed_total,
+            id: RscDynParityCtx::id_of(15),
+            concrete_ty: ctx.t_fixed,
+            ref_ty: ctx.t_ref_fixed,
+            vt_name: "vt_fixed",
+            extra_jsx: false,
+        }));
+        let mut heavy_caller = ctx.caller(RscDynCallerSpec {
+            name: "LivePanel",
+            sym: ctx.s_live_panel,
+            id: RscDynParityCtx::id_of(16),
+            concrete_ty: ctx.t_hook,
+            ref_ty: ctx.t_ref_hook,
+            vt_name: "vt_hook",
+            extra_jsx: false,
+        });
+        heavy_caller.linkage = Linkage::exported("LivePanel".into()).with_chunk("heavy".to_owned());
+        items.push(heavy_caller);
+        items
+    }
+
+    #[test]
+    fn chunked_release_speed_restores_vtable_pic_when_rsc_boundary_inactive() {
+        use crate::opts::{ChunkExt, DiscoverChunks, Opts, Profile, RuntimeDelivery, ThinLtoMode};
+
+        let dir = rsc_test_temp_dir("chunked_vtable_pic_restored");
+        let empty_specs = BTreeSet::new();
+
+        // 1. Plain `chunk = "heavy"` crate (`RscSplitMode::Off`) MUST run full whole-program
+        //    CHA / `ssa_pic` / `vtable_pics` in both Monolithic and ThinLTO `ReleaseSpeed`.
+        for (tag, thin_lto) in [
+            ("plain_chunk_mono", ThinLtoMode::Off),
+            ("plain_chunk_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("heavy_app.mjs");
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let _primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                pure_dyn_two_vtable_program_items(),
+                "heavy_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Off,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let shared_js = fs::read_to_string(sub.join("shared.mjs")).unwrap();
+            let eval_js = extract_js_function_slice(&shared_js, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: plain chunked ReleaseSpeed eval_pricer must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{shared_js}"
+            );
+        }
+
+        // 2. SSR-chunked crate (`chunk = "ssr"` importing `react-dom/server`, ZERO client taint)
+        //    under `RscSplitMode::Auto` MUST also run full whole-program CHA / PIC.
+        for (tag, thin_lto) in [
+            ("ssr_chunk_mono", ThinLtoMode::Off),
+            ("ssr_chunk_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("ssr_app.mjs");
+            let mut items = pure_dyn_two_vtable_program_items();
+            // Build `renderSsr` with a real JIR body + ThinSummary calling `$__ext_renderToString`
+            // from `react-dom/server`, matching compiled Rust SSR exports so ThinLTO Stage 1 has
+            // complete summaries (zero `ANY_MISSING_SUMMARY`).
+            let mut imp_ssr = duplicate(
+                "$__ext_jsx",
+                "import { renderToString as $__ext_jsx } from \"react-dom/server\";\n",
+                Some(301),
+                Some(301),
+            );
+            imp_ssr.kind = ItemKind::Import;
+            imp_ssr.linkage = Linkage::internal();
+            imp_ssr.debug_path = "react-dom/server".to_owned();
+            imp_ssr.jir = crate::item::LinkJir::default();
+
+            let ctx = rsc_dyn_parity_ctx();
+            let mut render_ssr = ctx.caller(RscDynCallerSpec {
+                name: "renderSsr",
+                sym: ctx.s_live_panel,
+                id: RscDynParityCtx::id_of(17),
+                concrete_ty: ctx.t_fixed,
+                ref_ty: ctx.t_ref_fixed,
+                vt_name: "vt_fixed",
+                extra_jsx: true,
+            });
+            render_ssr.linkage = Linkage::exported("renderSsr".into()).with_chunk("ssr".to_owned());
+            items.push(imp_ssr);
+            items.push(render_ssr);
+
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let _primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                items,
+                "ssr_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let shared_js = fs::read_to_string(sub.join("ssr_app.shared.mjs")).unwrap();
+            let eval_js = extract_js_function_slice(&shared_js, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: SSR-chunked crate with zero client taint must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{shared_js}"
+            );
+        }
+
+        // 3. `use-client = true` (`RscSplitMode::AlwaysPrimary`) chunked crate with a client
+        //    primary export and a plain `chunk = "heavy"` export MUST run full CHA / PIC.
+        for (tag, thin_lto) in [
+            ("always_primary_chunk_mono", ThinLtoMode::Off),
+            ("always_primary_chunk_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("client_app.mjs");
+            let mut items = rsc_dyn_parity_program_items();
+            for item in &mut items {
+                if item.name.as_str() == "fixedTotal" {
+                    item.linkage =
+                        Linkage::exported("fixedTotal".into()).with_chunk("heavy".to_owned());
+                }
+            }
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                items,
+                "client_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::AlwaysPrimary,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            assert!(
+                primary.starts_with("\"use client\";\n"),
+                "{tag}: AlwaysPrimary primary must keep use client:\n{primary}"
+            );
+            let shared_js = fs::read_to_string(sub.join("client_app.shared.mjs")).unwrap();
+            let eval_js = extract_js_function_slice(&shared_js, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: AlwaysPrimary chunked crate must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{shared_js}"
+            );
+        }
+
+        // 4. `RscSplitMode::Auto` crate where ALL exports are `AllClient` MUST run full CHA / PIC.
+        for (tag, thin_lto) in [
+            ("all_client_auto_mono", ThinLtoMode::Off),
+            ("all_client_auto_thin", ThinLtoMode::On),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("all_client.mjs");
+            let mut items = rsc_dyn_parity_program_items();
+            for item in &mut items {
+                if item.name.as_str() == "fixedTotal" {
+                    item.linkage = Linkage::exported("fixedTotal".into())
+                        .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned());
+                }
+            }
+            let opts = Opts::for_profile(Profile::ReleaseSpeed)
+                .with_thin_lto(thin_lto)
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let primary = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                items,
+                "all_client",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            assert!(
+                primary.starts_with("\"use client\";\n"),
+                "{tag}: AllClient primary must keep use client:\n{primary}"
+            );
+            let eval_js = extract_js_function_slice(&primary, "eval_pricer", tag);
+            assert!(
+                eval_js.contains("fixed_compute") && eval_js.contains("hook_compute"),
+                "{tag}: AllClient auto crate must emit both vtable PIC arms:\n{eval_js}\n--- FULL ---\n{primary}"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_runtime_external_has_no_false_warning_and_suggests_js_export_client() {
+        use crate::opts::{ChunkExt, DiscoverChunks, Opts, RuntimeDelivery};
+
+        let dir = rsc_test_temp_dir("runtime_external_rsc_warning");
+        let empty_specs = BTreeSet::new();
+
+        // 1. Mixed crate (pure Rust export calling `__rt.bstr_out` + React client component) under
+        //    `--runtime external` (`./mires_runtime.mjs` and `mires-runtime`) MUST produce ZERO
+        //    false RSC split warnings on the pure Rust export.
+        for (tag, shim_spec) in [
+            ("relative_shim", "./mires_runtime.mjs"),
+            ("bare_shim", "mires-runtime"),
+        ] {
+            let sub = dir.join(tag);
+            fs::create_dir_all(&sub).unwrap();
+            let out_path = sub.join("ext_rt_app.mjs");
+            let (imp_use_state, _) = rsc_test_react_imports();
+            let mut pure_export = duplicate(
+                "formatGreeting",
+                "function formatGreeting(s) { return __rt.bstr_out(s); }\n",
+                Some(401),
+                Some(401),
+            );
+            pure_export
+                .refs
+                .insert(JsName::new(SHIM_NAMESPACE.to_owned()));
+            pure_export.linkage = Linkage::exported("formatGreeting".into());
+
+            let mut counter = duplicate(
+                "Counter",
+                "function Counter() { return $__ext_useState(0); }\n",
+                Some(402),
+                Some(402),
+            );
+            counter
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            counter.linkage = Linkage::exported("Counter".into());
+
+            let opts = Opts::default()
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::External {
+                    shim_module: shim_spec.to_owned(),
+                })
+                .with_minify(crate::opts::MinifyMode::Off);
+            let dcx = Sink::new();
+            let barrel = resolve_with_rsc_mode_and_specs(
+                &dcx,
+                &opts,
+                &BTreeMap::new(),
+                vec![imp_use_state, pure_export, counter],
+                "ext_rt_app",
+                Some(&out_path),
+                crate::env::RscSplitMode::Auto,
+                &empty_specs,
+                &[],
+            );
+            assert_eq!(dcx.errors(), 0, "{tag}: unexpected errors");
+            let warnings = dcx.warning_messages();
+            assert!(
+                warnings.is_empty(),
+                "{tag}: `--runtime external` ({shim_spec}) must not falsely flag pure Rust exports, got: {warnings:?}"
+            );
+            assert!(
+                barrel.contains("export { Counter } from \"./ext_rt_app.client.mjs\";")
+                    && barrel.contains("function formatGreeting("),
+                "{tag}: mixed barrel should keep pure export server-safe and split Counter:\n{barrel}"
+            );
+        }
+
+        // 2. When a mixed crate under `--runtime external` ALSO has a real untagged non-React
+        //    external import (`zustand`), the warning must flag ONLY `zustand` (never the runtime
+        //    shim), recommend `#[js_export(client)]` and `use-client = true`, and NEVER suggest
+        //    the invalid `#[component(export, client)]`.
+        let sub = dir.join("real_external_warn");
+        fs::create_dir_all(&sub).unwrap();
+        let out_path = sub.join("warn_app.mjs");
+        let (imp_use_state, _) = rsc_test_react_imports();
+        let mut imp_zustand = duplicate(
+            "$__ext_createStore",
+            "import { create as $__ext_createStore } from \"zustand\";\n",
+            Some(410),
+            Some(410),
+        );
+        imp_zustand.kind = ItemKind::Import;
+        imp_zustand.linkage = Linkage::internal();
+        imp_zustand.debug_path = "zustand".to_owned();
+
+        let mut pure_export = duplicate(
+            "formatGreeting",
+            "function formatGreeting(s) { return __rt.bstr_out(s); }\n",
+            Some(411),
+            Some(411),
+        );
+        pure_export
+            .refs
+            .insert(JsName::new(SHIM_NAMESPACE.to_owned()));
+        pure_export.linkage = Linkage::exported("formatGreeting".into());
+
+        let mut untagged_store = duplicate(
+            "useStore",
+            "function useStore() { return $__ext_createStore(__rt.bstr_out(\"x\")); }\n",
+            Some(412),
+            Some(412),
+        );
+        untagged_store
+            .refs
+            .insert(JsName::new("$__ext_createStore".to_owned()));
+        untagged_store
+            .refs
+            .insert(JsName::new(SHIM_NAMESPACE.to_owned()));
+        untagged_store.linkage = Linkage::exported("useStore".into());
+
+        let mut counter = duplicate(
+            "Counter",
+            "function Counter() { return $__ext_useState(0); }\n",
+            Some(413),
+            Some(413),
+        );
+        counter
+            .refs
+            .insert(JsName::new("$__ext_useState".to_owned()));
+        counter.linkage = Linkage::exported("Counter".into());
+
+        let opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_chunk_ext(ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::External {
+                shim_module: "./mires_runtime.mjs".to_owned(),
+            })
+            .with_minify(crate::opts::MinifyMode::Off);
+        let dcx = Sink::new();
+        let _barrel = resolve_with_rsc_mode_and_specs(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            vec![
+                imp_use_state,
+                imp_zustand,
+                pure_export,
+                untagged_store,
+                counter,
+            ],
+            "warn_app",
+            Some(&out_path),
+            crate::env::RscSplitMode::Auto,
+            &empty_specs,
+            &[],
+        );
+        assert_eq!(dcx.errors(), 0);
+        let warnings = dcx.warning_messages();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected exactly 1 warning: {warnings:?}"
+        );
+        let warn = &warnings[0];
+        assert!(
+            warn.contains("useStore")
+                && warn.contains("zustand")
+                && !warn.contains("formatGreeting")
+                && !warn.contains("./mires_runtime.mjs")
+                && warn.contains("#[js_export(client)]")
+                && warn.contains("use-client = true")
+                && !warn.contains("#[component(export, client)]"),
+            "unexpected RSC split warning text: {warn}"
         );
 
         fs::remove_dir_all(&dir).unwrap();

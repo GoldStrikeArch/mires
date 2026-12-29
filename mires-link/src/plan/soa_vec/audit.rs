@@ -484,6 +484,39 @@ impl SoaFuncAuditor<'_> {
                     self.collect_container_or_ptr_mentions(final_ty, to_disqualify);
                 }
             }
+            OpKind::NativeMap(nm) => {
+                // Fail closed whenever a NativeMap SSA op mentions a candidate `T` in its key
+                // type or hands out/consumes `&T`/`&mut T`/`*const T`/`*mut T`/`[T]`/`[T; N]`
+                // (e.g. `SlotReadRef` returning `&T`/`&mut T`, which uses canonical/boxed slots
+                // rather than SoA `{ $b, $o }` pointers). By-value `T` (e.g. `Put`/`Remove`) and
+                // opaque `Vec<T>` values (`&Vec<T>` from `SlotReadRef`) remain safe.
+                self.collect_any_mentions(nm.meta.key_ty, to_disqualify);
+                let mut sig_tys = Vec::new();
+                if let Some(res) = op.result {
+                    if let Some(d) = self.func.values.get(res) {
+                        sig_tys.push(d.ty);
+                    }
+                }
+                nm.action.for_each_use(|v| {
+                    if let Some(d) = self.func.values.get(v) {
+                        sig_tys.push(d.ty);
+                    }
+                });
+                let mut mentioned = BTreeSet::new();
+                for &ty in &sig_tys {
+                    self.collect_any_mentions(ty, &mut mentioned);
+                }
+                for cand_ty in mentioned {
+                    if !super::discover::is_opaque_vec_or_by_value_sig_only(
+                        self.types,
+                        self.interns,
+                        &sig_tys,
+                        cand_ty,
+                    ) {
+                        to_disqualify.insert(cand_ty);
+                    }
+                }
+            }
             OpKind::Drop {
                 glue: DropGlue::None | DropGlue::Direct(_),
                 ..
@@ -501,7 +534,6 @@ impl SoaFuncAuditor<'_> {
             | OpKind::Assert { .. }
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
-            | OpKind::NativeMap(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -1847,7 +1879,9 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::RcAllocSlice
         | S::ArcAllocSlice
         | S::RcFromVec
-        | S::RcFromSliceCopy => SoaStdOpAudit::AlwaysDisqualifyAnyMention,
+        | S::RcFromSliceCopy
+        | S::NativeRcFromVec
+        | S::NativeRcFromSliceCopy => SoaStdOpAudit::AlwaysDisqualifyAnyMention,
         S::VecNew
         | S::VecWithCapacity
         | S::VecLen
@@ -1866,6 +1900,37 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::ManagedDealloc
         | S::DropInPlace
         | S::NoAllocShimMarker
+        | S::NativeRcNew
+        | S::NativeRcClone
+        | S::NativeRcDeref
+        | S::NativeRcDrop
+        | S::NativeRcStrongCount
+        | S::NativeRcWeakCount
+        | S::NativeRcDowngrade
+        | S::NativeRcGetMutUnchecked
+        | S::NativeRcIsUnique
+        | S::NativeRcDetachWeak
+        | S::NativeRcTryTake
+        | S::NativeRcFromStr
+        | S::NativeRcFromString
+        | S::NativeRcAsPtr
+        | S::NativeRcIntoRaw
+        | S::NativeRcFromRaw
+        | S::NativeRcIncStrong
+        | S::NativeRcDecStrong
+        | S::NativeRcNewCyclicAlloc
+        | S::NativeRcNewCyclicInit
+        | S::NativeRcDowncastUnchecked
+        | S::NativeWeakNew
+        | S::NativeWeakClone
+        | S::NativeWeakDrop
+        | S::NativeWeakUpgrade
+        | S::NativeWeakStrongCount
+        | S::NativeWeakWeakCount
+        | S::NativeWeakPtrEq
+        | S::NativeWeakAsPtr
+        | S::NativeWeakIntoRaw
+        | S::NativeWeakFromRaw
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

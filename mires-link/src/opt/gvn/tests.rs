@@ -323,7 +323,7 @@ fn pure_expr_gvn_across_dom_tree_with_commutativity() {
 }
 
 #[test]
-fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
+fn duplicate_load_across_assert_and_branch_eliminates_duplicate_assert_in_gvn() {
     let table = make_table();
     let mut func = build_reloaded_slice_bounds_func();
     func.verify(&table).expect("initial func verifies");
@@ -337,6 +337,24 @@ fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
         &mut witnesses.closed
     ));
     func.verify(&table).expect("post-GVN func verifies");
+    assert_eq!(
+        func.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+            .count(),
+        1,
+        "dominating entry bounds check must be preserved"
+    );
+    assert_eq!(
+        func.blocks[RBlockId(1)]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+            .count(),
+        0,
+        "dominated duplicate bounds check must be eliminated directly by GVN"
+    );
     assert!(dce::run_with(
         &mut func,
         &table,
@@ -345,8 +363,7 @@ fn duplicate_load_across_assert_and_branch_enables_range_bounds_elision() {
     ));
     func.verify(&table).expect("post-DCE func verifies");
 
-    let range_stats = range::run(&mut func, &table, &mut witnesses);
-    assert_eq!(range_stats.asserts_removed, 1);
+    let _range_stats = range::run(&mut func, &table, &mut witnesses);
     func.verify(&table).expect("post-range func verifies");
     witnesses.check(&func, &table).expect("all witnesses check");
 }
@@ -363,8 +380,17 @@ fn pipeline_optimize_unifies_reloaded_slice_and_elides_bounds_check_with_witness
     let mut stats = crate::opt::OptStats::default();
     crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats)
         .expect("full pipeline with witness check succeeds");
-    assert_eq!(stats.asserts_removed, 1);
     assert_eq!(stats.witnesses_failed, 0);
+    let remaining_asserts: usize = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.plain_ops.iter())
+        .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+        .count();
+    assert_eq!(
+        remaining_asserts, 1,
+        "only the single dominating entry bounds check should remain after full optimization"
+    );
     func.verify(table).expect("final optimized func verifies");
 }
 
@@ -6843,5 +6869,2548 @@ fn gvn_preserves_heap_and_vec_loads_across_local_cell_only_loops_and_fails_close
     assert!(
         push_as_slice >= 2,
         "NativeVecPush inside Loop 1 MUST invalidate NativeVecAsSlice at after1 (got {push_as_slice})"
+    );
+}
+
+struct FreezeSharedTestIds {
+    u32_ty: TypeId,
+    bool_ty: TypeId,
+    unsafe_cell_u32: TypeId,
+    cell_u32: TypeId,
+    ref_cell_u32: TypeId,
+    freeze_struct: TypeId,
+    elem_struct: TypeId,
+    union_with_cell: TypeId,
+    rc_elem: TypeId,
+    ref_u32: TypeId,
+    mut_ref_u32: TypeId,
+    ref_cell_val: TypeId,
+    ref_unsafe_cell: TypeId,
+    ref_freeze: TypeId,
+    mut_ref_freeze: TypeId,
+    raw_const_freeze: TypeId,
+    raw_const_u32: TypeId,
+    ref_elem: TypeId,
+    ref_union: TypeId,
+    ref_rc_elem: TypeId,
+    opaque_callee: RCallee,
+}
+
+fn intern_freeze_test_cells(interns: &mut Interns, ids: &FreezeSharedTestIds) {
+    use crate::jir::types::{FieldIdx, StructCandidate, TransparentField};
+
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let f_value = interns.intern_str("value");
+    let f_borrow = interns.intern_str("borrow");
+
+    let mut uc_js = base_js(ids.u32_ty);
+    uc_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: ids.u32_ty,
+    });
+    uc_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    let uc_full = interns.intern_str("core::cell::UnsafeCell<u32>");
+    let uc_short = interns.intern_str("UnsafeCell");
+    interns.intern_type(TypeDescriptor {
+        id: ids.unsafe_cell_u32,
+        name: Some(uc_full),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 301,
+            },
+            args: vec![ids.u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: uc_short,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f_value),
+                    ty: ids.u32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: uc_js,
+    });
+
+    let mut cell_js = base_js(ids.u32_ty);
+    cell_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: ids.unsafe_cell_u32,
+    });
+    cell_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    let cell_full = interns.intern_str("core::cell::Cell<u32>");
+    let cell_short = interns.intern_str("Cell");
+    interns.intern_type(TypeDescriptor {
+        id: ids.cell_u32,
+        name: Some(cell_full),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 302,
+            },
+            args: vec![ids.u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: cell_short,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f_value),
+                    ty: ids.unsafe_cell_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: cell_js,
+    });
+
+    let mut refcell_js = base_js(ids.ref_cell_u32);
+    refcell_js.is_indirect = true;
+    refcell_js.needs_clone = true;
+    let refcell_meta = StructMeta {
+        candidate: StructCandidate::RefCell,
+        ..StructMeta::default()
+    };
+    let refcell_name = interns.intern_str("RefCell");
+    interns.intern_type(TypeDescriptor {
+        id: ids.ref_cell_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 303,
+            },
+            args: vec![ids.u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: refcell_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_borrow),
+                        ty: ids.cell_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_value),
+                        ty: ids.unsafe_cell_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: refcell_meta,
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: refcell_js,
+    });
+}
+
+fn intern_freeze_test_structs(interns: &mut Interns, ids: &FreezeSharedTestIds) {
+    use crate::jir::types::{HeapAllocator, StructCandidate};
+
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+    let f_x = interns.intern_str("x");
+    let f_y = interns.intern_str("y");
+    let f_cache = interns.intern_str("cache");
+    let f_cell = interns.intern_str("cell");
+    let f_c = interns.intern_str("c");
+    let f_ptr = interns.intern_str("ptr");
+
+    let mut fs_js = base_js(ids.freeze_struct);
+    fs_js.is_indirect = true;
+    fs_js.needs_clone = true;
+    fs_js.is_freeze = true;
+    let fs_name = interns.intern_str("FreezeStruct");
+    interns.intern_type(TypeDescriptor {
+        id: ids.freeze_struct,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 304,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: fs_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_x),
+                        ty: ids.u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_y),
+                        ty: ids.u32_ty,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: fs_js,
+    });
+
+    let mut elem_js = base_js(ids.elem_struct);
+    elem_js.is_indirect = true;
+    elem_js.needs_clone = true;
+    let elem_name = interns.intern_str("Element");
+    interns.intern_type(TypeDescriptor {
+        id: ids.elem_struct,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 305,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: elem_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_x),
+                        ty: ids.u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_cache),
+                        ty: ids.ref_cell_u32,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_cell),
+                        ty: ids.cell_u32,
+                        offset: 12,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, align4),
+        js: elem_js,
+    });
+
+    let mut union_js = base_js(ids.union_with_cell);
+    union_js.is_indirect = true;
+    union_js.needs_clone = true;
+    let union_name = interns.intern_str("CellUnion");
+    interns.intern_type(TypeDescriptor {
+        id: ids.union_with_cell,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 306,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: union_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_x),
+                        ty: ids.u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_c),
+                        ty: ids.unsafe_cell_u32,
+                        offset: 0,
+                    },
+                ]),
+                opaque: false,
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: union_js,
+    });
+
+    let mut rc_js = base_js(ids.rc_elem);
+    rc_js.is_indirect = true;
+    rc_js.is_freeze = true;
+    let rc_meta = StructMeta {
+        candidate: StructCandidate::Rc(HeapAllocator::Global),
+        ..StructMeta::default()
+    };
+    let rc_name = interns.intern_str("Rc");
+    interns.intern_type(TypeDescriptor {
+        id: ids.rc_elem,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 307,
+            },
+            args: vec![ids.elem_struct],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: rc_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(f_ptr),
+                    ty: ids.ref_elem,
+                    offset: 0,
+                }]),
+                meta: rc_meta,
+            },
+        },
+        layout: LayoutFacts::sized(8, align8),
+        js: rc_js,
+    });
+}
+
+fn build_freeze_shared_test_interns() -> (Interns, FreezeSharedTestIds) {
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+
+    let ids = FreezeSharedTestIds {
+        u32_ty: TypeId(301),
+        bool_ty: TypeId(302),
+        unsafe_cell_u32: TypeId(303),
+        cell_u32: TypeId(304),
+        ref_cell_u32: TypeId(305),
+        freeze_struct: TypeId(306),
+        elem_struct: TypeId(307),
+        union_with_cell: TypeId(308),
+        rc_elem: TypeId(309),
+        ref_u32: TypeId(310),
+        mut_ref_u32: TypeId(311),
+        ref_cell_val: TypeId(312),
+        ref_unsafe_cell: TypeId(313),
+        ref_freeze: TypeId(314),
+        mut_ref_freeze: TypeId(315),
+        raw_const_freeze: TypeId(316),
+        raw_const_u32: TypeId(317),
+        ref_elem: TypeId(318),
+        ref_union: TypeId(319),
+        ref_rc_elem: TypeId(320),
+        opaque_callee: RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            link_name: interns.intern_str("opaque_side_effect"),
+        },
+    };
+
+    let mut u32_js = base_js(ids.u32_ty);
+    u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    u32_js.is_freeze = true;
+    interns.intern_type(TypeDescriptor {
+        id: ids.u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: u32_js,
+    });
+
+    let mut bool_js = base_js(ids.bool_ty);
+    bool_js.is_freeze = true;
+    interns.intern_type(TypeDescriptor {
+        id: ids.bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: bool_js,
+    });
+
+    intern_freeze_test_cells(&mut interns, &ids);
+    intern_freeze_test_structs(&mut interns, &ids);
+
+    for (id, pointee, form, mutable) in [
+        (ids.ref_u32, ids.u32_ty, PointerForm::Slot, false),
+        (ids.mut_ref_u32, ids.u32_ty, PointerForm::Slot, true),
+        (ids.ref_cell_val, ids.cell_u32, PointerForm::Slot, false),
+        (
+            ids.ref_unsafe_cell,
+            ids.unsafe_cell_u32,
+            PointerForm::Slot,
+            false,
+        ),
+        (ids.ref_freeze, ids.freeze_struct, PointerForm::Thin, false),
+        (
+            ids.mut_ref_freeze,
+            ids.freeze_struct,
+            PointerForm::Thin,
+            true,
+        ),
+        (ids.ref_elem, ids.elem_struct, PointerForm::Thin, false),
+        (ids.ref_union, ids.union_with_cell, PointerForm::Thin, false),
+        (ids.ref_rc_elem, ids.rc_elem, PointerForm::Thin, false),
+    ] {
+        let mut js = base_js(id);
+        js.shape = JsShape::Pointer(form);
+        js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(8, align8),
+            js,
+        });
+    }
+    for (id, pointee, form) in [
+        (ids.raw_const_freeze, ids.freeze_struct, PointerForm::Thin),
+        (ids.raw_const_u32, ids.u32_ty, PointerForm::Slot),
+    ] {
+        let mut js = base_js(id);
+        js.shape = JsShape::Pointer(form);
+        js.is_freeze = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js,
+        });
+    }
+    (interns, ids)
+}
+
+fn emit_shared_field_load(
+    b: &mut FuncBuilder,
+    bb: RBlockId,
+    root: Root,
+    ptr_ty: TypeId,
+    field: u32,
+    field_ty: TypeId,
+) -> ValueId {
+    let mut path = Vec::with_capacity(2);
+    if matches!(root, Root::Value(_)) {
+        path.push(Proj::Deref);
+    }
+    path.push(Proj::Field {
+        field,
+        ty: field_ty,
+    });
+    let ptr = b.op(
+        bb,
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable: false,
+        },
+        ptr_ty,
+        O,
+    );
+    b.op(bb, OpKind::Deref(ptr), field_ty, O)
+}
+
+#[test]
+fn gvn_freeze_shared_ref_and_native_rc_deref_survive_opaque_call_and_store() {
+    use crate::jir::semantic::StandardOperation;
+
+    let (interns, t) = build_freeze_shared_test_interns();
+    let entry = FuncBuilder::ENTRY;
+    let mut w = Vec::new();
+
+    // 1. `&FreezeStruct`: `r.x` CSEs across both an opaque call and an unrelated `&mut` store.
+    let mut b = builder(vec![t.ref_freeze, t.mut_ref_u32], t.u32_ty);
+    let r = b.param(t.ref_freeze, O);
+    let out = b.param(t.mut_ref_u32, O);
+    let x1 = emit_shared_field_load(&mut b, entry, Root::Value(r), t.ref_u32, 0, t.u32_ty);
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: t.opaque_callee,
+            args: vec![r],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        O,
+    );
+    let c42 = b.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 42,
+            width: IntWidth::W32,
+        }),
+        t.u32_ty,
+        O,
+    );
+    b.effect(entry, OpKind::StoreThrough { ptr: out, v: c42 }, O);
+    let x2 = emit_shared_field_load(&mut b, entry, Root::Value(r), t.ref_u32, 0, t.u32_ty);
+    let sum = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x1,
+            r: x2,
+            ty: t.u32_ty,
+        },
+        t.u32_ty,
+        O,
+    );
+    b.terminate(entry, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+    func.verify(&interns.types).expect("pre-GVN verifies");
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        &interns.types,
+        Some(&interns),
+        None,
+        &mut w,
+    ));
+    func.verify(&interns.types).expect("post-GVN verifies");
+    let add_op = func.blocks[entry]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum))
+        .expect("sum op");
+    assert_eq!(
+        add_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x1,
+            r: x1,
+            ty: t.u32_ty,
+        },
+        "&FreezeStruct field load must CSE across opaque call and unrelated &mut store"
+    );
+
+    // 2. `&Element` (`!Freeze` struct with sibling `RefCell`/`Cell`): `r.x` (`Freeze` field!)
+    //    CSEs across an opaque call AND a diamond merge block.
+    let mut b = builder(vec![t.ref_elem, t.bool_ty], t.u32_ty);
+    let r = b.param(t.ref_elem, O);
+    let cond = b.param(t.bool_ty, O);
+    let then_bb = b.block();
+    let merge_bb = b.block();
+    let x1 = emit_shared_field_load(&mut b, entry, Root::Value(r), t.ref_u32, 0, t.u32_ty);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: t.bool_ty,
+            cases: vec![SwitchCase::bare(1, then_bb)],
+            default: BlockTarget::bare(merge_bb),
+        },
+    );
+    b.effect(
+        then_bb,
+        OpKind::Call {
+            callee: t.opaque_callee,
+            args: vec![r],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        O,
+    );
+    b.terminate(then_bb, RTerm::Goto(BlockTarget::bare(merge_bb)));
+    let x2 = emit_shared_field_load(&mut b, merge_bb, Root::Value(r), t.ref_u32, 0, t.u32_ty);
+    let sum = b.op(
+        merge_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x1,
+            r: x2,
+            ty: t.u32_ty,
+        },
+        t.u32_ty,
+        O,
+    );
+    b.terminate(merge_bb, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+    func.verify(&interns.types).expect("pre-GVN verifies");
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        &interns.types,
+        Some(&interns),
+        None,
+        &mut w,
+    ));
+    func.verify(&interns.types).expect("post-GVN verifies");
+    let add_op = func.blocks[merge_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum))
+        .expect("merge sum op");
+    assert_eq!(
+        add_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x1,
+            r: x1,
+            ty: t.u32_ty,
+        },
+        "Freeze field of !Freeze struct with sibling RefCell must CSE across call + merge"
+    );
+
+    // 3. `NativeRcDeref(&rc)` CSEs across opaque call, enabling downstream `e.x` CSE as well.
+    let mut b = builder(vec![t.ref_rc_elem], t.u32_ty);
+    let rc = b.param(t.ref_rc_elem, O);
+    let e1 = b.op(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![rc],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+        },
+        t.ref_elem,
+        O,
+    );
+    let x1 = emit_shared_field_load(&mut b, entry, Root::Value(e1), t.ref_u32, 0, t.u32_ty);
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: t.opaque_callee,
+            args: vec![e1],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        O,
+    );
+    let e2 = b.op(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![rc],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+        },
+        t.ref_elem,
+        O,
+    );
+    let x2 = emit_shared_field_load(&mut b, entry, Root::Value(e2), t.ref_u32, 0, t.u32_ty);
+    let sum = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x1,
+            r: x2,
+            ty: t.u32_ty,
+        },
+        t.u32_ty,
+        O,
+    );
+    b.terminate(entry, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+    func.verify(&interns.types).expect("pre-GVN verifies");
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        &interns.types,
+        Some(&interns),
+        None,
+        &mut w,
+    ));
+    func.verify(&interns.types).expect("post-GVN verifies");
+    let add_op = func.blocks[entry]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum))
+        .expect("rc sum op");
+    assert_eq!(
+        add_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x1,
+            r: x1,
+            ty: t.u32_ty,
+        },
+        "NativeRcDeref(&rc) and downstream Freeze field load must CSE across opaque call"
+    );
+}
+
+#[test]
+fn gvn_freeze_shared_ref_fails_closed_on_interior_mut_mut_ref_raw_union_and_local_cell() {
+    let (interns, t) = build_freeze_shared_test_interns();
+    let entry = FuncBuilder::ENTRY;
+    let mut w = Vec::new();
+
+    let mut assert_not_cse = |mut func: Func, second_deref: ValueId, msg: &str| {
+        func.verify(&interns.types).expect("pre-GVN verifies");
+        assert!(
+            !run_with_interns_and_effects(&mut func, &interns.types, Some(&interns), None, &mut w,),
+            "{msg}: GVN must not transform function"
+        );
+        func.verify(&interns.types).expect("post-GVN verifies");
+        let op = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(second_deref))
+            .expect("second deref op exists");
+        assert!(
+            matches!(op.kind, OpKind::Deref(_)),
+            "{msg} (rewritten to {:?})",
+            op.kind
+        );
+    };
+
+    // 1-4: shared-borrow negative controls (Cell field, UnsafeCell, &mut, Union).
+    for (param_ty, ptr_ty, field, field_ty, msg) in [
+        (
+            t.ref_elem,
+            t.ref_cell_val,
+            2u32,
+            t.cell_u32,
+            "!Freeze Cell<u32> field on &Element must NOT CSE across opaque call",
+        ),
+        (
+            t.ref_unsafe_cell,
+            t.ref_u32,
+            0u32,
+            t.u32_ty,
+            "field inside UnsafeCell<u32> must NOT CSE across opaque call",
+        ),
+        (
+            t.mut_ref_freeze,
+            t.ref_u32,
+            0u32,
+            t.u32_ty,
+            "&mut FreezeStruct field load must NOT CSE across opaque call",
+        ),
+        (
+            t.ref_union,
+            t.ref_u32,
+            0u32,
+            t.u32_ty,
+            "&CellUnion field load must NOT CSE across opaque call",
+        ),
+    ] {
+        let mut b = builder(vec![param_ty], field_ty);
+        let p = b.param(param_ty, O);
+        let v1 = emit_shared_field_load(&mut b, entry, Root::Value(p), ptr_ty, field, field_ty);
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: t.opaque_callee,
+                args: vec![p, v1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let v2 = emit_shared_field_load(&mut b, entry, Root::Value(p), ptr_ty, field, field_ty);
+        b.terminate(entry, RTerm::Return(Some(v2)));
+        assert_not_cse(b.finish(), v2, msg);
+    }
+
+    // 5. `*const FreezeStruct` raw pointer MUST fail closed.
+    let mut b = builder(vec![t.raw_const_freeze], t.u32_ty);
+    let raw = b.param(t.raw_const_freeze, O);
+    let raw_p1 = b.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(raw),
+            path: vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t.u32_ty,
+                },
+            ],
+            mutable: false,
+        },
+        t.raw_const_u32,
+        O,
+    );
+    let v1 = b.op(entry, OpKind::Deref(raw_p1), t.u32_ty, O);
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: t.opaque_callee,
+            args: vec![raw, v1],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        O,
+    );
+    let raw_p2 = b.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(raw),
+            path: vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t.u32_ty,
+                },
+            ],
+            mutable: false,
+        },
+        t.raw_const_u32,
+        O,
+    );
+    let v2 = b.op(entry, OpKind::Deref(raw_p2), t.u32_ty, O);
+    b.terminate(entry, RTerm::Return(Some(v2)));
+    assert_not_cse(
+        b.finish(),
+        v2,
+        "*const FreezeStruct raw-pointer load must NOT CSE across opaque call",
+    );
+
+    // 6. Local `Cell` mutated via `&mut` after first shared borrow ends MUST fail closed.
+    let mut b = builder(vec![t.freeze_struct], t.u32_ty);
+    let init = b.param(t.freeze_struct, O);
+    let cell = b.cell(t.freeze_struct, false, O);
+    b.effect(entry, OpKind::CellAlloc(cell), O);
+    b.effect(entry, OpKind::CellStore { cell, v: init }, O);
+    let v1 = emit_shared_field_load(&mut b, entry, Root::Cell(cell), t.ref_u32, 0, t.u32_ty);
+    let mut_c = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        t.mut_ref_freeze,
+        O,
+    );
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: t.opaque_callee,
+            args: vec![mut_c],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        O,
+    );
+    let v2 = emit_shared_field_load(&mut b, entry, Root::Cell(cell), t.ref_u32, 0, t.u32_ty);
+    let sum = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: v1,
+            r: v2,
+            ty: t.u32_ty,
+        },
+        t.u32_ty,
+        O,
+    );
+    b.terminate(entry, RTerm::Return(Some(sum)));
+    assert_not_cse(
+        b.finish(),
+        v2,
+        "local Cell field mutated after shared borrow ends must NOT CSE",
+    );
+}
+
+const GVN_CLOSURE_TUP: TypeId = TypeId(401);
+const GVN_MUT_REF_SLICE_U32: TypeId = TypeId(402);
+const GVN_MUT_REF_U32_LOC: TypeId = TypeId(403);
+const GVN_F64_TY: TypeId = TypeId(404);
+
+fn make_gvn_closure_and_math_interns() -> (Interns, StrId, StrId, StrId) {
+    let mut interns = Interns::new();
+    for desc in make_table().iter() {
+        interns.intern_type(desc.clone());
+    }
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let align8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let mut tup_js = base_js(GVN_CLOSURE_TUP);
+    tup_js.is_indirect = true;
+    interns.intern_type(TypeDescriptor {
+        id: GVN_CLOSURE_TUP,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, REF_SLICE_U32]),
+        layout: LayoutFacts::sized(12, align4),
+        js: tup_js,
+    });
+    let mut mut_slice_js = base_js(GVN_MUT_REF_SLICE_U32);
+    mut_slice_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+    interns.intern_type(TypeDescriptor {
+        id: GVN_MUT_REF_SLICE_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: mut_slice_js,
+    });
+    let mut mut_u32_js = base_js(GVN_MUT_REF_U32_LOC);
+    mut_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.intern_type(TypeDescriptor {
+        id: GVN_MUT_REF_U32_LOC,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: mut_u32_js,
+    });
+    let f64_js = base_js(GVN_F64_TY);
+    interns.intern_type(TypeDescriptor {
+        id: GVN_F64_TY,
+        name: None,
+        kind: TypeKind::Float(crate::jir::types::FloatWidth::F64),
+        layout: LayoutFacts::sized(8, align8),
+        js: f64_js,
+    });
+    let sin_sym = interns.intern_str("sinf64");
+    let cos_sym = interns.intern_str("cosf64");
+    let get_unchecked_sym = interns.intern_str("slice_get_unchecked");
+    (interns, sin_sym, cos_sym, get_unchecked_sym)
+}
+
+#[test]
+fn gvn_dedups_dominated_bounds_check_and_immutable_slice_loads_across_closures() {
+    let (interns, _, _, _) = make_gvn_closure_and_math_interns();
+    let table = &interns.types;
+
+    // Two closure aggregates sharing immutable `s: &[u32]`, swapped `Lt`/`Gt` bounds checks
+    // across dominating blocks, plus duplicate `Deref(BorrowView([Deref, Index(c)]))`.
+    let mut b = builder(vec![REF_SLICE_U32, U32, U32, U32, BOOL], U32);
+    let entry = FuncBuilder::ENTRY;
+    let then_bb = b.block();
+    let else_bb = b.block();
+    let s = b.param(REF_SLICE_U32, O);
+    let c = b.param(U32, O);
+    let lim1 = b.param(U32, O);
+    let lim2 = b.param(U32, O);
+    let flag = b.param(BOOL, O);
+
+    let q = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: GVN_CLOSURE_TUP,
+            variant: 0,
+            active_field: None,
+            fields: vec![lim1, s],
+        },
+        GVN_CLOSURE_TUP,
+        O,
+    );
+    let u = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: GVN_CLOSURE_TUP,
+            variant: 0,
+            active_field: None,
+            fields: vec![lim2, s],
+        },
+        GVN_CLOSURE_TUP,
+        O,
+    );
+    let t = b.op(
+        entry,
+        OpKind::Field {
+            base: q,
+            variant: None,
+            field: 1,
+        },
+        REF_SLICE_U32,
+        O,
+    );
+    let len1 = b.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: t,
+            ty: REF_SLICE_U32,
+        },
+        U32,
+        O,
+    );
+    let cmp1 = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: c,
+            r: len1,
+            ty: U32,
+        },
+        BOOL,
+        O,
+    );
+    b.effect(
+        entry,
+        OpKind::Assert {
+            cond: cmp1,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: c,
+            },
+            track_caller: CallerLocation::NotTracked,
+        },
+        O,
+    );
+    let p1 = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(t),
+            path: vec![Proj::Deref, Proj::Index(c)],
+            mutable: false,
+        },
+        REF_U32,
+        O,
+    );
+    let h = b.op(entry, OpKind::Deref(p1), U32, O);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, else_bb)],
+            default: BlockTarget::bare(then_bb),
+        },
+    );
+
+    let v = b.op(
+        then_bb,
+        OpKind::Field {
+            base: u,
+            variant: None,
+            field: 1,
+        },
+        REF_SLICE_U32,
+        O,
+    );
+    let len2 = b.op(
+        then_bb,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v,
+            ty: REF_SLICE_U32,
+        },
+        U32,
+        O,
+    );
+    let cmp2 = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: len2,
+            r: c,
+            ty: U32,
+        },
+        BOOL,
+        O,
+    );
+    b.effect(
+        then_bb,
+        OpKind::Assert {
+            cond: cmp2,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len2,
+                index: c,
+            },
+            track_caller: CallerLocation::NotTracked,
+        },
+        O,
+    );
+    let p2 = b.op(
+        then_bb,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![Proj::Deref, Proj::Index(c)],
+            mutable: false,
+        },
+        REF_U32,
+        O,
+    );
+    let l = b.op(then_bb, OpKind::Deref(p2), U32, O);
+    let sum = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: h,
+            r: l,
+            ty: U32,
+        },
+        U32,
+        O,
+    );
+    b.terminate(then_bb, RTerm::Return(Some(sum)));
+    b.terminate(else_bb, RTerm::Return(Some(h)));
+
+    let mut func = b.finish();
+    func.verify(table).expect("pre-GVN verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        table,
+        Some(&interns),
+        None,
+        &mut w
+    ));
+    func.verify(table).expect("post-GVN verifies");
+    assert_eq!(
+        func.blocks[then_bb]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+            .count(),
+        0,
+        "duplicate dominated BoundsCheck with swapped `len > c` must be eliminated"
+    );
+    let sum_op = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum))
+        .expect("sum op");
+    assert_eq!(
+        sum_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: h,
+            r: h,
+            ty: U32,
+        },
+        "second immutable slice element load must CSE to first load `h`"
+    );
+}
+
+#[test]
+fn gvn_slice_get_unchecked_and_non_dominating_asserts_fail_closed() {
+    let (interns, _, _, get_unchecked_sym) = make_gvn_closure_and_math_interns();
+    let table = &interns.types;
+
+    // 1. Positive: `Deref(Intrinsic("slice_get_unchecked", [s, c]))` CSEs for shared `&[u32]`.
+    {
+        let mut b = builder(vec![REF_SLICE_U32, U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let s = b.param(REF_SLICE_U32, O);
+        let c = b.param(U32, O);
+        let ptr1 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: get_unchecked_sym,
+                args: vec![s, c],
+                types: Vec::new(),
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            REF_U32,
+            O,
+        );
+        let v1 = b.op(e, OpKind::Deref(ptr1), U32, O);
+        let ptr2 = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: get_unchecked_sym,
+                args: vec![s, c],
+                types: Vec::new(),
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            REF_U32,
+            O,
+        );
+        let v2 = b.op(e, OpKind::Deref(ptr2), U32, O);
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        let mut w = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            table,
+            Some(&interns),
+            None,
+            &mut w
+        ));
+        func.verify(table).expect("post-GVN verifies");
+        let sum_op = func.blocks[e]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(sum))
+            .expect("sum");
+        assert_eq!(
+            sum_op.kind,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v1,
+                ty: U32,
+            }
+        );
+    }
+
+    // 2. Fail closed: `&mut [u32]` with intervening `StoreThrough` must NOT CSE second load.
+    {
+        let mut bm = builder(vec![GVN_MUT_REF_SLICE_U32, U32, U32], U32);
+        let em = FuncBuilder::ENTRY;
+        let sm = bm.param(GVN_MUT_REF_SLICE_U32, O);
+        let cm = bm.param(U32, O);
+        let val = bm.param(U32, O);
+        let mp1 = bm.op(
+            em,
+            OpKind::BorrowView {
+                root: Root::Value(sm),
+                path: vec![Proj::Deref, Proj::Index(cm)],
+                mutable: true,
+            },
+            GVN_MUT_REF_U32_LOC,
+            O,
+        );
+        let mv1 = bm.op(em, OpKind::Deref(mp1), U32, O);
+        let mp_w = bm.op(
+            em,
+            OpKind::BorrowView {
+                root: Root::Value(sm),
+                path: vec![Proj::Deref, Proj::Index(val)],
+                mutable: true,
+            },
+            GVN_MUT_REF_U32_LOC,
+            O,
+        );
+        bm.effect(em, OpKind::StoreThrough { ptr: mp_w, v: val }, O);
+        let mp2 = bm.op(
+            em,
+            OpKind::BorrowView {
+                root: Root::Value(sm),
+                path: vec![Proj::Deref, Proj::Index(cm)],
+                mutable: false,
+            },
+            REF_U32,
+            O,
+        );
+        let mv2 = bm.op(em, OpKind::Deref(mp2), U32, O);
+        let msum = bm.op(
+            em,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: mv1,
+                r: mv2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        bm.terminate(em, RTerm::Return(Some(msum)));
+        let mut mfunc = bm.finish();
+        let mut w = Vec::new();
+        let _ = run_with_interns_and_effects(&mut mfunc, table, Some(&interns), None, &mut w);
+        mfunc.verify(table).expect("post-GVN mut verifies");
+        let msum_op = mfunc.blocks[em]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(msum))
+            .expect("msum");
+        assert_eq!(
+            msum_op.kind,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: mv1,
+                r: mv2,
+                ty: U32,
+            },
+            "intervening dynamic StoreThrough on &mut [u32] must prevent CSE of slice element load"
+        );
+    }
+
+    // 3. Fail closed: sibling non-dominating blocks with identical `Assert` keep both asserts.
+    {
+        let mut b = builder(vec![U32, U32, BOOL], U32);
+        let e = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let b2 = b.block();
+        let idx = b.param(U32, O);
+        let len = b.param(U32, O);
+        let flag = b.param(BOOL, O);
+        let cmp = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, b2)],
+                default: BlockTarget::bare(b1),
+            },
+        );
+        for arm in [b1, b2] {
+            b.effect(
+                arm,
+                OpKind::Assert {
+                    cond: cmp,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        length: len,
+                        index: idx,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            b.terminate(arm, RTerm::Return(Some(idx)));
+        }
+        let mut func = b.finish();
+        let mut w = Vec::new();
+        let _ = run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+        assert_eq!(
+            func.blocks[b1]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            func.blocks[b2]
+                .plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+                .count(),
+            1,
+            "sibling non-dominating Assert must NOT be eliminated"
+        );
+    }
+}
+
+#[test]
+fn gvn_cses_pure_sinf64_cosf64_across_dominating_blocks() {
+    let (interns, sin_sym, cos_sym, _) = make_gvn_closure_and_math_interns();
+    let table = &interns.types;
+
+    let mut b = builder(vec![GVN_F64_TY, GVN_F64_TY, BOOL], GVN_F64_TY);
+    let e = FuncBuilder::ENTRY;
+    let then_bb = b.block();
+    let else_bb = b.block();
+    let x = b.param(GVN_F64_TY, O);
+    let y = b.param(GVN_F64_TY, O);
+    let flag = b.param(BOOL, O);
+    let s1 = b.op(
+        e,
+        OpKind::Intrinsic {
+            name: sin_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let c1 = b.op(
+        e,
+        OpKind::Intrinsic {
+            name: cos_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, else_bb)],
+            default: BlockTarget::bare(then_bb),
+        },
+    );
+    let s2 = b.op(
+        then_bb,
+        OpKind::Intrinsic {
+            name: sin_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let c2 = b.op(
+        then_bb,
+        OpKind::Intrinsic {
+            name: cos_sym,
+            args: vec![x],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let sy = b.op(
+        then_bb,
+        OpKind::Intrinsic {
+            name: sin_sym,
+            args: vec![y],
+            types: Vec::new(),
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let t1 = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: s2,
+            r: c2,
+            ty: GVN_F64_TY,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    let t2 = b.op(
+        then_bb,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: t1,
+            r: sy,
+            ty: GVN_F64_TY,
+        },
+        GVN_F64_TY,
+        O,
+    );
+    b.terminate(then_bb, RTerm::Return(Some(t2)));
+    b.terminate(else_bb, RTerm::Return(Some(s1)));
+
+    let mut func = b.finish();
+    func.verify(table).expect("pre-GVN sin/cos verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        table,
+        Some(&interns),
+        None,
+        &mut w
+    ));
+    func.verify(table).expect("post-GVN sin/cos verifies");
+    let add1 = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(t1))
+        .expect("t1");
+    assert_eq!(
+        add1.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: s1,
+            r: c1,
+            ty: GVN_F64_TY,
+        },
+        "dominated duplicate sinf64(x) and cosf64(x) must CSE to s1 and c1"
+    );
+    let add2 = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(t2))
+        .expect("t2");
+    assert_eq!(
+        add2.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: t1,
+            r: sy,
+            ty: GVN_F64_TY,
+        },
+        "sinf64(y) on distinct operand must NOT CSE with sinf64(x)"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests clean load diamonds, clobbered fail-closed diamonds, and flipped pure arithmetic diamonds"
+)]
+fn gvn_diamond_cfg_cse_deduplicates_pure_and_load_diamonds_and_fails_closed_on_writes() {
+    use crate::jir::repr::{BlockTarget, Proj, Root, SwitchCase};
+    use crate::jir::InlineHint;
+
+    let (interns, _ids) = build_freeze_shared_test_interns();
+    let table = &interns.types;
+    let u32_ty = _ids.u32_ty;
+    let bool_ty = _ids.bool_ty;
+    let ref_u32 = _ids.ref_u32;
+    let mut_ref_u32 = _ids.mut_ref_u32;
+
+    // 1. Positive A + Negative A: triple `if (o === 0) { *p0 } else { *p1 }` load diamonds.
+    //    Without an intervening write, diamonds 2 & 3 CSE to diamond 1's merge phi `y1`.
+    //    With an intervening `StoreThrough`, diamond 2 MUST NOT CSE with diamond 1.
+    let run_load_diamonds =
+        |insert_store_between: bool| -> (Func, ValueId, ValueId, ValueId, RBlockId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 9801 + u64::from(insert_store_between),
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 4,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![u32_ty, ref_u32, ref_u32, mut_ref_u32],
+                    result: u32_ty,
+                },
+            );
+            let o = b.param(u32_ty, O);
+            let p0 = b.param(ref_u32, O);
+            let p1 = b.param(ref_u32, O);
+            let mp = b.param(mut_ref_u32, O);
+
+            let a1 = b.block();
+            let b1 = b.block();
+            let join1 = b.block();
+            let y1 = b.block_param(join1, u32_ty, O);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: o,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, a1)],
+                    default: BlockTarget::bare(b1),
+                },
+            );
+            let d1a = b.op(a1, OpKind::Deref(p0), u32_ty, O);
+            b.terminate(a1, RTerm::Goto(BlockTarget::new(join1, vec![d1a])));
+            let d1b = b.op(b1, OpKind::Deref(p1), u32_ty, O);
+            b.terminate(b1, RTerm::Goto(BlockTarget::new(join1, vec![d1b])));
+
+            if insert_store_between {
+                let c9 = b.op(
+                    join1,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 9,
+                        width: IntWidth::W32,
+                    }),
+                    u32_ty,
+                    O,
+                );
+                b.effect(join1, OpKind::StoreThrough { ptr: mp, v: c9 }, O);
+            }
+
+            let a2 = b.block();
+            let b2 = b.block();
+            let join2 = b.block();
+            let y2 = b.block_param(join2, u32_ty, O);
+            b.terminate(
+                join1,
+                RTerm::Switch {
+                    scrut: o,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, a2)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            let d2a = b.op(a2, OpKind::Deref(p0), u32_ty, O);
+            b.terminate(a2, RTerm::Goto(BlockTarget::new(join2, vec![d2a])));
+            let d2b = b.op(b2, OpKind::Deref(p1), u32_ty, O);
+            b.terminate(b2, RTerm::Goto(BlockTarget::new(join2, vec![d2b])));
+
+            let a3 = b.block();
+            let b3 = b.block();
+            let join3 = b.block();
+            let y3 = b.block_param(join3, u32_ty, O);
+            b.terminate(
+                join2,
+                RTerm::Switch {
+                    scrut: o,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, a3)],
+                    default: BlockTarget::bare(b3),
+                },
+            );
+            let d3a = b.op(a3, OpKind::Deref(p0), u32_ty, O);
+            b.terminate(a3, RTerm::Goto(BlockTarget::new(join3, vec![d3a])));
+            let d3b = b.op(b3, OpKind::Deref(p1), u32_ty, O);
+            b.terminate(b3, RTerm::Goto(BlockTarget::new(join3, vec![d3b])));
+
+            let s12 = b.op(
+                join3,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: y1,
+                    r: y2,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            let s123 = b.op(
+                join3,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: s12,
+                    r: y3,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(join3, RTerm::Return(Some(s123)));
+
+            let mut func = b.finish();
+            func.verify(table).expect("pre-GVN verifies");
+            let mut w = Vec::new();
+            run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+            func.verify(table).expect("post-GVN verifies");
+            (func, y1, y2, y3, join3)
+        };
+
+    let (clean_func, y1, y2, y3, join3) = run_load_diamonds(false);
+    let clean_adds: Vec<(ValueId, ValueId)> = clean_func.blocks[join3]
+        .plain_ops
+        .iter()
+        .filter_map(|op| match op.kind {
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l,
+                r,
+                ..
+            } => Some((l, r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clean_adds.len(), 2);
+    assert_eq!(
+        clean_adds[0],
+        (y1, y1),
+        "second clean diamond phi y2 must CSE to first diamond phi y1"
+    );
+    assert_eq!(
+        clean_adds[1].1, y1,
+        "third clean diamond phi y3 must CSE to first diamond phi y1"
+    );
+    let _ = (y2, y3);
+
+    let (clobbered_func, cy1, cy2, _cy3, cjoin3) = run_load_diamonds(true);
+    let clobbered_adds: Vec<(ValueId, ValueId)> = clobbered_func.blocks[cjoin3]
+        .plain_ops
+        .iter()
+        .filter_map(|op| match op.kind {
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l,
+                r,
+                ..
+            } => Some((l, r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clobbered_adds[0],
+        (cy1, cy2),
+        "intervening StoreThrough MUST prevent memory-reading diamond 2 from CSE'ing with diamond 1"
+    );
+    assert_eq!(
+        clobbered_adds[1].1, cy2,
+        "diamond 3 after the store still CSEs with post-store diamond 2"
+    );
+
+    // 2. Positive B: pure arithmetic diamond survives StoreThrough and matches flipped `!b` switch.
+    let mut pb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 9803,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![bool_ty, u32_ty, mut_ref_u32],
+            result: u32_ty,
+        },
+    );
+    let cond = pb.param(bool_ty, O);
+    let x = pb.param(u32_ty, O);
+    let mp = pb.param(mut_ref_u32, O);
+    let t1 = pb.block();
+    let e1 = pb.block();
+    let j1 = pb.block();
+    let p_v1 = pb.block_param(j1, u32_ty, O);
+    pb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(1, t1)],
+            default: BlockTarget::bare(e1),
+        },
+    );
+    let c1 = pb.op(
+        t1,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x1 = pb.op(
+        t1,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c1,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(t1, RTerm::Goto(BlockTarget::new(j1, vec![x1])));
+    let c2 = pb.op(
+        e1,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x2 = pb.op(
+        e1,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c2,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(e1, RTerm::Goto(BlockTarget::new(j1, vec![x2])));
+    // Intervening StoreThrough does NOT clobber pure (non-memory-reading) diamonds.
+    pb.effect(j1, OpKind::StoreThrough { ptr: mp, v: p_v1 }, O);
+    let not_cond = pb.op(
+        j1,
+        OpKind::Unary {
+            op: UnaryOp::Not,
+            v: cond,
+            ty: bool_ty,
+        },
+        bool_ty,
+        O,
+    );
+    let t2 = pb.block();
+    let e2 = pb.block();
+    let j2 = pb.block();
+    let p_v2 = pb.block_param(j2, u32_ty, O);
+    pb.terminate(
+        j1,
+        RTerm::Switch {
+            scrut: not_cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(1, t2)],
+            default: BlockTarget::bare(e2),
+        },
+    );
+    let c2b = pb.op(
+        t2,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x2b = pb.op(
+        t2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c2b,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(t2, RTerm::Goto(BlockTarget::new(j2, vec![x2b])));
+    let c1b = pb.op(
+        e2,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        u32_ty,
+        O,
+    );
+    let x1b = pb.op(
+        e2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: c1b,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(e2, RTerm::Goto(BlockTarget::new(j2, vec![x1b])));
+    let sum_pure = pb.op(
+        j2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: p_v1,
+            r: p_v2,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    pb.terminate(j2, RTerm::Return(Some(sum_pure)));
+    let mut pfunc = pb.finish();
+    pfunc.verify(table).expect("pure diamond pre-GVN verifies");
+    let mut pw = Vec::new();
+    run_with_interns_and_effects(&mut pfunc, table, Some(&interns), None, &mut pw);
+    pfunc.verify(table).expect("pure diamond post-GVN verifies");
+    let sum_op = pfunc.blocks[j2]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(sum_pure))
+        .expect("sum_pure");
+    assert_eq!(
+        sum_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: p_v1,
+            r: p_v1,
+            ty: u32_ty,
+        },
+        "flipped pure `!cond` diamond must survive StoreThrough and CSE to p_v1"
+    );
+    let _ = (Proj::Deref, Root::Value(p_v1));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests Freeze shared NativeMap Probe + SlotReadRef CSE alongside mutable and non-Freeze negatives"
+)]
+fn gvn_native_map_freeze_shared_probe_and_slot_read_ref_cse_and_fail_closed() {
+    use crate::jir::repr::{BlockTarget, Carrier, CarrierPolicy, SwitchCase};
+    use crate::jir::semantic::StandardOperation;
+    use crate::jir::InlineHint;
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    };
+
+    let (mut interns, ids) = build_freeze_shared_test_interns();
+    let u32_ty = ids.u32_ty;
+    let bool_ty = ids.bool_ty;
+    let ref_u32 = ids.ref_u32;
+    let mut_ref_u32 = ids.mut_ref_u32;
+    let opaque_callee = ids.opaque_callee;
+
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let str_ty = TypeId(700);
+    let ref_str = TypeId(701);
+    let owned_string_ty = TypeId(702);
+    let ref_owned_string = TypeId(703);
+    let freeze_map_ty = TypeId(704);
+    let ref_freeze_map = TypeId(705);
+    let mut_ref_freeze_map = TypeId(706);
+    let non_freeze_map_ty = TypeId(707);
+    let ref_non_freeze_map = TypeId(708);
+    let slot_ty = TypeId(709);
+
+    let s_string = interns.intern_str("String");
+    let s_fmap = interns.intern_str("FreezeMap");
+    let s_nfmap = interns.intern_str("NonFreezeMap");
+    let s_as_str = interns.intern_str("as_str");
+    interns.intern_type(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            is_freeze: true,
+            ..JsFacts::plain(str_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            is_freeze: true,
+            ..JsFacts::plain(ref_str)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: owned_string_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 7020,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts {
+            is_indirect: true,
+            is_freeze: true,
+            ..JsFacts::plain(owned_string_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_owned_string,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: owned_string_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            is_freeze: true,
+            ..JsFacts::plain(ref_owned_string)
+        },
+    });
+    for (ty_id, name_id, is_freeze, hash) in [
+        (freeze_map_ty, s_fmap, true, 7040),
+        (non_freeze_map_ty, s_nfmap, false, 7070),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: ty_id,
+            name: Some(name_id),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: name_id,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze,
+                ..JsFacts::plain(ty_id)
+            },
+        });
+    }
+    for (id, pointee, mutable) in [
+        (ref_freeze_map, freeze_map_ty, false),
+        (mut_ref_freeze_map, freeze_map_ty, true),
+        (ref_non_freeze_map, non_freeze_map_ty, false),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_freeze: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: slot_ty,
+        name: None,
+        kind: TypeKind::Opaque,
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(slot_ty),
+    });
+
+    let table = &interns.types;
+    let policies = CarrierPolicy::BASELINE.with(Carrier::NativeMap);
+    let meta = |map_ty: TypeId| NativeMapMeta {
+        map_ty,
+        key_ty: owned_string_ty,
+        storage: NativeMapStorage::JsMap {
+            val_ty: u32_ty,
+            unboxed_values: false,
+            preserve_key: false,
+            is_btree_str: false,
+        },
+        checks_hash_capacity: false,
+    };
+
+    // Helper building:
+    //   s1 = Probe(map, OwnedString(k))
+    //   hit1 = SlotIsHit(s1)
+    //   if hit1 { r1 = SlotReadRef(map, s1, read_mut); opaque_call(); } else { StoreThrough(mp, 0); }
+    //   merge:
+    //     k_str = NativeStrAsStr(k)
+    //     s2 = Probe(map, StrRef(k_str))
+    //     r2 = SlotReadRef(map, s2, read_mut)
+    let run_case = |map_ref_ty: TypeId,
+                    map_ty: TypeId,
+                    read_mut: bool|
+     -> (Func, ValueId, ValueId, ValueId, ValueId, RBlockId) {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9810 + map_ref_ty.0 as u64 + u64::from(read_mut) * 100,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![map_ref_ty, ref_owned_string, mut_ref_u32],
+                result: u32_ty,
+            },
+        );
+        let map = b.param(map_ref_ty, O);
+        let key_s = b.param(ref_owned_string, O);
+        let mp = b.param(mut_ref_u32, O);
+        let m = meta(map_ty);
+        let ref_ty = if read_mut { mut_ref_u32 } else { ref_u32 };
+
+        let s1 = b.op_with_carrier(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::Probe {
+                    map,
+                    key: NativeMapKey::OwnedString {
+                        val: key_s,
+                        preserve_orig: None,
+                    },
+                },
+            })),
+            slot_ty,
+            Carrier::NativeMap,
+            O,
+        );
+        let hit1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::SlotIsHit { slot: s1 },
+            })),
+            bool_ty,
+            O,
+        );
+        let r1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::SlotReadRef {
+                    map,
+                    slot: s1,
+                    mutable: read_mut,
+                },
+            })),
+            ref_ty,
+            O,
+        );
+        let bb_hit = b.block();
+        let bb_miss = b.block();
+        let bb_merge = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: hit1,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::bare(1, bb_hit)],
+                default: BlockTarget::bare(bb_miss),
+            },
+        );
+        b.effect(
+            bb_hit,
+            OpKind::Call {
+                callee: opaque_callee,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(bb_hit, RTerm::Goto(BlockTarget::bare(bb_merge)));
+        let zero = b.op(
+            bb_miss,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        b.effect(bb_miss, OpKind::StoreThrough { ptr: mp, v: zero }, O);
+        b.terminate(bb_miss, RTerm::Goto(BlockTarget::bare(bb_merge)));
+
+        let k_str = b.op(
+            bb_merge,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 7777,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_str,
+                },
+                args: vec![key_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+            },
+            ref_str,
+            O,
+        );
+        let s2 = b.op_with_carrier(
+            bb_merge,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::Probe {
+                    map,
+                    key: NativeMapKey::StrRef { val: k_str },
+                },
+            })),
+            slot_ty,
+            Carrier::NativeMap,
+            O,
+        );
+        let r2 = b.op(
+            bb_merge,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: m,
+                action: NativeMapAction::SlotReadRef {
+                    map,
+                    slot: s2,
+                    mutable: read_mut,
+                },
+            })),
+            ref_ty,
+            O,
+        );
+        let v1 = b.op(bb_merge, OpKind::Deref(r1), u32_ty, O);
+        let v2 = b.op(bb_merge, OpKind::Deref(r2), u32_ty, O);
+        let total = b.op(
+            bb_merge,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v1,
+                r: v2,
+                ty: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(bb_merge, RTerm::Return(Some(total)));
+        let mut func = b.finish();
+        func.verify_carriers(table, policies)
+            .expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+        func.verify_carriers(table, policies)
+            .expect("post-GVN verifies");
+        (func, s1, s2, r1, r2, bb_merge)
+    };
+
+    // 1. Positive: `&FreezeMap` + `&String` / `StrRef(NativeStrAsStr)` CSEs BOTH Probe & immutable
+    //    SlotReadRef across an intervening merge containing an opaque call and StoreThrough!
+    let (pos_f, s1, _s2, r1, _r2, bb_merge) = run_case(ref_freeze_map, freeze_map_ty, false);
+    let r2_op = pos_f.blocks[bb_merge]
+        .plain_ops
+        .iter()
+        .find(|op| {
+            matches!(
+                &op.kind,
+                OpKind::NativeMap(nm) if matches!(nm.action, NativeMapAction::SlotReadRef { .. })
+            )
+        })
+        .expect("r2 op");
+    if let OpKind::NativeMap(nm) = &r2_op.kind {
+        if let NativeMapAction::SlotReadRef { slot, .. } = nm.action {
+            assert_eq!(
+                slot, s1,
+                "StrRef(NativeStrAsStr(k)) Probe on &FreezeMap must CSE to OwnedString(k) Probe s1"
+            );
+        }
+    }
+    let add_op = pos_f.blocks[bb_merge]
+        .plain_ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op.kind,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            )
+        })
+        .expect("add_op");
+    let v1_val = pos_f.blocks[bb_merge]
+        .plain_ops
+        .iter()
+        .find(|op| matches!(op.kind, OpKind::Deref(p) if p == r1))
+        .and_then(|op| op.result)
+        .expect("v1");
+    assert_eq!(
+        add_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: v1_val,
+            r: v1_val,
+            ty: u32_ty,
+        },
+        "immutable SlotReadRef + Deref on &FreezeMap must CSE across merge/call/StoreThrough"
+    );
+
+    // 2. Negative A: `&mut FreezeMap` MUST NOT CSE Probe across a merge with opaque call / store.
+    let (mut_f, ms1, ms2, _, _, m_merge) = run_case(mut_ref_freeze_map, freeze_map_ty, false);
+    let mut_r2_slot = mut_f.blocks[m_merge]
+        .plain_ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::NativeMap(nm) => match nm.action {
+                NativeMapAction::SlotReadRef { slot, .. } => Some(slot),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("mut_r2_slot");
+    assert_eq!(
+        mut_r2_slot, ms2,
+        "&mut map Probe MUST NOT survive merge/opaque call to CSE with {ms1:?}"
+    );
+
+    // 3. Negative B: `&NonFreezeMap` MUST NOT CSE Probe across a merge with opaque call.
+    let (nf_f, nfs1, nfs2, _, _, nf_merge) = run_case(ref_non_freeze_map, non_freeze_map_ty, false);
+    let nf_r2_slot = nf_f.blocks[nf_merge]
+        .plain_ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::NativeMap(nm) => match nm.action {
+                NativeMapAction::SlotReadRef { slot, .. } => Some(slot),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("nf_r2_slot");
+    assert_eq!(
+        nf_r2_slot, nfs2,
+        "&NonFreezeMap Probe MUST NOT survive merge/opaque call to CSE with {nfs1:?}"
+    );
+
+    // 4. Negative C: mutable `SlotReadRef { mutable: true }` MUST NEVER CSE even on same slot!
+    let (mut_slot_f, _, _, mr1, mr2, ms_merge) = run_case(ref_freeze_map, freeze_map_ty, true);
+    let deref_ptrs: Vec<ValueId> = mut_slot_f.blocks[ms_merge]
+        .plain_ops
+        .iter()
+        .filter_map(|op| match op.kind {
+            OpKind::Deref(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deref_ptrs,
+        vec![mr1, mr2],
+        "mutable SlotReadRef must NEVER CSE with another SlotReadRef"
+    );
+}
+
+#[test]
+fn wave9c_diamond_cse_expands_live_outer_field_and_deref_and_fails_closed() {
+    use crate::jir::repr::{BlockTarget, SwitchCase};
+    use crate::jir::InlineHint;
+
+    // Build indirect struct types `Inner { val: u32 }` (reusing `freeze_struct` / `ref_freeze`)
+    // and `Outer { inner: &Inner, alt: u32 }`:
+    // Diamond 1 computes `inner = Field(outer, 0); res = Field(Deref(inner), 0)` inside arm A;
+    // then `join1` loads `outer_inner = Field(outer, 0)` outside Diamond 2;
+    // Diamond 2 computes `res2 = Field(Deref(outer_inner), 0)` inside arm A.
+    // Without an intervening write, `try_expand_live_outer_diamond_load` expands `outer_inner` ->
+    // `Field(outer, 0)` so Diamond 2 CSEs to `y1`; with a `StoreThrough` in `join1` (even if
+    // `outer_inner` was loaded BEFORE the store!), Diamond 2 MUST fail closed and NOT CSE.
+    let (mut interns, ids) = build_freeze_shared_test_interns();
+    let u32_ty = ids.u32_ty;
+    let inner_ty = ids.freeze_struct;
+    let ref_inner = ids.ref_freeze;
+    let mut_ref_u32 = ids.mut_ref_u32;
+    let outer_ty = TypeId(390);
+    let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+    let f_inner = interns.intern_str("inner");
+    let f_alt = interns.intern_str("alt");
+    let outer_name = interns.intern_str("Outer");
+    let mut outer_js = base_js(outer_ty);
+    outer_js.is_indirect = true;
+    outer_js.needs_clone = true;
+    interns.intern_type(TypeDescriptor {
+        id: outer_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 9921,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: outer_name,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_inner),
+                        ty: ref_inner,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f_alt),
+                        ty: u32_ty,
+                        offset: 8,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, align8),
+        js: outer_js,
+    });
+    let table = &interns.types;
+    assert!(table.is_indirect(inner_ty));
+    assert!(table.is_indirect(outer_ty));
+
+    let run_case = |store_after_outer_load: bool| -> (Func, ValueId, ValueId, RBlockId) {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9930 + u64::from(store_after_outer_load),
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![u32_ty, outer_ty, mut_ref_u32],
+                result: u32_ty,
+            },
+        );
+        let tag = b.param(u32_ty, O);
+        let outer = b.param(outer_ty, O);
+        let mp = b.param(mut_ref_u32, O);
+
+        // Diamond 1: if (tag == 0) { (*outer.inner).val } else { outer.alt }
+        let a1 = b.block();
+        let b1 = b.block();
+        let join1 = b.block();
+        let y1 = b.block_param(join1, u32_ty, O);
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: u32_ty,
+                cases: vec![SwitchCase::bare(0, a1)],
+                default: BlockTarget::bare(b1),
+            },
+        );
+        let inner1 = b.op(
+            a1,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 0,
+            },
+            ref_inner,
+            O,
+        );
+        let deref1 = b.op(a1, OpKind::Deref(inner1), inner_ty, O);
+        let val1 = b.op(
+            a1,
+            OpKind::Field {
+                base: deref1,
+                variant: None,
+                field: 0,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(a1, RTerm::Goto(BlockTarget::new(join1, vec![val1])));
+        let alt1 = b.op(
+            b1,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 1,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(b1, RTerm::Goto(BlockTarget::new(join1, vec![alt1])));
+
+        // Outer load in `join1` (just like `g = f["schema"]` between diamonds in `place_nodes`):
+        let outer_inner = b.op(
+            join1,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 0,
+            },
+            ref_inner,
+            O,
+        );
+        if store_after_outer_load {
+            let c7 = b.op(
+                join1,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            b.effect(join1, OpKind::StoreThrough { ptr: mp, v: c7 }, O);
+        }
+
+        // Diamond 2: if (tag == 0) { (*outer_inner).val } else { outer.alt }
+        let a2 = b.block();
+        let b2 = b.block();
+        let join2 = b.block();
+        let y2 = b.block_param(join2, u32_ty, O);
+        b.terminate(
+            join1,
+            RTerm::Switch {
+                scrut: tag,
+                scrut_ty: u32_ty,
+                cases: vec![SwitchCase::bare(0, a2)],
+                default: BlockTarget::bare(b2),
+            },
+        );
+        let deref2 = b.op(a2, OpKind::Deref(outer_inner), inner_ty, O);
+        let val2 = b.op(
+            a2,
+            OpKind::Field {
+                base: deref2,
+                variant: None,
+                field: 0,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(a2, RTerm::Goto(BlockTarget::new(join2, vec![val2])));
+        let alt2 = b.op(
+            b2,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 1,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(b2, RTerm::Goto(BlockTarget::new(join2, vec![alt2])));
+
+        let sum = b.op(
+            join2,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: y1,
+                r: y2,
+                ty: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        b.terminate(join2, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        run_with_interns_and_effects(&mut func, table, Some(&interns), None, &mut w);
+        func.verify(table).expect("post-GVN verifies");
+        (func, y1, y2, join2)
+    };
+
+    // 1. Positive: clean outer `outer_inner = outer.inner` expands so Diamond 2 CSEs to `y1`.
+    let (clean_f, y1, _, join2) = run_case(false);
+    assert_eq!(
+        clean_f.blocks[join2].plain_ops[0].kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: y1,
+            r: y1,
+            ty: u32_ty,
+        },
+        "outer-loaded live field inside Diamond 2 must normalize to match Diamond 1"
+    );
+
+    // 2. Negative (fail closed): intervening `StoreThrough` clears `loads` and `diamond_loads`.
+    let (dirty_f, dy1, dy2, djoin2) = run_case(true);
+    assert_eq!(
+        dirty_f.blocks[djoin2].plain_ops[0].kind,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: dy1,
+            r: dy2,
+            ty: u32_ty,
+        },
+        "StoreThrough between diamonds must invalidate outer-load expansion and diamond CSE"
     );
 }

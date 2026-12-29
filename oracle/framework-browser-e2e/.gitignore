@@ -1,0 +1,11 @@
+node_modules/
+target/
+dist/
+.next/
+Cargo.lock
+pnpm-lock.yaml
+*.tgz
+mires-env.d.ts
+src/mires-env.d.ts
+scenarios/sibling-vite-pnpm/rust/src/bindings/lucide.rs
+scenarios/nextjs-rsc/next-env.d.ts

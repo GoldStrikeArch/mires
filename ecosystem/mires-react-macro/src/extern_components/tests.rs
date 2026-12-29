@@ -243,7 +243,12 @@ fn extern_components_support_generics_mixins_class_alias_and_extra_attrs() {
     );
     assert!(out.contains("where T : Clone"), "{out}");
     assert!(out.contains("pub fn class"), "{out}");
-    assert!(out.contains("pub fn __mires_lit_class"), "{out}");
+    assert!(out.contains("__MiresExtLitBuilder_Table"), "{out}");
+    assert!(out.contains("__MiresExtClosureBuilder_Table"), "{out}");
+    assert!(
+        !out.contains("__mires_lit_class"),
+        "extern builder must not emit __mires_lit_class:\n{out}"
+    );
     assert!(out.contains("where T : 'static"), "{out}");
 
     // Textarea and select mixins use element-specific change event types.
@@ -266,4 +271,62 @@ fn extern_components_support_generics_mixins_class_alias_and_extra_attrs() {
         controls.contains("Callback < :: mires_react :: __private :: SelectChangeEvent >"),
         "{controls}"
     );
+}
+
+#[test]
+fn extern_components_js_value_props_use_into_extern_js_prop_and_omit_undefined() {
+    let out = expand_ok(
+        r#"
+        module = "@mui/material";
+
+        pub fn MuiButton(
+            variant: Option<JsValue>,
+            color: Option<mires::JsValue>,
+            sx: Option<mires::prelude::JsValue>,
+            payload: JsValue,
+            disabled: Option<bool>,
+            children: Option<String>,
+        );
+        "#,
+    );
+
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoOptionalExternJsProp < __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            ":: mires_react :: __private :: IntoOptionalExternJsProp :: into_optional_extern_js_prop"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoExternJsProp < __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoExternJsProp :: into_extern_js_prop"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: mires_react :: __private :: IntoExternOptionalProp < bool >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub struct __MiresExtLitBuilder_MuiButton"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub struct __MiresExtClosureBuilder_MuiButton"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("__mires_lit_variant") && !out.contains("__mires_lit_payload"),
+        "extern attribute props must use __MiresExtLitBuilder instead of __mires_lit_*:\n{out}"
+    );
+    assert!(
+        out.contains("pub fn __mires_lit_children_probe (& self) -> :: mires_react :: __private :: LitChildStrFallback < & 'static str >"),
+        "{out}"
+    );
+    assert!(out.contains("pub fn __mires_lit_children"), "{out}");
 }

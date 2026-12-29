@@ -17614,6 +17614,1046 @@ fn unbox_scalar_rewrites_boxnew_boxval_boxref_and_fails_closed_on_boxmut() {
 #[test]
 #[expect(
     clippy::too_many_lines,
+    reason = "end-to-end PreAbi fixture verifying unbox_scalar handles Option<i32>, thin &str, String, Option<String>, and committed rcfree Rc<Registry> while failing closed on Option<f64>, custom-Drop Rc, and RcStrongCount"
+)]
+fn unbox_scalar_rewrites_option_string_str_ref_and_rcfree_and_fails_closed_on_float_opt_and_non_rcfree(
+) {
+    use crate::jir::types::{
+        DropKind, EnumBoundaryKind, EnumTagLayout, FloatWidth, SpecializedEnumRepr,
+        VariantDescriptor, WireEnumRepr,
+    };
+    use crate::lower::js::host_box::UnboxBoxMarker;
+
+    let mut interns = base_interns();
+    let plain_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(id)
+    };
+
+    let i32_ty = TypeId(2401);
+    let f64_ty = TypeId(2402);
+    let str_ty = TypeId(2403);
+    let thin_str_ref_ty = TypeId(2404);
+    let ref_thin_str_ref_ty = TypeId(2405);
+    let string_ty = TypeId(2406);
+    let ref_string_ty = TypeId(2407);
+    let opt_i32_ty = TypeId(2408);
+    let ref_opt_i32_ty = TypeId(2409);
+    let opt_f64_ty = TypeId(2410);
+    let opt_string_ty = TypeId(2411);
+    let ref_opt_string_ty = TypeId(2412);
+    let vec_i32_ty = TypeId(2413);
+    let refcell_vec_ty = TypeId(2414);
+    let registry_ty = TypeId(2415);
+    let rc_registry_ty = TypeId(2416);
+    let ref_rc_registry_ty = TypeId(2417);
+    let drop_counter_ty = TypeId(2418);
+    let rc_drop_counter_ty = TypeId(2419);
+    let ref_rc_drop_counter_ty = TypeId(2420);
+    let rc_counted_i32_ty = TypeId(2421);
+    let ref_rc_counted_i32_ty = TypeId(2422);
+    let rc_refcell_ty = TypeId(2423);
+    let ref_rc_refcell_ty = TypeId(2424);
+
+    let box_opt_i32 = TypeId(2430);
+    let box_opt_f64 = TypeId(2431);
+    let box_thin_str = TypeId(2432);
+    let box_string = TypeId(2433);
+    let box_opt_string = TypeId(2434);
+    let box_rc_registry = TypeId(2435);
+    let box_rc_drop = TypeId(2436);
+    let box_rc_counted = TypeId(2437);
+    let box_rc_refcell = TypeId(2438);
+
+    let clos_opt_i32 = TypeId(2440);
+    let clos_thin_str = TypeId(2441);
+    let clos_string = TypeId(2442);
+    let clos_opt_string = TypeId(2443);
+    let clos_rc_reg = TypeId(2444);
+    let fn_rc_reg_clone = TypeId(2445);
+
+    let d_clos_opt_i32 = DefinitionId {
+        crate_id: 2,
+        local_hash: 2440,
+    };
+    let d_clos_thin_str = DefinitionId {
+        crate_id: 2,
+        local_hash: 2441,
+    };
+    let d_clos_string = DefinitionId {
+        crate_id: 2,
+        local_hash: 2442,
+    };
+    let d_clos_opt_string = DefinitionId {
+        crate_id: 2,
+        local_hash: 2443,
+    };
+    let d_clos_rc_reg = DefinitionId {
+        crate_id: 2,
+        local_hash: 2444,
+    };
+
+    let s_host_box = interns.intern_str("HostBox");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_string = interns.intern_str("String");
+    let s_vec = interns.intern_str("Vec");
+    let s_refcell = interns.intern_str("RefCell");
+    let s_registry = interns.intern_str("Registry");
+    let s_items = interns.intern_str("items");
+    let s_value = interns.intern_str("value");
+    let s_rc = interns.intern_str("Rc");
+    let s_drop_counter = interns.intern_str("DropCounter");
+    let s_boxnew = interns.intern_str(HostIntrinsic::BoxNew.section_name());
+    let s_boxval = interns.intern_str(HostIntrinsic::BoxVal.section_name());
+    let s_boxref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_host_box_val_str = interns.intern_str("host_box_val_string");
+    let s_host_box_val_opt_str = interns.intern_str("host_box_val_opt_string");
+    let s_host_box_val_rc = interns.intern_str("host_box_val_rc_registry");
+    let s_rc_reg_clone = interns.intern_str("rc_registry_clone");
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    interns.intern_type(TypeDescriptor {
+        id: i32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: plain_js(
+            i32_ty,
+            Some(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            }),
+        ),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: f64_ty,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, nz8),
+        js: plain_js(f64_ty, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: plain_js(str_ty, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: thin_str_ref_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            ..plain_js(thin_str_ref_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_thin_str_ref_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: thin_str_ref_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..plain_js(ref_thin_str_ref_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: string_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2406,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts {
+            drop: DropKind::Own,
+            ..LayoutFacts::sized(12, nz4)
+        },
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..plain_js(string_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_string_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: string_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..plain_js(ref_string_ty, None)
+        },
+    });
+
+    let register_null_niche_opt = |ins: &mut Interns,
+                                   id: TypeId,
+                                   inner: TypeId,
+                                   hash: u64,
+                                   needs_drop: bool,
+                                   needs_clone: bool| {
+        ins.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Transparent,
+                                ty: inner,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: EnumBoundaryKind::Option,
+                    },
+                },
+            },
+            layout: LayoutFacts {
+                drop: if needs_drop {
+                    DropKind::Structural
+                } else {
+                    DropKind::None
+                },
+                ..LayoutFacts::sized(8, nz4)
+            },
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..plain_js(id, None)
+            },
+        });
+        ins.types.set_specialized_enum_repr(
+            id,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+    };
+    register_null_niche_opt(&mut interns, opt_i32_ty, i32_ty, 2408, false, false);
+    register_null_niche_opt(&mut interns, opt_f64_ty, f64_ty, 2410, false, false);
+    register_null_niche_opt(&mut interns, opt_string_ty, string_ty, 2411, true, true);
+    for (ref_id, pointee) in [
+        (ref_opt_i32_ty, opt_i32_ty),
+        (ref_opt_string_ty, opt_string_ty),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: ref_id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..plain_js(ref_id, None)
+            },
+        });
+    }
+
+    // `Registry { items: Vec<i32> }` (deeply immutable), `RefCell<Vec<i32>>` (interior-mutable ->
+    // MUST fail closed so `set_state.set(state.get())` re-renders after `borrow_mut()`), and
+    // `DropCounter` (custom `DropKind::Own`).
+    interns.intern_type(TypeDescriptor {
+        id: vec_i32_ty,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2413,
+            },
+            args: vec![i32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts {
+            drop: DropKind::Own,
+            ..LayoutFacts::sized(12, nz4)
+        },
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..plain_js(vec_i32_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: refcell_vec_ty,
+        name: Some(s_refcell),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2414,
+            },
+            args: vec![vec_i32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_refcell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: vec_i32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::RefCell,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts {
+            drop: DropKind::Structural,
+            ..LayoutFacts::sized(16, nz4)
+        },
+        js: JsFacts {
+            is_indirect: true,
+            ..plain_js(refcell_vec_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: registry_ty,
+        name: Some(s_registry),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2415,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_registry,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_items),
+                    ty: vec_i32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts {
+            drop: DropKind::Structural,
+            ..LayoutFacts::sized(16, nz4)
+        },
+        js: JsFacts {
+            is_indirect: true,
+            ..plain_js(registry_ty, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: drop_counter_ty,
+        name: Some(s_drop_counter),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2418,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_drop_counter,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts {
+            drop: DropKind::Own,
+            ..LayoutFacts::sized(4, nz4)
+        },
+        js: JsFacts {
+            is_indirect: true,
+            ..plain_js(drop_counter_ty, None)
+        },
+    });
+
+    for (rc_id, ref_rc_id, payload, hash) in [
+        (rc_registry_ty, ref_rc_registry_ty, registry_ty, 2416u64),
+        (
+            rc_drop_counter_ty,
+            ref_rc_drop_counter_ty,
+            drop_counter_ty,
+            2419u64,
+        ),
+        (rc_counted_i32_ty, ref_rc_counted_i32_ty, i32_ty, 2421u64),
+        (rc_refcell_ty, ref_rc_refcell_ty, refcell_vec_ty, 2423u64),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: rc_id,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts {
+                drop: DropKind::Own,
+                ..LayoutFacts::sized(4, nz4)
+            },
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                ..plain_js(rc_id, None)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_rc_id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: rc_id,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..plain_js(ref_rc_id, None)
+            },
+        });
+    }
+
+    for (box_id, inner_id, hash) in [
+        (box_opt_i32, opt_i32_ty, 2430u64),
+        (box_opt_f64, opt_f64_ty, 2431u64),
+        (box_thin_str, thin_str_ref_ty, 2432u64),
+        (box_string, string_ty, 2433u64),
+        (box_opt_string, opt_string_ty, 2434u64),
+        (box_rc_registry, rc_registry_ty, 2435u64),
+        (box_rc_drop, rc_drop_counter_ty, 2436u64),
+        (box_rc_counted, rc_counted_i32_ty, 2437u64),
+        (box_rc_refcell, rc_refcell_ty, 2438u64),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: box_id,
+            name: Some(s_host_box),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![inner_id],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_host_box,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: U32,
+                }),
+                peeled: U32,
+                ..plain_js(U32, None)
+            },
+        });
+    }
+
+    for (cty, cdef) in [
+        (clos_opt_i32, d_clos_opt_i32),
+        (clos_thin_str, d_clos_thin_str),
+        (clos_string, d_clos_string),
+        (clos_opt_string, d_clos_opt_string),
+        (clos_rc_reg, d_clos_rc_reg),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: cty,
+            name: None,
+            kind: TypeKind::Closure {
+                def: cdef,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::zst(),
+            js: plain_js(cty, None),
+        });
+    }
+    let rc_clone_sig_id = interns.intern_sig(crate::jir::types::SigDescriptor {
+        inputs: vec![ref_rc_registry_ty],
+        output: rc_registry_ty,
+        abi: crate::jir::types::SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: fn_rc_reg_clone,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2460,
+            },
+            sig: rc_clone_sig_id,
+            instance: Some(crate::jir::semantic::DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 2460,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_rc_reg_clone,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: plain_js(fn_rc_reg_clone, None),
+    });
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let mk_marker = |sec: StrId, salt: u64| {
+        CallSemantic::Host(HostPayload::Marker {
+            section: sec,
+            def: synthetic_def(salt),
+            helpers: Vec::new(),
+        })
+    };
+    let mk_id = |n: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: n,
+        },
+        instantiation: 0,
+    };
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_map: BTreeMap<ItemId, ItemEntry> = BTreeMap::new();
+
+    // Register committed `rc_cell` items (in `table` + `live` + `item_map`, absent from `funcs`):
+    // - `rc_registry_clone`: Rc<Registry> (eligible rcfree!)
+    // - `rc_drop_clone`: Rc<DropCounter> (custom own drop -> MUST FAIL CLOSED!)
+    // - `rc_counted_clone` + `rc_counted_strong_count`: Rc<i32> with RcStrongCount -> MUST FAIL CLOSED!
+    for (name, id_n, std_op, args, ret) in [
+        (
+            "rc_registry_clone",
+            2460u64,
+            StandardOperation::RcClone,
+            vec![ref_rc_registry_ty],
+            rc_registry_ty,
+        ),
+        (
+            "rc_drop_clone",
+            2461u64,
+            StandardOperation::RcClone,
+            vec![ref_rc_drop_counter_ty],
+            rc_drop_counter_ty,
+        ),
+        (
+            "rc_counted_clone",
+            2462u64,
+            StandardOperation::RcClone,
+            vec![ref_rc_counted_i32_ty],
+            rc_counted_i32_ty,
+        ),
+        (
+            "rc_counted_strong_count",
+            2463u64,
+            StandardOperation::RcStrongCount,
+            vec![ref_rc_counted_i32_ty],
+            U32,
+        ),
+        (
+            "rc_refcell_clone",
+            2464u64,
+            StandardOperation::RcClone,
+            vec![ref_rc_refcell_ty],
+            rc_refcell_ty,
+        ),
+    ] {
+        let id = mk_id(id_n);
+        let jn = JsName::new(name.to_owned());
+        let mut rc_item = mk_item(name, id, &interns, &[]);
+        let sig = mk_sig(args.clone(), ret);
+        let rc_body = Body::Function(FnBody {
+            item: id,
+            semantic: BodySemantic::Standard(std_op),
+            signature: sig,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        });
+        let rc_interns = Arc::new(interns.clone());
+        let rc_summary = rc_item.jir.summary().unwrap().clone();
+        rc_item.jir = LinkJir::from_decoded(
+            rc_summary,
+            rc_body,
+            mires_object::jir::origin::OriginTable::empty(StrId(0)),
+            rc_interns,
+        );
+        table.insert(jn.clone(), rc_item);
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(std_op),
+            },
+        );
+    }
+
+    let mut add_fn = |name: &str, id: ItemId, args: Vec<TypeId>, ret: TypeId, func: Func| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, id, &interns, &[]));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|e| panic!("test fn {name} invalid: {e:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+        item_map.insert(
+            id,
+            ItemEntry {
+                name: name.to_owned(),
+                params: Some(args.len()),
+                result: Some(ret),
+                arguments: args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    };
+
+    // Closure callees for BoxRef on each eligible type: `(_, &T) -> u32`.
+    for (name, cdef, cty, ref_ty) in [
+        (
+            "clos_opt_i32_fn",
+            d_clos_opt_i32,
+            clos_opt_i32,
+            ref_opt_i32_ty,
+        ),
+        (
+            "clos_thin_str_fn",
+            d_clos_thin_str,
+            clos_thin_str,
+            ref_thin_str_ref_ty,
+        ),
+        ("clos_string_fn", d_clos_string, clos_string, ref_string_ty),
+        (
+            "clos_opt_string_fn",
+            d_clos_opt_string,
+            clos_opt_string,
+            ref_opt_string_ty,
+        ),
+        (
+            "clos_rc_reg_fn",
+            d_clos_rc_reg,
+            clos_rc_reg,
+            ref_rc_registry_ty,
+        ),
+    ] {
+        let id = ItemId {
+            definition: cdef,
+            instantiation: cty.0,
+        };
+        let mut b = FuncBuilder::new(id, mk_sig(vec![cty, ref_ty], U32));
+        let e = FuncBuilder::ENTRY;
+        let _env = b.param(cty, O);
+        let _r = b.param(ref_ty, O);
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(zero)));
+        add_fn(name, id, vec![cty, ref_ty], U32, b.finish());
+    }
+
+    // Helper building a function that runs BoxNew + BoxVal + BoxRef for one type.
+    let mut add_new_val_ref_fn =
+        |name: &str, id_n: u64, inner_ty: TypeId, box_ty: TypeId, cty: TypeId, val_link: StrId| {
+            let id = mk_id(id_n);
+            let mut b = FuncBuilder::new(id, mk_sig(vec![inner_ty], U32));
+            let e = FuncBuilder::ENTRY;
+            let v = b.param(inner_ty, O);
+            let bx = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(id_n + 100),
+                        link_name: s_boxnew,
+                    },
+                    args: vec![v],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxnew, id_n + 100),
+                },
+                box_ty,
+                O,
+            );
+            let _got = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(id_n + 200),
+                        link_name: val_link,
+                    },
+                    args: vec![bx],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxval, id_n + 200),
+                },
+                inner_ty,
+                O,
+            );
+            let clos = b.op(e, OpKind::Const(ConstTree::Unit), cty, O);
+            let out = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(id_n + 300),
+                        link_name: s_boxref,
+                    },
+                    args: vec![bx, clos],
+                    track_caller: CallerLocation::None,
+                    semantic: mk_marker(s_boxref, id_n + 300),
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(out)));
+            add_fn(name, id, vec![inner_ty], U32, b.finish());
+        };
+
+    add_new_val_ref_fn(
+        "use_opt_i32",
+        2501,
+        opt_i32_ty,
+        box_opt_i32,
+        clos_opt_i32,
+        s_boxval,
+    );
+    add_new_val_ref_fn(
+        "use_thin_str",
+        2502,
+        thin_str_ref_ty,
+        box_thin_str,
+        clos_thin_str,
+        s_boxval,
+    );
+    add_new_val_ref_fn(
+        "use_string",
+        2503,
+        string_ty,
+        box_string,
+        clos_string,
+        s_host_box_val_str,
+    );
+    add_new_val_ref_fn(
+        "use_opt_string",
+        2504,
+        opt_string_ty,
+        box_opt_string,
+        clos_opt_string,
+        s_host_box_val_opt_str,
+    );
+    add_new_val_ref_fn(
+        "use_rc_registry",
+        2505,
+        rc_registry_ty,
+        box_rc_registry,
+        clos_rc_reg,
+        s_host_box_val_rc,
+    );
+
+    // `registry.with(Rc::clone)` pattern (`OwnRegistryProvider`): `BoxRef` passing a `FnDef`
+    // pointing to a committed `rc_cell` `NativeBody` removed from `funcs`.
+    {
+        let id = mk_id(2506);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![box_rc_registry], rc_registry_ty));
+        let e = FuncBuilder::ENTRY;
+        let bx = b.param(box_rc_registry, O);
+        let fn_def = b.op(e, OpKind::Const(ConstTree::Unit), fn_rc_reg_clone, O);
+        let cloned = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(2806),
+                    link_name: s_boxref,
+                },
+                args: vec![bx, fn_def],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxref, 2806),
+            },
+            rc_registry_ty,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(cloned)));
+        add_fn(
+            "use_rc_registry_fndef_clone",
+            id,
+            vec![box_rc_registry],
+            rc_registry_ty,
+            b.finish(),
+        );
+    }
+
+    // Negative controls: `Option<f64>`, `Rc<DropCounter>`, `Rc<i32>` with `RcStrongCount`, and
+    // interior-mutable `Rc<RefCell<Vec<i32>>>`.
+    for (name, id_n, inner_ty, box_ty) in [
+        ("neg_opt_f64", 2510u64, opt_f64_ty, box_opt_f64),
+        ("neg_rc_drop", 2511u64, rc_drop_counter_ty, box_rc_drop),
+        ("neg_rc_counted", 2512u64, rc_counted_i32_ty, box_rc_counted),
+        ("neg_rc_refcell", 2513u64, rc_refcell_ty, box_rc_refcell),
+    ] {
+        let id = mk_id(id_n);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![inner_ty], box_ty));
+        let e = FuncBuilder::ENTRY;
+        let v = b.param(inner_ty, O);
+        let bx = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(id_n + 100),
+                    link_name: s_boxnew,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: mk_marker(s_boxnew, id_n + 100),
+            },
+            box_ty,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(bx)));
+        add_fn(name, id, vec![inner_ty], box_ty, b.finish());
+    }
+
+    let items: ItemIndex = item_map;
+    let touched = unbox_scalar::run(&mut table, &mut funcs, &live, &items);
+
+    // Positive targets all rewritten and verify cleanly.
+    for name in [
+        "use_opt_i32",
+        "use_thin_str",
+        "use_string",
+        "use_opt_string",
+        "use_rc_registry",
+        "use_rc_registry_fndef_clone",
+    ] {
+        assert!(
+            touched.contains(&JsName::from(name)),
+            "{name} should be unboxed"
+        );
+        let f = funcs[&JsName::from(name)].as_ref().unwrap();
+        let ins = table[&JsName::from(name)].jir.interns().unwrap();
+        f.verify(&ins.types)
+            .unwrap_or_else(|e| panic!("{name} failed verify: {e:?}"));
+        assert!(
+            !f.blocks.iter().flat_map(|b| b.all_ops()).any(|op| matches!(
+                call_host_intrinsic(op, ins),
+                Some(HostIntrinsic::BoxNew | HostIntrinsic::BoxRef)
+            )),
+            "{name} must eliminate BoxNew and BoxRef"
+        );
+    }
+
+    // Direct-raw targets (`Option<i32>`, thin `&str`) also replace `BoxVal` with `RawFromJs`.
+    for name in ["use_opt_i32", "use_thin_str"] {
+        let f = funcs[&JsName::from(name)].as_ref().unwrap();
+        let ins = table[&JsName::from(name)].jir.interns().unwrap();
+        assert!(!f
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .any(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::BoxVal)));
+    }
+
+    // Tagged targets (`String`, `Option<String>`, `Rc<Registry>`) carry exact `UnboxBoxMarker`s
+    // and preserve the original `host_box_val` callee name on `BoxVal` for fail-closed fallback.
+    for (name, new_m, val_m, ref_m, orig_val_callee) in [
+        (
+            "use_string",
+            UnboxBoxMarker::NativeStringNew,
+            UnboxBoxMarker::NativeStringVal,
+            UnboxBoxMarker::NativeStringRef,
+            "host_box_val_string",
+        ),
+        (
+            "use_opt_string",
+            UnboxBoxMarker::OptionNativeStringNew,
+            UnboxBoxMarker::OptionNativeStringVal,
+            UnboxBoxMarker::OptionNativeStringRef,
+            "host_box_val_opt_string",
+        ),
+        (
+            "use_rc_registry",
+            UnboxBoxMarker::RcFreeNew,
+            UnboxBoxMarker::RcFreeVal,
+            UnboxBoxMarker::RcFreeRef,
+            "host_box_val_rc_registry",
+        ),
+    ] {
+        let f = funcs[&JsName::from(name)].as_ref().unwrap();
+        let ins = table[&JsName::from(name)].jir.interns().unwrap();
+        let ops: Vec<_> = f.blocks.iter().flat_map(|b| b.all_ops()).collect();
+        assert!(ops.iter().any(|op| {
+            call_host_intrinsic(op, ins) == Some(HostIntrinsic::RawToJs)
+                && UnboxBoxMarker::from_op(op) == Some(new_m)
+        }));
+        assert!(ops.iter().any(|op| {
+            call_host_intrinsic(op, ins) == Some(HostIntrinsic::BoxVal)
+                && UnboxBoxMarker::from_op(op) == Some(val_m)
+                && matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } if ins.str(*link_name) == Some(orig_val_callee)
+                )
+        }));
+        assert!(ops.iter().any(|op| {
+            call_host_intrinsic(op, ins) == Some(HostIntrinsic::RawFromJs)
+                && UnboxBoxMarker::from_op(op) == Some(ref_m)
+        }));
+    }
+
+    // `registry.with(Rc::clone)` (`FnDef` calling committed `NativeBody` absent from `funcs`)
+    // rewrites to `RawFromJs(RcFreeRef)` + direct `StandardOperation::RcClone` call.
+    {
+        let f = funcs[&JsName::from("use_rc_registry_fndef_clone")]
+            .as_ref()
+            .unwrap();
+        let ins = table[&JsName::from("use_rc_registry_fndef_clone")]
+            .jir
+            .interns()
+            .unwrap();
+        let ops: Vec<_> = f.blocks.iter().flat_map(|b| b.all_ops()).collect();
+        assert!(ops.iter().any(|op| {
+            call_host_intrinsic(op, ins) == Some(HostIntrinsic::RawFromJs)
+                && UnboxBoxMarker::from_op(op) == Some(UnboxBoxMarker::RcFreeRef)
+        }));
+        assert!(ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                ..
+            } if ins.str(*link_name) == Some("rc_registry_clone")
+        )));
+    }
+
+    // Negative controls remain completely untouched.
+    for neg in [
+        "neg_opt_f64",
+        "neg_rc_drop",
+        "neg_rc_counted",
+        "neg_rc_refcell",
+    ] {
+        assert!(
+            !touched.contains(&JsName::from(neg)),
+            "{neg} must NOT be unboxed"
+        );
+        let f = funcs[&JsName::from(neg)].as_ref().unwrap();
+        let ins = table[&JsName::from(neg)].jir.interns().unwrap();
+        assert!(f
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .any(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::BoxNew)));
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
     reason = "end-to-end negative and positive SSR/conditional hook wrapper soundness test"
 )]
 fn conditional_hook_wrapper_blocks_unconditional_custom_hook_memo() {

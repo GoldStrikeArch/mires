@@ -709,6 +709,7 @@ fn hash_js_facts(
         u8::from(js.needs_clone),
         u8::from(js.crosses_transparent_union),
         u8::from(js.byte_element),
+        u8::from(js.is_freeze),
     ]);
     match js.transparent {
         Some(TransparentField { field, ty }) => {

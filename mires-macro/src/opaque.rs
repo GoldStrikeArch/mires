@@ -243,6 +243,8 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
                         true
                     }
                 }
+                #(#cfg_attrs)*
+                impl #impl_generics #rt::JsInterfaceExt for #ident #ty_generics #hv_where {}
             },
         )
     } else {
@@ -330,6 +332,10 @@ mod tests {
             expanded.contains(
                 ":: core :: convert :: From < Node > for :: mires :: __export :: JsValue"
             ),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("impl :: mires :: __export :: JsInterfaceExt for Node"),
             "{expanded}"
         );
     }
@@ -651,8 +657,9 @@ mod tests {
         )
         .unwrap();
         let file = syn::parse_file(&expanded).expect("parses as valid Rust");
-        // Struct + inherent impl + From<JsValue> + From<Base> + HostSealed + HostValue = 6 items.
-        assert_eq!(file.items.len(), 6, "{expanded}");
+        // Struct + inherent impl + From<JsValue> + From<Base> + HostSealed + HostValue
+        // + JsInterfaceExt = 7 items.
+        assert_eq!(file.items.len(), 7, "{expanded}");
         for item in &file.items[1..] {
             let syn::Item::Impl(item_impl) = item else {
                 panic!("expected impl item: {expanded}");

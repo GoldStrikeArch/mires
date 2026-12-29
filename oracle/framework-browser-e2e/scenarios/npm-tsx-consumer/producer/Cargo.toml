@@ -1,0 +1,22 @@
+[package]
+name = "mires-shadcn-button"
+version = "0.1.0"
+edition = "2021"
+description = "Mires npm package with compiled local shadcn-style TSX + Tailwind v4 classes"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "../../../../../mires" }
+mires-react = { path = "../../../../../ecosystem/mires-react" }
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+npm = true
+use-client = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

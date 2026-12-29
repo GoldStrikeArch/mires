@@ -61,6 +61,7 @@ pub(super) struct EnumClonePlans<'a> {
     pub(super) split_i64_fields: Option<&'a BTreeSet<(mires_object::jir::TypeId, u32)>>,
     pub(super) soa: Option<&'a SoaPlan>,
     pub(super) native_map_iters: Option<&'a BTreeSet<mires_object::jir::TypeId>>,
+    pub(super) heap: Option<&'a crate::analysis::heap::HeapPlan>,
     pub(super) string_capacity_observed: Option<bool>,
 }
 
@@ -78,6 +79,26 @@ pub(super) fn install_enum_clone_helpers<'a>(
     clone_referenced: &BTreeSet<JsName>,
     plans: &EnumClonePlans<'_>,
 ) -> bool {
+    install_enum_clone_helpers_with_collections(
+        world,
+        lowered,
+        scan_items,
+        clone_referenced,
+        plans,
+        None,
+    )
+}
+
+pub(super) fn install_enum_clone_helpers_with_collections<'a>(
+    world: &mut SynthWorldMut<'_>,
+    lowered: &mut Vec<LoweredRow>,
+    scan_items: impl IntoIterator<Item = &'a JsName>,
+    clone_referenced: &BTreeSet<JsName>,
+    plans: &EnumClonePlans<'_>,
+    committed_collections: Option<
+        &BTreeMap<mires_object::jir::TypeId, crate::lower::semantic_ops::map::NativeCollectionKind>,
+    >,
+) -> bool {
     if clone_referenced.is_empty() {
         return false;
     }
@@ -94,6 +115,8 @@ pub(super) fn install_enum_clone_helpers<'a>(
                 split_i64_fields: plans.split_i64_fields,
                 soa: plans.soa,
                 native_map_iters: plans.native_map_iters,
+                committed_collections,
+                heap: plans.heap,
                 string_capacity_observed: plans.string_capacity_observed,
             },
         )

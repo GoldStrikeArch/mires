@@ -115,6 +115,12 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
                 .unwrap();
             assert!(unplugin_dep.starts_with("file:"));
             assert!(unplugin_dep.ends_with("/packages/unplugin-mires"));
+            assert_eq!(pkg_json["devDependencies"]["vite"], "^8.0.0");
+            assert_eq!(
+                pkg_json["devDependencies"]["@vitejs/plugin-react"],
+                "^6.0.0"
+            );
+            assert_eq!(pkg_json["devDependencies"]["typescript"], "^5.8.0");
             let vite_cfg = fs::read_to_string(dest.join("vite.config.ts")).unwrap();
             assert!(vite_cfg.contains("unplugin-mires/vite"));
             assert!(vite_cfg.contains("miresRoot:"));
@@ -122,6 +128,10 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
             assert!(readme.contains("unplugin-mires/vite"));
             assert!(!readme.contains("vite-plugin-mires"));
             let lib_rs = fs::read_to_string(dest.join("src").join("lib.rs")).unwrap();
+            assert!(
+                !lib_rs.contains("use mires::prelude::*;"),
+                "client-only vite-react starter must omit unused `mires::prelude::*` import:\n{lib_rs}"
+            );
             assert!(
                 !lib_rs.contains("renderGreetingHtml") && !lib_rs.contains("render_to_string"),
                 "default client-only vite-react starter must omit SSR export to keep react-dom/server out of browser bundles"
@@ -178,33 +188,46 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
             assert!(next_cfg.contains("export default async function (phase)"));
             assert!(next_cfg.contains(r#"crateDir: ".","#));
             assert!(
-                next_cfg.contains(r#"chunks: { logic: "formatStatus" }"#),
-                "Next.js starter must declare logic chunk for Turbopack clean-start recovery:\n{next_cfg}"
+                !next_cfg.contains("chunks:"),
+                "Next.js starter should rely on automatic per-export RSC split instead of manual chunks:\n{next_cfg}"
+            );
+            assert!(
+                !next_cfg.contains("Next 15"),
+                "Next.js config comment should not hardcode Next 15:\n{next_cfg}"
             );
             let next_pkg: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(dest.join("package.json")).unwrap())
                     .expect("Next.js package.json must be valid JSON");
+            assert_eq!(next_pkg["dependencies"]["next"], "^16.0.0");
+            assert_eq!(next_pkg["devDependencies"]["typescript"], "^5.8.0");
             assert_eq!(next_pkg["scripts"]["dev"], "next dev");
             assert_eq!(next_pkg["scripts"]["build"], "next build");
-            assert_eq!(next_pkg["scripts"]["dev:turbo"], "next dev --turbopack");
-            assert_eq!(next_pkg["scripts"]["build:turbo"], "next build --turbopack");
+            assert_eq!(next_pkg["scripts"]["dev:webpack"], "next dev --webpack");
+            assert_eq!(next_pkg["scripts"]["build:webpack"], "next build --webpack");
+            assert!(next_pkg["scripts"].get("dev:turbo").is_none());
+            assert!(next_pkg["scripts"].get("build:turbo").is_none());
             let next_readme = fs::read_to_string(dest.join("README.md")).unwrap();
             assert!(next_readme.contains("Turbopack"));
             assert!(next_readme.contains("Webpack"));
-            assert!(next_readme.contains("virtual:mires/logic"));
+            assert!(next_readme.contains("dev:webpack"));
             assert!(next_readme.contains("--use-client"));
+            assert!(next_readme.contains("chunk = \"...\""));
             let next_lib = fs::read_to_string(dest.join("src").join("lib.rs")).unwrap();
             assert!(
-                next_lib.contains(r#"#[js_export(name = "formatStatus", chunk = "logic")]"#),
-                "formatStatus should live in the server-safe logic chunk:\n{next_lib}"
+                next_lib.contains(r#"#[js_export(name = "formatStatus")]"#),
+                "formatStatus should export directly without requiring manual chunk split:\n{next_lib}"
+            );
+            assert!(
+                next_lib.contains("chunk = \"...\""),
+                "Next.js starter comment should note explicit chunk splitting remains available:\n{next_lib}"
             );
             let next_page = fs::read_to_string(dest.join("app").join("page.tsx")).unwrap();
-            assert!(next_page.contains(r#"import { CounterPanel } from "virtual:mires";"#));
-            assert!(next_page.contains(r#"import { formatStatus } from "virtual:mires/logic";"#));
+            assert!(next_page
+                .contains(r#"import { CounterPanel, formatStatus } from "virtual:mires";"#));
             let next_layout = fs::read_to_string(dest.join("app").join("layout.tsx")).unwrap();
-            assert!(next_layout.contains(r#"import { formatStatus } from "virtual:mires/logic";"#));
+            assert!(next_layout.contains(r#"import { formatStatus } from "virtual:mires";"#));
             let next_cargo = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
-            assert!(next_cargo.contains("use-client = true"));
+            assert!(next_cargo.contains(r#"use-client = "auto""#));
         }
 
         if matches!(
@@ -237,6 +260,7 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
     })
     .unwrap();
     let ssr_lib = fs::read_to_string(ssr_dest.join("src").join("lib.rs")).unwrap();
+    assert!(ssr_lib.contains("use mires::prelude::*;"));
     assert!(ssr_lib.contains("renderGreetingHtml"));
     assert!(ssr_lib.contains("chunk = \"ssr\""));
     let ssr_cargo = fs::read_to_string(ssr_dest.join("Cargo.toml")).unwrap();

@@ -174,6 +174,30 @@ pub(super) fn build_type_param_subst(
     Some(subst)
 }
 
+/// Builds a type-parameter substitution map, falling back to `unknown` for omitted non-defaulted
+/// arguments so partial generic references can still be instantiated safely.
+pub(super) fn build_type_param_subst_lenient(
+    type_params: &[TsTypeParam],
+    type_args: &[TsType],
+) -> BTreeMap<String, TsType> {
+    let mut subst = BTreeMap::new();
+    for (idx, tp) in type_params.iter().enumerate() {
+        let replacement = if let Some(arg) = type_args.get(idx) {
+            arg.clone()
+        } else if let Some(def) = &tp.default {
+            if subst.is_empty() {
+                def.clone()
+            } else {
+                substitute_type(def, &subst)
+            }
+        } else {
+            TsType::Primitive(TsPrimitive::Unknown)
+        };
+        subst.insert(tp.name.clone(), replacement);
+    }
+    subst
+}
+
 pub(super) fn instantiate_type_alias(alias: &TsTypeAlias, type_args: &[TsType]) -> Option<TsType> {
     let subst = build_type_param_subst(&alias.type_params, type_args)?;
     if subst.is_empty() {
@@ -530,21 +554,21 @@ pub(super) fn insert_or_override_member(
     seen_idx: &mut BTreeMap<String, usize>,
     member: TsInterfaceMember,
 ) {
-    let key = match &member {
-        TsInterfaceMember::Property { name, .. } | TsInterfaceMember::Method { name, .. } => {
-            Some(name.clone())
+    match &member {
+        TsInterfaceMember::Property { name, .. } => {
+            if let Some(&prev) = seen_idx.get(name) {
+                combined[prev] = member;
+            } else {
+                seen_idx.insert(name.clone(), combined.len());
+                combined.push(member);
+            }
         }
-        _ => None,
-    };
-    if let Some(k) = key {
-        if let Some(&prev) = seen_idx.get(&k) {
-            combined[prev] = member;
-        } else {
-            seen_idx.insert(k, combined.len());
+        TsInterfaceMember::Method { name, .. } => {
+            // Preserve all method overload signatures instead of overwriting earlier overloads.
+            seen_idx.entry(name.clone()).or_insert(combined.len());
             combined.push(member);
         }
-    } else {
-        combined.push(member);
+        _ => combined.push(member),
     }
 }
 
@@ -613,10 +637,6 @@ pub(super) fn merge_ctor_interface_into_class(
             _ => {}
         }
     }
-}
-
-pub(super) fn is_object_interface_alias(ty: &TsType) -> bool {
-    extract_object_interface_parts(ty).is_some()
 }
 
 /// Recognizes `type Foo = { ... }` and `type Foo = Base1 & Base2 & { ... }` so they emit as

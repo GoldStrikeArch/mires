@@ -22,7 +22,7 @@ pub(super) use artifacts::{
     build_deployment_manifest, finalize_deployment_manifest, root_identity,
 };
 pub(crate) use emitted::EmittedItem;
-pub(super) use emitted::{PrintedUnit, Unit, UnitDest};
+pub(super) use emitted::{ClientReexport, PrintedUnit, Unit, UnitDest};
 #[cfg(test)]
 pub(super) use print::print_units_with_opts;
 pub(super) use print::{export_name_of, export_name_of_link, print_units};

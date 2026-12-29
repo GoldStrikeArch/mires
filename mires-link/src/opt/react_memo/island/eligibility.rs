@@ -820,6 +820,9 @@ fn scan_direct_hook_caller_edges(
                                     HostIntrinsic::BoxRef
                                         | HostIntrinsic::BoxMut
                                         | HostIntrinsic::Try
+                                        | HostIntrinsic::CallbackScoped
+                                        | HostIntrinsic::CallbackScopedMut
+                                        | HostIntrinsic::CallbackScopedOnce
                                 ) {
                                     sync_callers.entry(cfn).or_default().insert(caller.clone());
                                 } else if intr == HostIntrinsic::Callback0 {

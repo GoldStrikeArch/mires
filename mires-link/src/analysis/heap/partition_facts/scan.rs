@@ -33,11 +33,12 @@ use crate::ptr_key::{InternsKey, TypeTableKey};
 
 use super::{
     CompactBoxScanAcc, CompactBoxedSet, HeapCalleeEdge, HeapCalleeGuard, ItemHeapFact,
-    PartAddrFreeParamSummary, PartFieldRefCallDep, PartFieldRefParamSummary,
-    PartOffset0ParamSummary, PartPendingFieldSlotBorrow, PartRawAllocSummary, PartitionHeapFacts,
-    DROP_SKIP_NSTR, DROP_SKIP_NVEC, DROP_SKIP_NVEC_NSTR, FLAG_BV_CATCH_UNWIND_CHECKS,
-    FLAG_BV_RAW_ALLOC_CANDIDATE, FLAG_BV_RAW_BYTE_DEREFS, FLAG_BV_SCALAR_BYTE_VIEWS, FLAG_FB_BOXES,
-    FLAG_FB_BYTE_RETYPE, FLAG_FB_RAW_ALLOC, FLAG_FB_SATURATE_PACKED_ARR,
+    PartAddrFreeParamSummary, PartFieldRefCallDep, PartFieldRefParamSummary, PartNativeRcAudit,
+    PartOffset0ParamSummary, PartPendingFieldSlotBorrow, PartRawAllocSummary, PartRcCallEdge,
+    PartRcHookItem, PartRcHookTarget, PartitionHeapFacts, DROP_SKIP_NSTR, DROP_SKIP_NVEC,
+    DROP_SKIP_NVEC_NSTR, FLAG_BV_CATCH_UNWIND_CHECKS, FLAG_BV_RAW_ALLOC_CANDIDATE,
+    FLAG_BV_RAW_BYTE_DEREFS, FLAG_BV_SCALAR_BYTE_VIEWS, FLAG_FB_BOXES, FLAG_FB_BYTE_RETYPE,
+    FLAG_FB_RAW_ALLOC, FLAG_FB_SATURATE_NATIVE_RC, FLAG_FB_SATURATE_PACKED_ARR,
     FLAG_FB_SATURATE_UNBOXED_BOX, FLAG_HAS_BYTE_RETYPE_CANDIDATE, FLAG_HAS_FUNC_ENTRY,
     FLAG_HAS_INT_TO_PTR, FLAG_HAS_MIXED_SCALAR_RETYPE, FLAG_HAS_OVER_ALIGNED,
     FLAG_HAS_PTR_MASK_OR_BITOP, FLAG_HAS_RC_RETYPE, FLAG_HAS_REACT_MEMO_ANCHOR, FLAG_IS_DROP_GLUE,
@@ -60,13 +61,20 @@ use crate::analysis::heap::containers::{
     collect_embedded_arr_vecs, collect_embedded_smi_vecs, collect_unowned_vec_consumers,
     collect_vec_internals_uses, drop_targets_native_string, drop_targets_noop_native_vec,
     func_uses_string_internals, is_global_vec_drop_glue, is_noop_global_vec_drop_glue,
-    is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys,
+    is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys, scan_func_dyn_drop_facts,
     scan_func_for_bare_arr_vecs_cached, scan_func_for_packed_arr_vecs_cached,
-    scan_func_for_smi_arr_vecs_cached, smi_i32_u32_vec_ty, vec_item_ty, vec_method_intercept,
+    scan_func_for_smi_arr_vecs_cached, scan_static_dyn_drop_facts, scan_vtable_dyn_drop_fact,
+    smi_i32_u32_vec_ty, vec_item_ty, vec_method_intercept, DynDropFuncFacts, DynDropVtableFact,
     EmbeddedArrVecCache, EmbeddedSmiVecCache, VecMethodIntercept,
 };
 use crate::analysis::heap::isolation::{
     collect_func_rc_retyped_types, func_has_byte_retype_candidate, func_has_unsized_dyn_byte_access,
+};
+use crate::analysis::heap::native_rc::{
+    classify_native_rc_call_target, classify_native_rc_hook_item, collect_rc_family_entries,
+    native_rc_drop_elem_tys, native_rc_drop_item_elem_tys, pointee_is_native_rc_eligible,
+    scan_const_tree_for_native_rc, scan_func_for_native_rc_core, NativeRcAuditAcc,
+    NativeRcHookTarget, RcFamilyEntry,
 };
 use crate::analysis::heap::unboxed_box::{
     collect_embedded_global_boxes, is_global_box_ty, scan_func_for_unboxed_boxes_cached,
@@ -96,6 +104,8 @@ struct PartitionFactsScanner<'a, F> {
     ref_arr_vec_types: BTreeSet<TypeId>,
     ref_smi_vec_types: BTreeSet<TypeId>,
     ref_unboxed_box_types: BTreeSet<TypeId>,
+    ref_dyn_principals: BTreeSet<DefinitionId>,
+    ref_dyn_tys: BTreeSet<TypeId>,
     vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)>,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
     embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
@@ -115,6 +125,17 @@ struct PartitionFactsScanner<'a, F> {
     unboxed_box_candidates: BTreeMap<u32, Vec<(TypeId, UnboxedBoxMeta)>>,
     unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>>,
     bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    drop_glues_map: BTreeMap<TypeId, JsName>,
+    rc_table_by_key: LookupMap<TypeTableKey<'a>, Option<u32>>,
+    rc_table_dedup: BTreeMap<Vec<RcFamilyEntry>, u32>,
+    rc_tables: Vec<Vec<RcFamilyEntry>>,
+    item_rc_table: BTreeMap<u32, u32>,
+    item_rc_hooks: BTreeMap<u32, PartRcHookItem>,
+    item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>>,
+    native_rc_audit: BTreeMap<u32, PartNativeRcAudit>,
+    dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts>,
+    dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>>,
+    id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>>,
 }
 
 impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
@@ -148,6 +169,8 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             ref_arr_vec_types: BTreeSet::new(),
             ref_smi_vec_types: BTreeSet::new(),
             ref_unboxed_box_types: BTreeSet::new(),
+            ref_dyn_principals: BTreeSet::new(),
+            ref_dyn_tys: BTreeSet::new(),
             vtables_set: BTreeSet::new(),
             embedded_arr_vec_cache: EmbeddedArrVecCache::default(),
             embedded_smi_vec_cache: EmbeddedSmiVecCache::default(),
@@ -167,6 +190,17 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             unboxed_box_candidates: BTreeMap::new(),
             unboxed_box_disqualified: BTreeMap::new(),
             bare_arr_disqualified: BTreeMap::new(),
+            drop_glues_map: BTreeMap::new(),
+            rc_table_by_key: LookupMap::new(),
+            rc_table_dedup: BTreeMap::new(),
+            rc_tables: Vec::new(),
+            item_rc_table: BTreeMap::new(),
+            item_rc_hooks: BTreeMap::new(),
+            item_rc_call_edges: BTreeMap::new(),
+            native_rc_audit: BTreeMap::new(),
+            dyn_drop_funcs: BTreeMap::new(),
+            dyn_drop_vtables: BTreeMap::new(),
+            id_free_array_params: BTreeMap::new(),
         }
     }
 
@@ -199,6 +233,8 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                         arr_vec_types: &mut self.ref_arr_vec_types,
                         smi_vec_types: &mut self.ref_smi_vec_types,
                         unboxed_box_types: &mut self.ref_unboxed_box_types,
+                        dyn_principals: &mut self.ref_dyn_principals,
+                        dyn_tys: &mut self.ref_dyn_tys,
                         has_native_type_candidate: &mut self.has_native_type_candidate,
                     },
                 );
@@ -221,6 +257,33 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                 collect_adt_contained_smi_vecs(&interns.types, interns, &mut contained);
                 contained.into_iter().collect()
             });
+            let std_crate_ids = self.std_crate_ids;
+            let rc_tables = &mut self.rc_tables;
+            let rc_table_dedup = &mut self.rc_table_dedup;
+            self.rc_table_by_key.entry(tkey).or_insert_with(|| {
+                let entries = collect_rc_family_entries(&interns.types, interns, std_crate_ids);
+                if entries.is_empty() {
+                    None
+                } else if let Some(&existing) = rc_table_dedup.get(&entries) {
+                    Some(existing)
+                } else {
+                    let idx = rc_tables.len() as u32;
+                    rc_table_dedup.insert(entries.clone(), idx);
+                    rc_tables.push(entries);
+                    Some(idx)
+                }
+            });
+        }
+        if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+            self.drop_glues_map
+                .entry(ty)
+                .or_insert_with(|| name.clone());
+            if let Some(interns) = item.jir.interns() {
+                let peeled = interns.types.peeled(ty);
+                self.drop_glues_map
+                    .entry(peeled)
+                    .or_insert_with(|| name.clone());
+            }
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
             self.vtables_set
@@ -301,6 +364,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             bv_direct_refs,
             unsize_vtable_queries,
             jir_callees,
+            rc_call_edges,
             conv_flags,
         } = extract_jir_edges_and_refs(item, func, interns, &mut self.str_pool);
         flags |= conv_flags;
@@ -327,6 +391,22 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             flags |= FLAG_USES_STRING_INTERNALS;
         }
         let cur_item_idx = self.items.len() as u32;
+        if !rc_call_edges.is_empty() {
+            self.item_rc_call_edges.insert(cur_item_idx, rc_call_edges);
+        }
+        let mut rc_acc = NativeRcAuditAcc::default();
+        scan_func_for_native_rc_core(
+            item,
+            func,
+            interns,
+            self.table,
+            self.std_crate_ids,
+            None,
+            &mut rc_acc,
+        );
+        if let Some(audit) = PartNativeRcAudit::from_acc(rc_acc) {
+            self.native_rc_audit.insert(cur_item_idx, audit);
+        }
         if let Some(vt) = vec_item_ty(Some(item)) {
             self.item_vec_tys.insert(cur_item_idx, vt);
         }
@@ -442,6 +522,10 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             self.unboxed_box_disqualified
                 .insert(cur_item_idx, box_disq.into_iter().collect());
         }
+        let dyn_facts = scan_func_dyn_drop_facts(item, func, interns);
+        if !dyn_facts.is_empty() {
+            self.dyn_drop_funcs.insert(cur_item_idx, dyn_facts);
+        }
 
         let mut acc = BoxScanAcc::default();
         let mut pending_borrows = Vec::new();
@@ -482,6 +566,18 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         if !off0_params.is_empty() {
             self.offset0_only_params.insert(cur_item_idx, off0_params);
         }
+        let id_free_params = intern_field_ref_params(
+            super::super::array_identity::extract_func_identity_free_param_summaries(
+                func,
+                interns,
+                self.pod_flat,
+            ),
+            &mut self.str_pool,
+        );
+        if !id_free_params.is_empty() {
+            self.id_free_array_params
+                .insert(cur_item_idx, id_free_params);
+        }
         let pending_field_slot_borrows =
             intern_pending_field_slot_borrows(pending_borrows, &mut self.str_pool);
 
@@ -517,10 +613,11 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         let mut smi_disq = BTreeSet::new();
         let mut bare_disq = BTreeSet::new();
         let mut box_disq = BTreeSet::new();
+        let cur_item_idx = self.items.len() as u32;
         match item.kind {
             ItemKind::Fn => {
                 if !crate::link::compile::is_weak_getrandom_fallback(item) {
-                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX;
+                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX | FLAG_FB_SATURATE_NATIVE_RC;
                 }
             }
             ItemKind::Static => {
@@ -541,8 +638,25 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                         &mut smi_disq,
                     );
                     collect_embedded_global_boxes(&interns.types, static_body.ty, &mut box_disq);
+                    let mut rc_acc = NativeRcAuditAcc::default();
+                    scan_const_tree_for_native_rc(
+                        &static_body.init,
+                        static_body.ty,
+                        &interns.types,
+                        self.std_crate_ids,
+                        item.name.as_str(),
+                        Some(interns),
+                        &mut rc_acc,
+                    );
+                    if let Some(audit) = PartNativeRcAudit::from_acc(rc_acc) {
+                        self.native_rc_audit.insert(cur_item_idx, audit);
+                    }
                 } else {
-                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX;
+                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX | FLAG_FB_SATURATE_NATIVE_RC;
+                }
+                let dyn_facts = scan_static_dyn_drop_facts(item);
+                if !dyn_facts.is_empty() {
+                    self.dyn_drop_funcs.insert(cur_item_idx, dyn_facts);
                 }
             }
             ItemKind::Vtable => {
@@ -558,10 +672,25 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                         bare_disq.insert(vec_ty);
                     }
                 }
+                let raw_vt = scan_vtable_dyn_drop_fact(item);
+                let super_vtables = raw_vt
+                    .super_vtables
+                    .iter()
+                    .map(|n| self.str_pool.intern_name(n))
+                    .collect();
+                self.dyn_drop_vtables.insert(
+                    cur_item_idx,
+                    DynDropVtableFact {
+                        concrete: raw_vt.concrete,
+                        trait_ref: raw_vt.trait_ref,
+                        opaque: raw_vt.opaque,
+                        drop_deps: raw_vt.drop_deps,
+                        super_vtables,
+                    },
+                );
             }
             ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
         }
-        let cur_item_idx = self.items.len() as u32;
         if !smi_disq.is_empty() {
             self.smi_arr_disqualified
                 .insert(cur_item_idx, smi_disq.into_iter().collect());
@@ -607,6 +736,19 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             return;
         };
         self.record_item_metadata(name, item);
+        let cur_item_idx = self.items.len() as u32;
+        if let Some(interns) = item.jir.interns() {
+            if let Some(Some(tbl_idx)) = self
+                .rc_table_by_key
+                .get(&TypeTableKey::of(&interns.types))
+                .copied()
+            {
+                self.item_rc_table.insert(cur_item_idx, tbl_idx);
+            }
+            if let Some(hook) = extract_item_rc_hook(item, interns, self.std_crate_ids) {
+                self.item_rc_hooks.insert(cur_item_idx, hook);
+            }
+        }
         let (flags, _is_drop_glue) = self.base_item_flags(name, item);
         let name_idx = self.str_pool.intern_name(name);
         let item_refs: Vec<u32> = item
@@ -648,6 +790,11 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                 (concrete, principal, self.str_pool.intern_name(&vname))
             })
             .collect();
+        let drop_glues: Vec<(TypeId, u32)> = self
+            .drop_glues_map
+            .into_iter()
+            .map(|(ty, gname)| (ty, self.str_pool.intern_name(&gname)))
+            .collect();
         PartitionHeapFacts {
             allocator_provider: self.allocator_provider,
             has_native_type_candidate: self.has_native_type_candidate,
@@ -675,6 +822,17 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             unboxed_box_candidates: self.unboxed_box_candidates,
             unboxed_box_disqualified: self.unboxed_box_disqualified,
             bare_arr_disqualified: self.bare_arr_disqualified,
+            drop_glues,
+            rc_tables: self.rc_tables,
+            item_rc_table: self.item_rc_table,
+            item_rc_hooks: self.item_rc_hooks,
+            item_rc_call_edges: self.item_rc_call_edges,
+            native_rc_audit: self.native_rc_audit,
+            referenced_dyn_principals: self.ref_dyn_principals.into_iter().collect(),
+            referenced_dyn_tys: self.ref_dyn_tys.into_iter().collect(),
+            dyn_drop_funcs: self.dyn_drop_funcs,
+            dyn_drop_vtables: self.dyn_drop_vtables,
+            id_free_array_params: self.id_free_array_params,
         }
     }
 }
@@ -701,6 +859,14 @@ pub(crate) struct ScannedItemHeapFact {
     unboxed_box_candidates: Vec<(TypeId, UnboxedBoxMeta)>,
     unboxed_box_disqualified: Vec<TypeId>,
     bare_arr_disqualified: Vec<TypeId>,
+    drop_glue_tys: Vec<TypeId>,
+    rc_family_entries: Option<Arc<Vec<RcFamilyEntry>>>,
+    item_rc_hook: Option<PartRcHookItem>,
+    rc_call_edges: Vec<PartRcCallEdge>,
+    native_rc_audit: Option<Box<PartNativeRcAudit>>,
+    dyn_drop_func: Option<Box<DynDropFuncFacts>>,
+    dyn_drop_vtable: Option<DynDropVtableFact<u32>>,
+    id_free_array_params: Vec<PartFieldRefParamSummary>,
 }
 
 impl ScannedItemHeapFact {
@@ -739,6 +905,14 @@ impl ScannedItemHeapFact {
             unboxed_box_candidates: Vec::new(),
             unboxed_box_disqualified: Vec::new(),
             bare_arr_disqualified: Vec::new(),
+            drop_glue_tys: Vec::new(),
+            rc_family_entries: None,
+            item_rc_hook: None,
+            rc_call_edges: Vec::new(),
+            native_rc_audit: None,
+            dyn_drop_func: None,
+            dyn_drop_vtable: None,
+            id_free_array_params: Vec::new(),
         }
     }
 
@@ -751,7 +925,9 @@ impl ScannedItemHeapFact {
             .saturating_add(self.fact.jir_callees.len().saturating_mul(12))
             .saturating_add(self.fact.field_ref_params.len().saturating_mul(48))
             .saturating_add(self.fact.addr_free_ref_params.len().saturating_mul(64))
-            .saturating_add(self.offset0_only_params.len().saturating_mul(32));
+            .saturating_add(self.offset0_only_params.len().saturating_mul(32))
+            .saturating_add(self.rc_call_edges.len().saturating_mul(48))
+            .saturating_add(self.id_free_array_params.len().saturating_mul(48));
         for s in &self.local_strs {
             total = total.saturating_add(s.as_str().len());
         }
@@ -760,6 +936,15 @@ impl ScannedItemHeapFact {
         }
         if self.fact.raw_alloc.is_some() {
             total = total.saturating_add(256);
+        }
+        if self.native_rc_audit.is_some() {
+            total = total.saturating_add(256);
+        }
+        if self.dyn_drop_func.is_some() {
+            total = total.saturating_add(192);
+        }
+        if self.dyn_drop_vtable.is_some() {
+            total = total.saturating_add(128);
         }
         if let Some(pw) = &self.ptr_world_item {
             total = total.saturating_add(
@@ -784,6 +969,41 @@ pub(crate) struct ItemHeapCacheLookup<'a> {
 struct SharedTypeTableMaps<'a> {
     tail_ptr_maps: LookupMap<TypeTableKey<'a>, HashMap<TypeId, TypeId>>,
     smi_adt_by_table: LookupMap<TypeTableKey<'a>, Vec<TypeId>>,
+    rc_entries_by_table: LookupMap<TypeTableKey<'a>, Option<Arc<Vec<RcFamilyEntry>>>>,
+}
+
+fn extract_item_rc_hook(
+    item: &LinkItem,
+    interns: &Interns,
+    std_crate_ids: &BTreeSet<u64>,
+) -> Option<PartRcHookItem> {
+    let (_, target) = classify_native_rc_hook_item(Some(item))?;
+    let part_target = to_part_rc_hook_target(&interns.types, target);
+    let is_dyn_pointee = match target {
+        NativeRcHookTarget::Handle(h) => {
+            crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                &interns.types,
+                h,
+                std_crate_ids,
+            )
+            .is_some_and(|(pt, _)| {
+                matches!(
+                    interns.types.get(interns.types.peeled(pt)).map(|d| &d.kind),
+                    Some(TypeKind::Dynamic { .. })
+                )
+            })
+        }
+        NativeRcHookTarget::Pointee(pt) => matches!(
+            interns.types.get(interns.types.peeled(pt)).map(|d| &d.kind),
+            Some(TypeKind::Dynamic { .. })
+        ),
+    };
+    let drop_tys = collect_rc_drop_tys(&interns.types, native_rc_drop_item_elem_tys(item));
+    Some(PartRcHookItem {
+        target: part_target,
+        drop_tys,
+        is_dyn_pointee,
+    })
 }
 
 #[derive(Default)]
@@ -868,6 +1088,32 @@ fn scan_single_item<'a, F: Borrow<Func>>(
     let mut unboxed_box_candidates: Vec<(TypeId, UnboxedBoxMeta)> = Vec::new();
     let mut unboxed_box_disqualified: Vec<TypeId> = Vec::new();
     let mut bare_arr_disqualified: Vec<TypeId> = Vec::new();
+    let mut drop_glue_tys: Vec<TypeId> = Vec::new();
+    if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+        drop_glue_tys.push(ty);
+        if let Some(interns) = item.jir.interns() {
+            let peeled = interns.types.peeled(ty);
+            if peeled != ty {
+                drop_glue_tys.push(peeled);
+            }
+        }
+    }
+    let rc_family_entries = item.jir.interns().and_then(|interns| {
+        env.type_maps
+            .rc_entries_by_table
+            .get(&TypeTableKey::of(&interns.types))
+            .and_then(Option::as_ref)
+            .map(Arc::clone)
+    });
+    let item_rc_hook = item
+        .jir
+        .interns()
+        .and_then(|interns| extract_item_rc_hook(item, interns, env.std_crate_ids));
+    let mut rc_call_edges: Vec<PartRcCallEdge> = Vec::new();
+    let mut native_rc_audit: Option<Box<PartNativeRcAudit>> = None;
+    let mut dyn_drop_func: Option<Box<DynDropFuncFacts>> = None;
+    let mut dyn_drop_vtable: Option<DynDropVtableFact<u32>> = None;
+    let mut id_free_array_params: Vec<PartFieldRefParamSummary> = Vec::new();
 
     let func_opt = env
         .funcs
@@ -895,9 +1141,11 @@ fn scan_single_item<'a, F: Borrow<Func>>(
             bv_direct_refs,
             unsize_vtable_queries,
             jir_callees,
+            rc_call_edges: extracted_rc_call_edges,
             conv_flags,
         } = extract_jir_edges_and_refs(item, func, interns, &mut str_pool);
         flags |= conv_flags;
+        rc_call_edges = extracted_rc_call_edges;
 
         let dead_fallbacks: Vec<u32> = dead_inline_intrinsic_fallbacks(func, interns)
             .into_iter()
@@ -920,6 +1168,17 @@ fn scan_single_item<'a, F: Borrow<Func>>(
         if !is_typed_heap_alloc_hook && func_uses_string_internals(func, ty_table, interns) {
             flags |= FLAG_USES_STRING_INTERNALS;
         }
+        let mut rc_acc = NativeRcAuditAcc::default();
+        scan_func_for_native_rc_core(
+            item,
+            func,
+            interns,
+            env.table,
+            env.std_crate_ids,
+            None,
+            &mut rc_acc,
+        );
+        native_rc_audit = PartNativeRcAudit::from_acc(rc_acc).map(Box::new);
         item_vec_ty = vec_item_ty(Some(item));
         item_rc_slice_ty = rc_alloc_slice_item_tys(Some(item));
         let mut vec_int = TrackedSet::empty();
@@ -1022,6 +1281,10 @@ fn scan_single_item<'a, F: Borrow<Func>>(
         if !box_disq.is_empty() {
             unboxed_box_disqualified = box_disq.into_iter().collect();
         }
+        let dyn_facts = scan_func_dyn_drop_facts(item, func, interns);
+        if !dyn_facts.is_empty() {
+            dyn_drop_func = Some(Box::new(dyn_facts));
+        }
 
         let mut acc = BoxScanAcc::default();
         let mut pending_borrows = Vec::new();
@@ -1058,6 +1321,14 @@ fn scan_single_item<'a, F: Borrow<Func>>(
                     .collect(),
             })
             .collect();
+        id_free_array_params = intern_field_ref_params(
+            super::super::array_identity::extract_func_identity_free_param_summaries(
+                func,
+                interns,
+                env.pod_flat,
+            ),
+            &mut str_pool,
+        );
         let pending_field_slot_borrows =
             intern_pending_field_slot_borrows(pending_borrows, &mut str_pool);
 
@@ -1088,7 +1359,7 @@ fn scan_single_item<'a, F: Borrow<Func>>(
         match item.kind {
             ItemKind::Fn => {
                 if !crate::link::compile::is_weak_getrandom_fallback(item) {
-                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX;
+                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX | FLAG_FB_SATURATE_NATIVE_RC;
                 }
             }
             ItemKind::Static => {
@@ -1109,8 +1380,23 @@ fn scan_single_item<'a, F: Borrow<Func>>(
                         &mut smi_disq,
                     );
                     collect_embedded_global_boxes(&interns.types, static_body.ty, &mut box_disq);
+                    let mut rc_acc = NativeRcAuditAcc::default();
+                    scan_const_tree_for_native_rc(
+                        &static_body.init,
+                        static_body.ty,
+                        &interns.types,
+                        env.std_crate_ids,
+                        item.name.as_str(),
+                        Some(interns),
+                        &mut rc_acc,
+                    );
+                    native_rc_audit = PartNativeRcAudit::from_acc(rc_acc).map(Box::new);
                 } else {
-                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX;
+                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX | FLAG_FB_SATURATE_NATIVE_RC;
+                }
+                let dyn_facts = scan_static_dyn_drop_facts(item);
+                if !dyn_facts.is_empty() {
+                    dyn_drop_func = Some(Box::new(dyn_facts));
                 }
             }
             ItemKind::Vtable => {
@@ -1126,6 +1412,19 @@ fn scan_single_item<'a, F: Borrow<Func>>(
                         bare_disq.insert(vec_ty);
                     }
                 }
+                let raw_vt = scan_vtable_dyn_drop_fact(item);
+                let super_vtables = raw_vt
+                    .super_vtables
+                    .iter()
+                    .map(|n| str_pool.intern_name(n))
+                    .collect();
+                dyn_drop_vtable = Some(DynDropVtableFact {
+                    concrete: raw_vt.concrete,
+                    trait_ref: raw_vt.trait_ref,
+                    opaque: raw_vt.opaque,
+                    drop_deps: raw_vt.drop_deps,
+                    super_vtables,
+                });
             }
             ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
         }
@@ -1194,6 +1493,14 @@ fn scan_single_item<'a, F: Borrow<Func>>(
         unboxed_box_candidates,
         unboxed_box_disqualified,
         bare_arr_disqualified,
+        drop_glue_tys,
+        rc_family_entries,
+        item_rc_hook,
+        rc_call_edges,
+        native_rc_audit,
+        dyn_drop_func,
+        dyn_drop_vtable,
+        id_free_array_params,
     }
 }
 
@@ -1203,6 +1510,23 @@ fn remap_field_ref_deps(deps: &[PartFieldRefCallDep], map: &[u32]) -> Vec<PartFi
             callee: map[d.callee as usize],
             arg_idx: d.arg_idx,
             needs_no_ret: d.needs_no_ret,
+        })
+        .collect()
+}
+
+fn remap_field_ref_param_summaries(
+    params: &[PartFieldRefParamSummary],
+    map: &[u32],
+) -> Vec<PartFieldRefParamSummary> {
+    params
+        .iter()
+        .map(|p| PartFieldRefParamSummary {
+            param_idx: p.param_idx,
+            deps_may_ret: remap_field_ref_deps(&p.deps_may_ret, map),
+            deps_no_ret: p
+                .deps_no_ret
+                .as_ref()
+                .map(|deps| remap_field_ref_deps(deps, map)),
         })
         .collect()
 }
@@ -1236,18 +1560,7 @@ fn remap_item_heap_fact(src: &ItemHeapFact, map: &[u32]) -> ItemHeapFact {
         packed_arr_candidates: src.packed_arr_candidates.clone(),
         packed_arr_disqualified: src.packed_arr_disqualified.clone(),
         box_acc: src.box_acc.clone(),
-        field_ref_params: src
-            .field_ref_params
-            .iter()
-            .map(|p| PartFieldRefParamSummary {
-                param_idx: p.param_idx,
-                deps_may_ret: remap_field_ref_deps(&p.deps_may_ret, map),
-                deps_no_ret: p
-                    .deps_no_ret
-                    .as_ref()
-                    .map(|deps| remap_field_ref_deps(deps, map)),
-            })
-            .collect(),
+        field_ref_params: remap_field_ref_param_summaries(&src.field_ref_params, map),
         addr_free_ref_params: src
             .addr_free_ref_params
             .iter()
@@ -1345,6 +1658,8 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
     let mut ref_arr_vec_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut ref_smi_vec_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut ref_unboxed_box_types: BTreeSet<TypeId> = BTreeSet::new();
+    let mut ref_dyn_principals: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut ref_dyn_tys: BTreeSet<TypeId> = BTreeSet::new();
     let mut vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)> = BTreeSet::new();
 
     for &(name, item) in &present_items {
@@ -1372,6 +1687,8 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
                         arr_vec_types: &mut ref_arr_vec_types,
                         smi_vec_types: &mut ref_smi_vec_types,
                         unboxed_box_types: &mut ref_unboxed_box_types,
+                        dyn_principals: &mut ref_dyn_principals,
+                        dyn_tys: &mut ref_dyn_tys,
                         has_native_type_candidate: &mut has_native_type_candidate,
                     },
                 );
@@ -1429,13 +1746,16 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
     }
 
     if !miss_entries.is_empty() {
-        // Build `tail_ptr_maps` and `smi_adt_by_table` ONLY for `TypeTable`s touched by misses.
+        // Build `tail_ptr_maps`, `smi_adt_by_table`, and `rc_entries_by_table` ONLY for
+        // `TypeTable`s touched by misses.
         let mut type_maps = SharedTypeTableMaps {
             tail_ptr_maps: LookupMap::new(),
             smi_adt_by_table: LookupMap::new(),
+            rc_entries_by_table: LookupMap::new(),
         };
         for &(i, _) in &miss_entries {
-            let Some(interns) = present_items[i].1.jir.interns() else {
+            let item = present_items[i].1;
+            let Some(interns) = item.jir.interns() else {
                 continue;
             };
             let tkey = TypeTableKey::of(&interns.types);
@@ -1456,6 +1776,22 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
                 collect_adt_contained_smi_vecs(&interns.types, interns, &mut contained);
                 contained.into_iter().collect()
             });
+            if !matches!(
+                item.jir,
+                crate::item::LinkJir::Encoded {
+                    linked_interns: None,
+                    ..
+                }
+            ) {
+                type_maps
+                    .rc_entries_by_table
+                    .entry(tkey)
+                    .or_insert_with(|| {
+                        let entries =
+                            collect_rc_family_entries(&interns.types, interns, std_crate_ids);
+                        (!entries.is_empty()).then(|| Arc::new(entries))
+                    });
+            }
         }
 
         let env = ItemScanEnv {
@@ -1546,16 +1882,82 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
     let mut unboxed_box_candidates: BTreeMap<u32, Vec<(TypeId, UnboxedBoxMeta)>> = BTreeMap::new();
     let mut unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>> = BTreeMap::new();
     let mut bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>> = BTreeMap::new();
+    let mut drop_glues_map: BTreeMap<TypeId, JsName> = BTreeMap::new();
+    let mut rc_tables: Vec<Vec<RcFamilyEntry>> = Vec::new();
+    let mut rc_table_dedup: BTreeMap<Vec<RcFamilyEntry>, u32> = BTreeMap::new();
+    let mut item_rc_table: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut item_rc_hooks: BTreeMap<u32, PartRcHookItem> = BTreeMap::new();
+    let mut item_rc_call_edges: BTreeMap<u32, Vec<PartRcCallEdge>> = BTreeMap::new();
+    let mut native_rc_audit: BTreeMap<u32, PartNativeRcAudit> = BTreeMap::new();
+    let mut dyn_drop_funcs: BTreeMap<u32, DynDropFuncFacts> = BTreeMap::new();
+    let mut dyn_drop_vtables: BTreeMap<u32, DynDropVtableFact<u32>> = BTreeMap::new();
+    let mut id_free_array_params: BTreeMap<u32, Vec<PartFieldRefParamSummary>> = BTreeMap::new();
 
     for (idx, slot) in slots.into_iter().enumerate() {
         let scanned = slot.expect("invariant: every present item was cached or scanned");
         let item_idx = idx as u32;
+        let item_name = present_items[idx].0;
         let map: Vec<u32> = scanned
             .local_strs
             .iter()
             .map(|s| str_pool.intern_name(s))
             .collect();
         items.push(remap_item_heap_fact(&scanned.fact, &map));
+        for &ty in &scanned.drop_glue_tys {
+            drop_glues_map
+                .entry(ty)
+                .or_insert_with(|| item_name.clone());
+        }
+        if let Some(entries) = &scanned.rc_family_entries {
+            let tbl_idx = if let Some(&existing) = rc_table_dedup.get(entries.as_ref()) {
+                existing
+            } else {
+                let next = rc_tables.len() as u32;
+                rc_table_dedup.insert((**entries).clone(), next);
+                rc_tables.push((**entries).clone());
+                next
+            };
+            item_rc_table.insert(item_idx, tbl_idx);
+        }
+        if let Some(hook) = &scanned.item_rc_hook {
+            item_rc_hooks.insert(item_idx, hook.clone());
+        }
+        if !scanned.rc_call_edges.is_empty() {
+            let remapped: Vec<PartRcCallEdge> = scanned
+                .rc_call_edges
+                .iter()
+                .map(|e| PartRcCallEdge {
+                    callee: map[e.callee as usize],
+                    target: e.target,
+                    drop_tys: e.drop_tys.clone(),
+                })
+                .collect();
+            item_rc_call_edges.insert(item_idx, remapped);
+        }
+        if let Some(audit) = &scanned.native_rc_audit {
+            native_rc_audit.insert(item_idx, (**audit).clone());
+        }
+        if let Some(df) = &scanned.dyn_drop_func {
+            dyn_drop_funcs.insert(item_idx, (**df).clone());
+        }
+        if let Some(vt) = &scanned.dyn_drop_vtable {
+            dyn_drop_vtables.insert(
+                item_idx,
+                DynDropVtableFact {
+                    concrete: vt.concrete,
+                    trait_ref: vt.trait_ref,
+                    opaque: vt.opaque,
+                    drop_deps: vt.drop_deps.clone(),
+                    super_vtables: vt.super_vtables.iter().map(|&s| map[s as usize]).collect(),
+                },
+            );
+        }
+        if !scanned.id_free_array_params.is_empty() {
+            id_free_array_params.insert(
+                item_idx,
+                remap_field_ref_param_summaries(&scanned.id_free_array_params, &map),
+            );
+        }
         if let Some(v) = &scanned.vec_int_types {
             vec_int_types.insert(item_idx, v.clone());
         }
@@ -1614,6 +2016,10 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
         .into_iter()
         .map(|(concrete, principal, vname)| (concrete, principal, str_pool.intern_name(&vname)))
         .collect();
+    let drop_glues: Vec<(TypeId, u32)> = drop_glues_map
+        .into_iter()
+        .map(|(ty, gname)| (ty, str_pool.intern_name(&gname)))
+        .collect();
 
     PartitionHeapFacts {
         allocator_provider,
@@ -1642,6 +2048,17 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
         unboxed_box_candidates,
         unboxed_box_disqualified,
         bare_arr_disqualified,
+        drop_glues,
+        rc_tables,
+        item_rc_table,
+        item_rc_hooks,
+        item_rc_call_edges,
+        native_rc_audit,
+        referenced_dyn_principals: ref_dyn_principals.into_iter().collect(),
+        referenced_dyn_tys: ref_dyn_tys.into_iter().collect(),
+        dyn_drop_funcs,
+        dyn_drop_vtables,
+        id_free_array_params,
     }
 }
 
@@ -1709,10 +2126,43 @@ impl StrPoolBuilder {
     }
 }
 
+fn to_part_rc_hook_target(
+    ty_table: &mires_object::jir::types::TypeTable,
+    target: NativeRcHookTarget,
+) -> PartRcHookTarget {
+    match target {
+        NativeRcHookTarget::Handle(h) => PartRcHookTarget::Handle(h),
+        NativeRcHookTarget::Pointee(pointee_ty) => PartRcHookTarget::Pointee {
+            pointee_ty,
+            peeled_pointee_ty: ty_table.peeled(pointee_ty),
+            elig_non_fat: pointee_is_native_rc_eligible(ty_table, pointee_ty, false, false),
+            elig_fat: pointee_is_native_rc_eligible(ty_table, pointee_ty, true, false),
+        },
+    }
+}
+
+fn collect_rc_drop_tys(
+    ty_table: &mires_object::jir::types::TypeTable,
+    elem_tys: Option<(TypeId, Option<TypeId>)>,
+) -> Vec<TypeId> {
+    let Some((pointee, slice_elem)) = elem_tys else {
+        return Vec::new();
+    };
+    let mut out = vec![pointee, ty_table.peeled(pointee)];
+    if let Some(elem) = slice_elem {
+        out.push(elem);
+        out.push(ty_table.peeled(elem));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 struct ExtractedJirEdges {
     bv_direct_refs: Vec<u32>,
     unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)>,
     jir_callees: Vec<HeapCalleeEdge>,
+    rc_call_edges: Vec<PartRcCallEdge>,
     conv_flags: u64,
 }
 
@@ -1727,6 +2177,7 @@ fn extract_jir_edges_and_refs(
     let mut bv_refs: BTreeSet<&str> = BTreeSet::new();
     let mut unsize_queries: BTreeSet<(TypeId, Option<DefinitionId>)> = BTreeSet::new();
     let mut heap_edges: BTreeSet<(&str, HeapCalleeGuard)> = BTreeSet::new();
+    let mut rc_edges_set: BTreeSet<(&str, PartRcHookTarget, Vec<TypeId>)> = BTreeSet::new();
     let mut always_callees: BTreeSet<&str> = BTreeSet::new();
     let mut has_closure_coercion = false;
     let mut has_host = false;
@@ -1771,9 +2222,30 @@ fn extract_jir_edges_and_refs(
                     };
                     if let Some(s) = callee_str {
                         bv_refs.insert(s);
+                        if let CallSemantic::Standard(std_op) = semantic {
+                            if std_op.is_native_rc_or_weak() {
+                                if let Some(target) = classify_native_rc_call_target(
+                                    func, ty_table, op.result, *std_op, args,
+                                ) {
+                                    let part_target = to_part_rc_hook_target(ty_table, target);
+                                    let drop_tys = collect_rc_drop_tys(
+                                        ty_table,
+                                        native_rc_drop_elem_tys(
+                                            ty_table,
+                                            *std_op,
+                                            args.first().and_then(|&a| func.ty(a)),
+                                        ),
+                                    );
+                                    rc_edges_set.insert((s, part_target, drop_tys));
+                                    continue;
+                                }
+                            }
+                        }
                         let guard = match semantic {
                             CallSemantic::Standard(std_op) => {
-                                if let Some((_, intercept)) = vec_method_intercept(
+                                if std_op.is_native_rc_or_weak() {
+                                    HeapCalleeGuard::Always
+                                } else if let Some((_, intercept)) = vec_method_intercept(
                                     func, ty_table, interns, op.result, *std_op, args,
                                 ) {
                                     match intercept {
@@ -1913,6 +2385,15 @@ fn extract_jir_edges_and_refs(
         })
         .collect();
 
+    let rc_call_edges: Vec<PartRcCallEdge> = rc_edges_set
+        .into_iter()
+        .map(|(s, target, drop_tys)| PartRcCallEdge {
+            callee: str_pool.intern_str(s),
+            target,
+            drop_tys,
+        })
+        .collect();
+
     let bv_direct_refs: Vec<u32> = bv_refs
         .into_iter()
         .map(|s| str_pool.intern_str(s))
@@ -1924,6 +2405,7 @@ fn extract_jir_edges_and_refs(
         bv_direct_refs,
         unsize_vtable_queries,
         jir_callees,
+        rc_call_edges,
         conv_flags,
     }
 }
@@ -2036,6 +2518,8 @@ struct PartitionRefTypesOut<'a> {
     arr_vec_types: &'a mut BTreeSet<TypeId>,
     smi_vec_types: &'a mut BTreeSet<TypeId>,
     unboxed_box_types: &'a mut BTreeSet<TypeId>,
+    dyn_principals: &'a mut BTreeSet<DefinitionId>,
+    dyn_tys: &'a mut BTreeSet<TypeId>,
     has_native_type_candidate: &'a mut bool,
 }
 
@@ -2048,6 +2532,8 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
         arr_vec_types,
         smi_vec_types,
         unboxed_box_types,
+        dyn_principals,
+        dyn_tys,
         has_native_type_candidate,
     } = out;
     let ty_table = &interns.types;
@@ -2095,6 +2581,14 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
         }
         if is_global_box_ty(ty_table, desc.id) {
             unboxed_box_types.insert(desc.id);
+        }
+        if let TypeKind::Dynamic {
+            principal: Some(def),
+            ..
+        } = &desc.kind
+        {
+            dyn_principals.insert(*def);
+            dyn_tys.insert(peeled);
         }
     }
 }

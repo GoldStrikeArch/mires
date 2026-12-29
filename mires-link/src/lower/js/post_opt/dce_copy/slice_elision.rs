@@ -1538,3 +1538,1087 @@ fn elide_dead_source_slices_in_block(
     }
     changed
 }
+
+// =============================================================================================
+// Non-escaping JS string `.slice(start, end)` elision & linear `charCodeAt` -> `indexOf` folding
+// =============================================================================================
+
+/// Unwraps optional `| 0` or `>>> 0` 32-bit normalization around `expr`.
+fn unwrap_i32_u32_norm(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Binary(BinOp::BitOr | BinOp::UShr, l, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0 && !n.is_sign_negative()) => {
+            l.as_ref()
+        }
+        other => other,
+    }
+}
+
+/// Returns `Some(v)` if `expr` is an exact non-negative finite integer literal `0..=0x7fff_ffff`.
+fn exact_nonneg_i31(expr: &Expr) -> Option<u32> {
+    exact_u32(expr).filter(|&v| v <= 0x7fff_ffff)
+}
+
+/// Returns `Some((base_ident, start_expr, opt_end_expr))` if `rhs` is `base.slice(start)` or
+/// `base.slice(start, end)` on a local identifier `base`.
+fn match_local_range_slice_call<'a>(
+    rhs: &'a Expr,
+    local_names: &HashSet<String>,
+) -> Option<(&'a str, &'a Expr, Option<&'a Expr>)> {
+    let Expr::Call(callee, args) = rhs else {
+        return None;
+    };
+    let Expr::Member(recv, method) = callee.as_ref() else {
+        return None;
+    };
+    if method != "slice" {
+        return None;
+    }
+    let Expr::Ident(base) = recv.as_ref() else {
+        return None;
+    };
+    if !local_names.contains(base) {
+        return None;
+    }
+    match args.as_slice() {
+        [ArgOrElem::Value(start)] => Some((base.as_str(), start, None)),
+        [ArgOrElem::Value(start), ArgOrElem::Value(end)] => Some((base.as_str(), start, Some(end))),
+        _ => None,
+    }
+}
+
+/// Returns `Some((l, r))` if `expr` is `l + r` (ignoring an outer `| 0` / `>>> 0`).
+fn match_add_pair(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match unwrap_i32_u32_norm(expr) {
+        Expr::Binary(BinOp::Add, l, r) => Some((l.as_ref(), r.as_ref())),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `expr` is `base.length - start` (with optional `| 0` / `>>> 0`).
+fn is_length_minus_start(expr: &Expr, base: &str, start: &Expr) -> bool {
+    match unwrap_i32_u32_norm(expr) {
+        Expr::Binary(BinOp::Sub, l, r) => {
+            matches!(l.as_ref(), Expr::Member(obj, prop) if prop == "length" && matches!(obj.as_ref(), Expr::Ident(id) if id == base))
+                && r.as_ref() == start
+        }
+        _ => false,
+    }
+}
+
+/// Collects local identifiers whose every assignment in `body` is provably a non-negative integer
+/// (`>= 0`) and not captured/shadowed.
+fn collect_nonneg_locals(
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+    usage: &HashMap<String, LocalRwUsage>,
+) -> HashSet<String> {
+    let mut deps_by_local: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bad: HashSet<String> = HashSet::new();
+    let res = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !ctx.scope.targets_outer() || !local_names.contains(name) {
+            return;
+        }
+        if !ctx.scope.is_direct() {
+            bad.insert(name.to_owned());
+            return;
+        }
+        match kind {
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) => {
+                if bad.contains(name) {
+                    return;
+                }
+                let entry = deps_by_local.entry(name.to_owned()).or_default();
+                if !collect_nonneg_expr_deps(rhs, Some(name), entry) {
+                    bad.insert(name.to_owned());
+                }
+            }
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                bad.insert(name.to_owned());
+            }
+            LocalWrite::LetUninit => {}
+        }
+    });
+    if res.has_raw {
+        return HashSet::new();
+    }
+    let mut known: HashSet<String> = HashSet::new();
+    for _ in 0..8 {
+        let mut grew = false;
+        for (name, deps) in &deps_by_local {
+            if bad.contains(name) || known.contains(name) {
+                continue;
+            }
+            if usage
+                .get(name)
+                .is_none_or(|u| u.in_closure || u.shadowed || u.writes == 0)
+            {
+                continue;
+            }
+            if deps.iter().all(|dep| known.contains(dep)) {
+                known.insert(name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    known
+}
+
+/// Collects local identifier dependencies required for `expr` to be guaranteed `>= 0`.
+/// Returns `false` (fail closed) if `expr` cannot be proved non-negative.
+fn collect_nonneg_expr_deps(expr: &Expr, self_name: Option<&str>, deps: &mut Vec<String>) -> bool {
+    if exact_nonneg_i31(expr).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::Ident(id) => {
+            if Some(id.as_str()) != self_name {
+                deps.push(id.clone());
+            }
+            true
+        }
+        Expr::Member(_, prop) if prop == "length" => true,
+        Expr::Binary(BinOp::UShr, _, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0 && !n.is_sign_negative()) => {
+            true
+        }
+        Expr::Binary(BinOp::Add, l, r) => {
+            collect_nonneg_expr_deps(l, self_name, deps)
+                && collect_nonneg_expr_deps(r, self_name, deps)
+        }
+        Expr::Cond(_, t, e) => {
+            collect_nonneg_expr_deps(t, self_name, deps)
+                && collect_nonneg_expr_deps(e, self_name, deps)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is guaranteed to evaluate to a non-negative integer `>= 0`.
+fn is_expr_nonneg_int(expr: &Expr, self_name: Option<&str>, known: &HashSet<String>) -> bool {
+    if exact_nonneg_i31(expr).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::Ident(id) => Some(id.as_str()) == self_name || known.contains(id),
+        Expr::Member(_, prop) if prop == "length" => true,
+        Expr::Binary(BinOp::UShr, _, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0 && !n.is_sign_negative()) => {
+            true
+        }
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_expr_nonneg_int(l, self_name, known) && is_expr_nonneg_int(r, self_name, known)
+        }
+        Expr::Cond(_, t, e) => {
+            is_expr_nonneg_int(t, self_name, known) && is_expr_nonneg_int(e, self_name, known)
+        }
+        _ => false,
+    }
+}
+
+struct StrSliceReadAudit<'a> {
+    sub: &'a str,
+    len_var: Option<&'a str>,
+    len_var_nonneg: bool,
+    nonneg_locals: &'a HashSet<String>,
+    total_reads: usize,
+    char_code_reads: usize,
+    length_reads: usize,
+    bad: bool,
+    all_char_code_in_guarded_loop: bool,
+    guarded_counters: Vec<String>,
+}
+
+fn stmt_zero_init_ident(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
+            if exact_nonneg_i31(rhs) == Some(0) =>
+        {
+            Some(lhs.as_str())
+        }
+        Stmt::Let(lhs, Some(rhs)) | Stmt::Const(lhs, rhs) if exact_nonneg_i31(rhs) == Some(0) => {
+            Some(lhs.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn loop_only_increments_counter_by_one(body: &[Stmt], counter: &str) -> bool {
+    let mut writes = 0usize;
+    let mut bad = false;
+    let res = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if name != counter || !ctx.scope.targets_outer() {
+            return;
+        }
+        if !ctx.scope.is_direct() {
+            bad = true;
+            return;
+        }
+        match kind {
+            LocalWrite::Assign(rhs) => {
+                let is_inc = match_add_pair(rhs).is_some_and(|(l, r)| {
+                    (matches!(l, Expr::Ident(id) if id == counter)
+                        && exact_nonneg_i31(r) == Some(1))
+                        || (matches!(r, Expr::Ident(id) if id == counter)
+                            && exact_nonneg_i31(l) == Some(1))
+                });
+                if is_inc {
+                    writes += 1;
+                } else {
+                    bad = true;
+                }
+            }
+            _ => bad = true,
+        }
+    });
+    !res.has_raw && !bad && writes == 1
+}
+
+impl StrSliceReadAudit<'_> {
+    fn audit_stmts(&mut self, stmts: &[Stmt]) {
+        let mut prev_zero: Option<&str> = None;
+        for stmt in stmts {
+            if self.bad {
+                return;
+            }
+            match stmt {
+                Stmt::LoopForever(lp_body) => {
+                    let guard = self.check_loop_guard_counter(lp_body, prev_zero);
+                    if let Some(ref cnt) = guard {
+                        self.guarded_counters.push(cnt.clone());
+                    }
+                    self.audit_stmts(lp_body);
+                    if guard.is_some() {
+                        self.guarded_counters.pop();
+                    }
+                    prev_zero = None;
+                }
+                Stmt::Block(inner) => {
+                    self.audit_stmts(inner);
+                    prev_zero = None;
+                }
+                Stmt::If(cond, then_b, else_b) => {
+                    self.visit_expr(cond);
+                    self.audit_stmts(then_b);
+                    if let Some(eb) = else_b {
+                        self.audit_stmts(eb);
+                    }
+                    prev_zero = None;
+                }
+                _ => {
+                    self.visit_stmt(stmt);
+                    prev_zero = stmt_zero_init_ident(stmt);
+                }
+            }
+        }
+    }
+
+    fn check_loop_guard_counter(&self, stmts: &[Stmt], prev_zero: Option<&str>) -> Option<String> {
+        let first = stmts.first()?;
+        let Stmt::If(cond, then_b, None) = first else {
+            return None;
+        };
+        if !matches!(then_b.last(), Some(Stmt::Break(_) | Stmt::Return(_))) {
+            return None;
+        }
+        let matches_limit = |e: &Expr| -> Option<bool> {
+            match e {
+                Expr::Member(obj, prop) if prop == "length" => {
+                    matches!(obj.as_ref(), Expr::Ident(id) if id == self.sub).then_some(true)
+                }
+                Expr::Ident(id) if self.len_var == Some(id.as_str()) => Some(self.len_var_nonneg),
+                _ => None,
+            }
+        };
+        let accept_cnt = |cnt: &str, lim_nonneg: bool, is_ge: bool| -> Option<String> {
+            if self.nonneg_locals.contains(cnt) {
+                return Some(cnt.to_owned());
+            }
+            if prev_zero == Some(cnt)
+                && (lim_nonneg || is_ge)
+                && loop_only_increments_counter_by_one(stmts, cnt)
+            {
+                return Some(cnt.to_owned());
+            }
+            None
+        };
+        match cond {
+            Expr::Binary(BinOp::StrictEq, l, r) => {
+                if let Some(lim_nonneg) = matches_limit(r) {
+                    let Expr::Ident(cnt) = l.as_ref() else {
+                        return None;
+                    };
+                    accept_cnt(cnt, lim_nonneg, false)
+                } else if let Some(lim_nonneg) = matches_limit(l) {
+                    let Expr::Ident(cnt) = r.as_ref() else {
+                        return None;
+                    };
+                    accept_cnt(cnt, lim_nonneg, false)
+                } else {
+                    None
+                }
+            }
+            Expr::Binary(BinOp::Ge, l, r) => {
+                let lim_nonneg = matches_limit(r)?;
+                let Expr::Ident(cnt) = l.as_ref() else {
+                    return None;
+                };
+                accept_cnt(cnt, lim_nonneg, true)
+            }
+            Expr::Binary(BinOp::Le, l, r) => {
+                let lim_nonneg = matches_limit(l)?;
+                let Expr::Ident(cnt) = r.as_ref() else {
+                    return None;
+                };
+                accept_cnt(cnt, lim_nonneg, true)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Visit for StrSliceReadAudit<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if self.bad {
+            return;
+        }
+        match stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::LoopForever(body) => {
+                let guard = self.check_loop_guard_counter(body, None);
+                if let Some(ref cnt) = guard {
+                    self.guarded_counters.push(cnt.clone());
+                }
+                self.audit_stmts(body);
+                if guard.is_some() {
+                    self.guarded_counters.pop();
+                }
+            }
+            Stmt::While(cond, body) => {
+                self.visit_expr(cond);
+                let guard = match cond {
+                    Expr::Binary(BinOp::Lt, l, r)
+                        if matches!(r.as_ref(), Expr::Member(obj, p) if p == "length" && matches!(obj.as_ref(), Expr::Ident(id) if id == self.sub))
+                            || self.len_var.is_some_and(
+                                |lv| matches!(r.as_ref(), Expr::Ident(id) if id == lv),
+                            ) =>
+                    {
+                        if let Expr::Ident(cnt) = l.as_ref() {
+                            self.nonneg_locals.contains(cnt).then(|| cnt.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(ref cnt) = guard {
+                    self.guarded_counters.push(cnt.clone());
+                }
+                self.audit_stmts(body);
+                if guard.is_some() {
+                    self.guarded_counters.pop();
+                }
+            }
+            _ => jsast::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if self.bad {
+            return;
+        }
+        match expr {
+            Expr::Call(callee, args) => {
+                if let Expr::Member(recv, prop) = callee.as_ref() {
+                    if prop == "charCodeAt"
+                        && matches!(recv.as_ref(), Expr::Ident(id) if id == self.sub)
+                    {
+                        if let [ArgOrElem::Value(idx)] = args.as_slice() {
+                            let idx_guarded = matches!(
+                                idx,
+                                Expr::Ident(id) if self.guarded_counters.iter().any(|g| g == id)
+                            );
+                            if !idx_guarded && !is_expr_nonneg_int(idx, None, self.nonneg_locals) {
+                                self.bad = true;
+                                return;
+                            }
+                            self.total_reads += 1;
+                            self.char_code_reads += 1;
+                            if !idx_guarded {
+                                self.all_char_code_in_guarded_loop = false;
+                            }
+                            self.visit_expr(idx);
+                            return;
+                        }
+                        self.bad = true;
+                        return;
+                    }
+                }
+                jsast::walk_expr(self, expr);
+            }
+            Expr::Member(obj, prop)
+                if prop == "length"
+                    && matches!(obj.as_ref(), Expr::Ident(id) if id == self.sub) =>
+            {
+                self.total_reads += 1;
+                self.length_reads += 1;
+            }
+            Expr::Ident(id) if id == self.sub => {
+                self.bad = true;
+            }
+            Expr::Assign(AssignTarget::Ident(id), rhs) if id == self.sub => {
+                self.bad = true;
+                self.visit_expr(rhs);
+            }
+            _ => jsast::walk_expr(self, expr),
+        }
+    }
+}
+
+struct StrSliceRewriter<'a> {
+    sub: &'a str,
+    base: &'a str,
+    start: Expr,
+    len_repl: Option<Expr>,
+}
+
+impl VisitMut for StrSliceRewriter<'_> {
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Call(callee, args) => {
+                if let Expr::Member(recv, prop) = callee.as_mut() {
+                    if prop == "charCodeAt"
+                        && matches!(recv.as_ref(), Expr::Ident(id) if id == self.sub)
+                    {
+                        if let [ArgOrElem::Value(idx)] = args.as_mut_slice() {
+                            self.visit_expr_mut(idx);
+                            **recv = jsast::id(self.base);
+                            let orig_idx = std::mem::replace(idx, Expr::Undefined);
+                            *idx = if exact_nonneg_i31(&self.start) == Some(0) {
+                                orig_idx
+                            } else if exact_nonneg_i31(&orig_idx) == Some(0) {
+                                self.start.clone()
+                            } else {
+                                jsast::binary(BinOp::Add, self.start.clone(), orig_idx)
+                            };
+                            return;
+                        }
+                    }
+                }
+                jsast::walk_expr_mut(self, expr);
+            }
+            Expr::Member(obj, prop)
+                if prop == "length"
+                    && matches!(obj.as_ref(), Expr::Ident(id) if id == self.sub) =>
+            {
+                if let Some(repl) = &self.len_repl {
+                    *expr = repl.clone();
+                }
+            }
+            _ => jsast::walk_expr_mut(self, expr),
+        }
+    }
+}
+
+/// Elides non-escaping local JS string `.slice(start[, end])` allocations whose sole consumers
+/// are `.charCodeAt(idx)` (and optionally `.length`), rewriting `sub.charCodeAt(idx)` directly
+/// to `base.charCodeAt(start + idx)` with zero string allocation.
+pub(super) fn elide_non_escaping_str_slices(
+    body: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+) -> bool {
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return false;
+    }
+    let nonneg_locals = collect_nonneg_locals(body, local_names, &rw.usage);
+    let mut changed = false;
+
+    visit_local_blocks_mut(body, false, |stmts| {
+        let mut i = 0usize;
+        while i < stmts.len() {
+            let candidate = match &stmts[i] {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(sub), rhs)) => {
+                    match_local_range_slice_call(rhs, local_names)
+                        .map(|(b, s, e)| (sub.clone(), b.to_owned(), s.clone(), e.cloned(), false))
+                }
+                Stmt::Let(sub, Some(rhs)) | Stmt::Const(sub, rhs) => {
+                    match_local_range_slice_call(rhs, local_names)
+                        .map(|(b, s, e)| (sub.clone(), b.to_owned(), s.clone(), e.cloned(), true))
+                }
+                _ => None,
+            };
+            let Some((sub, base, start, end_opt, is_decl)) = candidate else {
+                i += 1;
+                continue;
+            };
+            if sub == base
+                || !local_names.contains(&sub)
+                || rw
+                    .usage
+                    .get(&sub)
+                    .is_none_or(|u| u.writes != 1 || u.reads == 0 || u.in_closure || u.shadowed)
+            {
+                i += 1;
+                continue;
+            }
+            let start_ident = match &start {
+                Expr::Ident(id) if local_names.contains(id) && id != &sub => Some(id.clone()),
+                _ => None,
+            };
+            let start_nonneg = exact_nonneg_i31(&start).is_some()
+                || start_ident
+                    .as_ref()
+                    .is_some_and(|id| nonneg_locals.contains(id));
+            if !start_nonneg || (start_ident.is_none() && exact_nonneg_i31(&start).is_none()) {
+                i += 1;
+                continue;
+            }
+
+            let mut is_suffix_slice = false;
+            let mut len_ident: Option<String> = None;
+            let mut len_nonneg = false;
+            let mut suffix_len_expr: Option<Expr> = None;
+            match &end_opt {
+                None => {
+                    is_suffix_slice = true;
+                    suffix_len_expr = Some(jsast::cond(
+                        jsast::binary(
+                            BinOp::Gt,
+                            jsast::member(jsast::id(&base), "length"),
+                            start.clone(),
+                        ),
+                        jsast::binary(
+                            BinOp::Sub,
+                            jsast::member(jsast::id(&base), "length"),
+                            start.clone(),
+                        ),
+                        jsast::num(0),
+                    ));
+                }
+                Some(end_expr) => {
+                    if matches!(end_expr, Expr::Member(obj, p) if p == "length" && matches!(obj.as_ref(), Expr::Ident(id) if id == &base))
+                    {
+                        is_suffix_slice = true;
+                        suffix_len_expr = Some(jsast::cond(
+                            jsast::binary(
+                                BinOp::Gt,
+                                jsast::member(jsast::id(&base), "length"),
+                                start.clone(),
+                            ),
+                            jsast::binary(
+                                BinOp::Sub,
+                                jsast::member(jsast::id(&base), "length"),
+                                start.clone(),
+                            ),
+                            jsast::num(0),
+                        ));
+                    } else if let Some((a, b)) = match_add_pair(end_expr) {
+                        let other = if a == &start {
+                            Some(b)
+                        } else if b == &start {
+                            Some(a)
+                        } else {
+                            None
+                        };
+                        if let Some(Expr::Ident(lid)) = other {
+                            if local_names.contains(lid) && lid != &sub {
+                                len_ident = Some(lid.clone());
+                                len_nonneg = nonneg_locals.contains(lid);
+                                for prev in stmts[..i].iter().rev() {
+                                    let assigned_lid = match prev {
+                                        Stmt::ExprStmt(Expr::Assign(
+                                            AssignTarget::Ident(lhs),
+                                            rhs,
+                                        )) if lhs == lid => Some(rhs.as_ref()),
+                                        Stmt::Let(lhs, Some(rhs)) | Stmt::Const(lhs, rhs)
+                                            if lhs == lid =>
+                                        {
+                                            Some(rhs)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(rhs) = assigned_lid {
+                                        if is_length_minus_start(rhs, &base, &start) {
+                                            is_suffix_slice = true;
+                                            suffix_len_expr = Some(jsast::cond(
+                                                jsast::binary(
+                                                    BinOp::Gt,
+                                                    jsast::id(lid),
+                                                    jsast::num(0),
+                                                ),
+                                                jsast::id(lid),
+                                                jsast::num(0),
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                    let mut clobbered = false;
+                                    let wres = visit_local_writes_stmts(
+                                        std::slice::from_ref(prev),
+                                        |w, _, ctx| {
+                                            if ctx.scope.targets_outer()
+                                                && (w == base
+                                                    || w == lid
+                                                    || start_ident.as_deref() == Some(w))
+                                            {
+                                                clobbered = true;
+                                            }
+                                        },
+                                    );
+                                    if wres.has_raw || clobbered {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !is_suffix_slice && !(len_ident.is_some() && len_nonneg) {
+                i += 1;
+                continue;
+            }
+
+            let tail = &stmts[i + 1..];
+            if tail.is_empty() {
+                i += 1;
+                continue;
+            }
+            let mut dep_written = false;
+            let wres = visit_local_writes_stmts(tail, |w, _, ctx| {
+                if ctx.scope.targets_outer()
+                    && (w == base
+                        || start_ident.as_deref() == Some(w)
+                        || len_ident.as_deref() == Some(w))
+                {
+                    dep_written = true;
+                }
+            });
+            if wres.has_raw || dep_written {
+                i += 1;
+                continue;
+            }
+
+            let len_var_nonneg = len_nonneg
+                || len_ident
+                    .as_deref()
+                    .is_some_and(|lid| limit_is_guarded_suffix_len(stmts, i, lid, &base, &start));
+            let mut audit = StrSliceReadAudit {
+                sub: &sub,
+                len_var: len_ident.as_deref(),
+                len_var_nonneg,
+                nonneg_locals: &nonneg_locals,
+                total_reads: 0,
+                char_code_reads: 0,
+                length_reads: 0,
+                bad: false,
+                all_char_code_in_guarded_loop: true,
+                guarded_counters: Vec::new(),
+            };
+            audit.audit_stmts(tail);
+            let total_fn_reads = rw.usage[&sub].reads;
+            let ok = !audit.bad
+                && audit.char_code_reads >= 1
+                && audit.total_reads == total_fn_reads
+                && (is_suffix_slice
+                    || (audit.length_reads == 0 && audit.all_char_code_in_guarded_loop));
+            if !ok {
+                i += 1;
+                continue;
+            }
+
+            let mut rewriter = StrSliceRewriter {
+                sub: &sub,
+                base: &base,
+                start,
+                len_repl: if is_suffix_slice {
+                    suffix_len_expr
+                } else {
+                    None
+                },
+            };
+            for s in &mut stmts[i + 1..] {
+                rewriter.visit_stmt_mut(s);
+            }
+            if is_decl {
+                stmts[i] = Stmt::Let(sub, None);
+                i += 1;
+            } else {
+                stmts.remove(i);
+            }
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn strip_linear_search_arm_break(arm: &[Stmt]) -> Option<Vec<Stmt>> {
+    fn has_bad_ctrl(stmts: &[Stmt], in_nested_loop: bool) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Continue(_) => return true,
+                Stmt::Break(None) if !in_nested_loop => return true,
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Block(b) => {
+                    if has_bad_ctrl(b, in_nested_loop) {
+                        return true;
+                    }
+                }
+                Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    if has_bad_ctrl(b, true) {
+                        return true;
+                    }
+                }
+                Stmt::If(_, tb, eb) => {
+                    if has_bad_ctrl(tb, in_nested_loop)
+                        || eb.as_ref().is_some_and(|e| has_bad_ctrl(e, in_nested_loop))
+                    {
+                        return true;
+                    }
+                }
+                Stmt::Labeled(_, inner) => {
+                    if has_bad_ctrl(std::slice::from_ref(inner), in_nested_loop) {
+                        return true;
+                    }
+                }
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        if has_bad_ctrl(c.body(), true) {
+                            return true;
+                        }
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. }
+                    if has_bad_ctrl(body, in_nested_loop)
+                        || has_bad_ctrl(handler, in_nested_loop) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let last = arm.last()?;
+    let (prefix, keep_last) = match last {
+        Stmt::Break(None) => (&arm[..arm.len() - 1], false),
+        Stmt::Break(Some(_)) | Stmt::Return(_) | Stmt::Throw(_) => (&arm[..arm.len() - 1], true),
+        _ => return None,
+    };
+    if has_bad_ctrl(prefix, false) {
+        return None;
+    }
+    let mut out = prefix.to_vec();
+    if keep_last {
+        out.push(last.clone());
+    }
+    Some(out)
+}
+
+fn is_counter_inc_by_one(stmt: &Stmt, counter: &str) -> bool {
+    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = stmt else {
+        return false;
+    };
+    if lhs != counter {
+        return false;
+    }
+    let Some((l, r)) = match_add_pair(rhs) else {
+        return false;
+    };
+    (matches!(l, Expr::Ident(id) if id == counter) && exact_nonneg_i31(r) == Some(1))
+        || (matches!(r, Expr::Ident(id) if id == counter) && exact_nonneg_i31(l) == Some(1))
+}
+
+/// Checks whether `stmts[..idx]` defines `limit_id = (str_id.length - base_off) | 0` (or plain
+/// subtraction) preceded by a terminating bounds guard `if (base_off > str_id.length) { break/return/throw }`
+/// (or symmetric `str_id.length < base_off`), proving `limit_id >= 0`.
+fn limit_is_guarded_suffix_len(
+    stmts: &[Stmt],
+    idx: usize,
+    limit_id: &str,
+    str_id: &str,
+    base_off: &Expr,
+) -> bool {
+    let mut def_pos = None;
+    for (k, prev) in stmts[..idx].iter().enumerate().rev() {
+        let assigned = match prev {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) if lhs == limit_id => {
+                Some(rhs.as_ref())
+            }
+            Stmt::Let(lhs, Some(rhs)) | Stmt::Const(lhs, rhs) if lhs == limit_id => Some(rhs),
+            _ => None,
+        };
+        if let Some(rhs) = assigned {
+            if is_length_minus_start(rhs, str_id, base_off) {
+                def_pos = Some(k);
+            }
+            break;
+        }
+        let mut clobbered = false;
+        let wres = visit_local_writes_stmts(std::slice::from_ref(prev), |w, _, ctx| {
+            if ctx.scope.targets_outer()
+                && (w == limit_id || w == str_id || matches!(base_off, Expr::Ident(b) if b == w))
+            {
+                clobbered = true;
+            }
+        });
+        if wres.has_raw || clobbered {
+            return false;
+        }
+    }
+    let Some(def_pos) = def_pos else {
+        return false;
+    };
+    let is_str_len = |e: &Expr| matches!(e, Expr::Member(obj, p) if p == "length" && matches!(obj.as_ref(), Expr::Ident(id) if id == str_id));
+    for prev in stmts[..def_pos].iter().rev() {
+        if let Stmt::If(cond, then_b, None) = prev {
+            if matches!(
+                then_b.last(),
+                Some(Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Throw(_))
+            ) {
+                let guards_oob = match cond {
+                    Expr::Binary(BinOp::Gt | BinOp::Ge, l, r) => {
+                        l.as_ref() == base_off && is_str_len(r)
+                    }
+                    Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => {
+                        is_str_len(l) && r.as_ref() == base_off
+                    }
+                    _ => false,
+                };
+                if guards_oob {
+                    return true;
+                }
+            }
+        }
+        let mut clobbered = false;
+        let wres = visit_local_writes_stmts(std::slice::from_ref(prev), |w, _, ctx| {
+            if ctx.scope.targets_outer()
+                && (w == str_id || matches!(base_off, Expr::Ident(b) if b == w))
+            {
+                clobbered = true;
+            }
+        });
+        if wres.has_raw || clobbered {
+            return false;
+        }
+    }
+    false
+}
+
+/// Folds canonical linear single-code-unit `charCodeAt` search loops
+/// (`n = 0; for (;;) { if (n === limit) { ...; break; } if (s.charCodeAt([b + ]n) === wanted) { ...; break; } n = n + 1 | 0; }`)
+/// into `s.indexOf(String.fromCharCode(wanted), b)` with an exact `(wanted & 65535) === wanted`
+/// guard so out-of-range/NaN values never falsely match.
+pub(super) fn fold_char_code_linear_search_to_index_of(
+    body: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+) -> bool {
+    if local_names.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return false;
+    }
+    let nonneg_locals = collect_nonneg_locals(body, local_names, &rw.usage);
+    let mut changed = false;
+
+    visit_local_blocks_mut(body, false, |stmts| {
+        let mut i = 0usize;
+        while i + 1 < stmts.len() {
+            let init_counter = match &stmts[i] {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs))
+                    if local_names.contains(n) && exact_nonneg_i31(rhs) == Some(0) =>
+                {
+                    Some(n.clone())
+                }
+                _ => None,
+            };
+            let Some(counter) = init_counter else {
+                i += 1;
+                continue;
+            };
+            let Stmt::LoopForever(lp_body) = &stmts[i + 1] else {
+                i += 1;
+                continue;
+            };
+            if lp_body.len() != 3 || !is_counter_inc_by_one(&lp_body[2], &counter) {
+                i += 1;
+                continue;
+            }
+            let (Stmt::If(lim_cond, not_found_arm, None), Stmt::If(eq_cond, found_arm, None)) =
+                (&lp_body[0], &lp_body[1])
+            else {
+                i += 1;
+                continue;
+            };
+            let limit_expr = match lim_cond {
+                Expr::Binary(BinOp::StrictEq | BinOp::Ge, l, r) if matches!(l.as_ref(), Expr::Ident(id) if id == &counter) => {
+                    Some(r.as_ref().clone())
+                }
+                Expr::Binary(BinOp::StrictEq | BinOp::Le, l, r) if matches!(r.as_ref(), Expr::Ident(id) if id == &counter) => {
+                    Some(l.as_ref().clone())
+                }
+                _ => None,
+            };
+            let Some(limit_expr) = limit_expr else {
+                i += 1;
+                continue;
+            };
+
+            let extract_char_eq = |cond: &Expr| -> Option<(String, Option<Expr>, Expr)> {
+                let Expr::Binary(BinOp::StrictEq, l, r) = cond else {
+                    return None;
+                };
+                let parse_cc = |e: &Expr| -> Option<(String, Option<Expr>)> {
+                    let Expr::Call(callee, args) = e else {
+                        return None;
+                    };
+                    let Expr::Member(recv, prop) = callee.as_ref() else {
+                        return None;
+                    };
+                    if prop != "charCodeAt" {
+                        return None;
+                    }
+                    let Expr::Ident(s_id) = recv.as_ref() else {
+                        return None;
+                    };
+                    if s_id == &counter || !local_names.contains(s_id) {
+                        return None;
+                    }
+                    let [ArgOrElem::Value(idx)] = args.as_slice() else {
+                        return None;
+                    };
+                    if matches!(idx, Expr::Ident(id) if id == &counter) {
+                        return Some((s_id.clone(), None));
+                    }
+                    let (a, b) = match_add_pair(idx)?;
+                    if matches!(a, Expr::Ident(id) if id == &counter) {
+                        Some((s_id.clone(), Some(b.clone())))
+                    } else if matches!(b, Expr::Ident(id) if id == &counter) {
+                        Some((s_id.clone(), Some(a.clone())))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((s_id, off)) = parse_cc(l) {
+                    Some((s_id, off, r.as_ref().clone()))
+                } else if let Some((s_id, off)) = parse_cc(r) {
+                    Some((s_id, off, l.as_ref().clone()))
+                } else {
+                    None
+                }
+            };
+            let Some((str_id, base_off_opt, wanted_expr)) = extract_char_eq(eq_cond) else {
+                i += 1;
+                continue;
+            };
+            let limit_ok = match &limit_expr {
+                Expr::Ident(id) => {
+                    id != &counter
+                        && local_names.contains(id)
+                        && (nonneg_locals.contains(id)
+                            || base_off_opt.as_ref().is_some_and(|off| {
+                                limit_is_guarded_suffix_len(stmts, i, id, &str_id, off)
+                            }))
+                }
+                Expr::Member(obj, p) if p == "length" => {
+                    matches!(obj.as_ref(), Expr::Ident(id) if id != &counter && local_names.contains(id))
+                }
+                other => exact_nonneg_i31(other).is_some(),
+            };
+            if !limit_ok {
+                i += 1;
+                continue;
+            }
+            let base_off_ok = match &base_off_opt {
+                None => true,
+                Some(Expr::Ident(id)) => {
+                    id != &counter && local_names.contains(id) && nonneg_locals.contains(id)
+                }
+                Some(other) => exact_nonneg_i31(other).is_some(),
+            };
+            let wanted_ok = match &wanted_expr {
+                Expr::Ident(id) => id != &counter && local_names.contains(id),
+                other => exact_nonneg_i31(other).is_some_and(|v| v <= 0xffff),
+            };
+            if !base_off_ok || !wanted_ok {
+                i += 1;
+                continue;
+            }
+            let (Some(mut nf_body), Some(mut f_body)) = (
+                strip_linear_search_arm_break(not_found_arm),
+                strip_linear_search_arm_break(found_arm),
+            ) else {
+                i += 1;
+                continue;
+            };
+
+            let valid_u16_guard = if exact_nonneg_i31(&wanted_expr).is_some_and(|v| v <= 0xffff) {
+                jsast::binary(BinOp::Gt, limit_expr.clone(), jsast::num(0))
+            } else {
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::binary(BinOp::BitAnd, wanted_expr.clone(), jsast::num(65535)),
+                        wanted_expr.clone(),
+                    ),
+                    jsast::binary(BinOp::Gt, limit_expr.clone(), jsast::num(0)),
+                )
+            };
+            let needle_expr = if let Some(code) = exact_nonneg_i31(&wanted_expr) {
+                if let Some(ch) = char::from_u32(code) {
+                    jsast::string(ch.to_string())
+                } else {
+                    jsast::method_call(jsast::id("String"), "fromCharCode", vec![wanted_expr])
+                }
+            } else {
+                jsast::method_call(jsast::id("String"), "fromCharCode", vec![wanted_expr])
+            };
+            let index_of_call = match &base_off_opt {
+                None => jsast::method_call(jsast::id(&str_id), "indexOf", vec![needle_expr]),
+                Some(off) => jsast::method_call(
+                    jsast::id(&str_id),
+                    "indexOf",
+                    vec![needle_expr, off.clone()],
+                ),
+            };
+            let search_assign = jsast::assign_stmt(
+                AssignTarget::ident(&counter),
+                jsast::cond(valid_u16_guard, index_of_call, jsast::num(-1)),
+            );
+            let upper_bound = match &base_off_opt {
+                None => limit_expr.clone(),
+                Some(off) => jsast::binary(BinOp::Add, off.clone(), limit_expr.clone()),
+            };
+            let hit_cond = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, jsast::id(&counter), jsast::num(-1)),
+                jsast::binary(BinOp::Lt, jsast::id(&counter), upper_bound),
+            );
+            if let Some(off) = base_off_opt {
+                f_body.insert(
+                    0,
+                    jsast::assign_stmt(
+                        AssignTarget::ident(&counter),
+                        jsast::binary(BinOp::Sub, jsast::id(&counter), off),
+                    ),
+                );
+            }
+            nf_body.insert(
+                0,
+                jsast::assign_stmt(AssignTarget::ident(&counter), limit_expr),
+            );
+            stmts[i] = search_assign;
+            stmts[i + 1] = jsast::if_else(hit_cond, f_body, nf_body);
+            changed = true;
+            i += 2;
+        }
+    });
+    changed
+}

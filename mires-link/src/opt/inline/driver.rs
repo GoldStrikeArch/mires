@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::hash::{Hash128, Hasher128};
 
+use crate::analysis::host_str_region::HostStrTypeMemo;
 use crate::fast_hash::LookupMap;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
@@ -19,9 +20,10 @@ use crate::jir::types::TypeId;
 use crate::ptr_key::InternsKey;
 
 use super::super::cfg::Cfg;
-use super::cost::{CostModel, CostPolicy};
+use super::cost::{callee_loop_shape, CostModel, CostPolicy};
 use super::eligibility::{
-    count_direct_sites, has_param_carrier_mismatch, trivial_pure_leaf, virtualizable,
+    callee_is_closure, callee_is_inline_leaf, callee_takes_closure_param, count_direct_sites,
+    has_param_carrier_mismatch, trivial_pure_leaf, virtualizable,
 };
 use super::remap::{
     DenseScratch, InternsDelta, InternsPool, InternsView, MetaRef, Metadata,
@@ -29,14 +31,17 @@ use super::remap::{
     WorkMeta,
 };
 use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
-use super::sites::{in_same_scc, SiteCollector};
+use super::sites::{in_same_scc, HostStrFnFacts, HostStrSiteCache, SiteCollector};
 use super::worker::CallerWorker;
 use super::{
     caller_probe_budget, BudgetReplayFail, InlineBudgetTrace, InlineConfig, InlineDecline,
     InlineIncrementalBudget, InlineIncrementalOutcome, InlineRunOutput, InlineStats, Site,
-    WaveItemEntry, SHARED_CALLEE_FOOTPRINT, SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP,
+    WaveItemEntry, IMPORTED_PREINLINE_LEAF_MAX_BYTES, IMPORTED_PREINLINE_MAX_BYTES_SIZE,
+    IMPORTED_PREINLINE_MAX_BYTES_SPEED, SHARED_CALLEE_FOOTPRINT,
+    SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES, SPEED_EXEMPT_GROWTH_CAP,
+    SPEED_FAST_PATH_ACCESSOR_FOOTPRINT, SPEED_HOT_LOOP_CALLER_CAP,
     SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT,
-    SPEED_RECURSIVE_LOOP_CALLER_CAP,
+    SPEED_RECURSIVE_LOOP_CALLER_CAP, SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT,
 };
 
 /// Stack size for DAG worker threads (8 MiB, matching `crate::par` and typical main-thread limits
@@ -109,6 +114,11 @@ impl<'a, 'm> SiteLookup<'a, 'm> {
     pub(super) fn delta(&self, name: &JsName) -> Option<&'a InternsDelta> {
         self.overlay
             .and_then(|overlay| overlay.deltas.get(name).map(Arc::as_ref))
+    }
+
+    pub(super) fn is_overlaid(&self, name: &JsName) -> bool {
+        self.overlay
+            .is_some_and(|overlay| overlay.funcs.contains_key(name))
     }
 
     pub(super) fn size(&self, base_sizes: &BTreeMap<JsName, u64>, name: &JsName) -> Option<u64> {
@@ -312,6 +322,7 @@ pub(super) struct InlinedBatch<'m> {
     pub(super) sites_applied: u32,
     pub(super) cross_object: u32,
     pub(super) used_pool_interns: bool,
+    pub(super) ticket: Option<super::cost::BudgetTicket>,
 }
 
 /// Read-only interns lookup strategy shared by [`SiteCollector`] across sequential pool runs and
@@ -505,7 +516,7 @@ struct ModifiedSnapshot<'m> {
 
 #[derive(Clone)]
 struct CompletedSnapshot<'m> {
-    was_modified: bool,
+    wakes_parents: bool,
     modified: Option<ModifiedSnapshot<'m>>,
     mutual_inlined: Vec<JsName>,
 }
@@ -643,6 +654,8 @@ struct WorkerCaches<'m> {
     last_caller_graph: Option<(InternsKey<'m>, TypeTableLen, usize, Arc<SameUnivGraph>)>,
     last_source_graph: Option<SourceGraphSlot<'m>>,
     dce_workspace: crate::opt::dce::DceWorkspace,
+    host_str_type_memos: LookupMap<(InternsKey<'m>, TypeTableLen), HostStrTypeMemo>,
+    host_str_fn_cache: LookupMap<JsName, HostStrFnFacts>,
 }
 
 impl<'m> WorkerCaches<'m> {
@@ -711,12 +724,15 @@ struct DagSharedCx<'a, 'w, 'm> {
     recursive: &'a HashSet<JsName>,
     base_mutual_callees: &'a BTreeSet<JsName>,
     initial_eligible: Option<&'a BTreeSet<JsName>>,
+    read_only_callees: Option<&'a BTreeSet<JsName>>,
+    preinline_imported: &'a HashSet<JsName>,
     funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     metadata: &'a BTreeMap<JsName, Metadata<'m>>,
     universe_overrides: &'a BTreeMap<InternsKey<'m>, &'w Interns>,
     dag: &'a InlineDag<'m>,
     scratch_pool: &'a UniverseScratchPool<'m>,
     graph_cache: &'a SameUnivGraphCache<'m>,
+    host_str_fn_cache: &'a LookupMap<JsName, HostStrFnFacts>,
 }
 
 /// Shared execution context across callers for one inliner pass.
@@ -739,6 +755,15 @@ pub(super) struct InlineCx<'a, 'm> {
     /// Full upward-closed dirty `work_set` during incremental Phase O (superset of
     /// `active_eligible` in inner rounds >= 1).
     pub(super) dirty_work_set: Option<&'a BTreeSet<JsName>>,
+    /// Complete set of read-only `keep_set` callees loaded into `funcs` during incremental
+    /// dirty-closure Phase O; never promoted into `active_eligible` or mutated.
+    pub(super) read_only_callees: Option<&'a BTreeSet<JsName>>,
+    /// Compact imported callees promoted strictly by `expand_eligible_for_imported_preinline`.
+    /// Because imported callees are never emitted into this partition's JS output, they run
+    /// under a fixed local growth cap without charging `self.cost.growth`, recording into
+    /// `InlineBudgetTrace` growth/wave items, or waking callers via `callers_of`, keeping full
+    /// and dirty-closure incremental Phase O bit-exact.
+    pub(super) preinline_imported: HashSet<JsName>,
     /// Currently executing wave level during incremental wave replay, paired with each `work_set`
     /// node's `(scc_full_level, is_multi_node_scc)` so dynamic wakeups inside `dirty_work_set`
     /// only avoid failing closed when full-mode wave order is provably identical.
@@ -781,6 +806,12 @@ pub(super) struct InlineCx<'a, 'm> {
     pub(super) cur_level_items: Option<Vec<WaveItemEntry>>,
     pub(super) cur_item_max_accepted: Option<i64>,
     pub(super) cur_item_min_rejected: Option<i64>,
+    /// Cross-wave per-function cache of `host_str_region` local predicates, invalidated per
+    /// mutated caller in `commit_caller_result`.
+    pub(super) host_str_fn_cache: LookupMap<JsName, HostStrFnFacts>,
+    /// Per-universe cycle-safe type-predicate memo for sequential site collection and DAG
+    /// dependency scanning, keyed by lifetime-branded `(InternsKey<'m>, TypeTableLen)`.
+    pub(super) host_str_type_memos: LookupMap<(InternsKey<'m>, TypeTableLen), HostStrTypeMemo>,
 }
 
 impl<'a, 'm> InlineCx<'a, 'm> {
@@ -847,6 +878,8 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             pool_updated_callers: Vec::new(),
             active_eligible: eligible_callers,
             dirty_work_set: None,
+            read_only_callees: None,
+            preinline_imported: HashSet::new(),
             active_wave_level: None,
             work_wave_info: HashMap::new(),
             prev_item_levels: None,
@@ -870,6 +903,8 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             cur_level_items: None,
             cur_item_max_accepted: None,
             cur_item_min_rejected: None,
+            host_str_fn_cache: LookupMap::new(),
+            host_str_type_memos: LookupMap::new(),
         }
     }
 
@@ -878,6 +913,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         dirty_work_set: Option<&'a BTreeSet<JsName>>,
     ) -> Self {
         self.dirty_work_set = dirty_work_set;
+        self
+    }
+
+    pub(super) fn with_read_only_callees(
+        mut self,
+        read_only_callees: Option<&'a BTreeSet<JsName>>,
+    ) -> Self {
+        self.read_only_callees = read_only_callees;
         self
     }
 
@@ -893,9 +936,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         &mut self,
         caller: &JsName,
         func: &Func,
-        caller_metadata: &Metadata<'_>,
-        lookup: SiteLookup<'_, '_>,
+        caller_metadata: &Metadata<'m>,
+        lookup: SiteLookup<'_, 'm>,
     ) -> Vec<Site> {
+        let mut host_str_cache = HostStrSiteCache {
+            type_memos: &mut self.host_str_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut self.host_str_fn_cache,
+        };
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -904,22 +952,28 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
         };
-        collector.collect_sites(
+        collector.collect_sites_cached(
             caller,
             func,
             MetaRef::from_metadata(caller_metadata),
             lookup,
             Some(&mut self.stats),
+            &mut host_str_cache,
         )
     }
 
     pub(super) fn collect_sites_silent(
-        &self,
+        &mut self,
         caller: &JsName,
         func: &Func,
-        caller_metadata: &Metadata<'_>,
-        lookup: SiteLookup<'_, '_>,
+        caller_metadata: &Metadata<'m>,
+        lookup: SiteLookup<'_, 'm>,
     ) -> Vec<Site> {
+        let mut host_str_cache = HostStrSiteCache {
+            type_memos: &mut self.host_str_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut self.host_str_fn_cache,
+        };
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -928,12 +982,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
         };
-        collector.collect_sites(
+        collector.collect_sites_cached(
             caller,
             func,
             MetaRef::from_metadata(caller_metadata),
             lookup,
             None,
+            &mut host_str_cache,
         )
     }
 
@@ -946,13 +1001,19 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         nodes: &[JsName],
         node_idx: &HashMap<&str, usize>,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-        metadata: &BTreeMap<JsName, Metadata<'_>>,
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
     ) -> Vec<usize> {
         let (Some(Ok(func)), Some(caller_meta)) = (funcs.get(caller), metadata.get(caller)) else {
             return Vec::new();
         };
         let speed = self.cost.is_speed();
-        let defer_margin: u64 = if speed { 2_048 } else { 512 };
+        let defer_margin: u64 = if speed {
+            2_048
+        } else if matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize)) {
+            SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
+        } else {
+            512
+        };
         let caller_interns = self.pool.interns_of(caller_meta);
         let caller_retargets = self.config.call_retargets.and_then(|map| map.get(caller));
         let direct_site_counts = if speed {
@@ -964,9 +1025,30 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         let mut seen_hard: HashSet<usize> = HashSet::new();
         let mut seen_deferred: HashSet<usize> = HashSet::new();
         let mut hard = Vec::new();
-        let caller_requires_bytes = self.config.allow_std_post_repr
-            && !self.config.fat_str
-            && crate::analysis::host_str_region::func_locally_requires_bytes(func, caller_interns);
+        let caller_uk = MetaRef::from_metadata(caller_meta)
+            .interns_is_borrowed
+            .then(|| InternsKey::of(caller_meta.universe));
+        let allow_std_post_repr = self.config.allow_std_post_repr;
+        let fat_str = self.config.fat_str;
+        let mut host_str_cache = HostStrSiteCache {
+            type_memos: &mut self.host_str_type_memos,
+            seed_fn_cache: None,
+            fn_cache: &mut self.host_str_fn_cache,
+        };
+        let mut lazy_caller_requires_bytes: Option<bool> = None;
+        let mut get_caller_requires_bytes = || -> bool {
+            *lazy_caller_requires_bytes.get_or_insert_with(|| {
+                allow_std_post_repr
+                    && !fat_str
+                    && host_str_cache.func_locally_requires_bytes(
+                        caller,
+                        func,
+                        caller_interns,
+                        caller_uk,
+                        true,
+                    )
+            })
+        };
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -1010,7 +1092,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     caller_interns,
                     semantic,
                     args,
-                    caller_requires_bytes,
+                    &mut get_caller_requires_bytes,
                 ) {
                     continue;
                 }
@@ -1083,7 +1165,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     callee_func,
                     callee_interns,
                     callee_meta.origins.is_none(),
-                    caller_requires_bytes,
+                    &mut get_caller_requires_bytes,
                     semantic,
                     is_sole,
                 ) || collector.is_protected_const_encode_utf8_site(
@@ -1156,15 +1238,18 @@ impl<'a, 'm> InlineCx<'a, 'm> {
     /// and large shared callees.
     ///
     /// When `skip_unreachable_ineligible` is `true` and `self.active_eligible` is `Some`, nodes
-    /// that cannot reach any eligible caller in `self.config.graph` never execute or change
-    /// Tarjan order for eligible SCCs (and under incremental wave replay their full-partition wave
-    /// level comes from `prev_trace.level_of`), so their `hard_edges` stay empty in O(1).
+    /// that can neither reach any eligible caller (upward via `callers_of`) nor be reached as a
+    /// non-cached imported dependency of an eligible caller (downward via `callees`, excluding
+    /// `read_only_post_sizes`) never execute or change Tarjan order for eligible SCCs, so their
+    /// `hard_edges` stay empty in O(1).
     fn build_inline_dag(
         &mut self,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &BTreeMap<JsName, Metadata<'m>>,
         skip_unreachable_ineligible: bool,
-    ) -> InlineDag<'m> {
+        read_only_post_sizes: Option<&BTreeMap<JsName, u64>>,
+        expand_preinline: bool,
+    ) -> (InlineDag<'m>, Vec<JsName>) {
         let nodes: Vec<JsName> = self
             .config
             .graph
@@ -1173,40 +1258,71 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             .flat_map(|scc| scc.iter().cloned())
             .collect();
         if nodes.is_empty() {
-            return InlineDag {
-                nodes,
-                hard_edges: Vec::new(),
-                sccs: Vec::new(),
-                scc_of: Vec::new(),
-                scc_deps: Vec::new(),
-                dependents: Vec::new(),
-                node_ext_consumers: Vec::new(),
-                scc_active: Vec::new(),
-                scc_priority: Vec::new(),
-                scc_universe: Vec::new(),
-            };
+            return (
+                InlineDag {
+                    nodes,
+                    hard_edges: Vec::new(),
+                    sccs: Vec::new(),
+                    scc_of: Vec::new(),
+                    scc_deps: Vec::new(),
+                    dependents: Vec::new(),
+                    node_ext_consumers: Vec::new(),
+                    scc_active: Vec::new(),
+                    scc_priority: Vec::new(),
+                    scc_universe: Vec::new(),
+                },
+                Vec::new(),
+            );
         }
         let node_idx: HashMap<&str, usize> = nodes
             .iter()
             .enumerate()
             .map(|(i, name)| (name.as_str(), i))
             .collect();
-        let node_active: Vec<bool> = if skip_unreachable_ineligible {
+        let (mut node_active, scan_edges): (Vec<bool>, Vec<bool>) = if skip_unreachable_ineligible {
             if let Some(elig) = self.dirty_work_set.or(self.active_eligible.as_ref()) {
                 let can_reach = self.compute_can_reach_eligible(elig);
-                nodes
+                let active: Vec<bool> = nodes
                     .iter()
                     .map(|name| can_reach.contains(name.as_str()))
-                    .collect()
+                    .collect();
+                let scan = if expand_preinline && self.active_eligible.is_some() {
+                    let mut scan_names = can_reach;
+                    let mut down_stack: Vec<&str> = elig.iter().map(JsName::as_str).collect();
+                    let mut seen_down: HashSet<&str> = down_stack.iter().copied().collect();
+                    while let Some(cur) = down_stack.pop() {
+                        if let Some(callees) = self.config.graph.callees.get(cur) {
+                            for callee in callees {
+                                if self.read_only_callees.is_some_and(|ro| ro.contains(callee))
+                                    || read_only_post_sizes
+                                        .is_some_and(|ro| ro.contains_key(callee))
+                                {
+                                    continue;
+                                }
+                                if seen_down.insert(callee.as_str()) {
+                                    scan_names.insert(callee.as_str());
+                                    down_stack.push(callee.as_str());
+                                }
+                            }
+                        }
+                    }
+                    nodes
+                        .iter()
+                        .map(|name| scan_names.contains(name.as_str()))
+                        .collect()
+                } else {
+                    active.clone()
+                };
+                (active, scan)
             } else {
-                vec![true; nodes.len()]
+                (vec![true; nodes.len()], vec![true; nodes.len()])
             }
         } else {
-            vec![true; nodes.len()]
+            (vec![true; nodes.len()], vec![true; nodes.len()])
         };
         let mut hard_edges: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
         for (node_i, caller) in nodes.iter().enumerate() {
-            if node_active[node_i] {
+            if scan_edges[node_i] {
                 hard_edges.push(
                     self.collect_inline_dep_edges(caller, &nodes, &node_idx, funcs, metadata),
                 );
@@ -1216,6 +1332,19 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         }
         let sccs =
             crate::analysis::graph::tarjan_scc(nodes.len(), |i| hard_edges[i].iter().copied());
+        let added_preinline = if expand_preinline && self.active_eligible.is_some() {
+            self.expand_eligible_for_imported_preinline(
+                &nodes,
+                &hard_edges,
+                &sccs,
+                &mut node_active,
+                funcs,
+                metadata,
+                read_only_post_sizes,
+            )
+        } else {
+            Vec::new()
+        };
         let mut scc_of = vec![0usize; nodes.len()];
         let mut scc_active = vec![false; sccs.len()];
         for (scc_idx, members) in sccs.iter().enumerate() {
@@ -1270,18 +1399,21 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             scc_priority.push((total_blocks, total_hard_edges, std::cmp::Reverse(scc_idx)));
             scc_universe.push(primary_univ);
         }
-        InlineDag {
-            nodes,
-            hard_edges,
-            sccs,
-            scc_of,
-            scc_deps,
-            dependents,
-            node_ext_consumers,
-            scc_active,
-            scc_priority,
-            scc_universe,
-        }
+        (
+            InlineDag {
+                nodes,
+                hard_edges,
+                sccs,
+                scc_of,
+                scc_deps,
+                dependents,
+                node_ext_consumers,
+                scc_active,
+                scc_priority,
+                scc_universe,
+            },
+            added_preinline,
+        )
     }
 
     pub(super) fn run_caller_fixup(
@@ -1910,9 +2042,16 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 && (!use_waves
                     || incremental_budget.is_some_and(|inc| inc.same_partition_scope)
                     || self.prev_item_levels.is_some());
-            let dag = crate::profile::time("inline.build_dag", || {
-                self.build_inline_dag(funcs, metadata, skip_unreachable_ineligible)
+            let (dag, added_preinline) = crate::profile::time("inline.build_dag", || {
+                self.build_inline_dag(
+                    funcs,
+                    metadata,
+                    skip_unreachable_ineligible,
+                    read_only_post_sizes,
+                    self.active_eligible.is_some(),
+                )
             });
+            self.preinline_imported = added_preinline.into_iter().collect();
             // Apply post-inline sizes for read-only `keep_set` callees AFTER `build_inline_dag`
             // so `collect_inline_dep_edges` sees exact pre-inline sizes while `worker` sees exact
             // post-inline callee sizes.
@@ -2085,6 +2224,113 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             incremental_outcome: inc_outcome,
             pre_mutation_funcs: self.pre_mutation_funcs.take().unwrap_or_default(),
         }
+    }
+
+    /// In filtered mode (`active_eligible = Some(own_set)`, e.g. ThinLTO Stage 2 partitions),
+    /// expands `active_eligible` to also pre-inline tiny leaf/closure/`#[inline]` callees into
+    /// compact imported dependencies (`<= 1,536 B` in `SpeedFirst`, `<= 1,024 B` in `SizeFirst`)
+    /// bottom-up before their owned callers size or inline them (e.g. `RangeBounds::contains`
+    /// folding `impl_64_le`, `slice::iter::find` folding its predicate closure, or
+    /// `slice::binary_search_by` folding `partition_point`'s closure).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal build_inline_dag helper threads DAG arrays, active mask, and read-only cache sizes"
+    )]
+    fn expand_eligible_for_imported_preinline(
+        &mut self,
+        nodes: &[JsName],
+        hard_edges: &[Vec<usize>],
+        sccs: &[Vec<usize>],
+        node_active: &mut [bool],
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
+        read_only_post_sizes: Option<&BTreeMap<JsName, u64>>,
+    ) -> Vec<JsName> {
+        let Some(eligible) = self.active_eligible.as_mut() else {
+            return Vec::new();
+        };
+        if eligible.is_empty() || sccs.is_empty() {
+            return Vec::new();
+        }
+        // Mark every node transitively depended on by at least one originally-eligible caller.
+        let mut needed_node = vec![false; nodes.len()];
+        let mut work: Vec<usize> = Vec::new();
+        for (node_i, name) in nodes.iter().enumerate() {
+            if eligible.contains(name) {
+                needed_node[node_i] = true;
+                work.push(node_i);
+            }
+        }
+        while let Some(node_i) = work.pop() {
+            for &callee_i in &hard_edges[node_i] {
+                if !needed_node[callee_i] {
+                    needed_node[callee_i] = true;
+                    work.push(callee_i);
+                }
+            }
+        }
+
+        let max_caller_bytes = if self.cost.is_speed() {
+            IMPORTED_PREINLINE_MAX_BYTES_SPEED
+        } else {
+            IMPORTED_PREINLINE_MAX_BYTES_SIZE
+        };
+        let mut preinlined = vec![false; nodes.len()];
+        let mut added: Vec<JsName> = Vec::new();
+        // Walk Tarjan condensation SCCs bottom-up (`0..sccs.len()`, callees before callers).
+        for members in sccs {
+            if members.len() > 1 {
+                continue;
+            }
+            let node_i = members[0];
+            if !needed_node[node_i] {
+                continue;
+            }
+            let caller = &nodes[node_i];
+            if eligible.contains(caller)
+                || self.read_only_callees.is_some_and(|ro| ro.contains(caller))
+                || read_only_post_sizes.is_some_and(|ro| ro.contains_key(caller))
+                || self.recursive.contains(caller)
+                || hard_edges[node_i].is_empty()
+            {
+                continue;
+            }
+            let caller_bytes = self.sizes.get(caller).copied().unwrap_or(u64::MAX);
+            if caller_bytes > max_caller_bytes {
+                continue;
+            }
+            let has_compact_callee = hard_edges[node_i].iter().any(|&callee_i| {
+                if preinlined[callee_i] {
+                    return true;
+                }
+                let callee = &nodes[callee_i];
+                let callee_bytes = self.sizes.get(callee).copied().unwrap_or(u64::MAX);
+                let (Some(Ok(cf)), Some(cm)) = (funcs.get(callee), metadata.get(callee)) else {
+                    return false;
+                };
+                let callee_types = &self.pool.interns_of(cm).types;
+                if callee_bytes <= IMPORTED_PREINLINE_LEAF_MAX_BYTES {
+                    return callee_is_inline_leaf(cf)
+                        || cf.sig.abi.inline.wants_inline()
+                        || callee_is_closure(cf, callee_types);
+                }
+                self.cost.is_speed()
+                    && ((callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
+                        && cf.sig.abi.inline.wants_inline()
+                        && callee_loop_shape(cf).0 <= 1
+                        && callee_takes_closure_param(cf, callee_types))
+                        || (callee_bytes <= SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES
+                            && callee_is_inline_leaf(cf)
+                            && callee_loop_shape(cf).0 <= 1))
+            });
+            if has_compact_callee {
+                preinlined[node_i] = true;
+                node_active[node_i] = true;
+                eligible.insert(caller.clone());
+                added.push(caller.clone());
+            }
+        }
+        added
     }
 
     /// Executes the condensation DAG, choosing bounded topological wave commits under tight
@@ -2288,12 +2534,16 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         // read-only `keep_set` / `inline_imports` SCCs with `inc.prev_trace.level_of(m)`.
         let mut scc_full_level = vec![0u32; dag.sccs.len()];
         let mut work_levels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut preinline_levels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         let mut work_item_levels: BTreeMap<JsName, u32> = BTreeMap::new();
         self.work_wave_info.clear();
         for (scc_idx, members) in dag.sccs.iter().enumerate() {
-            let has_work_member = members
-                .iter()
-                .any(|&node_i| work_set.is_none_or(|ws| ws.contains(&dag.nodes[node_i])));
+            let is_preinline_scc =
+                members.len() == 1 && self.preinline_imported.contains(&dag.nodes[members[0]]);
+            let has_work_member = !is_preinline_scc
+                && members
+                    .iter()
+                    .any(|&node_i| work_set.is_none_or(|ws| ws.contains(&dag.nodes[node_i])));
             let dep_lvl = dag.scc_deps[scc_idx]
                 .iter()
                 .map(|&dep| {
@@ -2305,7 +2555,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 })
                 .max()
                 .unwrap_or(0);
-            let lvl = if has_work_member {
+            let lvl = if has_work_member || is_preinline_scc {
                 dep_lvl
             } else {
                 let prev_lvl = members
@@ -2316,7 +2566,9 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 dep_lvl.max(prev_lvl)
             };
             scc_full_level[scc_idx] = lvl;
-            if has_work_member {
+            if is_preinline_scc {
+                preinline_levels.entry(lvl).or_default().push(scc_idx);
+            } else if has_work_member {
                 work_levels.entry(lvl).or_default().push(scc_idx);
                 let is_multi_scc = members.len() > 1;
                 for &node_i in members {
@@ -2407,6 +2659,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
 
         let max_level = (inc.prev_trace.level_growth.len().saturating_sub(1) as u32)
             .max(work_levels.keys().next_back().copied().unwrap_or(0))
+            .max(preinline_levels.keys().next_back().copied().unwrap_or(0))
             .max(prev_work_by_level.keys().next_back().copied().unwrap_or(0));
 
         let mut work_accumulated_growth = 0i64;
@@ -2441,6 +2694,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     break;
                 }
                 let lvl = lvl_idx as u32;
+                if let Some(pre_sccs) = preinline_levels.remove(&lvl) {
+                    for scc_idx in pre_sccs {
+                        let caller = &dag.nodes[dag.sccs[scc_idx][0]];
+                        crate::profile::time("inline.wave_seq", || {
+                            self.run_caller_sequential(caller, funcs, metadata)
+                        });
+                    }
+                }
                 self.active_wave_level = Some(lvl);
                 let prev_level = &inc.prev_trace.level_items[lvl_idx];
                 let active_sccs: Vec<usize> = work_levels
@@ -2626,6 +2887,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             };
 
             for lvl in 0..=max_level {
+                if let Some(pre_sccs) = preinline_levels.remove(&lvl) {
+                    for scc_idx in pre_sccs {
+                        let caller = &dag.nodes[dag.sccs[scc_idx][0]];
+                        crate::profile::time("inline.wave_seq", || {
+                            self.run_caller_sequential(caller, funcs, metadata)
+                        });
+                    }
+                }
                 let prev_start = inc.prev_trace.level_start_growth(lvl);
                 let prev_end = inc.prev_trace.level_end_growth(lvl);
                 let prev_work_l = prev_work_by_level.get(&lvl).copied().unwrap_or(0);
@@ -2893,14 +3162,16 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         self.cur_item_max_accepted = None;
         self.cur_item_min_rejected = None;
         self.run_caller_sequential(caller, funcs, metadata);
-        if let Some(items) = self.cur_level_items.as_mut() {
-            items.push(WaveItemEntry {
-                name: caller.clone(),
-                start_growth: item_start,
-                delta: self.cost.growth - item_start,
-                max_accepted: self.cur_item_max_accepted.unwrap_or(i64::MIN),
-                min_rejected: self.cur_item_min_rejected.unwrap_or(i64::MAX),
-            });
+        if !self.preinline_imported.contains(caller) {
+            if let Some(items) = self.cur_level_items.as_mut() {
+                items.push(WaveItemEntry {
+                    name: caller.clone(),
+                    start_growth: item_start,
+                    delta: self.cost.growth - item_start,
+                    max_accepted: self.cur_item_max_accepted.unwrap_or(i64::MIN),
+                    min_rejected: self.cur_item_min_rejected.unwrap_or(i64::MAX),
+                });
+            }
         }
     }
 
@@ -3145,12 +3416,15 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             recursive: &self.recursive,
             base_mutual_callees: &self.inlined_mutual_callees,
             initial_eligible: self.active_eligible.as_ref(),
+            read_only_callees: self.read_only_callees,
+            preinline_imported: &self.preinline_imported,
             funcs,
             metadata,
             universe_overrides: &universe_overrides,
             dag,
             scratch_pool: caches.scratch_pool,
             graph_cache: caches.graph_cache,
+            host_str_fn_cache: &self.host_str_fn_cache,
         };
         let mut exec_order: Vec<usize> = (0..chunk.len()).collect();
         exec_order.sort_by(|&a, &b| {
@@ -3325,12 +3599,15 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 recursive: &self.recursive,
                 base_mutual_callees: &self.inlined_mutual_callees,
                 initial_eligible: self.active_eligible.as_ref(),
+                read_only_callees: self.read_only_callees,
+                preinline_imported: &self.preinline_imported,
                 funcs: &*funcs,
                 metadata: &*metadata,
                 universe_overrides: &empty_overrides,
                 dag,
                 scratch_pool: &scratch_pool,
                 graph_cache: &graph_cache,
+                host_str_fn_cache: &self.host_str_fn_cache,
             };
             if worker_count <= 1 {
                 dag_worker_loop(&state_lock, &cvar, &shared);
@@ -3456,8 +3733,10 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         let mut fallback_from: Option<usize> = None;
         for (pos, member) in outcome.members.into_iter().enumerate() {
             let caller = &dag.nodes[member.node_i];
+            let is_preinline = self.preinline_imported.contains(caller);
             let mut work_res = member.work_res;
-            if work_res.max_rejected_budget_delta > 0
+            if !is_preinline
+                && work_res.max_rejected_budget_delta > 0
                 && self.cost.growth + work_res.max_rejected_budget_delta > budget_limit
             {
                 self.stats.hit_program_budget = true;
@@ -3488,14 +3767,16 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 funcs,
                 metadata,
             );
-            if let Some(items) = self.cur_level_items.as_mut() {
-                items.push(WaveItemEntry {
-                    name: caller.clone(),
-                    start_growth: item_start,
-                    delta: self.cost.growth - item_start,
-                    max_accepted: self.cur_item_max_accepted.unwrap_or(i64::MIN),
-                    min_rejected: self.cur_item_min_rejected.unwrap_or(i64::MAX),
-                });
+            if !is_preinline {
+                if let Some(items) = self.cur_level_items.as_mut() {
+                    items.push(WaveItemEntry {
+                        name: caller.clone(),
+                        start_growth: item_start,
+                        delta: self.cost.growth - item_start,
+                        max_accepted: self.cur_item_max_accepted.unwrap_or(i64::MIN),
+                        min_rejected: self.cur_item_min_rejected.unwrap_or(i64::MAX),
+                    });
+                }
             }
         }
         if let Some(start_pos) = fallback_from {
@@ -3579,6 +3860,16 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         };
         let lookup = SiteLookup::plain(funcs, metadata);
         let backend = ImportBackend::Pool(&mut self.pool);
+        let (worker_budget, worker_growth) = if self.preinline_imported.contains(caller) {
+            let cap = if self.cost.is_speed() {
+                IMPORTED_PREINLINE_MAX_BYTES_SPEED
+            } else {
+                IMPORTED_PREINLINE_MAX_BYTES_SIZE
+            };
+            (cap, 0)
+        } else {
+            (self.cost.budget, self.cost.growth)
+        };
         let mut worker = CallerWorker {
             config: &self.config,
             sizes: &self.sizes,
@@ -3587,8 +3878,8 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             base_mutual_callees: &self.inlined_mutual_callees,
             cost: CostModel::for_worker(
                 self.cost.policy,
-                self.cost.budget,
-                self.cost.growth,
+                worker_budget,
+                worker_growth,
                 self.cost.debug_func_filter.clone(),
             ),
             backend,
@@ -3607,65 +3898,72 @@ impl<'a, 'm> InlineCx<'a, 'm> {
     fn commit_caller_result(
         &mut self,
         caller: &JsName,
-        res: CallerWorkResult<'m>,
+        mut res: CallerWorkResult<'m>,
         min_rejected_budget_delta: Option<i64>,
         max_speed_ok_delta: Option<i64>,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) -> SeqCommitSummary {
-        let before_growth = self.cost.growth;
-        if let Some(peak) = res.peak_budget_checked_delta {
-            let level_peak = (before_growth - self.level_entry_growth) + peak;
-            self.level_peak_budget_delta = Some(
-                self.level_peak_budget_delta
-                    .map_or(level_peak, |cur| cur.max(level_peak)),
-            );
-            let acc_after = before_growth + peak;
-            self.cur_max_accepted_after = Some(
-                self.cur_max_accepted_after
-                    .map_or(acc_after, |cur| cur.max(acc_after)),
-            );
-            self.cur_item_max_accepted = Some(
-                self.cur_item_max_accepted
-                    .map_or(acc_after, |cur| cur.max(acc_after)),
-            );
-            self.round_max_accepted_after = self.round_max_accepted_after.max(acc_after);
-        }
-        if let Some(ok_delta) = max_speed_ok_delta {
-            let ok_after = before_growth + ok_delta;
-            self.cur_max_accepted_after = Some(
-                self.cur_max_accepted_after
-                    .map_or(ok_after, |cur| cur.max(ok_after)),
-            );
-            self.cur_item_max_accepted = Some(
-                self.cur_item_max_accepted
-                    .map_or(ok_after, |cur| cur.max(ok_after)),
-            );
-            self.round_max_accepted_after = self.round_max_accepted_after.max(ok_after);
-        }
-        if let Some(min_rej) = min_rejected_budget_delta {
-            let mut rej_after = before_growth + min_rej;
-            if self.cost.is_speed() && before_growth > self.cost.budget as i64 {
-                rej_after = rej_after.min(before_growth);
+        let is_preinline = self.preinline_imported.contains(caller);
+        if !is_preinline {
+            let before_growth = self.cost.growth;
+            if let Some(peak) = res.peak_budget_checked_delta {
+                let level_peak = (before_growth - self.level_entry_growth) + peak;
+                self.level_peak_budget_delta = Some(
+                    self.level_peak_budget_delta
+                        .map_or(level_peak, |cur| cur.max(level_peak)),
+                );
+                let acc_after = before_growth + peak;
+                self.cur_max_accepted_after = Some(
+                    self.cur_max_accepted_after
+                        .map_or(acc_after, |cur| cur.max(acc_after)),
+                );
+                self.cur_item_max_accepted = Some(
+                    self.cur_item_max_accepted
+                        .map_or(acc_after, |cur| cur.max(acc_after)),
+                );
+                self.round_max_accepted_after = self.round_max_accepted_after.max(acc_after);
             }
-            let level_rej = rej_after - self.level_entry_growth;
-            self.level_min_rejected_delta = Some(
-                self.level_min_rejected_delta
-                    .map_or(level_rej, |cur| cur.min(level_rej)),
-            );
-            self.cur_min_rejected_after = Some(
-                self.cur_min_rejected_after
-                    .map_or(rej_after, |cur| cur.min(rej_after)),
-            );
-            self.cur_item_min_rejected = Some(
-                self.cur_item_min_rejected
-                    .map_or(rej_after, |cur| cur.min(rej_after)),
-            );
-            self.round_min_rejected_after = self.round_min_rejected_after.min(rej_after);
-        }
-        self.cost.growth += res.net_growth_charged;
-        if self.track_item_growth && res.net_growth_charged > 0 {
-            *self.recorded_item_growth.entry(caller.clone()).or_insert(0) += res.net_growth_charged;
+            if let Some(ok_delta) = max_speed_ok_delta {
+                let ok_after = before_growth + ok_delta;
+                self.cur_max_accepted_after = Some(
+                    self.cur_max_accepted_after
+                        .map_or(ok_after, |cur| cur.max(ok_after)),
+                );
+                self.cur_item_max_accepted = Some(
+                    self.cur_item_max_accepted
+                        .map_or(ok_after, |cur| cur.max(ok_after)),
+                );
+                self.round_max_accepted_after = self.round_max_accepted_after.max(ok_after);
+            }
+            if let Some(min_rej) = min_rejected_budget_delta {
+                let mut rej_after = before_growth + min_rej;
+                if self.cost.is_speed() && before_growth > self.cost.budget as i64 {
+                    rej_after = rej_after.min(before_growth);
+                }
+                let level_rej = rej_after - self.level_entry_growth;
+                self.level_min_rejected_delta = Some(
+                    self.level_min_rejected_delta
+                        .map_or(level_rej, |cur| cur.min(level_rej)),
+                );
+                self.cur_min_rejected_after = Some(
+                    self.cur_min_rejected_after
+                        .map_or(rej_after, |cur| cur.min(rej_after)),
+                );
+                self.cur_item_min_rejected = Some(
+                    self.cur_item_min_rejected
+                        .map_or(rej_after, |cur| cur.min(rej_after)),
+                );
+                self.round_min_rejected_after = self.round_min_rejected_after.min(rej_after);
+            }
+            self.cost.growth += res.net_growth_charged;
+            if self.track_item_growth && res.net_growth_charged > 0 {
+                *self.recorded_item_growth.entry(caller.clone()).or_insert(0) +=
+                    res.net_growth_charged;
+            }
+        } else {
+            res.stats.hit_program_budget = false;
+            res.stats.declined_budget = 0;
         }
         self.stats.merge(res.stats);
         let mutual_inlined = res.mutual_inlined;
@@ -3674,23 +3972,28 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         if let Some(accepted) = res.accepted {
             let used_pool_interns = accepted.used_pool_interns;
             let bytes = accepted.bytes;
-            if let Some(eligible) = self.active_eligible.as_mut() {
-                if let Some(parents) = self.callers_of.get(caller.as_str()) {
-                    for &parent in parents {
-                        if !eligible.contains(parent) {
-                            let safe_in_work_wave =
-                                self.dirty_work_set.is_some_and(|ws| ws.contains(parent))
-                                    && self.active_wave_level.is_some_and(|cur_lvl| {
-                                        self.work_wave_info.get(parent).is_some_and(
-                                            |&(parent_lvl, parent_multi_scc)| {
-                                                parent_lvl != cur_lvl || !parent_multi_scc
-                                            },
-                                        )
-                                    });
-                            if !safe_in_work_wave {
-                                self.dynamic_external_eligible = true;
+            if !is_preinline {
+                if let Some(eligible) = self.active_eligible.as_mut() {
+                    if let Some(parents) = self.callers_of.get(caller.as_str()) {
+                        for &parent in parents {
+                            if self.read_only_callees.is_some_and(|ro| ro.contains(parent)) {
+                                continue;
                             }
-                            eligible.insert(parent.clone());
+                            if !eligible.contains(parent) {
+                                let safe_in_work_wave =
+                                    self.dirty_work_set.is_some_and(|ws| ws.contains(parent))
+                                        && self.active_wave_level.is_some_and(|cur_lvl| {
+                                            self.work_wave_info.get(parent).is_some_and(
+                                                |&(parent_lvl, parent_multi_scc)| {
+                                                    parent_lvl != cur_lvl || !parent_multi_scc
+                                                },
+                                            )
+                                        });
+                                if !safe_in_work_wave {
+                                    self.dynamic_external_eligible = true;
+                                }
+                                eligible.insert(parent.clone());
+                            }
                         }
                     }
                 }
@@ -3720,6 +4023,8 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             }
             let shrink_threshold = if self.cost.is_speed() {
                 SPEED_LOOP_CALLEE_FOOTPRINT
+            } else if matches!(self.config.profile, Some(crate::opts::Profile::ReleaseSize)) {
+                SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
             } else {
                 SHARED_CALLEE_FOOTPRINT
             };
@@ -3748,6 +4053,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             } else {
                 self.sizes.insert(caller.clone(), bytes);
             }
+            self.host_str_fn_cache.remove(caller);
             let next_func = Ok(Arc::unwrap_or_clone(accepted.func));
             if let Some(slot) = funcs.get_mut(caller) {
                 if let Some(pre_map) = self.pre_mutation_funcs.as_mut() {
@@ -4074,7 +4380,7 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
     let mut any_dep_modified = false;
     let mut local_mutual = shared.base_mutual_callees.clone();
     for (callee_i, snap) in dep_snapshots {
-        any_dep_modified |= snap.was_modified;
+        any_dep_modified |= snap.wakes_parents;
         local_mutual.extend(snap.mutual_inlined.iter().cloned());
         if let Some(modified) = &snap.modified {
             let callee_name = &shared.dag.nodes[*callee_i];
@@ -4103,17 +4409,22 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
     for &node_i in members {
         let caller = &shared.dag.nodes[node_i];
         let has_ext_consumers = track_snapshots && shared.dag.node_ext_consumers[node_i] > 0;
-        let eligible = shared
-            .initial_eligible
-            .is_none_or(|set| set.contains(caller))
-            || any_dep_modified
-            || any_member_modified;
+        let is_read_only = shared
+            .read_only_callees
+            .is_some_and(|ro| ro.contains(caller));
+        let is_preinline = shared.preinline_imported.contains(caller);
+        let eligible = !is_read_only
+            && (shared
+                .initial_eligible
+                .is_none_or(|set| set.contains(caller))
+                || any_dep_modified
+                || any_member_modified);
         if !eligible || local_mutual.contains(caller) {
             if has_ext_consumers {
                 node_snaps.push((
                     node_i,
                     CompletedSnapshot {
-                        was_modified: false,
+                        wakes_parents: false,
                         modified: None,
                         mutual_inlined: Vec::new(),
                     },
@@ -4135,7 +4446,7 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                 node_snaps.push((
                     node_i,
                     CompletedSnapshot {
-                        was_modified: false,
+                        wakes_parents: false,
                         modified: None,
                         mutual_inlined: Vec::new(),
                     },
@@ -4161,6 +4472,11 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
 
         let mut collect_stats = InlineStats::default();
         let sites = {
+            let mut host_str_cache = HostStrSiteCache {
+                type_memos: &mut worker_caches.host_str_type_memos,
+                seed_fn_cache: Some(shared.host_str_fn_cache),
+                fn_cache: &mut worker_caches.host_str_fn_cache,
+            };
             let collector = SiteCollector {
                 config: shared.config,
                 policy: shared.policy,
@@ -4172,10 +4488,17 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                 base_mutual_callees: &local_mutual,
                 local_mutual_callees: &[],
             };
-            collector.collect_sites(caller, func, orig_ref, lookup, Some(&mut collect_stats))
+            collector.collect_sites_cached(
+                caller,
+                func,
+                orig_ref,
+                lookup,
+                Some(&mut collect_stats),
+                &mut host_str_cache,
+            )
         };
 
-        let (work_res, worker_delta, min_rejected_budget_delta, max_speed_ok_delta) =
+        let (mut work_res, worker_delta, mut min_rejected_budget_delta, mut max_speed_ok_delta) =
             if sites.is_empty() {
                 let mut empty = empty_work_result();
                 empty.stats = collect_stats;
@@ -4193,6 +4516,16 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                     last_source_graph,
                     dce_workspace,
                 } = worker_caches.prepare_for_caller(caller_base_key, caller_base);
+                let (worker_budget, worker_growth) = if is_preinline {
+                    let cap = if shared.policy == CostPolicy::SpeedFirst {
+                        IMPORTED_PREINLINE_MAX_BYTES_SPEED
+                    } else {
+                        IMPORTED_PREINLINE_MAX_BYTES_SIZE
+                    };
+                    (cap, 0)
+                } else {
+                    (shared.budget, running_growth)
+                };
                 let mut worker = CallerWorker {
                     config: shared.config,
                     sizes: shared.sizes,
@@ -4201,8 +4534,8 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                     base_mutual_callees: &local_mutual,
                     cost: CostModel::for_worker(
                         shared.policy,
-                        shared.budget,
-                        running_growth,
+                        worker_budget,
+                        worker_growth,
                         shared.debug_func_filter.clone(),
                     ),
                     backend: ImportBackend::Scratch(ScratchBackend {
@@ -4267,19 +4600,28 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                 (res, delta_arc, min_rej, max_ok)
             };
 
-        if let Some(peak) = work_res.peak_budget_checked_delta {
-            let peak_from_base = (running_growth - shared.base_growth) + peak;
-            scc_peak = Some(scc_peak.map_or(peak_from_base, |cur| cur.max(peak_from_base)));
+        if !is_preinline {
+            if let Some(peak) = work_res.peak_budget_checked_delta {
+                let peak_from_base = (running_growth - shared.base_growth) + peak;
+                scc_peak = Some(scc_peak.map_or(peak_from_base, |cur| cur.max(peak_from_base)));
+            }
+            if let Some(ok_delta) = max_speed_ok_delta {
+                let ok_from_base = (running_growth - shared.base_growth) + ok_delta;
+                scc_peak = Some(scc_peak.map_or(ok_from_base, |cur| cur.max(ok_from_base)));
+            }
+            running_growth += work_res.net_growth_charged;
+        } else {
+            work_res.peak_budget_checked_delta = None;
+            work_res.max_rejected_budget_delta = 0;
+            min_rejected_budget_delta = None;
+            max_speed_ok_delta = None;
         }
-        if let Some(ok_delta) = max_speed_ok_delta {
-            let ok_from_base = (running_growth - shared.base_growth) + ok_delta;
-            scc_peak = Some(scc_peak.map_or(ok_from_base, |cur| cur.max(ok_from_base)));
-        }
-        running_growth += work_res.net_growth_charged;
         local_mutual.extend(work_res.mutual_inlined.iter().cloned());
 
         if let Some(acc) = &work_res.accepted {
-            any_member_modified = true;
+            if !is_preinline {
+                any_member_modified = true;
+            }
             if has_ext_consumers || is_cyclic {
                 let m = ModifiedSnapshot {
                     func: Arc::clone(&acc.func),
@@ -4308,7 +4650,7 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                     node_snaps.push((
                         node_i,
                         CompletedSnapshot {
-                            was_modified: true,
+                            wakes_parents: !is_preinline,
                             modified: Some(m),
                             mutual_inlined: work_res.mutual_inlined.clone(),
                         },
@@ -4319,7 +4661,7 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
             node_snaps.push((
                 node_i,
                 CompletedSnapshot {
-                    was_modified: false,
+                    wakes_parents: false,
                     modified: None,
                     mutual_inlined: work_res.mutual_inlined.clone(),
                 },
@@ -4768,7 +5110,7 @@ mod tests {
             false,
             None,
         );
-        let dag = cx.build_inline_dag(&funcs, &metadata, false);
+        let (dag, _) = cx.build_inline_dag(&funcs, &metadata, false, None, false);
         let count_of = |name: &str| {
             let idx = dag
                 .nodes
@@ -5775,6 +6117,7 @@ mod tests {
                 eligible_callers: None,
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: true,
                 incremental_budget: None,
@@ -5881,6 +6224,7 @@ mod tests {
                     eligible_callers: Some(work_set.clone()),
                     dirty_work_set: None,
                     read_only_post_sizes: None,
+                    read_only_callees: None,
                     prev_item_levels: None,
                     record_budget_trace: false,
                     incremental_budget: Some(InlineIncrementalBudget {
@@ -5939,6 +6283,7 @@ mod tests {
                 eligible_callers: Some(work_set),
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6210,6 +6555,7 @@ mod tests {
                 eligible_callers: None,
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: true,
                 incremental_budget: None,
@@ -6296,6 +6642,7 @@ mod tests {
                 eligible_callers: Some(work_set.clone()),
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6369,6 +6716,7 @@ mod tests {
                 eligible_callers: Some(work_set),
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6433,6 +6781,7 @@ mod tests {
                 eligible_callers: Some(sat_ws),
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6767,6 +7116,7 @@ mod tests {
                 eligible_callers: Some(full_inner_eligible.clone()),
                 dirty_work_set: None,
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: true,
                 incremental_budget: None,
@@ -6864,6 +7214,7 @@ mod tests {
                 eligible_callers: Some(BTreeSet::from([j("m_work_mid")])),
                 dirty_work_set: Some(&work_set),
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6921,6 +7272,7 @@ mod tests {
                 eligible_callers: Some(narrow_ws.clone()),
                 dirty_work_set: Some(&narrow_ws),
                 read_only_post_sizes: None,
+                read_only_callees: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -7295,6 +7647,7 @@ mod tests {
                     eligible_callers: Some(work_set.clone()),
                     dirty_work_set: None,
                     read_only_post_sizes: None,
+                    read_only_callees: None,
                     prev_item_levels: None,
                     record_budget_trace: false,
                     incremental_budget: Some(InlineIncrementalBudget {
@@ -7341,6 +7694,7 @@ mod tests {
                     eligible_callers: Some(work_set),
                     dirty_work_set: None,
                     read_only_post_sizes: None,
+                    read_only_callees: None,
                     prev_item_levels: None,
                     record_budget_trace: false,
                     incremental_budget: Some(InlineIncrementalBudget {

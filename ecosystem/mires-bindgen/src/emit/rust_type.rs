@@ -1,6 +1,6 @@
 //! Intermediate Rust type representation and `mires-web` DOM type mappings.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Syntactic context in which a TypeScript type is being mapped to a Rust type.
@@ -68,7 +68,7 @@ impl MiresBuiltin {
 }
 
 /// Rust primitive scalar types produced by `.d.ts` lowering.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum RustPrimitive {
     F64,
     Bool,
@@ -89,7 +89,7 @@ impl RustPrimitive {
 ///
 /// Replaces stringly-typed prefix/suffix matching (`Option<`, `JsArray<`, `TypedPromise<`, `()`)
 /// and raw byte-scanning identifier checks with exact structural queries.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum RustType {
     /// `()`
     Unit,
@@ -153,6 +153,60 @@ impl RustType {
 
     pub(super) fn is_typed_promise(&self) -> bool {
         matches!(self, Self::TypedPromise(_))
+    }
+
+    pub(super) fn is_js_fn(&self) -> bool {
+        matches!(self, Self::JsFn { .. })
+    }
+
+    /// Substitutes generic type parameters inside this [`RustType`] using `subst`, normalizing
+    /// nested `Option<Option<T>>` and invalid `()` / `Option<...>` slots inside `JsArray` / `JsFn`.
+    pub(super) fn substitute_params(&self, subst: &BTreeMap<String, Self>) -> Self {
+        if subst.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::GenericParam(name) => subst.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Self::Option(inner) => inner.substitute_params(subst).option_wrap(),
+            Self::JsArray(inner) => Self::JsArray(Box::new(
+                inner.substitute_params(subst).non_unit_or_js_value(),
+            )),
+            Self::TypedPromise(inner) => {
+                Self::TypedPromise(Box::new(inner.substitute_params(subst)))
+            }
+            Self::SliceRef(inner) => Self::SliceRef(Box::new(inner.substitute_params(subst))),
+            Self::JsFn { args, ret } => Self::JsFn {
+                args: args
+                    .iter()
+                    .map(|a| {
+                        let replaced = a.substitute_params(subst).non_unit_or_js_value();
+                        if replaced.is_option() {
+                            Self::js_value()
+                        } else {
+                            replaced
+                        }
+                    })
+                    .collect(),
+                ret: Box::new({
+                    let replaced = ret.substitute_params(subst);
+                    if replaced.is_option() {
+                        Self::js_value()
+                    } else {
+                        replaced
+                    }
+                }),
+            },
+            Self::Named { path, args } => Self::Named {
+                path: path.clone(),
+                args: args.iter().map(|a| a.substitute_params(subst)).collect(),
+            },
+            Self::Unit
+            | Self::SelfTy
+            | Self::StrRef
+            | Self::OwnedString
+            | Self::Primitive(_)
+            | Self::Mires(_) => self.clone(),
+        }
     }
 
     pub(super) fn is_named(&self, expected: &str) -> bool {

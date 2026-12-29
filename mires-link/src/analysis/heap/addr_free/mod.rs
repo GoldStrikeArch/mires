@@ -23,7 +23,9 @@ use crate::item::JsName;
 use super::boxes::FieldRefCallDep;
 pub(crate) use super::boxes::{path_uses_value, target_is_dynamic};
 
-pub(crate) use collector::collect_fmt_placeholder_formatters_for_val;
+pub(crate) use collector::{
+    collect_fmt_placeholder_formatters_for_val, local_view_is_addr_free, LocalAddrFreeOracle,
+};
 #[cfg(test)]
 pub(super) use solver::compute_addr_free_ref_params;
 pub(super) use solver::{
@@ -33,10 +35,14 @@ pub(super) use solver::{
     solve_offset0_only_params_from_summaries,
 };
 #[cfg(test)]
-pub(super) use std_op::host_intrinsic_addr_free_arg_mode;
+pub(super) use std_op::{
+    host_intrinsic_addr_free_arg_mode, host_intrinsic_addr_free_arg_mode_for_ty,
+};
 pub(crate) use std_op::{
     is_ever_intercepted_std_op, std_op_addr_free_arg_mode, std_op_deep_param0_addr_mode,
 };
+#[cfg(test)]
+pub(super) use types::ty_may_contain_tracked_ref;
 pub(crate) use types::{
     aggregate_track_state, is_addr_free_intrinsic, is_addr_free_same_raw_ptr_cast,
     is_array_to_slice_coercion, is_raw_ptr_or_non_null, is_ref_or_raw_ptr,

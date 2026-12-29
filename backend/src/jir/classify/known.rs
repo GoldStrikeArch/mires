@@ -26,6 +26,7 @@ pub(crate) enum KnownType {
     BTreeSet,
     Rc,
     Arc,
+    Weak,
     RefCell,
     RefCellRef,
     RefCellRefMut,
@@ -76,6 +77,7 @@ fn classify_known_path_parts(
         }
         ("alloc", Some("rc"), "Rc") => Some(KnownType::Rc),
         ("alloc", Some("arc" | "sync"), "Arc") => Some(KnownType::Arc),
+        ("alloc", Some("rc" | "arc" | "sync"), "Weak") => Some(KnownType::Weak),
         ("core", Some("cell"), "RefCell") => Some(KnownType::RefCell),
         ("core", Some("cell"), "Ref") => Some(KnownType::RefCellRef),
         ("core", Some("cell"), "RefMut") => Some(KnownType::RefCellRefMut),
@@ -181,6 +183,7 @@ pub(super) fn classify_known_type(tcx: TyCtxt<'_>, did: DefId) -> Option<KnownTy
             "BTreeSet" => return Some(KnownType::BTreeSet),
             "Rc" => return Some(KnownType::Rc),
             "Arc" => return Some(KnownType::Arc),
+            "RcWeak" | "ArcWeak" => return Some(KnownType::Weak),
             "RefCell" => return Some(KnownType::RefCell),
             "RefCellRef" => return Some(KnownType::RefCellRef),
             "RefCellRefMut" => return Some(KnownType::RefCellRefMut),
@@ -247,6 +250,7 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
             KnownType::StdRandomState
             | KnownType::Rc
             | KnownType::Arc
+            | KnownType::Weak
             | KnownType::RefCell
             | KnownType::RefCellRef
             | KnownType::RefCellRefMut
@@ -289,6 +293,7 @@ pub(crate) fn unsupported_export_boundary_reason<'tcx>(
                 return match known {
                     KnownType::Rc => Some("Rc"),
                     KnownType::Arc => Some("Arc"),
+                    KnownType::Weak => Some("Weak"),
                     KnownType::RefCell => Some("RefCell"),
                     KnownType::RefCellRef => Some("Ref"),
                     KnownType::RefCellRefMut => Some("RefMut"),

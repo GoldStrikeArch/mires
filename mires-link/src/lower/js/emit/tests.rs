@@ -71,6 +71,7 @@ fn base_facts(id: TypeId) -> JsFacts {
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     }
 }
 
@@ -587,6 +588,7 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
                 signed: false,
                 width: mires_object::jir::types::IntWidth::W32,
             }),
+            is_freeze: false,
         },
     });
 
@@ -661,6 +663,7 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     };
     interns.intern_type(mk_enum(t_enum_immut, 40, false));
@@ -812,6 +815,7 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
                 signed: false,
                 width: mires_object::jir::types::IntWidth::W32,
             }),
+            is_freeze: false,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -866,6 +870,7 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
             shape: mires_object::jir::types::JsShape::Enum(
                 mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
             ),
+            is_freeze: false,
         },
     });
     interns.types.set_specialized_enum_repr(
@@ -888,6 +893,7 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
             peeled: t_arr2,
             byte_element: false,
             shape: mires_object::jir::types::JsShape::Plain,
+            is_freeze: false,
         },
     });
 
@@ -1902,6 +1908,7 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
             signed: false,
             width: IntWidth::W64,
         }),
+        is_freeze: false,
     };
     interns.types.insert(TypeDescriptor {
         id: t_u64,
@@ -2084,6 +2091,7 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
         peeled: id,
         byte_element: false,
         shape: mires_object::jir::types::JsShape::Plain,
+        is_freeze: false,
     };
     let mut u32_js = mk_js(u32_ty);
     u32_js.shape = mires_object::jir::types::JsShape::Int(IntFacts {

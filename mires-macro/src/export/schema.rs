@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::export::{
-    encode_export_schema, ExportFieldWire, ExportSchemaWire, ExportVariantFieldWire,
-    ExportVariantWire, RenameRule, EXPORT_SCHEMA_CONST_NAME,
+    encode_export_schema, ExportFieldArgNamesWire, ExportFieldWire, ExportSchemaWire,
+    ExportVariantFieldArgNamesWire, ExportVariantFieldWire, ExportVariantWire, RenameRule,
+    EXPORT_SCHEMA_CONST_NAME,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -14,14 +15,15 @@ use syn::{
 
 use crate::attr_common::{
     cfg_conjuncts, cfg_sets_contradict, const_join_cfg_str_expr, emit_schema_const_expr,
-    extract_cfg_attrs, for_each_derive_ident, parse_one_js_field_attr, parse_one_js_variant_attr,
-    strip_raw_ident, take_js_container_opts, validate_js_variant_rename, AttrParseOutcome, CfgAtom,
-    JsFieldOpts, JsVariantOpts, UnknownJsEntry,
+    extract_cfg_attrs, for_each_derive_ident, parse_one_js_variant_attr, strip_raw_ident,
+    take_js_container_opts, validate_js_variant_rename, AttrParseOutcome, CfgAtom, JsVariantOpts,
+    UnknownJsEntry,
 };
 
 use super::attrs::{
-    parse_field_export_attr, parse_variant_export_attr, validate_js_export_ident,
-    validate_js_field_ident, EnumExportSpec, StructExportSpec,
+    parse_field_export_attr, parse_field_js_attr_for_export, parse_variant_export_attr,
+    validate_callback_field_arg_names, validate_js_export_ident, validate_js_field_ident,
+    EnumExportSpec, FieldExportOpts, StructExportSpec,
 };
 use super::class::substitute_self_type;
 
@@ -114,31 +116,50 @@ pub(super) fn merge_variant_attr(
 }
 
 pub(super) fn merge_field_attr(
-    target: &mut JsFieldOpts,
-    incoming: JsFieldOpts,
+    target: &mut FieldExportOpts,
+    incoming: FieldExportOpts,
     span: Span,
 ) -> syn::Result<()> {
-    if let Some((rename_span, value)) = incoming.rename {
-        if target.rename.is_some() {
+    if let Some((rename_span, value)) = incoming.base.rename {
+        if target.base.rename.is_some() {
             return Err(syn::Error::new(
                 rename_span,
                 "duplicate field rename: specify either `#[js_export(rename = \"..\")]` or \
                  `#[js(rename = \"..\")]`, not both",
             ));
         }
-        target.rename = Some((rename_span, value));
+        target.base.rename = Some((rename_span, value));
     }
-    target.mode.merge(incoming.mode, span)
+    if let Some((arg_span, names)) = incoming.arg_names {
+        if target.arg_names.is_some() {
+            return Err(syn::Error::new(
+                arg_span,
+                "duplicate callback parameter names: specify `arg` / `args` once per field",
+            ));
+        }
+        target.arg_names = Some((arg_span, names));
+    }
+    target.base.mode.merge(incoming.base.mode, span)?;
+    if target.base.mode.is_skip() {
+        if let Some((arg_span, _)) = &target.arg_names {
+            return Err(syn::Error::new(
+                *arg_span,
+                "`arg` / `args` cannot be combined with `skip`",
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Extracts `rename`, `skip`, `default`, and `skip_serializing_if_none` from a field's
-/// `#[js_export(..)]` and `#[js(..)]` attributes. Always strips `#[js_export(..)]`; preserves
-/// `#[js(..)]` when `keep_js_attrs` is set (or when the attribute also carries unrecognized items).
+/// Extracts `rename`, `skip`, `default`, `skip_serializing_if_none`, and callback `arg`/`args`
+/// from a field's `#[js_export(..)]` and `#[js(..)]` attributes. Always strips `#[js_export(..)]`
+/// and strips `arg`/`args` from `#[js(..)]`; preserves codec `#[js(..)]` entries when
+/// `keep_js_attrs` is set (or unrecognized entries).
 pub(super) fn take_field_export_attr(
     attrs: &mut Vec<Attribute>,
     keep_js_attrs: bool,
-) -> syn::Result<JsFieldOpts> {
-    let mut out = JsFieldOpts::default();
+) -> syn::Result<FieldExportOpts> {
+    let mut out = FieldExportOpts::default();
     let mut seen_export_attr = false;
     let mut kept = Vec::with_capacity(attrs.len());
     for attr in attrs.drain(..) {
@@ -159,23 +180,18 @@ pub(super) fn take_field_export_attr(
             if parsed.is_empty() {
                 return Err(syn::Error::new(
                     attr.span(),
-                    "field `#[js_export(..)]` requires `rename = \"..\"`, `skip`, `default`, or \
-                     `skip_serializing_if_none`",
+                    "field `#[js_export(..)]` requires `rename = \"..\"`, `skip`, `default`, \
+                     `skip_serializing_if_none`, `arg = \"..\"`, or `args(..)`",
                 ));
             }
             merge_field_attr(&mut out, parsed, attr.span())?;
             continue;
         }
         if attr.path().is_ident("js") && matches!(attr.meta, syn::Meta::List(_)) {
-            let mut here = JsFieldOpts::default();
-            let outcome = parse_one_js_field_attr(&attr, &mut here, UnknownJsEntry::Preserve)?;
-            if let Some((span, value)) = &here.rename {
-                validate_js_field_ident(value, *span)?;
-            }
-            let strip = !keep_js_attrs && outcome == AttrParseOutcome::RecognizedOnly;
+            let (here, retained) = parse_field_js_attr_for_export(&attr, keep_js_attrs)?;
             merge_field_attr(&mut out, here, attr.span())?;
-            if !strip {
-                kept.push(attr);
+            if let Some(kept_attr) = retained {
+                kept.push(kept_attr);
             }
             continue;
         }
@@ -201,12 +217,13 @@ pub(super) struct DefaultCheckField {
 }
 
 /// Processes field-level `#[js_export(..)]`, `#[js(..)]`, and `rename_all` across a struct or
-/// variant field list, forwarding non-default `(cfg_attrs, ExportFieldWire)` entries to
-/// `push_field` and collecting `Default`-checked field types.
+/// variant field list, forwarding non-default `(cfg_attrs, ExportFieldWire)` and
+/// `(cfg_attrs, ExportFieldArgNamesWire)` entries and collecting `Default`-checked field types.
 pub(super) fn collect_export_fields(
     fields: &mut Fields,
     cx: &FieldCollectCx<'_>,
     mut push_field: impl FnMut(Vec<TokenStream>, ExportFieldWire),
+    mut push_arg_names: impl FnMut(Vec<TokenStream>, ExportFieldArgNamesWire),
     default_check_tys: &mut Vec<DefaultCheckField>,
 ) -> syn::Result<bool> {
     let mut had_named = false;
@@ -223,7 +240,7 @@ pub(super) fn collect_export_fields(
                     .as_ref()
                     .expect("named struct/variant field has ident");
                 let rust_name = strip_raw_ident(ident);
-                let flags = fopts.flags();
+                let flags = fopts.base.flags();
                 if flags.needs_default() {
                     default_check_tys.push(DefaultCheckField {
                         ty: substitute_self_type(&field.ty, cx.self_ty),
@@ -241,7 +258,19 @@ pub(super) fn collect_export_fields(
                     );
                     continue;
                 }
-                let (js_name, span) = match fopts.rename {
+                if let Some((arg_span, arg_names)) = fopts.arg_names {
+                    validate_callback_field_arg_names(&field.ty, &arg_names, arg_span)?;
+                    if !arg_names.is_empty() {
+                        push_arg_names(
+                            field_cfgs.clone(),
+                            ExportFieldArgNamesWire {
+                                rust_field: rust_name.clone(),
+                                arg_names,
+                            },
+                        );
+                    }
+                }
+                let (js_name, span) = match fopts.base.rename {
                     Some((span, custom)) => (custom, span),
                     None => (cx.rename_all.apply(&rust_name), ident.span()),
                 };
@@ -284,19 +313,31 @@ pub(super) fn collect_export_fields(
                 let fopts = take_field_export_attr(&mut field.attrs, cx.keep_js_attrs)?;
                 let mut field_cfgs = cx.enclosing_cfgs.to_vec();
                 field_cfgs.extend(extract_cfg_attrs(&field.attrs));
-                if let Some((span, _)) = fopts.rename {
+                if let Some((span, _)) = fopts.base.rename {
                     return Err(syn::Error::new(
                         span,
                         "`#[js_export(rename = \"..\")]` is only supported on named fields",
                     ));
                 }
-                if fopts.mode.skip_if_none() {
+                if fopts.base.mode.skip_if_none() {
                     return Err(syn::Error::new(
                         field.span(),
                         "`skip_serializing_if_none` is only supported on named fields",
                     ));
                 }
-                let flags = fopts.flags();
+                if let Some((arg_span, arg_names)) = fopts.arg_names {
+                    validate_callback_field_arg_names(&field.ty, &arg_names, arg_span)?;
+                    if !arg_names.is_empty() {
+                        push_arg_names(
+                            field_cfgs.clone(),
+                            ExportFieldArgNamesWire {
+                                rust_field: idx.to_string(),
+                                arg_names,
+                            },
+                        );
+                    }
+                }
+                let flags = fopts.base.flags();
                 if !flags.is_empty() {
                     default_check_tys.push(DefaultCheckField {
                         ty: substitute_self_type(&field.ty, cx.self_ty),
@@ -447,11 +488,13 @@ pub(super) fn expand_export_struct(
         enclosing_cfgs: &[],
     };
     let mut field_entries: Vec<(Vec<TokenStream>, ExportFieldWire)> = Vec::new();
+    let mut arg_name_entries: Vec<(Vec<TokenStream>, ExportFieldArgNamesWire)> = Vec::new();
     let mut default_check_tys = Vec::new();
     let had_named = collect_export_fields(
         &mut item_struct.fields,
         &cx,
         |cfgs, f| field_entries.push((cfgs, f)),
+        |cfgs, a| arg_name_entries.push((cfgs, a)),
         &mut default_check_tys,
     )?;
     if let (Some((rename_span, _)), false) = (explicit_rename_all, had_named) {
@@ -468,6 +511,10 @@ pub(super) fn expand_export_struct(
     }
     for (f_cfgs, field) in field_entries {
         let single = ExportSchemaWire::for_struct_named(None, vec![field]);
+        schema_lines.push((f_cfgs, encode_export_schema(&single)));
+    }
+    for (f_cfgs, arg_entry) in arg_name_entries {
+        let single = ExportSchemaWire::for_struct_with_arg_names(None, Vec::new(), vec![arg_entry]);
         schema_lines.push((f_cfgs, encode_export_schema(&single)));
     }
     let schema_consts = emit_export_schema_const_entries(
@@ -528,6 +575,7 @@ pub(super) fn expand_export_enum(
 
     let mut variant_entries: Vec<(Vec<TokenStream>, ExportVariantWire)> = Vec::new();
     let mut field_entries: Vec<(Vec<TokenStream>, ExportVariantFieldWire)> = Vec::new();
+    let mut arg_name_entries: Vec<(Vec<TokenStream>, ExportVariantFieldArgNamesWire)> = Vec::new();
     let mut default_check_tys = Vec::new();
     let mut seen_variant_names: BTreeMap<String, Vec<BTreeSet<CfgAtom>>> = BTreeMap::new();
 
@@ -584,6 +632,15 @@ pub(super) fn expand_export_enum(
                     },
                 ));
             },
+            |cfgs, field| {
+                arg_name_entries.push((
+                    cfgs,
+                    ExportVariantFieldArgNamesWire {
+                        variant: variant_clean.clone(),
+                        field,
+                    },
+                ));
+            },
             &mut default_check_tys,
         )?;
         if let (Some((span, _)), false) = (vopts.rename_all, variant_had_named) {
@@ -605,6 +662,11 @@ pub(super) fn expand_export_enum(
     }
     for (f_cfgs, vf) in field_entries {
         let single = ExportSchemaWire::for_enum_named(None, None, Vec::new(), vec![vf]);
+        schema_lines.push((f_cfgs, encode_export_schema(&single)));
+    }
+    for (f_cfgs, va) in arg_name_entries {
+        let single =
+            ExportSchemaWire::for_enum_with_arg_names(None, None, Vec::new(), Vec::new(), vec![va]);
         schema_lines.push((f_cfgs, encode_export_schema(&single)));
     }
     let schema_consts = emit_export_schema_const_entries(

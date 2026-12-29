@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::bitset::BitSet;
 use mires_object::index_vec::IndexVec;
+use mires_object::jir::interns::Interns;
 
 use crate::jir::repr::{
     Carrier, CellId, DefSite, Defs, Dominators, Func, FuncMut, NativeMapAction, Op, OpKind, OpLoc,
@@ -19,7 +20,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::Cfg;
 use super::super::copy_elide::{
-    elide_same_block_fresh_and_readonly_copies_with_cache, single_exec_per_origin,
+    elide_same_block_fresh_and_readonly_copies_with_cache_and_interns, single_exec_per_origin,
     FreshOwnedTypeCache,
 };
 use super::{
@@ -36,7 +37,7 @@ pub(super) fn elide_redundant_copies(
 ) -> bool {
     let mut scratch = DceScratch::default();
     let (changed, _) = FuncMut::track(func, |fm| {
-        elide_redundant_copies_with(fm, table, cfg, &mut scratch, fresh_types)
+        elide_redundant_copies_with(fm, table, None, cfg, &mut scratch, fresh_types)
     });
     changed
 }
@@ -51,6 +52,7 @@ pub(super) fn elide_redundant_copies(
 pub(super) fn elide_redundant_copies_with(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
+    interns: Option<&Interns>,
     cfg: &mut CfgCache,
     scratch: &mut DceScratch,
     fresh_types: &mut FreshOwnedTypeCache,
@@ -70,12 +72,10 @@ pub(super) fn elide_redundant_copies_with(
     let mut non_clone_tys = [TypeId(0); 8];
     let mut non_clone_len = 0usize;
 
-    for (block_id, block) in func.blocks.iter_enumerated() {
-        if block_id.0 != 0 {
-            for &p in &block.params {
-                if func.values[p].carrier == Carrier::Baseline {
-                    flags[p] |= FLAG_MAY_FRESH;
-                }
+    for block in &func.blocks {
+        for &p in &block.params {
+            if func.values[p].carrier == Carrier::Baseline {
+                flags[p] |= FLAG_MAY_FRESH;
             }
         }
         for op in &block.plain_ops {
@@ -104,6 +104,8 @@ pub(super) fn elide_redundant_copies_with(
                             ..
                         }
                         | OpKind::Field { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::CellLoad(_)
                         | OpKind::Repeat { .. }
                         | OpKind::Aggregate {
                             active_field: None, ..
@@ -223,7 +225,7 @@ pub(super) fn elide_redundant_copies_with(
     }
 
     let any_candidate = clone_copies.iter().any(|&(res, src)| {
-        (uses[src] == 1 && (flags[src] & FLAG_MAY_FRESH) != 0)
+        (flags[src] & FLAG_MAY_FRESH) != 0
             || (uses[res] > 0 && (flags[res] & FLAG_BAD_COPY_RES) == 0)
     });
     if !any_candidate {
@@ -237,8 +239,13 @@ pub(super) fn elide_redundant_copies_with(
             && is_narrowable_struct_or_tuple(table, func.values[res].ty)
     });
 
-    let mut changed =
-        elide_same_block_fresh_and_readonly_copies_with_cache(func, table, cfg, fresh_types);
+    let mut changed = elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
+        func,
+        table,
+        interns,
+        cfg,
+        fresh_types,
+    );
     if changed || any_single_use_src {
         changed |= elide_cross_block_fresh_copies(func, table, cfg, fresh_types);
     }

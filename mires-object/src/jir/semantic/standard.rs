@@ -523,6 +523,72 @@ pub enum StandardOperation {
     DropInPlace,
     /// rustc empty allocator-shim stability marker (`NO_ALLOC_SHIM_IS_UNSTABLE`).
     NoAllocShimMarker,
+    /// `alloc::rc::mires_rc_new<T>` / `alloc::sync::mires_arc_new<T>`.
+    NativeRcNew,
+    /// `alloc::rc::mires_rc_clone<T>` / `alloc::sync::mires_arc_clone<T>`.
+    NativeRcClone,
+    /// `alloc::rc::mires_rc_deref<T>` / `alloc::sync::mires_arc_deref<T>`.
+    NativeRcDeref,
+    /// `alloc::rc::mires_rc_drop<T>` / `alloc::sync::mires_arc_drop<T>`.
+    NativeRcDrop,
+    /// `alloc::rc::mires_rc_strong_count<T>` / `alloc::sync::mires_arc_strong_count<T>`.
+    NativeRcStrongCount,
+    /// `alloc::rc::mires_rc_weak_count<T>` / `alloc::sync::mires_arc_weak_count<T>`.
+    NativeRcWeakCount,
+    /// `alloc::rc::mires_rc_downgrade<T>` / `alloc::sync::mires_arc_downgrade<T>`.
+    NativeRcDowngrade,
+    /// `alloc::rc::mires_rc_get_mut_unchecked<T>` / `alloc::sync::mires_arc_get_mut_unchecked<T>`.
+    NativeRcGetMutUnchecked,
+    /// `alloc::rc::mires_rc_is_unique<T>` / `alloc::sync::mires_arc_is_unique<T>`.
+    NativeRcIsUnique,
+    /// `alloc::rc::mires_rc_detach_weak<T>` / `alloc::sync::mires_arc_detach_weak<T>`.
+    NativeRcDetachWeak,
+    /// `alloc::rc::mires_rc_try_take<T>` / `alloc::sync::mires_arc_try_take<T>`.
+    NativeRcTryTake,
+    /// `alloc::rc::mires_rc_from_vec<T>` / `alloc::sync::mires_arc_from_vec<T>`.
+    NativeRcFromVec,
+    /// `alloc::rc::mires_rc_from_slice_copy<T>` / `alloc::sync::mires_arc_from_slice_copy<T>`.
+    NativeRcFromSliceCopy,
+    /// `alloc::rc::mires_rc_from_str` / `alloc::sync::mires_arc_from_str`.
+    NativeRcFromStr,
+    /// `alloc::rc::mires_rc_from_string` / `alloc::sync::mires_arc_from_string`.
+    NativeRcFromString,
+    /// `alloc::rc::mires_rc_as_ptr<T>` / `alloc::sync::mires_arc_as_ptr<T>`.
+    NativeRcAsPtr,
+    /// `alloc::rc::mires_rc_into_raw<T>` / `alloc::sync::mires_arc_into_raw<T>`.
+    NativeRcIntoRaw,
+    /// `alloc::rc::mires_rc_from_raw<T>` / `alloc::sync::mires_arc_from_raw<T>`.
+    NativeRcFromRaw,
+    /// `alloc::rc::mires_rc_inc_strong<T>` / `alloc::sync::mires_arc_inc_strong<T>`.
+    NativeRcIncStrong,
+    /// `alloc::rc::mires_rc_dec_strong<T>` / `alloc::sync::mires_arc_dec_strong<T>`.
+    NativeRcDecStrong,
+    /// `alloc::rc::mires_rc_new_cyclic_alloc<T>` / `alloc::sync::mires_arc_new_cyclic_alloc<T>`.
+    NativeRcNewCyclicAlloc,
+    /// `alloc::rc::mires_rc_new_cyclic_init<T>` / `alloc::sync::mires_arc_new_cyclic_init<T>`.
+    NativeRcNewCyclicInit,
+    /// `alloc::rc::mires_rc_downcast_unchecked<T>` / `alloc::sync::mires_arc_downcast_unchecked<T>`.
+    NativeRcDowncastUnchecked,
+    /// `alloc::rc::mires_weak_new<T>` / `alloc::sync::mires_arc_weak_new<T>`.
+    NativeWeakNew,
+    /// `alloc::rc::mires_weak_clone<T>` / `alloc::sync::mires_arc_weak_clone<T>`.
+    NativeWeakClone,
+    /// `alloc::rc::mires_weak_drop<T>` / `alloc::sync::mires_arc_weak_drop<T>`.
+    NativeWeakDrop,
+    /// `alloc::rc::mires_weak_upgrade<T>` / `alloc::sync::mires_arc_weak_upgrade<T>`.
+    NativeWeakUpgrade,
+    /// `alloc::rc::mires_weak_strong_count<T>` / `alloc::sync::mires_arc_weak_strong_count<T>`.
+    NativeWeakStrongCount,
+    /// `alloc::rc::mires_weak_weak_count<T>` / `alloc::sync::mires_arc_weak_weak_count<T>`.
+    NativeWeakWeakCount,
+    /// `alloc::rc::mires_weak_ptr_eq<T>` / `alloc::sync::mires_arc_weak_ptr_eq<T>`.
+    NativeWeakPtrEq,
+    /// `alloc::rc::mires_weak_as_ptr<T>` / `alloc::sync::mires_arc_weak_as_ptr<T>`.
+    NativeWeakAsPtr,
+    /// `alloc::rc::mires_weak_into_raw<T>` / `alloc::sync::mires_arc_weak_into_raw<T>`.
+    NativeWeakIntoRaw,
+    /// `alloc::rc::mires_weak_from_raw<T>` / `alloc::sync::mires_arc_weak_from_raw<T>`.
+    NativeWeakFromRaw,
 }
 
 /// Intrinsics lowered natively by `mires-link` in every profile without ever calling their
@@ -637,6 +703,61 @@ impl StandardOperation {
                 | Self::NativeVecPop
                 | Self::NativeVecIntoBoxedSlice
         )
+    }
+
+    /// Whether this is one of the native `Rc<T, Global>` / `Arc<T, Global>` hooks.
+    #[must_use]
+    pub const fn is_native_rc(self) -> bool {
+        matches!(
+            self,
+            Self::NativeRcNew
+                | Self::NativeRcClone
+                | Self::NativeRcDeref
+                | Self::NativeRcDrop
+                | Self::NativeRcStrongCount
+                | Self::NativeRcWeakCount
+                | Self::NativeRcDowngrade
+                | Self::NativeRcGetMutUnchecked
+                | Self::NativeRcIsUnique
+                | Self::NativeRcDetachWeak
+                | Self::NativeRcTryTake
+                | Self::NativeRcFromVec
+                | Self::NativeRcFromSliceCopy
+                | Self::NativeRcFromStr
+                | Self::NativeRcFromString
+                | Self::NativeRcAsPtr
+                | Self::NativeRcIntoRaw
+                | Self::NativeRcFromRaw
+                | Self::NativeRcIncStrong
+                | Self::NativeRcDecStrong
+                | Self::NativeRcNewCyclicAlloc
+                | Self::NativeRcNewCyclicInit
+                | Self::NativeRcDowncastUnchecked
+        )
+    }
+
+    /// Whether this is one of the native `rc::Weak<T, Global>` / `sync::Weak<T, Global>` hooks.
+    #[must_use]
+    pub const fn is_native_weak(self) -> bool {
+        matches!(
+            self,
+            Self::NativeWeakNew
+                | Self::NativeWeakClone
+                | Self::NativeWeakDrop
+                | Self::NativeWeakUpgrade
+                | Self::NativeWeakStrongCount
+                | Self::NativeWeakWeakCount
+                | Self::NativeWeakPtrEq
+                | Self::NativeWeakAsPtr
+                | Self::NativeWeakIntoRaw
+                | Self::NativeWeakFromRaw
+        )
+    }
+
+    /// Whether this is either a native `Rc`/`Arc` hook or a native `Weak` hook.
+    #[must_use]
+    pub const fn is_native_rc_or_weak(self) -> bool {
+        self.is_native_rc() || self.is_native_weak()
     }
 
     /// Whether this is one of the `core::str` host-delegated comparison/search hooks.

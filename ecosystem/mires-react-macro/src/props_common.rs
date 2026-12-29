@@ -25,6 +25,144 @@ pub(crate) fn unwrap_type_group(mut ty: &Type) -> &Type {
     ty
 }
 
+/// Returns `true` when `ty` names `String` (`String`, `string::String`, `std::string::String`,
+/// or `alloc::string::String`).
+pub(crate) fn is_owned_string_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
+    match segs.as_slice() {
+        [s] => s.ident == "String" && s.arguments.is_empty(),
+        [a, b] => a.ident == "string" && b.ident == "String" && b.arguments.is_empty(),
+        [a, b, c] => {
+            (a.ident == "std" || a.ident == "alloc")
+                && b.ident == "string"
+                && c.ident == "String"
+                && c.arguments.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ty` names `ReactNode` (bare or qualified through `mires_react`/`crate`).
+pub(crate) fn is_react_node_type(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
+    match segs.as_slice() {
+        [s] => s.ident == "ReactNode" && s.arguments.is_empty(),
+        [a, b] => {
+            matches!(
+                a.ident.to_string().as_str(),
+                "mires_react" | "crate" | "element" | "prelude"
+            ) && b.ident == "ReactNode"
+                && b.arguments.is_empty()
+        }
+        [a, b, c] => {
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                && matches!(
+                    b.ident.to_string().as_str(),
+                    "element" | "prelude" | "__private"
+                )
+                && c.ident == "ReactNode"
+                && c.arguments.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ty` is a non-primitive path type that is not a bare generic type
+/// parameter of `generics`.
+///
+/// Used ONLY by `__MiresClosureBuilder_*` and `__MiresClosure0Builder_*` (never on main prop
+/// setters, which stay concretely typed to preserve Rust expected-type inference and coercions).
+/// Only such path types can resolve to `mires_react::Callback<T>` (including bare `Callback`,
+/// `Callback<T>`, qualified paths, and type aliases), `JsCallback`, or `JsFn`. Non-path types
+/// (`fn(...)`, `&T`, tuples, arrays, slices), built-in scalar primitives (`bool`, `i32`, ...), and
+/// bare generic parameters `T` forward directly so fn-pointer closure coercions (`|x| x + 1` ->
+/// `fn(i32) -> i32`) keep working.
+pub(crate) fn supports_component_callback_trait(ty: &Type, generics: &ParsedGenerics) -> bool {
+    let unwrapped = unwrap_type_group(ty);
+    let Type::Path(tp) = unwrapped else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    !is_non_string_primitive(unwrapped) && !generics.is_bare_type_param(unwrapped)
+}
+
+/// Returns `true` for scalar Rust primitives (`bool`, `char`, integers, floats) that never
+/// implement `From<&str>`, allowing string-literal setter views to emit direct parameter types so
+/// passing a string literal reports `expected <ty>, found &str` instead of a `From<&str>` bound.
+pub(crate) fn is_non_string_primitive(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() || tp.path.leading_colon.is_some() || tp.path.segments.len() != 1 {
+        return false;
+    }
+    let seg = &tp.path.segments[0];
+    seg.arguments.is_empty()
+        && matches!(
+            seg.ident.to_string().as_str(),
+            "bool"
+                | "char"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "f32"
+                | "f64"
+        )
+}
+
+/// Returns `true` when `expr` (unwrapping parentheses and invisible groups) is a synchronous
+/// 1-argument closure (`|x| ...` or `move |x| ...`).
+pub(crate) fn is_single_arg_closure_expr(mut expr: &syn::Expr) -> bool {
+    loop {
+        match expr {
+            syn::Expr::Closure(closure) => {
+                return closure.inputs.len() == 1 && closure.asyncness.is_none();
+            }
+            syn::Expr::Group(group) => expr = &group.expr,
+            syn::Expr::Paren(paren) => expr = &paren.expr,
+            _ => return false,
+        }
+    }
+}
+
+/// Returns `true` when `expr` (unwrapping parentheses and invisible groups) is a synchronous
+/// 0-argument closure (`|| ...` or `move || ...`).
+pub(crate) fn is_zero_arg_closure_expr(mut expr: &syn::Expr) -> bool {
+    loop {
+        match expr {
+            syn::Expr::Closure(closure) => {
+                return closure.inputs.is_empty() && closure.asyncness.is_none();
+            }
+            syn::Expr::Group(group) => expr = &group.expr,
+            syn::Expr::Paren(paren) => expr = &paren.expr,
+            _ => return false,
+        }
+    }
+}
+
 /// If `ty` is `Option<T>` (bare or `option::Option` / `core::option::Option` / `std::option::Option`),
 /// returns `Some(&T)`.
 pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {
@@ -233,6 +371,97 @@ impl ParsedGenerics {
                 quote! { #id: 'static }
             })
             .collect()
+    }
+
+    pub(crate) fn is_bare_type_param(&self, ty: &Type) -> bool {
+        if self.type_params.is_empty() {
+            return false;
+        }
+        let Type::Path(tp) = unwrap_type_group(ty) else {
+            return false;
+        };
+        tp.qself.is_none()
+            && tp.path.leading_colon.is_none()
+            && tp.path.segments.len() == 1
+            && tp.path.segments[0].arguments.is_empty()
+            && self
+                .type_params
+                .iter()
+                .any(|param| param.ident == tp.path.segments[0].ident)
+    }
+
+    pub(crate) fn mentions_type_param(&self, ty: &Type) -> bool {
+        if self.type_params.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<&Type> = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Type::Path(tp) => {
+                    if let Some(qself) = &tp.qself {
+                        stack.push(&qself.ty);
+                    }
+                    if tp.qself.is_none()
+                        && tp.path.leading_colon.is_none()
+                        && tp.path.segments.len() == 1
+                        && tp.path.segments[0].arguments.is_empty()
+                        && self
+                            .type_params
+                            .iter()
+                            .any(|param| param.ident == tp.path.segments[0].ident)
+                    {
+                        return true;
+                    }
+                    for seg in &tp.path.segments {
+                        match &seg.arguments {
+                            PathArguments::None => {}
+                            PathArguments::AngleBracketed(ab) => {
+                                for arg in &ab.args {
+                                    match arg {
+                                        GenericArgument::Type(inner) => stack.push(inner),
+                                        GenericArgument::AssocType(assoc) => stack.push(&assoc.ty),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            PathArguments::Parenthesized(p) => {
+                                for input in &p.inputs {
+                                    stack.push(input);
+                                }
+                                if let syn::ReturnType::Type(_, ret) = &p.output {
+                                    stack.push(ret);
+                                }
+                            }
+                        }
+                    }
+                }
+                Type::Reference(r) => stack.push(&r.elem),
+                Type::Tuple(t) => stack.extend(t.elems.iter()),
+                Type::Slice(s) => stack.push(&s.elem),
+                Type::Array(a) => stack.push(&a.elem),
+                Type::Paren(p) => stack.push(&p.elem),
+                Type::Group(g) => stack.push(&g.elem),
+                Type::Ptr(p) => stack.push(&p.elem),
+                Type::BareFn(f) => {
+                    for arg in &f.inputs {
+                        stack.push(&arg.ty);
+                    }
+                    if let syn::ReturnType::Type(_, ret) = &f.output {
+                        stack.push(ret);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(crate) fn callback_static_where_clause(&self, payload_ty: &Type) -> TokenStream {
+        if self.mentions_type_param(payload_ty) {
+            quote! { where #payload_ty: 'static }
+        } else {
+            quote! {}
+        }
     }
 
     pub(crate) fn phantom_ty(&self) -> TokenStream {
@@ -526,5 +755,50 @@ mod tests {
         assert_eq!(slots[0].extern_storage_field().to_string(), "__mires_r0");
         assert_eq!(slots[1].extern_storage_field().to_string(), "__mires_o0");
         assert_eq!(slots[2].extern_storage_field().to_string(), "__mires_o1");
+    }
+
+    #[test]
+    fn supports_component_callback_trait_classifies_by_type_category_not_name() {
+        let generics = ParsedGenerics::from_syn(&syn::parse_quote!(<T, U>), "no lifetimes")
+            .expect("parse generics");
+
+        // Any non-primitive path type (including bare `Callback`, qualified `Callback`, type
+        // aliases, `String`, user structs, and `Callback<T>`) uses type-based trait dispatch.
+        for ty in [
+            syn::parse_quote!(Callback),
+            syn::parse_quote!(Callback<()>),
+            syn::parse_quote!(Callback<i32>),
+            syn::parse_quote!(Callback<T>),
+            syn::parse_quote!(mires_react::Callback),
+            syn::parse_quote!(MyCallbackAlias),
+            syn::parse_quote!(user::Callback<i32>),
+            syn::parse_quote!(String),
+        ] {
+            assert!(
+                supports_component_callback_trait(&ty, &generics),
+                "expected trait dispatch for {}",
+                quote!(#ty)
+            );
+        }
+
+        // Built-in primitives, non-path types (fn pointers, refs, tuples, arrays), and bare
+        // generic type parameters keep direct parameter types for coercion and inference.
+        for ty in [
+            syn::parse_quote!(i32),
+            syn::parse_quote!(bool),
+            syn::parse_quote!(f64),
+            syn::parse_quote!(fn(i32) -> i32),
+            syn::parse_quote!(&'static str),
+            syn::parse_quote!((i32, i32)),
+            syn::parse_quote!([u8; 4]),
+            syn::parse_quote!(T),
+            syn::parse_quote!(U),
+        ] {
+            assert!(
+                !supports_component_callback_trait(&ty, &generics),
+                "expected direct parameter for {}",
+                quote!(#ty)
+            );
+        }
     }
 }

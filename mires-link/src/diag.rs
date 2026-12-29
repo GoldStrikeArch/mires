@@ -30,6 +30,8 @@ impl DiagFormat {
 #[derive(Default)]
 pub struct Sink {
     errors: Cell<u32>,
+    #[cfg(test)]
+    warnings: RefCell<Vec<String>>,
     /// When `Some`, captures formatted diagnostics and raw report output in-memory instead of
     /// writing directly to process stderr (used by `mires-link --daemon` to forward diagnostics
     /// back in `DaemonResponse::LinkResult.stderr`).
@@ -45,6 +47,8 @@ impl Sink {
     pub(crate) fn new_capturing() -> Sink {
         Sink {
             errors: Cell::new(0),
+            #[cfg(test)]
+            warnings: RefCell::new(Vec::new()),
             captured: Some(RefCell::new(String::new())),
         }
     }
@@ -54,12 +58,20 @@ impl Sink {
         self.errors.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn warning_messages(&self) -> Vec<String> {
+        self.warnings.borrow().clone()
+    }
+
     pub fn err(&self, message: impl Into<String>) {
         self.struct_err(message).emit();
     }
 
     pub fn warn(&self, message: impl Into<String>) {
-        self.emit_formatted("warning", &message.into(), &[]);
+        let msg = message.into();
+        #[cfg(test)]
+        self.warnings.borrow_mut().push(msg.clone());
+        self.emit_formatted("warning", &msg, &[]);
     }
 
     /// Writes raw diagnostic/report text directly to stderr (or the daemon capture buffer).
