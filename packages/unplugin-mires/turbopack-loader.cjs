@@ -1756,7 +1756,18 @@ module.exports = function miresTurbopackLoader(source) {
   const chunkName =
     (typeof opts.chunk === "string" && opts.chunk.length > 0 ? opts.chunk : null) ??
     parseSentinelChunk(source);
-  const useClient = opts.useClient ?? opts.useClientDefault ?? "auto";
+  const resolveEffectiveUseClient = (report) => {
+    if (opts.useClient !== undefined) {
+      return opts.useClient;
+    }
+    if (report && typeof report.use_client === "string") {
+      if (report.use_client === "off") return false;
+      if (report.use_client === "always") return true;
+      if (report.use_client === "auto") return "auto";
+    }
+    return opts.useClientDefault ?? "auto";
+  };
+  const useClient = resolveEffectiveUseClient(null);
   const args = buildLoaderCargoArgs(opts, crateDir, profile);
   const configKey =
     typeof opts.configKey === "string" && opts.configKey.length > 0
@@ -1798,6 +1809,7 @@ module.exports = function miresTurbopackLoader(source) {
         ok: false,
         errorMessage,
         prevDepFiles,
+        prevGoodReport,
         fallbackTargetPath,
         fallbackRawCode,
       };
@@ -1909,7 +1921,13 @@ module.exports = function miresTurbopackLoader(source) {
             )
           : outcome.fallbackRawCode;
       fallbackCode = stripSourceMappingUrl(fallbackCode);
-      if (shouldPrependUseClient(outcome.fallbackRawCode, useClient, outcome.fallbackTargetPath)) {
+      if (
+        shouldPrependUseClient(
+          outcome.fallbackRawCode,
+          resolveEffectiveUseClient(outcome.prevGoodReport),
+          outcome.fallbackTargetPath
+        )
+      ) {
         fallbackCode = `"use client";\n${fallbackCode}`;
       }
       this.emitError(err);
@@ -1949,17 +1967,18 @@ module.exports = function miresTurbopackLoader(source) {
     code = stripSourceMappingUrl(code);
   }
 
+  const resolvedUseClient = resolveEffectiveUseClient(outcome.report);
   const isPrimaryTarget =
     !opts.chunk &&
     outcome.report &&
     typeof outcome.report.program === "string" &&
     path.resolve(outcome.report.program) === path.resolve(outcome.targetPath);
   const effectiveUseClient =
-    useClient === true &&
+    resolvedUseClient === true &&
     isPrimaryTarget &&
     reportHasSeparateClientChunk(outcome.report, outcome.targetPath)
       ? "auto"
-      : useClient;
+      : resolvedUseClient;
 
   if (shouldPrependUseClient(outcome.rawCode, effectiveUseClient, outcome.targetPath)) {
     code = `"use client";\n${code}`;

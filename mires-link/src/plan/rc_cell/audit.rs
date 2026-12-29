@@ -9485,18 +9485,7 @@ fn classify_intercepted_std_call_effect<'a>(
         let active_native_rc = crate::analysis::heap::native_rc::classify_native_rc_call_target(
             func, types, op_result, std_op, args,
         )
-        .is_some_and(|target| {
-            heap.ext().is_some_and(|ext| {
-                crate::analysis::heap::native_rc::hook_target_is_native_rc(
-                    types,
-                    target,
-                    heap.fat_str(),
-                    heap.utf16_str_enabled(),
-                    heap.std_crate_ids(),
-                    ext.rc_retyped.exact(),
-                )
-            })
-        });
+        .is_some_and(|target| heap.is_native_rc_hook_target_active(types, target));
         if active_native_rc {
             if matches!(std_op, SO::NativeRcDrop | SO::NativeRcDecStrong) {
                 let Some((pointee, slice_elem)) =

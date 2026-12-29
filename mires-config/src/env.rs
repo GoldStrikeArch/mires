@@ -60,6 +60,8 @@ pub enum EnvKnob {
     Utf16Str,
     /// `MIRES_HOST_STR`: kill-switch for `HostUtf16` string region planning (`analysis/host_str_region.rs`).
     HostStr,
+    /// `MIRES_NATIVE_RC`: kill-switch for GC-native `Rc`/`Arc`/`Weak` lowering (`analysis/heap/native_rc.rs`).
+    NativeRc,
     /// `MIRES_DISABLE_RC_CELL`: disable `Rc`/`Cell` representation planning (`plan/rc_cell.rs`).
     DisableRcCell,
     /// `MIRES_WITNESS_CHECK`: force optimizer/ptr-world witness verification (`opt/witness.rs`, `analysis/ptr_world`).
@@ -124,6 +126,8 @@ pub enum EnvKnob {
     Utf16StrDebug,
     /// `MIRES_HOST_STR_DEBUG`: trace `HostUtf16` string region planning (`analysis/host_str_region.rs`).
     HostStrDebug,
+    /// `MIRES_NATIVE_RC_DEBUG`: trace GC-native `Rc`/`Arc`/`Weak` disqualifications (`analysis/heap/native_rc.rs`).
+    NativeRcDebug,
     /// `MIRES_THIN_LTO_DEBUG`: trace ThinLTO partition cache hits/misses (`link/thin_lto/stage2.rs`).
     ThinLtoDebug,
 }
@@ -140,6 +144,7 @@ impl EnvKnob {
         Self::World2Raw,
         Self::Utf16Str,
         Self::HostStr,
+        Self::NativeRc,
         Self::DisableRcCell,
         Self::WitnessCheck,
         // Codegen / verification: disk-cache-bypassing
@@ -172,6 +177,7 @@ impl EnvKnob {
         Self::StrProvDebug,
         Self::Utf16StrDebug,
         Self::HostStrDebug,
+        Self::NativeRcDebug,
         Self::ThinLtoDebug,
     ];
 
@@ -187,6 +193,7 @@ impl EnvKnob {
             Self::World2Raw => "MIRES_WORLD2_RAW",
             Self::Utf16Str => "MIRES_UTF16_STR",
             Self::HostStr => "MIRES_HOST_STR",
+            Self::NativeRc => "MIRES_NATIVE_RC",
             Self::DisableRcCell => "MIRES_DISABLE_RC_CELL",
             Self::DynamicWitness => "MIRES_DYNAMIC_WITNESS",
             Self::WitnessCheck => "MIRES_WITNESS_CHECK",
@@ -216,6 +223,7 @@ impl EnvKnob {
             Self::StrProvDebug => "MIRES_STR_PROV_DEBUG",
             Self::Utf16StrDebug => "MIRES_UTF16_STR_DEBUG",
             Self::HostStrDebug => "MIRES_HOST_STR_DEBUG",
+            Self::NativeRcDebug => "MIRES_NATIVE_RC_DEBUG",
             Self::ThinLtoDebug => "MIRES_THIN_LTO_DEBUG",
         }
     }
@@ -240,6 +248,7 @@ impl EnvKnob {
             | Self::World2Raw
             | Self::Utf16Str
             | Self::HostStr
+            | Self::NativeRc
             | Self::WitnessStrict
             | Self::AssertZeroWitnessFailures
             | Self::JirAbiFault
@@ -256,6 +265,7 @@ impl EnvKnob {
             | Self::StrProvDebug
             | Self::Utf16StrDebug
             | Self::HostStrDebug
+            | Self::NativeRcDebug
             | Self::ThinLtoDebug => EnvScope::PerLink,
 
             Self::JirPasses
@@ -288,6 +298,7 @@ impl EnvKnob {
             | Self::World2Raw
             | Self::Utf16Str
             | Self::HostStr
+            | Self::NativeRc
             | Self::DisableRcCell
             | Self::WitnessCheck => EnvEffect::Codegen(CacheRule::InKey),
 
@@ -318,6 +329,7 @@ impl EnvKnob {
             | Self::StrProvDebug
             | Self::Utf16StrDebug
             | Self::HostStrDebug
+            | Self::NativeRcDebug
             | Self::ThinLtoDebug => EnvEffect::DiagnosticsOnly,
         }
     }
@@ -371,6 +383,7 @@ impl EnvKnob {
             | Self::StrProvDebug
             | Self::Utf16StrDebug
             | Self::HostStrDebug
+            | Self::NativeRcDebug
             | Self::ThinLtoDebug => true,
 
             // Captured in `DaemonResponse::LinkResult.stderr` (`Sink` diagnostics, witness summary,
@@ -383,6 +396,7 @@ impl EnvKnob {
             | Self::World2Raw
             | Self::Utf16Str
             | Self::HostStr
+            | Self::NativeRc
             | Self::DisableRcCell
             | Self::WitnessCheck
             | Self::DynamicWitness
@@ -483,6 +497,7 @@ mod tests {
             EnvKnob::World2Raw,
             EnvKnob::Utf16Str,
             EnvKnob::HostStr,
+            EnvKnob::NativeRc,
             EnvKnob::DisableRcCell,
             EnvKnob::DynamicWitness,
             EnvKnob::WitnessCheck,
@@ -521,6 +536,7 @@ mod tests {
             EnvKnob::StrProvDebug,
             EnvKnob::Utf16StrDebug,
             EnvKnob::HostStrDebug,
+            EnvKnob::NativeRcDebug,
             EnvKnob::ThinLtoDebug,
         ] {
             assert!(

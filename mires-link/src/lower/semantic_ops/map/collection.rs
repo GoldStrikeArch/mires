@@ -225,16 +225,18 @@ impl<'a, 'b> CollectionEmitter<'a, 'b> {
         let preserve_key = self.cfg.preserve_key;
         let unboxed_values = self.values.is_unboxed();
         let make_loop = || {
-            let glue_arg = if v_desc.js.is_indirect {
+            let glue_arg = if v_desc.layout.is_zst() {
+                zst_ref_expr(v_desc)
+            } else if v_desc.js.is_indirect {
                 if preserve_key {
                     jsast::index(jsast::id("$nmv"), jsast::num(0))
                 } else {
                     jsast::id("$nmv")
                 }
-            } else if unboxed_values {
-                ptr::slot(jsast::array(vec![jsast::id("$nmv")]), jsast::num(0))
-            } else {
+            } else if preserve_key || !unboxed_values {
                 ptr::slot(jsast::id("$nmv"), jsast::num(0))
+            } else {
+                ptr::slot(jsast::array(vec![jsast::id("$nmv")]), jsast::num(0))
             };
             jsast::while_(
                 jsast::binary(
@@ -934,7 +936,7 @@ impl CollectionEmitter<'_, '_> {
             }
             return Ok(vec![jsast::ret(jsast::new(jsast::id("Set"), vec![recv]))]);
         }
-        let Some((_, v_desc)) = self.validated.val else {
+        let Some((raw_v_ty, v_desc)) = self.validated.val else {
             return Err(SemanticDecline::UnknownElementLayout);
         };
         let clone_cfg = MapLowerConfig {
@@ -945,7 +947,7 @@ impl CollectionEmitter<'_, '_> {
             },
             preserve_key: false,
         };
-        let val_kind = classify_clone_val(cx, v_desc, clone_cfg, self.proofs)
+        let val_kind = classify_clone_val(cx, raw_v_ty, v_desc, clone_cfg, self.proofs)
             .ok_or(SemanticDecline::WrongArgumentType(0))?;
         let shallow_copy_ok = !self.cfg.preserve_key
             && (val_kind == CloneValKind::Zst
@@ -1880,7 +1882,12 @@ impl CollectionEmitter<'_, '_> {
             "values"
         } else {
             match op {
-                MapOp::Keys | MapOp::IntoKeys if !self.cfg.preserve_key => "keys",
+                MapOp::Keys if !self.cfg.preserve_key => "keys",
+                MapOp::IntoKeys
+                    if !self.cfg.preserve_key && self.validated.trivially_nonthrowing_drop =>
+                {
+                    "keys"
+                }
                 MapOp::Values | MapOp::ValuesMut | MapOp::IntoValues => "values",
                 _ if self.cfg.preserve_key => "values",
                 _ => "entries",
@@ -2562,7 +2569,9 @@ impl CollectionEmitter<'_, '_> {
     ) -> Result<Vec<Stmt>, SemanticDecline> {
         if !matches!(
             family,
-            HashIterFamily::MapIntoIter | HashIterFamily::MapIntoValues
+            HashIterFamily::MapIntoIter
+                | HashIterFamily::MapIntoValues
+                | HashIterFamily::MapIntoKeys
         ) || self.validated.trivially_nonthrowing_drop
         {
             return Ok(vec![jsast::ret_void()]);
@@ -2604,16 +2613,18 @@ impl CollectionEmitter<'_, '_> {
             } else {
                 jsast::index(jsast::id("$nmr"), jsast::num(1))
             };
-            let val_slot = if v_desc.js.is_indirect {
+            let val_slot = if v_desc.layout.is_zst() {
+                zst_ref_expr(v_desc)
+            } else if v_desc.js.is_indirect {
                 if preserve_key {
                     jsast::index(raw, jsast::num(0))
                 } else {
                     raw
                 }
-            } else if unboxed_values {
-                ptr::slot(jsast::array(vec![raw]), jsast::num(0))
-            } else {
+            } else if preserve_key || !unboxed_values {
                 ptr::slot(raw, jsast::num(0))
+            } else {
+                ptr::slot(jsast::array(vec![raw]), jsast::num(0))
             };
             jsast::while_(
                 jsast::binary(
@@ -2651,7 +2662,10 @@ impl CollectionEmitter<'_, '_> {
         Ok(stmts)
     }
 
-    fn emit_tier2_iter_next(&self, family: HashIterFamily) -> Result<Vec<Stmt>, SemanticDecline> {
+    fn emit_tier2_iter_next(
+        &mut self,
+        family: HashIterFamily,
+    ) -> Result<Vec<Stmt>, SemanticDecline> {
         let cx = self.cx;
         let expected = self.expected_iter_next_payload(family)?;
         let (none_idx, some_idx, some_field) = option_layout(cx, expected)?;
@@ -2718,8 +2732,12 @@ impl CollectionEmitter<'_, '_> {
             ));
             jsast::id("$ne")
         };
-        let payload =
-            self.emit_tier2_iter_next_payload(family, raw_item, direct_snapshot_key_slot)?;
+        let payload = self.emit_tier2_iter_next_payload(
+            family,
+            raw_item,
+            direct_snapshot_key_slot,
+            &mut stmts,
+        )?;
         stmts.push(jsast::ret(some_expr(cx, some_idx, some_field, payload)?));
         Ok(stmts)
     }
@@ -2796,10 +2814,11 @@ impl CollectionEmitter<'_, '_> {
     }
 
     fn emit_tier2_iter_next_payload(
-        &self,
+        &mut self,
         family: HashIterFamily,
         raw_item: Expr,
         direct_snapshot_key_slot: bool,
+        stmts: &mut Vec<Stmt>,
     ) -> Result<Expr, SemanticDecline> {
         let cx = self.cx;
         let values = self.values;
@@ -2930,7 +2949,43 @@ impl CollectionEmitter<'_, '_> {
                 jsast::array(vec![owned_k, owned_v])
             }
             HashIterFamily::MapIntoKeys => {
-                if cfg.preserve_key {
+                if !validated.trivially_nonthrowing_drop {
+                    let Some((_, v_desc)) = validated.val else {
+                        return Err(SemanticDecline::UnknownElementLayout);
+                    };
+                    let glue = cx
+                        .element_glue
+                        .ok_or(SemanticDecline::ElementDropRequired)?;
+                    self.refs.insert(glue.clone());
+                    let (k_js, v_entry) = if cfg.preserve_key {
+                        (jsast::undefined(), raw_item)
+                    } else {
+                        (
+                            jsast::index(raw_item.clone(), jsast::num(0)),
+                            jsast::index(raw_item, jsast::num(1)),
+                        )
+                    };
+                    let owned_k = tier2_key_owned(cx, k_js, v_entry.clone(), validated, cfg)?;
+                    stmts.push(jsast::const_("$nk", owned_k));
+                    let val_slot = if v_desc.layout.is_zst() {
+                        zst_ref_expr(v_desc)
+                    } else if v_desc.js.is_indirect {
+                        if cfg.preserve_key {
+                            jsast::index(v_entry, jsast::num(0))
+                        } else {
+                            v_entry
+                        }
+                    } else if cfg.preserve_key || !values.is_unboxed() {
+                        ptr::slot(v_entry, jsast::num(0))
+                    } else {
+                        ptr::slot(jsast::array(vec![v_entry]), jsast::num(0))
+                    };
+                    stmts.push(jsast::expr_stmt(jsast::call(
+                        jsast::id(glue.as_str()),
+                        vec![val_slot],
+                    )));
+                    jsast::id("$nk")
+                } else if cfg.preserve_key {
                     tier2_key_owned(cx, jsast::undefined(), raw_item, validated, cfg)?
                 } else {
                     tier2_key_owned(cx, raw_item, jsast::undefined(), validated, cfg)?
@@ -3601,16 +3656,18 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
         let preserve_key = self.cfg.preserve_key;
         let unboxed_values = self.values.is_unboxed();
         let make_loop = || {
-            let val_slot = if v_desc.js.is_indirect {
+            let val_slot = if v_desc.layout.is_zst() {
+                zst_ref_expr(v_desc)
+            } else if v_desc.js.is_indirect {
                 if preserve_key {
                     jsast::index(jsast::id("$nmr"), jsast::num(0))
                 } else {
                     jsast::id("$nmr")
                 }
-            } else if unboxed_values {
-                ptr::slot(jsast::array(vec![jsast::id("$nmr")]), jsast::num(0))
-            } else {
+            } else if preserve_key || !unboxed_values {
                 ptr::slot(jsast::id("$nmr"), jsast::num(0))
+            } else {
+                ptr::slot(jsast::array(vec![jsast::id("$nmr")]), jsast::num(0))
             };
             jsast::while_(
                 jsast::binary(
@@ -3682,7 +3739,7 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
             ])));
             return Ok(stmts);
         }
-        let Some((_, v_desc)) = self.validated.val else {
+        let Some((raw_v_ty, v_desc)) = self.validated.val else {
             return Err(SemanticDecline::UnknownElementLayout);
         };
         let clone_cfg = MapLowerConfig {
@@ -3693,7 +3750,7 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
             },
             preserve_key: false,
         };
-        let val_kind = classify_clone_val(cx, v_desc, clone_cfg, self.proofs)
+        let val_kind = classify_clone_val(cx, raw_v_ty, v_desc, clone_cfg, self.proofs)
             .ok_or(SemanticDecline::WrongArgumentType(0))?;
         let KeyKind::StrPair { a, b } = self.validated.k_kind else {
             return Err(SemanticDecline::WrongArgumentType(0));
@@ -4173,7 +4230,9 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
     fn emit_iter_drop(&mut self, family: HashIterFamily) -> Result<Vec<Stmt>, SemanticDecline> {
         if !matches!(
             family,
-            HashIterFamily::MapIntoIter | HashIterFamily::MapIntoValues
+            HashIterFamily::MapIntoIter
+                | HashIterFamily::MapIntoValues
+                | HashIterFamily::MapIntoKeys
         ) || self.validated.trivially_nonthrowing_drop
         {
             return Ok(vec![jsast::ret_void()]);
@@ -4249,16 +4308,18 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
             } else {
                 jsast::index(jsast::id("$nmr"), jsast::num(2))
             };
-            let val_slot = if v_desc.js.is_indirect {
+            let val_slot = if v_desc.layout.is_zst() {
+                zst_ref_expr(v_desc)
+            } else if v_desc.js.is_indirect {
                 if preserve_key {
                     jsast::index(raw, jsast::num(0))
                 } else {
                     raw
                 }
-            } else if unboxed_values {
-                ptr::slot(jsast::array(vec![raw]), jsast::num(0))
-            } else {
+            } else if preserve_key || !unboxed_values {
                 ptr::slot(raw, jsast::num(0))
+            } else {
+                ptr::slot(jsast::array(vec![raw]), jsast::num(0))
             };
             jsast::while_(
                 jsast::binary(
@@ -4296,7 +4357,7 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
         Ok(stmts)
     }
 
-    fn emit_iter_next(&self, family: HashIterFamily) -> Result<Vec<Stmt>, SemanticDecline> {
+    fn emit_iter_next(&mut self, family: HashIterFamily) -> Result<Vec<Stmt>, SemanticDecline> {
         let cx = self.cx;
         let k_sig_ty = self.validated.k_sig_ty(cx.table);
         let val_id = || -> Result<TypeId, SemanticDecline> {
@@ -4490,7 +4551,41 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                 let owned_v = tier2_val_owned(v_entry_expr, v_desc, self.values, self.cfg);
                 jsast::array(vec![owned_k, owned_v])
             }
-            HashIterFamily::MapIntoKeys | HashIterFamily::SetIntoIter => {
+            HashIterFamily::MapIntoKeys => {
+                let owned_k =
+                    self.decode_str_pair_tuple(k0_expr, k1_expr, Some(v_entry_expr.clone()))?;
+                if !self.validated.trivially_nonthrowing_drop {
+                    let Some((_, v_desc)) = self.validated.val else {
+                        return Err(SemanticDecline::UnknownElementLayout);
+                    };
+                    let glue = cx
+                        .element_glue
+                        .ok_or(SemanticDecline::ElementDropRequired)?;
+                    self.refs.insert(glue.clone());
+                    stmts.push(jsast::const_("$nk", owned_k));
+                    let val_slot = if v_desc.layout.is_zst() {
+                        zst_ref_expr(v_desc)
+                    } else if v_desc.js.is_indirect {
+                        if self.cfg.preserve_key {
+                            jsast::index(v_entry_expr, jsast::num(0))
+                        } else {
+                            v_entry_expr
+                        }
+                    } else if self.cfg.preserve_key || !self.values.is_unboxed() {
+                        ptr::slot(v_entry_expr, jsast::num(0))
+                    } else {
+                        ptr::slot(jsast::array(vec![v_entry_expr]), jsast::num(0))
+                    };
+                    stmts.push(jsast::expr_stmt(jsast::call(
+                        jsast::id(glue.as_str()),
+                        vec![val_slot],
+                    )));
+                    jsast::id("$nk")
+                } else {
+                    owned_k
+                }
+            }
+            HashIterFamily::SetIntoIter => {
                 self.decode_str_pair_tuple(k0_expr, k1_expr, Some(v_entry_expr))?
             }
             HashIterFamily::MapIntoValues => {

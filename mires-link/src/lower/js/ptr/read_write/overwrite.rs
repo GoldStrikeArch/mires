@@ -399,6 +399,9 @@ impl<'a> JsCx<'a> {
         } else if self.heap().is_native_vec_ty(self.table, peeled)
             && crate::analysis::heap::is_direct_global_vec_ty(self.table, peeled)
         {
+            if self.is_bare_arr_vec(peeled) || self.soa_vec_layout(peeled).is_some() {
+                return Err((target, value));
+            }
             Some(vec![
                 jsast::PropName::from_static("buf"),
                 jsast::PropName::from_static("len"),

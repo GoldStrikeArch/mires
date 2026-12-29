@@ -6222,6 +6222,7 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                 NativeRcPlan {
                     raw_map_handles,
                     count_observed_handles,
+                    disqualified_pointees,
                 },
             intrusive_native_rc_types,
             intrusive_native_rc_pointees,
@@ -6245,12 +6246,25 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                 u8::from(*isolated_raw_alloc_needs_byte_slice_ref),
                 u8::from(raw_map_handles.is_all()),
                 u8::from(count_observed_handles.is_all()),
+                u8::from(disqualified_pointees.is_all()),
                 u8::from(!intrusive_native_rc_types.is_empty()),
                 u8::from(!intrusive_native_rc_pointees.is_empty()),
                 u8::from(!noop_drop_dyn_principals.is_empty()),
                 u8::from(!noop_drop_dyn_tys.is_empty()),
                 u8::from(any_exact_ext_ty_sets),
             ]);
+            if let TrackedSet::Exact(set) = disqualified_pointees {
+                if !set.is_empty() {
+                    for &ty in input
+                        .closure
+                        .visited_tys()
+                        .iter()
+                        .chain(input.closure.peeled_tys().iter())
+                    {
+                        hasher.write(&[u8::from(set.contains(&ty))]);
+                    }
+                }
+            }
             if any_exact_ext_ty_sets {
                 if use_base_heap {
                     let all_mask = env.base_heap_ext_all_mask;
@@ -10299,6 +10313,7 @@ fn hash_heap_plan_full(
                 NativeRcPlan {
                     raw_map_handles,
                     count_observed_handles,
+                    disqualified_pointees,
                 },
             intrusive_native_rc_types,
             intrusive_native_rc_pointees,
@@ -10312,6 +10327,7 @@ fn hash_heap_plan_full(
                 rc_retyped,
                 raw_map_handles,
                 count_observed_handles,
+                disqualified_pointees,
             ] {
                 match ts {
                     TrackedSet::All => hasher.write(&[1]),

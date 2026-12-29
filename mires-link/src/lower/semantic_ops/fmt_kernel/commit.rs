@@ -8,9 +8,10 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    CallLikeThrowingOpKind, Carrier, Func, OpKind, RBlockId, RCallee, ThrowingOpMut, ValueId,
+    CallLikeThrowingOpKind, Carrier, CellId, Func, OpKind, RBlockId, RCallee, Root, ThrowingOpMut,
+    ValueId,
 };
-use crate::jir::semantic::{BodySemantic, CallSemantic, StandardOperation};
+use crate::jir::semantic::{BodySemantic, CallSemantic, DropGlue, StandardOperation};
 
 use super::analyze::{analyze_universal, resolve_single_incoming_param, use_counts};
 use super::dyn_write::{
@@ -78,22 +79,58 @@ fn collect_pure_spine_candidates(
     candidates
 }
 
-/// Deletes unused pure `plain_ops` (plus proven `dead_derefs` and 0-use `dead_block_params`)
-/// whose results are in `candidates` until fixpoint, then compacts the deleted values out of
-/// `func.values` so `verify_carriers` sees no orphaned `ValueDef`s.
+/// Deletes unused pure `plain_ops` (plus proven `dead_derefs`, `dead_cells` stores/noop drops,
+/// and 0-use `dead_block_params`) whose results are in `candidates` until fixpoint, then compacts
+/// the deleted values out of `func.values` so `verify_carriers` sees no orphaned `ValueDef`s.
 fn sweep_dead_spine_ops(
     func: &mut Func,
     candidates: &BTreeSet<ValueId>,
     dead_derefs: &BTreeSet<ValueId>,
     dead_calls: &BTreeSet<ValueId>,
     dead_block_params: &BTreeMap<ValueId, RBlockId>,
+    dead_cells: &BTreeSet<CellId>,
 ) {
-    if candidates.is_empty() && dead_calls.is_empty() && dead_block_params.is_empty() {
+    if candidates.is_empty()
+        && dead_calls.is_empty()
+        && dead_block_params.is_empty()
+        && dead_cells.is_empty()
+    {
         return;
     }
     let mut dead = BTreeSet::new();
     loop {
         let uses = use_counts(func);
+        let live_cells: BTreeSet<CellId> = if dead_cells.is_empty() {
+            BTreeSet::new()
+        } else {
+            let mut live = BTreeSet::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::CellLoad(c)
+                        | OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(c),
+                            ..
+                        } if dead_cells.contains(c) => {
+                            live.insert(*c);
+                        }
+                        OpKind::Drop {
+                            root: Root::Cell(c),
+                            glue,
+                            ..
+                        } if dead_cells.contains(c) && !matches!(glue, DropGlue::None) => {
+                            live.insert(*c);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            live
+        };
         let mut removed_any = false;
         for block in &mut func.blocks {
             block.plain_ops.retain(|op| {
@@ -105,6 +142,22 @@ fn sweep_dead_spine_ops(
                         || (dead_calls.contains(&res) && matches!(op.kind, OpKind::Call { .. }));
                     if uses.get(&res).copied().unwrap_or(0) == 0 && sweepable {
                         dead.insert(res);
+                        removed_any = true;
+                        return false;
+                    }
+                } else if !dead_cells.is_empty() {
+                    let dead_cell_op = match &op.kind {
+                        OpKind::CellStore { cell, .. } => {
+                            dead_cells.contains(cell) && !live_cells.contains(cell)
+                        }
+                        OpKind::Drop {
+                            root: Root::Cell(cell),
+                            glue: DropGlue::None,
+                            ..
+                        } => dead_cells.contains(cell) && !live_cells.contains(cell),
+                        _ => false,
+                    };
+                    if dead_cell_op {
                         removed_any = true;
                         return false;
                     }
@@ -228,6 +281,7 @@ fn commit_universal_native_string_sites_impl<S: mires_jir_ssa::repr::FuncStage>(
                 let mut dead_derefs = BTreeSet::new();
                 let mut dead_calls = BTreeSet::new();
                 let mut dead_block_params = BTreeMap::new();
+                let mut dead_cells = BTreeSet::new();
                 for site in &sites {
                     if candidate.values[site.args_value].carrier != Carrier::Baseline {
                         continue;
@@ -256,6 +310,18 @@ fn commit_universal_native_string_sites_impl<S: mires_jir_ssa::repr::FuncStage>(
                     }
                     for &(rename, _) in &site.renames {
                         prune_roots.push(rename);
+                    }
+                    if !site.dead_cells.is_empty() {
+                        dead_cells.extend(site.dead_cells.iter().copied());
+                        for block in &candidate.blocks {
+                            for op in &block.plain_ops {
+                                if let OpKind::CellStore { cell, v } = op.kind {
+                                    if site.dead_cells.contains(&cell) {
+                                        prune_roots.push(v);
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Rewrite each argument constructor (`Argument::new_*` call or MIR-inlined
@@ -356,6 +422,7 @@ fn commit_universal_native_string_sites_impl<S: mires_jir_ssa::repr::FuncStage>(
                     &dead_derefs,
                     &dead_calls,
                     &dead_block_params,
+                    &dead_cells,
                 );
                 true
             },

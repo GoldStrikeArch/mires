@@ -5720,8 +5720,10 @@ fn native_rc_plan_cross_partition_raw_map_count_obs_wire_roundtrip_and_narrow_ha
             &mut mono_acc,
         );
     }
+    let empty_disq = TrackedSet::default();
     let mono_plan = close_native_rc_plan(
         &mono_acc,
+        &empty_disq,
         &[&interns.types],
         false,
         false,

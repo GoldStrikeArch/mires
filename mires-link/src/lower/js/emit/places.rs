@@ -2236,6 +2236,19 @@ impl<'a> JsCx<'a> {
                     ..
                 }) if path.is_empty()
             );
+        let inline_indirect_field_borrow = self.is_inline(pointer)
+            && matches!(
+                self.def_of(pointer),
+                Some(Op {
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(_) | Root::Cell(_),
+                        path,
+                        ..
+                    },
+                    ..
+                }) if !path.is_empty()
+                    && path.iter().all(|p| matches!(p, Proj::Field { .. }))
+            );
         let walk = self.pointee_place(pointer)?;
         if let super::super::place::JsPlace::SplitI64Field {
             base,
@@ -2277,6 +2290,57 @@ impl<'a> JsCx<'a> {
         {
             let target = self.read_place(&walk.place);
             return self.overwrite_indirect(walk.ty, target, value);
+        }
+        if inline_indirect_field_borrow
+            && self.table.is_indirect(walk.ty)
+            && matches!(walk.place, JsPlace::Field { .. } | JsPlace::Elem { .. })
+        {
+            // Preserve the existing JS object identity of borrowed indirect aggregate fields
+            // (`&o.b` followed by `o.b = new_val`) while handling partially-initialized / niche /
+            // unboxed-string fields via the fallback assignment. Flattened `JsPlace::FlatFieldsSub`
+            // intentionally skips this branch and writes the flattened parent fields directly.
+            let mut stmts = Vec::new();
+            let (cur_expr, fallback_place) = match walk.place {
+                JsPlace::Field { base, name } => {
+                    let base_id = self.bind_ident_or_temp(base, &mut stmts);
+                    let cur = jsast::member(base_id.clone(), name.clone());
+                    (
+                        cur,
+                        JsPlace::Field {
+                            base: base_id,
+                            name,
+                        },
+                    )
+                }
+                JsPlace::Elem { base, index } => {
+                    let base_id = self.bind_ident_or_temp(base, &mut stmts);
+                    let idx_id = self.bind_ident_or_temp(index, &mut stmts);
+                    let cur = jsast::index(base_id.clone(), idx_id.clone());
+                    (
+                        cur,
+                        JsPlace::Elem {
+                            base: base_id,
+                            index: idx_id,
+                        },
+                    )
+                }
+                _ => unreachable!("matched Field | Elem above"),
+            };
+            let val_id = self.bind_ident_or_temp(value, &mut stmts);
+            let cur_id = self.bind_ident_or_temp(cur_expr, &mut stmts);
+            let is_obj = jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(jsast::BinOp::StrictNe, cur_id.clone(), jsast::null()),
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, cur_id.clone()),
+                    jsast::string("object"),
+                ),
+            );
+            let then_body = self.overwrite_indirect(walk.ty, cur_id, val_id.clone())?;
+            let else_body = self.write_place(fallback_place, walk.ty, val_id)?;
+            stmts.push(jsast::if_else(is_obj, then_body, else_body));
+            return Ok(stmts);
         }
         let raw_deref = self.store_through_derefs_raw_pointer(pointer)?;
         let mut stmts = if raw_deref {
@@ -2572,13 +2636,15 @@ impl<'a> JsCx<'a> {
                 .collect();
             let mut stores = IndexVec::from_elem(0u32, n);
             let mut bare_borrowed = IndexVec::from_elem(false, n);
-            for block in &env.func.blocks {
+            let in_loop = crate::analysis::graph::cyclic_cfg_blocks(env.func);
+            for (bb_idx, block) in env.func.blocks.iter().enumerate() {
+                let store_weight: u32 = if in_loop[bb_idx] { 2 } else { 1 };
                 for op in block.all_ops() {
                     match &op.kind {
                         OpKind::CellStore { cell: c, .. }
                             if eligible.get(*c).copied().unwrap_or(false) =>
                         {
-                            stores[*c] = stores[*c].saturating_add(1);
+                            stores[*c] = stores[*c].saturating_add(store_weight);
                         }
                         OpKind::BorrowView {
                             root: Root::Cell(c),

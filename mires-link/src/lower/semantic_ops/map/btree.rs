@@ -283,7 +283,15 @@ fn legality_clone(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<(), SemanticD
     {
         return Err(SemanticDecline::WrongArgumentType(0));
     }
-    if classify_clone_val(cx, kv.v_desc, cfg, &super::MapProofs::default()).is_none() {
+    if classify_clone_val(
+        cx,
+        kv.raw_v_ty,
+        kv.v_desc,
+        cfg,
+        &super::MapProofs::default(),
+    )
+    .is_none()
+    {
         return Err(SemanticDecline::WrongArgumentType(0));
     }
     Ok(())
@@ -1106,8 +1114,14 @@ fn emit_btree_map_clone(
     {
         return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
     }
-    let val_kind = classify_clone_val(cx, kv.v_desc, cfg, &super::MapProofs::default())
-        .ok_or(SemanticDecline::WrongArgumentType(0))?;
+    let val_kind = classify_clone_val(
+        cx,
+        kv.raw_v_ty,
+        kv.v_desc,
+        cfg,
+        &super::MapProofs::default(),
+    )
+    .ok_or(SemanticDecline::WrongArgumentType(0))?;
     let entry_clone = if cfg.preserve_key {
         let cloned_k = clone_native_str_expr(jsast::index(jsast::id("$nv"), jsast::num(1)));
         let cloned_v = match val_kind {

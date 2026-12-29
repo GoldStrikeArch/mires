@@ -100,6 +100,9 @@ pub struct BuildJsonOutput<M = ArtifactManifest> {
     /// Resolved JavaScript/TypeScript companion project directory (`[package.metadata.mires].js-dir`), if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js_dir: Option<String>,
+    /// Effective `"use client"` mode resolved by `cargo-mires` (`"always"`, `"auto"`, or `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_client: Option<String>,
     /// Wall-clock build duration in seconds.
     #[serde(default)]
     pub elapsed_secs: f64,

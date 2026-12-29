@@ -1142,3 +1142,451 @@ fn newtype_raii_drop_guard_over_option_runs_drop_when_none() {
     }
     assert_eq!(*node.lock.read().unwrap(), 12);
 }
+
+#[test]
+fn gvn_stale_vec_read_after_mutation_across_deref() {
+    // Review B #1: reading a Vec element through `&[T]` returned by `Deref::deref`, mutating the
+    // Vec through `&mut Vec<T>`, and reading again must never CSE the second read to the stale
+    // value across release profiles.
+    #[inline(never)]
+    fn mutate_first(v: &mut Vec<u32>, next: u32) {
+        v[0] = next;
+    }
+
+    #[inline(never)]
+    fn read_mutate_read(v: &mut Vec<u32>) -> (u32, u32) {
+        let before = v[0];
+        mutate_first(v, before + 10);
+        let after = v[0];
+        (before, after)
+    }
+
+    let mut v = black_box(vec![7u32, 8, 9]);
+    assert_eq!(read_mutate_read(&mut v), (7, 17));
+    assert_eq!(read_mutate_read(&mut v), (17, 27));
+}
+
+#[test]
+fn nested_struct_and_tuple_field_store_through_not_lost() {
+    // Review B #2: assigning `o.b = new_value` where `b` is a nested struct or tuple field must
+    // mutate `o.b` in place rather than writing to a detached copy.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Inner {
+        a: u32,
+        b: u32,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Outer {
+        tag: u32,
+        inner: Inner,
+        pair: (u32, u32),
+    }
+
+    #[inline(never)]
+    fn update_nested(o: &mut Outer, next: Inner, next_pair: (u32, u32)) {
+        let slot: &mut Inner = &mut o.inner;
+        *slot = next;
+        let pslot: &mut (u32, u32) = &mut o.pair;
+        *pslot = next_pair;
+    }
+
+    let mut o = black_box(Outer {
+        tag: 1,
+        inner: Inner { a: 10, b: 20 },
+        pair: (30, 40),
+    });
+    update_nested(
+        &mut o,
+        black_box(Inner { a: 100, b: 200 }),
+        black_box((300, 400)),
+    );
+    assert_eq!(o.tag, 1);
+    assert_eq!(o.inner, Inner { a: 100, b: 200 });
+    assert_eq!(o.pair, (300, 400));
+}
+
+#[test]
+fn vec_shrink_bounds_check_not_elided_after_pop_or_truncate() {
+    // Review B #3: caching `let n = v.len();`, shrinking `v`, and indexing `v[i]` under `i < n`
+    // must panic out-of-bounds instead of returning stale backing storage.
+    #[inline(never)]
+    fn read_after_pop(mut v: Vec<u32>, i: usize) -> u32 {
+        let n = v.len();
+        v.pop();
+        if i < n { v[i] } else { 0 }
+    }
+
+    #[inline(never)]
+    fn read_after_truncate(mut v: Vec<u32>, i: usize) -> u32 {
+        let n = v.len();
+        v.truncate(1);
+        if i < n { v[i] } else { 0 }
+    }
+
+    assert_eq!(
+        read_after_pop(black_box(vec![10, 20, 30]), black_box(1)),
+        20
+    );
+    assert!(
+        std::panic::catch_unwind(|| read_after_pop(black_box(vec![10, 20, 30]), black_box(2)))
+            .is_err(),
+        "indexing at old last element after Vec::pop must panic"
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            read_after_truncate(black_box(vec![10, 20, 30]), black_box(2))
+        })
+        .is_err(),
+        "indexing past truncated length must panic"
+    );
+}
+
+#[test]
+fn collections_preserve_custom_clone_on_single_field_wrappers() {
+    // Review B #4 & #5: `Vec`, `HashSet`, `BinaryHeap`, and `HashMap` (both keys and values,
+    // including composite keys like `(u32, u32)`) must run custom `Clone` on single-field wrappers
+    // around primitives rather than shallow-copying the scalar payload.
+    use std::cell::Cell;
+    use std::collections::{BinaryHeap, HashMap, HashSet};
+
+    thread_local! {
+        static CLONE_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct CountedU32(u32);
+
+    impl Clone for CountedU32 {
+        fn clone(&self) -> Self {
+            CLONE_COUNT.with(|c| c.set(c.get() + 1));
+            Self(self.0)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OffsetBool(bool);
+
+    impl Clone for OffsetBool {
+        fn clone(&self) -> Self {
+            CLONE_COUNT.with(|c| c.set(c.get() + 1));
+            Self(!self.0)
+        }
+    }
+
+    CLONE_COUNT.with(|c| c.set(0));
+
+    let v = black_box(vec![CountedU32(1), CountedU32(2), CountedU32(3)]);
+    let v2 = v.clone();
+    assert_eq!(v2.len(), 3);
+    assert_eq!(CLONE_COUNT.with(Cell::get), 3);
+
+    let mut set = HashSet::new();
+    set.insert(CountedU32(10));
+    set.insert(CountedU32(20));
+    let set2 = black_box(&set).clone();
+    assert_eq!(set2.len(), 2);
+    assert_eq!(CLONE_COUNT.with(Cell::get), 5);
+
+    let mut heap = BinaryHeap::new();
+    heap.push(CountedU32(5));
+    heap.push(CountedU32(9));
+    let heap2 = black_box(&heap).clone();
+    assert_eq!(heap2.len(), 2);
+    assert_eq!(CLONE_COUNT.with(Cell::get), 7);
+
+    let mut map_k: HashMap<CountedU32, u32> = HashMap::new();
+    map_k.insert(CountedU32(1), 100);
+    map_k.insert(CountedU32(2), 200);
+    let map_k2 = black_box(&map_k).clone();
+    assert_eq!(map_k2.len(), 2);
+    assert_eq!(CLONE_COUNT.with(Cell::get), 9);
+
+    let mut map_v: HashMap<(u32, u32), OffsetBool> = HashMap::new();
+    map_v.insert((1, 2), OffsetBool(false));
+    map_v.insert((3, 4), OffsetBool(true));
+    let map_v2 = black_box(&map_v).clone();
+    assert_eq!(map_v2.get(&(1, 2)), Some(&OffsetBool(true)));
+    assert_eq!(map_v2.get(&(3, 4)), Some(&OffsetBool(false)));
+    assert_eq!(CLONE_COUNT.with(Cell::get), 11);
+}
+
+#[test]
+fn box_dyn_trait_method_taking_self_box_self_for_non_zst() {
+    // Review B #6: calling a `dyn Trait` method taking `self: Box<Self>` must succeed for
+    // non-ZST concrete types across dev and all release profiles.
+    trait ConsumeBox {
+        fn consume(self: Box<Self>, delta: i32) -> i32;
+    }
+
+    struct NonZst {
+        base: i32,
+        extra: i32,
+    }
+
+    impl ConsumeBox for NonZst {
+        fn consume(self: Box<Self>, delta: i32) -> i32 {
+            self.base * 10 + self.extra + delta
+        }
+    }
+
+    #[inline(never)]
+    fn run(b: Box<dyn ConsumeBox>, delta: i32) -> i32 {
+        b.consume(delta)
+    }
+
+    let boxed: Box<dyn ConsumeBox> = black_box(Box::new(NonZst { base: 4, extra: 2 }));
+    assert_eq!(run(boxed, black_box(5)), 47);
+}
+
+#[test]
+fn rc_make_mut_small_option_bool_zst_as_ptr_and_detached_weak_aliasing() {
+    // Review A (Rc/Arc detached weak aliasing) + Review B #7 (`Rc::make_mut` on shared
+    // `Rc<Option<bool>>`) + ZST `Rc::as_ptr(&r) == &*r` + `Weak::as_ptr` stability.
+    use std::rc::{Rc, Weak as RcWeak};
+    use std::sync::{Arc, Weak as ArcWeak};
+
+    // 1. Review B #7: shared `Rc<Option<bool>>` make_mut clones without panicking in dev/release.
+    let mut r1 = black_box(Rc::new(Some(true)));
+    let r2 = Rc::clone(&r1);
+    *Rc::make_mut(&mut r1) = Some(false);
+    assert_eq!(*r1, Some(false));
+    assert_eq!(*r2, Some(true));
+
+    // 2. ZST `Rc::as_ptr(&r)` matches `&*r` pointer address.
+    #[derive(Debug, PartialEq, Eq)]
+    struct MyZst;
+    let rz = black_box(Rc::new(MyZst));
+    let deref_ptr: *const MyZst = &*rz;
+    let as_ptr: *const MyZst = Rc::as_ptr(&rz);
+    assert_eq!(as_ptr, deref_ptr);
+
+    // 3. Review A Critical: detaching a shared `Rc`/`Arc` via `make_mut` must NOT cause an
+    //    existing `Weak` pointing at the original allocation to upgrade to the detached clone.
+    let mut rc_a = black_box(Rc::new(10u32));
+    let weak_a: RcWeak<u32> = Rc::downgrade(&rc_a);
+    let orig_ptr = Rc::as_ptr(&rc_a);
+    assert_eq!(weak_a.as_ptr(), orig_ptr);
+    let rc_b = Rc::clone(&rc_a);
+    *Rc::make_mut(&mut rc_a) = 99;
+    assert_eq!(*rc_a, 99);
+    assert_eq!(*rc_b, 10);
+    assert_eq!(weak_a.upgrade().as_deref().copied(), Some(10));
+    drop(rc_b);
+    assert!(
+        weak_a.upgrade().is_none(),
+        "detached Weak<u32> must not upgrade to the make_mut clone"
+    );
+    assert_eq!(weak_a.as_ptr(), orig_ptr);
+    assert_eq!(*rc_a, 99);
+
+    let mut arc_a = black_box(Arc::new(String::from("orig")));
+    let weak_arc: ArcWeak<String> = Arc::downgrade(&arc_a);
+    let arc_orig_ptr = Arc::as_ptr(&arc_a);
+    let arc_b = Arc::clone(&arc_a);
+    Arc::make_mut(&mut arc_a).push_str("-mut");
+    assert_eq!(arc_a.as_str(), "orig-mut");
+    assert_eq!(arc_b.as_str(), "orig");
+    assert_eq!(
+        weak_arc.upgrade().as_deref().map(String::as_str),
+        Some("orig")
+    );
+    drop(arc_b);
+    assert!(
+        weak_arc.upgrade().is_none(),
+        "detached Arc Weak must not upgrade to the make_mut clone"
+    );
+    assert_eq!(weak_arc.as_ptr(), arc_orig_ptr);
+    assert_eq!(arc_a.as_str(), "orig-mut");
+
+    // 4. `Rc::new_cyclic` pointer stability across init -> live -> drop.
+    struct Cyclic {
+        me: RcWeak<Cyclic>,
+        val: u32,
+    }
+    let cyc = Rc::new_cyclic(|w| Cyclic {
+        me: w.clone(),
+        val: 123,
+    });
+    let live_ptr = Rc::as_ptr(&cyc);
+    let deref_cyc_ptr: *const Cyclic = &*cyc;
+    assert_eq!(live_ptr, deref_cyc_ptr);
+    assert_eq!(cyc.me.as_ptr(), live_ptr);
+    let weak_keep = cyc.me.clone();
+    assert_eq!(weak_keep.upgrade().unwrap().val, 123);
+    drop(cyc);
+    assert!(weak_keep.upgrade().is_none());
+    assert_eq!(weak_keep.as_ptr(), live_ptr);
+
+    // 5. `ptr::eq(&*r, w.as_ptr())` and `w.as_ptr() as usize` remain stable across `Rc::drop`
+    //    for indirect heap types (`Rc<String>`).
+    let r_str = Rc::new(black_box(String::from("hi")));
+    let w_str = Rc::downgrade(&r_str);
+    let p_ref: *const String = &*r_str;
+    let a_before = w_str.as_ptr() as usize;
+    drop(r_str);
+    let a_after = w_str.as_ptr() as usize;
+    assert_eq!(a_before, a_after);
+    assert!(core::ptr::eq(p_ref, w_str.as_ptr()));
+}
+
+#[test]
+fn hashmap_into_keys_drops_values_tier1_drop_zst_and_empty_iter_huge_size_hint() {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct DropVal(u32);
+    impl Drop for DropVal {
+        fn drop(&mut self) {
+            let _ = self.0;
+            DROPS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    struct DropZst;
+    impl Drop for DropZst {
+        fn drop(&mut self) {
+            DROPS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    DROPS.with(|c| c.set(0));
+    let mut m: HashMap<u32, DropVal> = HashMap::new();
+    m.insert(1, DropVal(10));
+    m.insert(2, DropVal(20));
+    m.insert(3, DropVal(30));
+    let keys: Vec<u32> = m.into_keys().collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(
+        DROPS.with(Cell::get),
+        3,
+        "HashMap::into_keys must drop every value"
+    );
+
+    // Partial iteration + drop of IntoKeys must drop remaining values too.
+    DROPS.with(|c| c.set(0));
+    let mut m2: HashMap<String, DropVal> = HashMap::new();
+    m2.insert("a".to_owned(), DropVal(1));
+    m2.insert("b".to_owned(), DropVal(2));
+    {
+        let mut it = m2.into_keys();
+        let _ = it.next();
+    }
+    assert_eq!(
+        DROPS.with(Cell::get),
+        2,
+        "dropping IntoKeys iterator must drop remaining values"
+    );
+
+    // Tier-1 HashMap<u32, DropZst> retain / clear / drop must run DropZst::drop.
+    DROPS.with(|c| c.set(0));
+    let mut mz: HashMap<u32, DropZst> = HashMap::new();
+    mz.insert(1, DropZst);
+    mz.insert(2, DropZst);
+    mz.insert(3, DropZst);
+    mz.retain(|k, _| *k == 2);
+    assert_eq!(DROPS.with(Cell::get), 2);
+    mz.clear();
+    assert_eq!(DROPS.with(Cell::get), 3);
+
+    // Default IntoIter drop with key Drop must not crash on null iterator handle.
+    let empty_iter: std::collections::hash_map::IntoIter<String, u32> = Default::default();
+    drop(empty_iter);
+
+    // Empty iterator claiming huge size_hint must not panic when collected into Vec.
+    struct LyingEmpty;
+    impl Iterator for LyingEmpty {
+        type Item = u32;
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, None)
+        }
+    }
+    let collected: Vec<u32> = black_box(LyingEmpty).collect();
+    assert!(collected.is_empty());
+}
+
+#[test]
+fn loop_reassigned_borrowed_indirect_local_preserves_identity_without_aliasing_moves() {
+    // 1. A local struct overwritten on each iteration of a loop keeps stable stack address
+    //    identity for `ptr::eq` and `HashSet<*const T>`.
+    use std::collections::HashSet;
+
+    struct Node {
+        a: u32,
+        b: u32,
+    }
+
+    let mut set = HashSet::new();
+    let mut slot: Node;
+    let mut prev: Option<*const Node> = None;
+    for i in 0..black_box(3u32) {
+        slot = Node { a: i, b: i + 10 };
+        let p: *const Node = &slot;
+        if let Some(q) = prev {
+            assert!(
+                core::ptr::eq(q, p),
+                "ptr::eq failed on loop-reassigned local"
+            );
+            assert!(
+                set.contains(&p),
+                "HashSet::contains failed on loop-reassigned local"
+            );
+        }
+        assert_eq!(slot.a + 10, slot.b);
+        set.insert(p);
+        prev = Some(p);
+    }
+
+    // 2. A local `String` that is both borrowed (`&name` for formatting) and moved out on some
+    //    iterations (into `kept`) while dropped on subsequent iterations MUST clone on move so
+    //    in-place identity-preserving overwrite on the next iteration never aliases or frees the
+    //    previously moved `String` (regression caught in `mires-test::drive_runner`).
+    let mut kept: Vec<String> = Vec::new();
+    let mut lengths: Vec<usize> = Vec::new();
+    for i in 0..black_box(4u32) {
+        let name = format!("item-{i}-payload");
+        let len_via_borrow = black_box(&name).len();
+        lengths.push(len_via_borrow);
+        if i % 2 == 0 {
+            kept.push(name);
+        } else {
+            drop(name);
+        }
+    }
+    assert_eq!(kept, vec!["item-0-payload", "item-2-payload"]);
+    assert_eq!(lengths.len(), 4);
+
+    // 3. A `Vec<Pair>` (eligible for `bare_arr_vec_types`) declared outside a loop and
+    //    reassigned + borrowed inside a loop must preserve both vector contents/lengths AND
+    //    stable `&Vec` address identity across iterations (catches missing `cyclic_cfg_blocks`
+    //    store_weight in `scan_func_for_bare_arr_vecs_cached` and `.buf`/`.len` overwrite on a
+    //    bare JS Array).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Pair {
+        re: i32,
+        im: i32,
+    }
+
+    let mut outer_vec: Vec<Pair>;
+    let mut prev_vec_ptr: Option<*const Vec<Pair>> = None;
+    let mut observed_lens = Vec::new();
+    for &n in black_box(&[3usize, 5, 2]) {
+        outer_vec = (0..n as i32).map(|k| Pair { re: k, im: k * 2 }).collect();
+        let vp: *const Vec<Pair> = &outer_vec;
+        if let Some(q) = prev_vec_ptr {
+            assert!(
+                core::ptr::eq(q, vp),
+                "ptr::eq failed on loop-reassigned outer Vec"
+            );
+        }
+        prev_vec_ptr = Some(vp);
+        observed_lens.push((outer_vec.len(), outer_vec[n - 1].re, outer_vec[n - 1].im));
+    }
+    assert_eq!(observed_lens, vec![(3, 2, 4), (5, 4, 8), (2, 1, 2)]);
+}

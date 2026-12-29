@@ -478,6 +478,7 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
           const cur = isStrKey && !Object.prototype.hasOwnProperty.call(obj, key)
             ? undefined
             : obj[key];
+          if (cur === undefined) return undefined;
           if (readFn.length >= 2 && typeof writeFn === "function") {
             return readFn(cur, (val) => {
               const converted = writeFn(val);
@@ -537,14 +538,16 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
       const view = _tag_view({
         length: 1,
         get 0() {
+          const cur = boxBuf[0];
+          if (cur === undefined) return undefined;
           if (readFn.length >= 2 && typeof writeFn === "function") {
-            return readFn(boxBuf[0], (val) => {
+            return readFn(cur, (val) => {
               const converted = writeFn(val);
               if (direct) boxBuf[0] = converted;
               else globalThis.__rt._put(boxBuf, 0, converted);
             });
           }
-          return readFn(boxBuf[0]);
+          return readFn(cur);
         },
         set 0(value) {
           if (typeof writeFn !== "function") {
@@ -644,14 +647,16 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
       if (typeof prop === "string") {
         const idx = parseIdx(prop);
         if (idx >= 0) {
+          const cur = srcBuf[idx];
+          if (cur === undefined) return undefined;
           if (readFn.length >= 2 && typeof writeFn === "function") {
-            return readFn(srcBuf[idx], (val) => {
+            return readFn(cur, (val) => {
               const converted = writeFn(val);
               if (direct) srcBuf[idx] = converted;
               else globalThis.__rt._put(srcBuf, idx, converted);
             });
           }
-          return readFn(srcBuf[idx]);
+          return readFn(cur);
         }
       }
       return Reflect.get(_t, prop, receiver);
@@ -4240,6 +4245,11 @@ globalThis.__rt.unwindow = (p, width) => {
   const held = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
   if (held === undefined && (width === 0 || p.$bo !== undefined)) {
     return p;
+  }
+  if (held === undefined && width !== undefined && width > 0) {
+    const fresh = new Array(width);
+    globalThis.__rt._set_prop(buf, off, fresh);
+    return { $b: fresh, $o: 0 };
   }
   if (globalThis.__rt._element_view_of !== null && held !== null && typeof held === "object") {
     const ev = globalThis.__rt._element_view_of.get(held);

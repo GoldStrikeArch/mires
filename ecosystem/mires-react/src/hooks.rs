@@ -136,49 +136,82 @@ impl<T> Clone for StateSetter<T> {
 
 impl<T> Copy for StateSetter<T> {}
 
+/// Classifies known Rust scalar / `String` / `Option<scalar|String>` state types that release
+/// `unbox_scalar` unboxes so `dev` builds can perform type-safe React state bailout WITHOUT
+/// duck-typing arbitrary `JsValue` objects (`{ TAG }`, `{ s, cap }`) and WITHOUT suppressing
+/// re-renders for `()` (`StateSetter<()>::set(())`).
+#[cfg(any(test, all(mires, debug_assertions)))]
+#[inline(always)]
+fn dev_state_eq_mode<T: 'static>() -> u8 {
+    use core::any::TypeId;
+    let tid = TypeId::of::<T>();
+    if tid == TypeId::of::<bool>()
+        || tid == TypeId::of::<char>()
+        || tid == TypeId::of::<i8>()
+        || tid == TypeId::of::<i16>()
+        || tid == TypeId::of::<i32>()
+        || tid == TypeId::of::<u8>()
+        || tid == TypeId::of::<u16>()
+        || tid == TypeId::of::<u32>()
+        || tid == TypeId::of::<isize>()
+        || tid == TypeId::of::<usize>()
+        || tid == TypeId::of::<i64>()
+        || tid == TypeId::of::<u64>()
+        || tid == TypeId::of::<f32>()
+        || tid == TypeId::of::<f64>()
+        || tid == TypeId::of::<&'static str>()
+    {
+        1
+    } else if tid == TypeId::of::<alloc::string::String>() {
+        2
+    } else if tid == TypeId::of::<Option<bool>>()
+        || tid == TypeId::of::<Option<char>>()
+        || tid == TypeId::of::<Option<i8>>()
+        || tid == TypeId::of::<Option<i16>>()
+        || tid == TypeId::of::<Option<i32>>()
+        || tid == TypeId::of::<Option<u8>>()
+        || tid == TypeId::of::<Option<u16>>()
+        || tid == TypeId::of::<Option<u32>>()
+        || tid == TypeId::of::<Option<isize>>()
+        || tid == TypeId::of::<Option<usize>>()
+        || tid == TypeId::of::<Option<i64>>()
+        || tid == TypeId::of::<Option<u64>>()
+        || tid == TypeId::of::<Option<f32>>()
+        || tid == TypeId::of::<Option<f64>>()
+        || tid == TypeId::of::<Option<&'static str>>()
+    {
+        3
+    } else if tid == TypeId::of::<Option<alloc::string::String>>() {
+        4
+    } else {
+        0
+    }
+}
+
 #[cfg(all(mires, debug_assertions))]
 #[inline(always)]
-fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue), bool> {
+fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue, u8), bool> {
     mires::js_once(|| {
         mires::js!(
             r#"(() => {
   const H = Object.prototype.hasOwnProperty;
-  const P = Object.prototype;
-  const isPrim = (x) =>
-    x === null || (typeof x !== "object" && typeof x !== "function");
-  const isPlain = (x) =>
-    x !== null && typeof x === "object" && Object.getPrototypeOf(x) === P;
-  const sameNativeStr = (a, b) => {
-    if (!H.call(a, "s") || !H.call(a, "cap") || !H.call(b, "s") || !H.call(b, "cap")) {
-      return false;
-    }
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== 2 || kb.length !== 2) return false;
-    return typeof a.s === "string" && typeof b.s === "string"
+  const sameNativeStr = (a, b) =>
+    a !== null && b !== null && typeof a === "object" && typeof b === "object"
+      && H.call(a, "s") && H.call(a, "cap") && H.call(b, "s") && H.call(b, "cap")
+      && typeof a.s === "string" && typeof b.s === "string"
       && typeof a.cap === "number" && typeof b.cap === "number"
       && a.s === b.s && a.cap === b.cap;
+  const sameTagged = (a, b, isStr) => {
+    if (Object.is(a, b)) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    if (!H.call(a, "TAG") || !H.call(b, "TAG") || a.TAG !== b.TAG) return false;
+    const hasA = H.call(a, "_0");
+    const hasB = H.call(b, "_0");
+    if (hasA !== hasB) return false;
+    if (!hasA) return true;
+    return isStr ? sameNativeStr(a._0, b._0) : Object.is(a._0, b._0);
   };
-  const sameLeaf = (a, b) => {
-    if (isPrim(a) && isPrim(b)) return Object.is(a, b);
-    if (!isPlain(a) || !isPlain(b)) return false;
-    return sameNativeStr(a, b);
-  };
-  const sameTagged = (a, b) => {
-    if (!H.call(a, "TAG") || !H.call(b, "TAG")) return false;
-    const ta = a.TAG;
-    const tb = b.TAG;
-    if ((typeof ta !== "string" && typeof ta !== "number") || ta !== tb) return false;
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    if (ka.length === 1) return true;
-    if (ka.length === 2 && H.call(a, "_0") && H.call(b, "_0")) {
-      return sameLeaf(a._0, b._0);
-    }
-    return false;
-  };
-  return (prevBox, nextBox) => {
+  return (prevBox, nextBox, mode) => {
     if (Object.is(prevBox, nextBox)) return true;
     if (!prevBox || !nextBox || typeof prevBox.$b !== "number" || typeof nextBox.$b !== "number") {
       return false;
@@ -186,8 +219,11 @@ fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue), bool> {
     if (prevBox.$b === -2 || nextBox.$b === -2) return false;
     const a = prevBox.$v;
     const b = nextBox.$v;
-    if (sameLeaf(a, b)) return true;
-    return isPlain(a) && isPlain(b) && sameTagged(a, b);
+    if (mode === 1) return Object.is(a, b);
+    if (mode === 2) return sameNativeStr(a, b);
+    if (mode === 3) return sameTagged(a, b, false);
+    if (mode === 4) return sameTagged(a, b, true);
+    return false;
   };
 })()"#
         )
@@ -197,18 +233,24 @@ fn dev_box_val_eq_fn() -> JsFn<(JsValue, JsValue), bool> {
 
 #[cfg(all(mires, debug_assertions))]
 #[inline(always)]
-fn same_dev_box_val(prev_box: JsValue, next_box: JsValue) -> bool {
-    dev_box_val_eq_fn().call2(prev_box, next_box)
+fn same_dev_box_val<T: 'static>(prev_box: JsValue, next_box: JsValue) -> bool {
+    let mode = dev_state_eq_mode::<T>();
+    if mode == 0 {
+        return false;
+    }
+    dev_box_val_eq_fn().call3(prev_box, next_box, mode)
 }
 
 #[cfg(all(mires, debug_assertions))]
 #[inline(always)]
-fn make_dev_set_bailout_updater(next_box: JsValue) -> JsValue {
-    let factory: JsFn<(JsValue, JsValue), JsValue> = mires::js_once(|| {
-        mires::js!(r#"(eq, nextBox) => (prevBox) => eq(prevBox, nextBox) ? prevBox : nextBox"#)
-            .read()
+fn make_dev_set_bailout_updater(next_box: JsValue, mode: u8) -> JsValue {
+    let factory: JsFn<(JsValue, JsValue, u8), JsValue> = mires::js_once(|| {
+        mires::js!(
+            r#"(eq, nextBox, mode) => (prevBox) => eq(prevBox, nextBox, mode) ? prevBox : nextBox"#
+        )
+        .read()
     });
-    factory.call2(dev_box_val_eq_fn().as_value(), next_box)
+    factory.call3(dev_box_val_eq_fn().as_value(), next_box, mode)
 }
 
 impl<T: 'static> StateSetter<T> {
@@ -218,7 +260,12 @@ impl<T: 'static> StateSetter<T> {
         #[cfg(all(mires, debug_assertions))]
         {
             let next_box = HostBox::new(next).as_value();
-            self.0.call1(make_dev_set_bailout_updater(next_box));
+            let mode = dev_state_eq_mode::<T>();
+            if mode == 0 {
+                self.0.call1(next_box);
+            } else {
+                self.0.call1(make_dev_set_bailout_updater(next_box, mode));
+            }
         }
         #[cfg(all(mires, not(debug_assertions)))]
         {
@@ -243,7 +290,7 @@ impl<T: 'static> StateSetter<T> {
             let updater: JsFn<(JsValue,), JsValue> = JsFn::new(move |prev: JsValue| {
                 let next = HostBox::<T>::from_value_unchecked(prev).with_ref_fn(&f);
                 let next_box = HostBox::new(next).as_value();
-                if same_dev_box_val(prev, next_box) {
+                if same_dev_box_val::<T>(prev, next_box) {
                     prev
                 } else {
                     next_box
@@ -717,7 +764,9 @@ fn same_boxed_subscriber_val(prev_box: JsValue, next_val: JsValue) -> bool {
     return true;
   };
   const samePtrChain = (a, b, depth) => {
-    if (Object.is(a, b)) return true;
+    // Only treat a `{ ptr }` / `{ pointer }` chain as identical when it terminates in a genuine
+    // Mires pointer slot (`{ $b, $o }`), never on arbitrary JS objects such as `{ ptr: 1 }` or
+    // distinct host objects sharing an inner reference.
     if (depth <= 0 || !isPlain(a) || !isPlain(b)) return false;
     if (samePtrSlot(a, b)) return true;
     const ka = Object.keys(a);
@@ -736,21 +785,9 @@ fn same_boxed_subscriber_val(prev_box: JsValue, next_val: JsValue) -> bool {
     }
     return ptrKey !== null && samePtrChain(a[ptrKey], b[ptrKey], depth - 1);
   };
-  const sameNativeStr = (a, b) => {
-    if (!H.call(a, "s") || !H.call(a, "cap") || !H.call(b, "s") || !H.call(b, "cap")) {
-      return false;
-    }
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== 2 || kb.length !== 2) return false;
-    return typeof a.s === "string" && typeof b.s === "string"
-      && typeof a.cap === "number" && typeof b.cap === "number"
-      && a.s === b.s && a.cap === b.cap;
-  };
   const sameUpvar = (a, b) => {
     if (Object.is(a, b)) return true;
     if (!isPlain(a) || !isPlain(b)) return false;
-    if (sameNativeStr(a, b)) return true;
     return samePtrChain(a, b, 3);
   };
   return (prevBox, nextVal) => {
@@ -2111,5 +2148,28 @@ mod tests {
             }
         }
         let _keep: fn(i32, String) -> BothPathsResult = check_both_paths;
+    }
+
+    #[test]
+    fn dev_state_eq_mode_disables_unit_and_js_value_and_enables_known_unboxed_types() {
+        use super::dev_state_eq_mode;
+        use mires::JsValue;
+
+        // Review A (distinct JS objects must never be duck-typed equal) + Review B (`set(())`
+        // must re-render in dev rather than bailing out).
+        assert_eq!(dev_state_eq_mode::<()>(), 0);
+        assert_eq!(dev_state_eq_mode::<JsValue>(), 0);
+        assert_eq!(dev_state_eq_mode::<Option<()>>(), 0);
+        assert_eq!(dev_state_eq_mode::<Option<JsValue>>(), 0);
+        assert_eq!(dev_state_eq_mode::<alloc::vec::Vec<i32>>(), 0);
+
+        assert_eq!(dev_state_eq_mode::<bool>(), 1);
+        assert_eq!(dev_state_eq_mode::<i32>(), 1);
+        assert_eq!(dev_state_eq_mode::<f64>(), 1);
+        assert_eq!(dev_state_eq_mode::<&'static str>(), 1);
+        assert_eq!(dev_state_eq_mode::<String>(), 2);
+        assert_eq!(dev_state_eq_mode::<Option<i32>>(), 3);
+        assert_eq!(dev_state_eq_mode::<Option<bool>>(), 3);
+        assert_eq!(dev_state_eq_mode::<Option<String>>(), 4);
     }
 }

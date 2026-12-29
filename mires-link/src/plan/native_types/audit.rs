@@ -3370,6 +3370,8 @@ pub(super) struct VirtualTraitAudit {
     audited_slot_sigs: BTreeMap<(DefinitionId, u32), BTreeSet<VirtualMethodSigKey>>,
     unaudited_slot_sigs: BTreeMap<(DefinitionId, u32), BTreeSet<VirtualMethodSigKey>>,
     all_unaudited_slots: BTreeSet<(DefinitionId, u32)>,
+    opaque_unaudited_traits: BTreeSet<DefinitionId>,
+    has_opaque_vtable: bool,
 }
 
 impl VirtualTraitAudit {
@@ -3416,6 +3418,11 @@ impl VirtualTraitAudit {
             hash_def(h, df);
             h.write(&slot.to_le_bytes());
         }
+        h.write(&(self.opaque_unaudited_traits.len() as u64).to_le_bytes());
+        for &df in &self.opaque_unaudited_traits {
+            hash_def(h, df);
+        }
+        h.write(&[u8::from(self.has_opaque_vtable)]);
     }
 
     fn record_vtable(
@@ -3481,6 +3488,9 @@ impl VirtualTraitAudit {
         let Some(trait_def) = virtual_receiver_principal(types, receiver) else {
             return false;
         };
+        if self.has_opaque_vtable || self.opaque_unaudited_traits.contains(&trait_def) {
+            return false;
+        }
         if !self.audited_traits.contains(&trait_def) {
             return false;
         }
@@ -4665,6 +4675,23 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             continue;
         };
         let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+            // Fail closed on un-decoded (`SummaryOnly` / `Encoded`) reachable vtables: we cannot
+            // verify their methods, drop glue, or supertraits, so virtual calls targeting that
+            // trait (or any trait if the trait ref is unavailable) must not be treated as audited.
+            if item.kind == ItemKind::Vtable {
+                if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
+                    item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
+                {
+                    if let Some(trait_def) = tv.trait_ref {
+                        virtual_audit.unaudited_traits.insert(trait_def);
+                        virtual_audit.opaque_unaudited_traits.insert(trait_def);
+                    } else {
+                        virtual_audit.has_opaque_vtable = true;
+                    }
+                } else {
+                    virtual_audit.has_opaque_vtable = true;
+                }
+            }
             continue;
         };
         if let Some(vtable) = body.as_vtable() {
@@ -19328,6 +19355,7 @@ pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
         };
         let func = func_entry.borrow();
         let reachable = normal_reachable_blocks(func);
+        let in_loop = crate::analysis::graph::cyclic_cfg_blocks(func);
         let mut cell_stores: BTreeMap<mires_jir_ssa::repr::CellId, u32> = BTreeMap::new();
         let mut cell_has_load: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
         let mut cell_has_view: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
@@ -19338,6 +19366,7 @@ pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
             if !reachable[bb_idx] {
                 continue;
             }
+            let store_weight: u32 = if in_loop[bb_idx] { 2 } else { 1 };
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::StoreThrough { ptr, v } => {
@@ -19368,7 +19397,7 @@ pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
                     OpKind::CellStore { cell, v } => {
                         let c_ty = func.cells[*cell].ty;
                         if ty_contains_pointee_inline(types, c_ty, pointee_ty) {
-                            *cell_stores.entry(*cell).or_insert(0) += 1;
+                            *cell_stores.entry(*cell).or_insert(0) += store_weight;
                             if cell_has_view.contains(cell) {
                                 return false;
                             }
@@ -19632,9 +19661,27 @@ pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
                                     | StandardOperation::SliceReverse
                                     | StandardOperation::SliceRevSwap
                                     | StandardOperation::SliceCopyFromSlice
+                                    | StandardOperation::SliceSort
+                                    | StandardOperation::SliceSortCmp
                                     | StandardOperation::PtrSwapNonOverlapping
+                                    | StandardOperation::VecPush
+                                    | StandardOperation::VecPushMut
+                                    | StandardOperation::VecPop
+                                    | StandardOperation::VecClear
+                                    | StandardOperation::VecRemove
+                                    | StandardOperation::VecSwapRemove
+                                    | StandardOperation::VecInsert
+                                    | StandardOperation::VecTruncate
+                                    | StandardOperation::VecResize
+                                    | StandardOperation::VecSplitOff
+                                    | StandardOperation::VecAppend
+                                    | StandardOperation::VecExtendFromSlice
+                                    | StandardOperation::VecExtendFromVec
                                     | StandardOperation::VecReplace
                                     | StandardOperation::VecMemSwap
+                                    | StandardOperation::NativeVecPush
+                                    | StandardOperation::NativeVecPushMut
+                                    | StandardOperation::NativeVecPop
                             )
                         ) {
                             // Container/cell mutations (`RefCell<E>`, `Cell<E>`, `Vec<E>`, `[E]`)

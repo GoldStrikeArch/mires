@@ -2213,7 +2213,20 @@ impl JsCx<'_> {
                 _ => break,
             }
         }
-        Ok((self.expr_of(receiver)?, false))
+        // `Box<dyn Trait>` / `Pin<Box<dyn Trait>>` / `*[const|mut] dyn Trait` peel to a raw
+        // pointer whose direct pointee is `TypeKind::Dynamic`: unsizing stored the bare reference
+        // in `.$p`, whereas concrete `self: Box<Self>` methods expect the raw box slot, recovered
+        // via `__rt.unref(.$p)`. (`Rc<dyn Trait>` / `Arc<dyn Trait>` point to unsized-tail
+        // `RcInner<dyn Trait>`, not bare `Dynamic`, so `fatten_tail` kept their raw slot intact.)
+        let raw_dyn_ptr = matches!(
+            value::kind(self.table, self.table.peeled(self.ty_of(receiver)?)),
+            Some(mires_object::jir::types::TypeKind::RawPointer { pointee, .. })
+                if matches!(
+                    value::kind(self.table, self.table.peeled(*pointee)),
+                    Some(mires_object::jir::types::TypeKind::Dynamic { .. })
+                )
+        );
+        Ok((self.expr_of(receiver)?, raw_dyn_ptr))
     }
 
     /// The trailing caller `Location` argument of a call, or `None` when the callee takes none

@@ -1150,6 +1150,7 @@ fn publishes_rich_npm_package_json_and_external_imports() {
         extra_files: Vec::new(),
         dep_files: Vec::new(),
         js_dir: None,
+        use_client: None,
         elapsed_secs: 0.1,
     };
     let serialized: serde_json::Value =

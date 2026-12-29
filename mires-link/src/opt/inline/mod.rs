@@ -1361,6 +1361,26 @@ impl Default for InlineIncrementalOutcome {
     }
 }
 
+/// Pre-inline structural DAG facts captured from a `read_only_callee`'s pre-round body so
+/// `build_inline_dag` produces bit-for-bit identical hard edges and imported pre-inline
+/// eligibility even when `funcs` already holds the callee's post-round-0 body for workers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PreInlineCalleeShape {
+    pub(crate) trivial_pure_leaf: bool,
+    pub(crate) is_inline_leaf: bool,
+    pub(crate) max_loop_depth_le_1: bool,
+}
+
+/// Computes the pre-inline structural DAG facts inspected by `build_inline_dag` for `func`.
+#[must_use]
+pub(crate) fn pre_inline_callee_shape(func: &Func) -> PreInlineCalleeShape {
+    PreInlineCalleeShape {
+        trivial_pure_leaf: eligibility::trivial_pure_leaf(func),
+        is_inline_leaf: eligibility::callee_is_inline_leaf(func),
+        max_loop_depth_le_1: cost::callee_loop_shape(func).0 <= 1,
+    }
+}
+
 /// Extended execution options for [`run_with_shared_interns_filtered_opts`].
 #[derive(Default)]
 pub(crate) struct InlineRunOpts<'a> {
@@ -1379,6 +1399,10 @@ pub(crate) struct InlineRunOpts<'a> {
     /// dirty-closure Phase O (including those whose post-inline byte size equals their
     /// pre-inline size), which must never be promoted into `active_eligible` or mutated.
     pub(crate) read_only_callees: Option<&'a BTreeSet<JsName>>,
+    /// Pre-inline structural DAG shapes for read-only `keep_set` callees loaded at post-round-0
+    /// before `build_inline_dag`, preserving exact `trivial_pure_leaf` / `callee_is_inline_leaf`
+    /// / `callee_loop_shape` decisions.
+    pub(crate) read_only_pre_shapes: Option<&'a BTreeMap<JsName, PreInlineCalleeShape>>,
     /// Cached full-partition wave levels (`prev_trace.item_level`) for read-only `keep_set`
     /// nodes when `same_partition_scope && prev_trace.used_waves` on a non-budget-hit wave round,
     /// allowing `build_inline_dag` to skip unreachable read-only nodes while preserving exact
@@ -1427,6 +1451,7 @@ pub(crate) fn run_with_shared_interns_filtered_opts(
     InlineCx::new(config, true, opts.eligible_callers)
         .with_dirty_work_set(opts.dirty_work_set)
         .with_read_only_callees(opts.read_only_callees)
+        .with_read_only_pre_shapes(opts.read_only_pre_shapes)
         .with_prev_item_levels(opts.prev_item_levels)
         .run_with_opts(
             funcs,

@@ -2839,7 +2839,16 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       }
     }
 
-    const rawUseClientMode = options.useClient ?? options.useClientDefault ?? false;
+    const reportUseClientMode =
+      report?.use_client === "off"
+        ? false
+        : report?.use_client === "always"
+          ? true
+          : report?.use_client === "auto"
+            ? "auto"
+            : undefined;
+    const rawUseClientMode =
+      options.useClient ?? reportUseClientMode ?? options.useClientDefault ?? false;
     // When `useClient: true` is paired with separate client chunks (either a synthesized
     // `<crate>.client` boundary or manual `chunk = "..."` client entries), avoid forcing
     // `"use client";` onto a pure-server primary module; fall back to `"auto"` inspection for

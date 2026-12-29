@@ -1562,8 +1562,8 @@ impl<A: 'static, R: 'static, F> ComponentClosureTarget<F> for mires::JsCallback<
     }
 }
 
-impl<A: mires::HostValue + Copy + 'static, R: mires::HostValue + 'static, F>
-    ComponentClosureTarget<F> for mires::JsFn<(A,), R>
+impl<A: mires::HostValue + 'static, R: mires::HostReturn + 'static, F> ComponentClosureTarget<F>
+    for mires::JsFn<(A,), R>
 {
     type Arg = A;
     type Ret = R;
@@ -1635,7 +1635,7 @@ impl<R: 'static, F> ComponentClosure0Target<F> for mires::JsCallback<(), R> {
     }
 }
 
-impl<R: mires::HostValue + 'static, F> ComponentClosure0Target<F> for mires::JsFn<(), R> {
+impl<R: mires::HostReturn + 'static, F> ComponentClosure0Target<F> for mires::JsFn<(), R> {
     type Ret = R;
 
     #[inline(always)]
@@ -2767,5 +2767,33 @@ assert.deepEqual(skipMany(shared, ["a", "b"]), {{ c: 3 }});
             alloc::string::String::from_utf8_lossy(&output.stdout),
             alloc::string::String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    #[test]
+    fn component_closure_targets_accept_void_jsfn_closures() {
+        // Review B regression: `rsx!` closure props targeting `mires::JsFn<..., ()>` must
+        // accept unit-returning closures (`HostReturn`, not only `HostValue`).
+        fn accept_nullary<F, T: ComponentClosure0Target<F>>(f: F) -> T
+        where
+            F: Fn() -> T::Ret + 'static,
+        {
+            T::from_component_closure0(f)
+        }
+
+        fn accept_unary<F, T: ComponentClosureTarget<F>>(f: F) -> T
+        where
+            F: Fn(T::Arg) -> T::Ret + 'static,
+        {
+            T::from_component_closure(f)
+        }
+
+        fn check_compile() {
+            let _: mires::JsFn<(), ()> = accept_nullary(|| {});
+            let _: mires::JsFn<(i32,), ()> = accept_unary(|_x: i32| {});
+            let _: mires::JsFn<(mires::JsString,), ()> = accept_unary(|_s: mires::JsString| {});
+            let _: mires::JsFn<(mires::JsValue,), ()> = accept_unary(|_v: mires::JsValue| {});
+        }
+
+        let _keep: fn() = check_compile;
     }
 }

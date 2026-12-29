@@ -1027,7 +1027,7 @@ impl Analysis {
     }
 }
 
-/// Whether a call semantic cannot change any `Vec` length.
+/// Whether a call semantic cannot change any `Vec` length (and invokes no user callbacks).
 pub(super) fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
     matches!(
         semantic,
@@ -1048,8 +1048,6 @@ pub(super) fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
                 | StandardOperation::VecRangeIndexMut
                 | StandardOperation::VecIter
                 | StandardOperation::VecIterMut
-                | StandardOperation::VecClone
-                | StandardOperation::VecDrop
                 | StandardOperation::VecReserve
                 | StandardOperation::VecReserveExact
                 | StandardOperation::NativeVecReserve
@@ -1060,8 +1058,38 @@ pub(super) fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
                 | StandardOperation::NativeVecShrinkTo
                 | StandardOperation::NativeVecTryShrinkTo
                 | StandardOperation::SliceSwap
-                | StandardOperation::SliceSort
-                | StandardOperation::SliceSortCmp
+        )
+    )
+}
+
+/// Whether a standard call is strictly memory-read-only (never mutates any slot or invokes user
+/// callbacks), safe across arbitrary re-read scalars (`EffectCheck::AnyWrite`).
+pub(super) fn is_read_only_std_call(semantic: &CallSemantic) -> bool {
+    matches!(
+        semantic,
+        CallSemantic::Standard(
+            StandardOperation::VecLen
+                | StandardOperation::VecIsEmpty
+                | StandardOperation::VecCapacity
+                | StandardOperation::NativeVecCapacity
+                | StandardOperation::VecAsSlice
+                | StandardOperation::NativeVecAsSlice
+                | StandardOperation::NativeVecAsPtr
+                | StandardOperation::VecIndex
+                | StandardOperation::VecRangeIndex
+                | StandardOperation::VecIter
+                | StandardOperation::StringLen
+                | StandardOperation::NativeStrLen
+                | StandardOperation::StringCapacity
+                | StandardOperation::NativeStrCapacity
+                | StandardOperation::StringAsStr
+                | StandardOperation::NativeStrAsStr
+                | StandardOperation::StrLen
+                | StandardOperation::StrIsAscii
+                | StandardOperation::BTreeMapLen
+                | StandardOperation::BTreeMapIsEmpty
+                | StandardOperation::RcDeref
+                | StandardOperation::NativeRcDeref
         )
     )
 }

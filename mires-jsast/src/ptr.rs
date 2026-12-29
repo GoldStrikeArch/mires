@@ -58,6 +58,8 @@ pub enum PtrProp {
     RcStrong,
     /// `"$wc"`: weak reference count on a GC-native `Rc`/`Arc`/`Weak` cell.
     RcWeak,
+    /// `"$rp"`: cached stable raw-pointer slot or ZST address token on a GC-native `Rc`/`Arc`/`Weak` cell.
+    RcRawPtr,
 }
 
 impl PtrProp {
@@ -85,6 +87,7 @@ impl PtrProp {
         Self::BoxDrop,
         Self::RcStrong,
         Self::RcWeak,
+        Self::RcRawPtr,
     ];
 
     /// Returns the JavaScript property name for this tag (e.g. `"$b"`).
@@ -113,6 +116,7 @@ impl PtrProp {
             Self::BoxDrop => "$d",
             Self::RcStrong => "$rc",
             Self::RcWeak => "$wc",
+            Self::RcRawPtr => "$rp",
         }
     }
 
@@ -142,6 +146,7 @@ impl PtrProp {
             "$d" => Self::BoxDrop,
             "$rc" => Self::RcStrong,
             "$wc" => Self::RcWeak,
+            "$rp" => Self::RcRawPtr,
             _ => return None,
         })
     }

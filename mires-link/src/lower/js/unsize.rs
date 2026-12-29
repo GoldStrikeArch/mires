@@ -676,24 +676,47 @@ impl JsCx<'_> {
         }
         // Check 1-element array wrap/unwrap BEFORE `unwrap_wrappers`: a single-field indirect
         // struct `S` would otherwise be peeled by `unwrap_wrappers` while `[MaybeUninit<S>; 1]`
-        // keeps array identity (`sole_field_with_arity` skips indirect elements).
+        // (or nested `[[MaybeUninit<S>; 1]; 1]`) keeps array identity (`sole_field_with_arity`
+        // skips indirect elements).
         if !table.is_zst(to_ty) {
-            if let Some(TypeKind::Array {
-                element: to_element,
-                length: 1,
-            }) = value::kind(table, table.peeled(to_ty))
-            {
-                if table.peeled(from_ty) == table.peeled(*to_element) {
-                    return Ok(Some(jsast::array(vec![value])));
+            let mut cur_to = to_ty;
+            let mut wrap_depth = 0usize;
+            while wrap_depth < 8 {
+                let Some(TypeKind::Array {
+                    element: to_element,
+                    length: 1,
+                }) = value::kind(table, table.peeled(cur_to))
+                else {
+                    break;
+                };
+                wrap_depth += 1;
+                cur_to = *to_element;
+                if table.peeled(from_ty) == table.peeled(cur_to) {
+                    let mut wrapped = value;
+                    for _ in 0..wrap_depth {
+                        wrapped = jsast::array(vec![wrapped]);
+                    }
+                    return Ok(Some(wrapped));
                 }
             }
-            if let Some(TypeKind::Array {
-                element: from_element,
-                length: 1,
-            }) = value::kind(table, table.peeled(from_ty))
-            {
-                if table.peeled(*from_element) == table.peeled(to_ty) {
-                    return Ok(Some(jsast::index(value, jsast::num(0))));
+            let mut cur_from = from_ty;
+            let mut unwrap_depth = 0usize;
+            while unwrap_depth < 8 {
+                let Some(TypeKind::Array {
+                    element: from_element,
+                    length: 1,
+                }) = value::kind(table, table.peeled(cur_from))
+                else {
+                    break;
+                };
+                unwrap_depth += 1;
+                cur_from = *from_element;
+                if table.peeled(cur_from) == table.peeled(to_ty) {
+                    let mut unwrapped = value;
+                    for _ in 0..unwrap_depth {
+                        unwrapped = jsast::index(unwrapped, jsast::num(0));
+                    }
+                    return Ok(Some(unwrapped));
                 }
             }
         }

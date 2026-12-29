@@ -501,6 +501,10 @@ struct Analysis {
     /// Dense flags for indirect bare locals that are borrowed and assigned more than once:
     /// subsequent writes overwrite in place so synthetic addresses stay stable.
     identity_preserved_locals: Vec<bool>,
+    /// Dense flags for indirect bare locals that are explicitly reference/pointer-borrowed and
+    /// whole-assigned inside a loop: if such a local is (or is later demoted to) a `Cell`,
+    /// `places.rs::cell_preserves_identity` will overwrite it in place, so `Move` must clone.
+    cell_loop_identity_locals: Vec<bool>,
     has_identity_preserved_locals: bool,
     /// Where the locals assembled field by field need a fresh container.
     assembly: super::assembly::Assembly,
@@ -512,6 +516,213 @@ struct Analysis {
     location_ty: Option<TypeId>,
     /// The id of `"copy_nonoverlapping"` in the interns, if interned (looked up on first use).
     copy_nonoverlapping: OnceCell<Option<StrId>>,
+}
+
+/// Whether an indirect non-ZST local type can participate in in-place identity preservation.
+fn is_identity_eligible_indirect_ty(table: &TypeTable, ty: TypeId) -> bool {
+    !table.is_zst(ty)
+        && matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                } | TypeKind::Tuple(_)
+                    | TypeKind::Array { .. }
+            )
+        )
+}
+
+/// Returns `true` if `local` can be whole-written twice along some CFG path without an intervening
+/// `StorageLive(local)` (e.g. `let mut slot;` declared outside a loop and assigned inside it).
+/// Loop-scoped bindings (`for ... { let x = ...; }`) execute `StorageLive(x)` on every cycle
+/// before writing `x`, so each iteration starts fresh storage and does not need to force a `Cell`.
+fn written_twice_without_storage_live(
+    blocks: &BlockTable,
+    succs: &[Vec<usize>],
+    local: LocalId,
+    is_arg: bool,
+) -> bool {
+    let n = blocks.len();
+    let mut kills_before_write = vec![false; n];
+    let mut has_write_before_kill = vec![false; n];
+    let mut ends_with_write = vec![false; n];
+    for (bb_idx, block) in blocks.iter().enumerate() {
+        let mut saw_write = false;
+        let mut saw_kill = false;
+        let mut live_write = false;
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(l) if *l == local => {
+                    if !saw_write {
+                        saw_kill = true;
+                    }
+                    live_write = false;
+                }
+                StatementKind::Assign { destination, .. }
+                    if destination.local == local && destination.projection.is_empty() =>
+                {
+                    if live_write {
+                        return true;
+                    }
+                    if !saw_kill {
+                        saw_write = true;
+                    }
+                    live_write = true;
+                }
+                StatementKind::SetDiscriminant { place, .. }
+                    if place.local == local && place.projection.is_empty() =>
+                {
+                    if live_write {
+                        return true;
+                    }
+                    if !saw_kill {
+                        saw_write = true;
+                    }
+                    live_write = true;
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Call(call) = &block.terminator {
+            if call.destination.local == local && call.destination.projection.is_empty() {
+                if live_write {
+                    return true;
+                }
+                if !saw_kill {
+                    saw_write = true;
+                }
+                live_write = true;
+            }
+        }
+        kills_before_write[bb_idx] = saw_kill;
+        has_write_before_kill[bb_idx] = saw_write;
+        ends_with_write[bb_idx] = live_write;
+    }
+
+    let mut visited = vec![false; n];
+    let mut work = Vec::new();
+    if is_arg && n > 0 {
+        visited[0] = true;
+        work.push(0usize);
+    }
+    for (bb_idx, &wrote) in ends_with_write.iter().enumerate() {
+        if wrote {
+            for &s in &succs[bb_idx] {
+                if !visited[s] {
+                    visited[s] = true;
+                    work.push(s);
+                }
+            }
+        }
+    }
+    while let Some(bb) = work.pop() {
+        if has_write_before_kill[bb] {
+            return true;
+        }
+        if kills_before_write[bb] {
+            continue;
+        }
+        for &s in &succs[bb] {
+            if !visited[s] {
+                visited[s] = true;
+                work.push(s);
+            }
+        }
+    }
+    false
+}
+
+struct LoopIdentityLocals {
+    identity_preserved: Vec<bool>,
+    cell_loop_identity: Vec<bool>,
+    force_cell: Vec<bool>,
+    any: bool,
+}
+
+/// Identifies explicitly reference/pointer-borrowed indirect locals whole-written inside a loop.
+/// Populates `cell_loop_identity` for all such locals (so any `Cell` demotion clones on `Move` to
+/// match `places.rs::cell_preserves_identity`), and marks `identity_preserved` + `force_cell` for
+/// those that can be overwritten across iterations without an intervening `StorageLive`.
+fn collect_loop_identity_locals(
+    blocks: &BlockTable,
+    locals: &LocalTable,
+    table: &TypeTable,
+    ref_borrowed_indirect_locals: &[bool],
+) -> LoopIdentityLocals {
+    let n_locals = locals.len();
+    let mut identity_preserved = vec![false; n_locals];
+    let mut cell_loop_identity = vec![false; n_locals];
+    let mut force_cell = vec![false; n_locals];
+    let succs: Vec<Vec<usize>> = (0..blocks.len())
+        .map(|i| {
+            let term = &blocks[BlockId(i as u32)].terminator;
+            let mut s: Vec<usize> = block_successors(term, BlockConstFold::None)
+                .into_iter()
+                .map(SsaBlockId::index)
+                .collect();
+            if let Some(unwind) = cleanup_target(term) {
+                s.push(unwind.0 as usize);
+            }
+            s
+        })
+        .collect();
+    let in_loop = crate::analysis::graph::cyclic_nodes(blocks.len(), |i| succs[i].clone());
+    let mut def_in_loop = vec![false; n_locals];
+    for (bb_idx, block) in blocks.iter().enumerate() {
+        if !in_loop[bb_idx] {
+            continue;
+        }
+        for statement in &block.statements {
+            match &statement.kind {
+                StatementKind::Assign { destination, .. } if destination.projection.is_empty() => {
+                    if let Some(slot) = def_in_loop.get_mut(destination.local.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                StatementKind::SetDiscriminant { place, .. } if place.projection.is_empty() => {
+                    if let Some(slot) = def_in_loop.get_mut(place.local.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Call(call) = &block.terminator {
+            if call.destination.projection.is_empty() {
+                if let Some(slot) = def_in_loop.get_mut(call.destination.local.0 as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    let mut any = false;
+    for (local_id, decl) in locals.iter_enumerated() {
+        let idx = local_id.0 as usize;
+        if !(ref_borrowed_indirect_locals[idx]
+            && def_in_loop[idx]
+            && is_identity_eligible_indirect_ty(table, decl.ty))
+        {
+            continue;
+        }
+        cell_loop_identity[idx] = true;
+        any = true;
+        if written_twice_without_storage_live(
+            blocks,
+            &succs,
+            local_id,
+            decl.role == LocalRole::Argument,
+        ) {
+            identity_preserved[idx] = true;
+            force_cell[idx] = true;
+        }
+    }
+    LoopIdentityLocals {
+        identity_preserved,
+        cell_loop_identity,
+        force_cell,
+        any,
+    }
 }
 
 /// First non-`Deref` field projection `(downcast, field, field_ty)` on `place`, if any.
@@ -533,9 +744,18 @@ impl Analysis {
         let locals = &fn_body.locals;
         let blocks = &fn_body.blocks;
         let n_locals = locals.len();
+        #[derive(Clone, Copy)]
+        enum PlaceBorrow {
+            None,
+            ExplicitRef,
+            DropOrProjection,
+        }
+
         let mut uses = vec![LocalUse::default(); n_locals];
         let mut borrowed_indirect_locals = vec![false; n_locals];
         let mut any_borrowed_indirect_local = false;
+        let mut ref_borrowed_indirect_locals = vec![false; n_locals];
+        let mut any_ref_borrowed_indirect_local = false;
         let mut borrowed_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> = BTreeSet::new();
         let mut written_single_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> =
             BTreeSet::new();
@@ -543,7 +763,7 @@ impl Analysis {
         let mut has_set_discriminant = false;
         let mut record_place = |uses: &mut Vec<LocalUse>,
                                 place: &Place,
-                                borrow: bool,
+                                borrow: PlaceBorrow,
                                 write: bool| {
             let local_idx = place.local.0 as usize;
             let Some(slot) = uses.get_mut(local_idx) else {
@@ -563,13 +783,17 @@ impl Analysis {
                     }
                 }
             }
-            if borrow {
+            if !matches!(borrow, PlaceBorrow::None) {
                 if names_the_local(place, locals, table) {
                     slot.bare_borrowed = true;
                     if let Some(local) = locals.get(place.local) {
                         if table.is_indirect(local.ty) {
                             borrowed_indirect_locals[local_idx] = true;
                             any_borrowed_indirect_local = true;
+                            if matches!(borrow, PlaceBorrow::ExplicitRef) {
+                                ref_borrowed_indirect_locals[local_idx] = true;
+                                any_ref_borrowed_indirect_local = true;
+                            }
                         }
                     }
                 }
@@ -584,12 +808,12 @@ impl Analysis {
             for statement in &block.statements {
                 match &statement.kind {
                     StatementKind::Assign { destination, value } => {
-                        record_place(&mut uses, destination, false, true);
+                        record_place(&mut uses, destination, PlaceBorrow::None, true);
                         match value {
                             Rvalue::Reference { place, .. }
                             | Rvalue::RawPointer { place, .. }
                             | Rvalue::Reborrow { place, .. } => {
-                                record_place(&mut uses, place, true, false);
+                                record_place(&mut uses, place, PlaceBorrow::ExplicitRef, false);
                             }
                             _ => {}
                         }
@@ -598,13 +822,20 @@ impl Analysis {
                         if !matches!(place.projection.first(), Some(Projection::Deref)) {
                             has_set_discriminant = true;
                         }
-                        record_place(&mut uses, place, !place.projection.is_empty(), true);
+                        let borrow = if !place.projection.is_empty() {
+                            PlaceBorrow::DropOrProjection
+                        } else {
+                            PlaceBorrow::None
+                        };
+                        record_place(&mut uses, place, borrow, true);
                     }
                     _ => {}
                 }
             }
             match &block.terminator {
-                Terminator::Call(call) => record_place(&mut uses, &call.destination, false, true),
+                Terminator::Call(call) => {
+                    record_place(&mut uses, &call.destination, PlaceBorrow::None, true);
+                }
                 Terminator::Drop { place, glue, .. } => {
                     if place.projection.is_empty() {
                         if let Some(slot) = uses.get_mut(place.local.0 as usize) {
@@ -612,7 +843,7 @@ impl Analysis {
                         }
                     }
                     if !matches!(glue, crate::jir::semantic::DropGlue::None) {
-                        record_place(&mut uses, place, true, false);
+                        record_place(&mut uses, place, PlaceBorrow::DropOrProjection, false);
                     }
                 }
                 _ => {}
@@ -633,26 +864,29 @@ impl Analysis {
                     })
                     .collect()
             };
-        let mut identity_preserved_locals = vec![false; n_locals];
-        let mut has_identity_preserved_locals = false;
+        let LoopIdentityLocals {
+            identity_preserved: mut identity_preserved_locals,
+            cell_loop_identity: cell_loop_identity_locals,
+            force_cell: force_loop_identity_cell,
+            any: mut has_identity_preserved_locals,
+        } = if any_ref_borrowed_indirect_local {
+            collect_loop_identity_locals(blocks, locals, table, &ref_borrowed_indirect_locals)
+        } else {
+            LoopIdentityLocals {
+                identity_preserved: vec![false; n_locals],
+                cell_loop_identity: vec![false; n_locals],
+                force_cell: vec![false; n_locals],
+                any: false,
+            }
+        };
         if any_borrowed_indirect_local {
             for (local_id, decl) in locals.iter_enumerated() {
                 let idx = local_id.0 as usize;
-                if !borrowed_indirect_locals[idx] {
+                if !borrowed_indirect_locals[idx] || identity_preserved_locals[idx] {
                     continue;
                 }
                 if uses[idx].defs + u32::from(decl.role == LocalRole::Argument) > 1
-                    && !table.is_zst(decl.ty)
-                    && matches!(
-                        table.get(table.peeled(decl.ty)).map(|d| &d.kind),
-                        Some(
-                            TypeKind::Adt {
-                                kind: AdtKind::Struct { .. },
-                                ..
-                            } | TypeKind::Tuple(_)
-                                | TypeKind::Array { .. }
-                        )
-                    )
+                    && is_identity_eligible_indirect_ty(table, decl.ty)
                 {
                     identity_preserved_locals[idx] = true;
                     has_identity_preserved_locals = true;
@@ -681,7 +915,9 @@ impl Analysis {
             if use_.bare_borrowed && !table.is_indirect(local.ty) {
                 cells[idx] = true;
                 boxed[idx] = true;
-            } else if use_.proj_defs > 0 && use_.defs == 0 && !is_arg {
+            } else if force_loop_identity_cell[idx]
+                || (use_.proj_defs > 0 && use_.defs == 0 && !is_arg)
+            {
                 cells[idx] = true;
             }
         }
@@ -696,6 +932,7 @@ impl Analysis {
             boxed,
             identity_preserved_fields,
             identity_preserved_locals,
+            cell_loop_identity_locals,
             has_identity_preserved_locals,
             assembly,
             references: RefCell::new(RefLookup::default()),
@@ -2210,43 +2447,10 @@ impl<'a> Builder<'a> {
                 });
                 return Ok(());
             }
-            if downcast.is_none()
-                && !self.table.crosses_transparent_union(place.ty)
-                && matches!(
-                    self.table.get(self.table.peeled(local_ty)).map(|d| &d.kind),
-                    Some(
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { .. },
-                            ..
-                        } | TypeKind::Tuple(_)
-                    )
-                )
-            {
-                let base = self.read_local(place.local);
-                let cur = self.op(
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field,
-                    },
-                    place.ty,
-                );
-                if let Ok(view_ty) = self.view_ty(place.ty, true) {
-                    let view = self.op(
-                        OpKind::BorrowView {
-                            root: Root::Value(cur),
-                            path: Vec::new(),
-                            mutable: true,
-                        },
-                        view_ty,
-                    );
-                    self.effect(OpKind::StoreThrough {
-                        ptr: view,
-                        v: value,
-                    });
-                    return Ok(());
-                }
-            }
+            // Fall through to `BorrowView { root, path: [Proj::Field], mutable: true }` +
+            // `StoreThrough` so field-flattening (`FlatFieldsPlan`), PEA, GVN, and DCE all see
+            // the mutation anchored to `place.local` while JS lowering preserves field identity
+            // when `place.local` is unflattened.
         }
         let root = self.root_of(place.local);
         let path = self.full_path(place);
@@ -2374,13 +2578,21 @@ impl<'a> Builder<'a> {
             OperandKind::Move(place) => {
                 let value = self.read_place(place)?;
                 let preserved = if place.projection.is_empty() {
+                    let idx = place.local.0 as usize;
                     self.analysis.has_identity_preserved_locals
-                        && self
+                        && (self
                             .analysis
                             .identity_preserved_locals
-                            .get(place.local.0 as usize)
+                            .get(idx)
                             .copied()
                             .unwrap_or(false)
+                            || (matches!(self.kinds[idx], LocalKind::Cell(_))
+                                && self
+                                    .analysis
+                                    .cell_loop_identity_locals
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(false)))
                 } else if !self.analysis.identity_preserved_fields.is_empty() {
                     let (downcast, field) = single_field(&place.projection);
                     field.is_some_and(|field| {

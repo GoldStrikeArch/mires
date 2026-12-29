@@ -528,7 +528,15 @@ function _ptr_eq_slow(a, b) {
       }
       while (typeof ub === "object" && ub !== null && globalThis.__rt._boxes !== null) {
         const slot = globalThis.__rt._boxes.get(ub);
-        if (slot === undefined || slot.$b === ub || slot.$b[slot.$o] !== ub || (_has_boxed && globalThis.__rt._boxed.has(slot.$b))) break;
+        if (
+          slot === undefined ||
+          slot.$b === ub ||
+          (slot.$b[slot.$o] !== ub &&
+            !(slot.$o === "$v" &&
+              slot.$b.$v === undefined &&
+              Object.prototype.hasOwnProperty.call(slot.$b, "$rc"))) ||
+          (_has_boxed && globalThis.__rt._boxed.has(slot.$b))
+        ) break;
         const blk = globalThis.__rt._blk_get(ub);
         const uStep = uInB ? 1 : (u.es !== undefined ? u.es : (u.evEs !== undefined ? u.evEs : (blk !== undefined ? blk.es : (ArrayBuffer.isView(ub) && ub.BYTES_PER_ELEMENT ? ub.BYTES_PER_ELEMENT : 1))));
         const curBytes = uInB ? uOff : (uOff * uStep) / flatMul;
@@ -560,7 +568,7 @@ function _ptr_eq_slow(a, b) {
   const resolveBare = (bare, other) => {
     let op = other;
     while (op.$pr !== undefined) op = op.$pr;
-    if (op.$f !== undefined && op.$s === undefined && op.$w === undefined && op.$b !== null && typeof op.$b === "object" && Object.prototype.hasOwnProperty.call(op.$b, op.$o) && op.$b[op.$o] === bare) {
+    if (op.$s === undefined && op.$w === undefined && op.$b !== null && typeof op.$b === "object" && (op.$f !== undefined || (op.$o === "$v" && Object.prototype.hasOwnProperty.call(op.$b, "$rc"))) && Object.prototype.hasOwnProperty.call(op.$b, op.$o) && op.$b[op.$o] === bare) {
       return true;
     }
     const ev = globalThis.__rt._element_view_of !== null ? globalThis.__rt._element_view_of.get(bare) : undefined;
@@ -571,7 +579,13 @@ function _ptr_eq_slow(a, b) {
     }
     if (globalThis.__rt._boxes !== null) {
       const slot = globalThis.__rt._boxes.get(bare);
-      if (slot !== undefined && slot.$b[slot.$o] === bare) {
+      if (
+        slot !== undefined &&
+        (slot.$b[slot.$o] === bare ||
+          (slot.$o === "$v" &&
+            slot.$b.$v === undefined &&
+            Object.prototype.hasOwnProperty.call(slot.$b, "$rc")))
+      ) {
         const block = globalThis.__rt._blk_get(slot.$b);
         return block !== undefined && block.es > 1 ? { $b: slot.$b, $o: slot.$o, $es: block.es } : slot;
       }
@@ -626,7 +640,15 @@ function _ptr_eq_slow(a, b) {
     const climbBoxes = (s, target) => {
       while (s.b !== target && typeof s.b === "object" && s.b !== null) {
         const slot = globalThis.__rt._boxes.get(s.b);
-        if (slot === undefined || slot.$b === s.b || slot.$b[slot.$o] !== s.b || (_has_boxed && globalThis.__rt._boxed.has(slot.$b))) break;
+        if (
+          slot === undefined ||
+          slot.$b === s.b ||
+          (slot.$b[slot.$o] !== s.b &&
+            !(slot.$o === "$v" &&
+              slot.$b.$v === undefined &&
+              Object.prototype.hasOwnProperty.call(slot.$b, "$rc"))) ||
+          (_has_boxed && globalThis.__rt._boxed.has(slot.$b))
+        ) break;
         const blk = globalThis.__rt._blk_get(s.b);
         const step = s.inB ? 1 : (s.es !== undefined ? s.es : (s.evEs !== undefined ? s.evEs : (blk !== undefined ? blk.es : (ArrayBuffer.isView(s.b) && s.b.BYTES_PER_ELEMENT ? s.b.BYTES_PER_ELEMENT : 1))));
         const curBytes = s.inB ? s.o : (s.o * step) / s.flat;
@@ -637,7 +659,7 @@ function _ptr_eq_slow(a, b) {
           const sBlk = globalThis.__rt._blk_get(slot.$b);
           const sStep = slot.$s !== undefined ? 1 : (sBlk !== undefined ? sBlk.es : (slot.$es !== undefined ? slot.$es : 1));
           s.o = curBytes + (typeof slot.$o === "number" ? slot.$o * sStep : 0);
-          s.key = undefined;
+          s.key = typeof slot.$o === "string" && curBytes === 0 ? slot.$o : undefined;
         }
         s.inB = true;
         s.hasBo = true;

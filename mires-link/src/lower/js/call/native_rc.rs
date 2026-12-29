@@ -1275,14 +1275,34 @@ fn resolve_native_rc_drop_glue_inner(
     }
 }
 
-fn cell_release_stmts(cell: &Expr) -> Vec<Stmt> {
-    vec![
-        jsast::assign_stmt(
-            jsast::AssignTarget::member(cell.clone(), RC_VAL),
-            jsast::undefined(),
-        ),
-        jsast::expr_stmt(native_rc_cell_dec_weak(cell.clone())),
-    ]
+fn cell_release_stmts(cell: &Expr, tombstone_unsized: bool) -> Vec<Stmt> {
+    if tombstone_unsized {
+        vec![
+            jsast::if_(
+                jsast::binary(
+                    BinOp::Gt,
+                    native_rc_cell_dec_weak(cell.clone()),
+                    jsast::num(0),
+                ),
+                vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::RcTombstone,
+                    vec![cell.clone()],
+                ))],
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(cell.clone(), RC_VAL),
+                jsast::undefined(),
+            ),
+        ]
+    } else {
+        vec![
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(cell.clone(), RC_VAL),
+                jsast::undefined(),
+            ),
+            jsast::expr_stmt(native_rc_cell_dec_weak(cell.clone())),
+        ]
+    }
 }
 
 /// `if ((c.$wc -= 1) > 0) { c.gc0 = undefined; c.gc1 = undefined; ... }` (or simply `c.$wc -= 1;`
@@ -1314,13 +1334,14 @@ fn release_stmts_for(
     cell: &Expr,
     intrusive_gc_keys: Option<&[String]>,
     count_observed: bool,
+    tombstone_unsized: bool,
 ) -> Vec<Stmt> {
     if !count_observed {
         return Vec::new();
     }
     match intrusive_gc_keys {
         Some(gc_keys) => intrusive_cell_release_stmts(cell, gc_keys),
-        None => cell_release_stmts(cell),
+        None => cell_release_stmts(cell, tombstone_unsized),
     }
 }
 
@@ -1328,11 +1349,12 @@ fn wrap_drop_with_release(
     cell: &Expr,
     intrusive_gc_keys: Option<&[String]>,
     count_observed: bool,
+    tombstone_unsized: bool,
     drop_stmts: Vec<Stmt>,
     track_panic_unwind: bool,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Vec<Stmt> {
-    let release = release_stmts_for(cell, intrusive_gc_keys, count_observed);
+    let release = release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized);
     if drop_stmts.is_empty() {
         return release;
     }
@@ -1343,7 +1365,8 @@ fn wrap_drop_with_release(
     if track_panic_unwind {
         let err_name = alloc_temp();
         let err_id = jsast::id(err_name.clone());
-        let mut handler = release_stmts_for(cell, intrusive_gc_keys, count_observed);
+        let mut handler =
+            release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized);
         handler.push(jsast::throw(err_id));
         body.push(Stmt::TryCatch {
             body: drop_stmts,
@@ -1470,7 +1493,7 @@ fn build_native_rc_drop_stmts_with_options(
 ) -> Option<Vec<Stmt>> {
     let track_unwind = plans.track_panic_unwind;
     let zero_branch = match pointee {
-        NativeRcPointee::Str => release_stmts_for(cell, None, count_observed),
+        NativeRcPointee::Str => release_stmts_for(cell, None, count_observed, true),
         NativeRcPointee::Sized {
             ty,
             indirect,
@@ -1483,7 +1506,7 @@ fn build_native_rc_drop_stmts_with_options(
             let intrusive_gc_keys = is_intrusive.then_some(gc_field_keys.as_slice());
             match resolve_native_rc_drop_glue_inner(table, plans, ty) {
                 NativeRcDropGlue::Noop => {
-                    release_stmts_for(cell, intrusive_gc_keys, count_observed)
+                    release_stmts_for(cell, intrusive_gc_keys, count_observed, false)
                 }
                 NativeRcDropGlue::Unavailable => return None,
                 NativeRcDropGlue::Call(glue) => {
@@ -1499,6 +1522,7 @@ fn build_native_rc_drop_stmts_with_options(
                         cell,
                         intrusive_gc_keys,
                         count_observed,
+                        false,
                         vec![drop_stmt],
                         track_unwind,
                         alloc_temp,
@@ -1512,7 +1536,7 @@ fn build_native_rc_drop_stmts_with_options(
             elem_indirect,
             ..
         } => match resolve_native_rc_drop_glue_inner(table, plans, elem_ty) {
-            NativeRcDropGlue::Noop => release_stmts_for(cell, None, count_observed),
+            NativeRcDropGlue::Noop => release_stmts_for(cell, None, count_observed, true),
             NativeRcDropGlue::Unavailable => return None,
             NativeRcDropGlue::Call(elem_glue) => build_native_rc_slice_drop_zero_branch(
                 carrier,
@@ -1532,7 +1556,7 @@ fn build_native_rc_drop_stmts_with_options(
                 alloc_temp,
             ),
         },
-        NativeRcPointee::Dyn if dyn_noop => release_stmts_for(cell, None, count_observed),
+        NativeRcPointee::Dyn if dyn_noop => release_stmts_for(cell, None, count_observed, true),
         NativeRcPointee::Dyn => {
             let m_name = alloc_temp();
             let m_id = jsast::id(m_name.clone());
@@ -1558,6 +1582,7 @@ fn build_native_rc_drop_stmts_with_options(
                 cell,
                 None,
                 count_observed,
+                true,
                 call_drop,
                 track_unwind,
                 alloc_temp,
@@ -1644,7 +1669,7 @@ fn build_native_rc_slice_drop_zero_branch(
                 )),
             ],
         ));
-        body.extend(release_stmts_for(cell, None, count_observed));
+        body.extend(release_stmts_for(cell, None, count_observed, true));
     } else {
         let err_name = alloc_temp();
         let err_id = jsast::id(err_name.clone());
@@ -1687,7 +1712,7 @@ fn build_native_rc_slice_drop_zero_branch(
                 },
             ],
         ));
-        body.extend(release_stmts_for(cell, None, count_observed));
+        body.extend(release_stmts_for(cell, None, count_observed, true));
         body.push(jsast::if_(
             pan_id,
             vec![
@@ -1790,13 +1815,12 @@ impl JsCx<'_> {
         stmts: &mut Vec<Stmt>,
     ) -> Expr {
         // `*const T` for sized non-ZST indirect `T` has `PointerForm::Slot`: emit a cached
-        // owned-field slot `{ $b: c, $o: "$v", $f: 1 }` on `c.$rp` so derefs read `p.$b[p.$o]`,
-        // `ptr_eq`/`addr` match `__rt.box(c.$v)` (from `&*r as *const T`), `Rc::as_ptr` and
-        // `Weak::as_ptr` share strict object identity even across `Rc::drop`, and `rc_raw_get`
-        // recovers `c` from both the slot itself and an erased `c.$v`.
+        // cell slot `{ $b: c, $o: "$v" }` on `c.$rp` (anchored permanently on `c` without `$f: 1`
+        // so `addr` / `ptr_eq` stay invariant across `new_cyclic` -> live -> `Rc::drop` ->
+        // `Weak::as_ptr`, matching `__rt.rc_bind(c)` / `__rt.box(c.$v)` by exact slot identity).
         let (b_k, k_id) = self.temp(rc_raw_sentinel_expr(
             c_id,
-            ptr::owned_field_slot(c_id.clone(), jsast::string(RC_VAL)),
+            ptr::slot(c_id.clone(), jsast::string(RC_VAL)),
         ));
         stmts.push(b_k);
         if needs_raw_map {
@@ -2214,6 +2238,7 @@ impl JsCx<'_> {
         let Some(NativeRcPointee::Sized {
             ty,
             zst,
+            indirect,
             field_keys,
             ..
         }) = self.classify_rc_ty(rc_ty)
@@ -2252,6 +2277,11 @@ impl JsCx<'_> {
             val_expr
         };
         let cell = rc_cell_literal(1.0, 1.0, stored);
+        let cell = if !zst && indirect && self.heap().needs_box_tracking(self.table, ty) {
+            shim_call(ShimHelper::RcBind, vec![cell])
+        } else {
+            cell
+        };
         Ok(Some(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(rc_ty, cell),
@@ -2303,6 +2333,14 @@ impl JsCx<'_> {
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
         let out = match pointee {
+            NativeRcPointee::Sized { ty, zst: true, .. } => {
+                if self.empty_zst_array_buf_expr(ty).is_some() {
+                    jsast::member(carrier, RC_VAL)
+                } else {
+                    let c_id = self.bind_ident_or_temp(carrier, &mut prelude);
+                    rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new()))
+                }
+            }
             NativeRcPointee::Sized {
                 ty,
                 indirect: true,
@@ -2678,11 +2716,28 @@ impl JsCx<'_> {
         } else {
             old_id.clone()
         };
-        let (b_fresh, fresh_id) = self.temp(rc_cell_literal(
-            1.0,
-            1.0,
-            jsast::member(old_cell.clone(), RC_VAL),
-        ));
+        let sized_indirect = matches!(
+            pointee,
+            NativeRcPointee::Sized {
+                indirect: true,
+                zst: false,
+                ..
+            }
+        );
+        let (b_fresh, fresh_id) = match &pointee {
+            NativeRcPointee::Sized {
+                indirect: false, ..
+            }
+            | NativeRcPointee::Sized { zst: true, .. } => self.temp(rc_cell_literal(
+                1.0,
+                1.0,
+                jsast::member(old_cell.clone(), RC_VAL),
+            )),
+            _ => self.temp(shim_call(
+                ShimHelper::RcDetachClone,
+                vec![old_cell.clone(), Expr::Bool(sized_indirect)],
+            )),
+        };
         stmts.push(b_fresh);
         stmts.push(jsast::assign_stmt(
             jsast::AssignTarget::member(old_cell.clone(), RC_STRONG),
@@ -2764,7 +2819,7 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
             jsast::num(0),
         ));
-        ok_stmts.extend(release_stmts_for(&c_id, intrusive_gc_keys, true));
+        ok_stmts.extend(release_stmts_for(&c_id, intrusive_gc_keys, true, false));
         ok_stmts.push(jsast::assign_stmt(
             jsast::AssignTarget::ident(out_name.clone()),
             ok_wrapped,
@@ -3362,24 +3417,13 @@ impl JsCx<'_> {
         if is_rc_cell_committed_for_pointee(self.table, self.plans, pointee_ty) {
             return Ok(None);
         }
-        // Fail closed when any global `Rc<T>` / `Arc<T>` for `pointee_ty` in this `TypeTable`
-        // was disqualified from `NativeRc` (e.g. layout-escape audit).
-        let peeled_pt = self.table.peeled(pointee_ty);
-        for desc in self.table.iter() {
-            if matches!(
-                desc.candidate(),
-                RepresentationCandidate::Rc | RepresentationCandidate::Arc
-            ) {
-                if let TypeKind::Adt { args, .. } = &desc.kind {
-                    if let Some(&arg0) = args.first() {
-                        if (arg0 == pointee_ty || self.table.peeled(arg0) == peeled_pt)
-                            && !self.heap().is_native_rc_ty(self.table, desc.id)
-                        {
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
+        // Fail closed when any global `Rc<T>` / `Arc<T>` / `Weak<T>` for `pointee_ty` anywhere
+        // in the program (including sibling CGUs) was disqualified from `NativeRc`.
+        if self
+            .heap()
+            .is_native_rc_pointee_disqualified(self.table, pointee_ty)
+        {
+            return Ok(None);
         }
         let Some(pointee) = classify_native_rc_pointee(
             self.table,
@@ -3487,6 +3531,7 @@ impl JsCx<'_> {
         let Some(NativeRcPointee::Sized {
             ty,
             zst,
+            indirect,
             field_keys,
             ..
         }) = self.classify_rc_ty(rc_ty)
@@ -3567,6 +3612,12 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(c_id.clone(), RC_VAL),
             stored,
         ));
+        if !zst && indirect && self.heap().needs_box_tracking(self.table, ty) {
+            prelude.push(jsast::expr_stmt(shim_call(
+                ShimHelper::RcBind,
+                vec![c_id.clone()],
+            )));
+        }
         prelude.push(jsast::assign_stmt(
             jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
             jsast::num(1),
@@ -4751,7 +4802,7 @@ mod tests {
              const pInd = live_ind_elided(cInd);\n\
              assert.strictEqual(pInd.$b, cInd);\n\
              assert.strictEqual(pInd.$o, '$v');\n\
-             assert.strictEqual(pInd.$f, 1);\n\
+             assert.strictEqual(pInd.$f, undefined);\n\
              assert.strictEqual(pInd.$b[pInd.$o], payload);\n\
              assert.strictEqual(weak_ind_elided(cInd), pInd, 'Weak::as_ptr must match Rc::as_ptr for indirect payload');\n\
              assert.strictEqual(cInd.$rc, 1, 'into_raw/as_ptr must never decrement $rc');\n\

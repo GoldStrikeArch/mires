@@ -51,7 +51,7 @@ pub(crate) const ENV_LEAF_FASTPATH: &str = "MIRES_LEAF_FASTPATH";
 /// taking precedence over [`ENV_LEAF_FASTPATH`].
 pub(crate) const ENV_NO_LEAF_FASTPATH: &str = "MIRES_NO_LEAF_FASTPATH";
 
-const LEAF_PLAN_SCHEMA: u32 = 6;
+const LEAF_PLAN_SCHEMA: u32 = 7;
 const LEAF_CACHE_DIR_NAME: &str = "mires-leaf-cache";
 const CARGO_LOCK_FILE_NAME: &str = ".cargo-lock";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
@@ -610,9 +610,6 @@ where
 {
     let mut out = BTreeMap::new();
     for (k, v) in vars {
-        if v.is_empty() {
-            continue;
-        }
         if let Some(ks) = k.to_str() {
             if matches!(
                 ks,
@@ -1136,7 +1133,14 @@ fn env_deps_still_match(
     live_env: LiveEnvSource<'_>,
 ) -> bool {
     for (key, expected) in env_deps {
-        let actual = if let Some(val) = plan_env.get(key) {
+        // User-controlled `MIRES_*` env vars are mirrored into `plan_env` when set (including
+        // empty strings), so always validate them against the live process env. Other `plan_env`
+        // entries (such as Cargo-injected `CARGO_PKG_*` or `.cargo/config.toml` `[env] force = true`
+        // vars, whose outer env values are separately hashed by `cargo_injected_outer_env`) keep
+        // `plan_env` precedence.
+        let actual = if key.starts_with("MIRES_") {
+            read_live_env_value(key, live_env)
+        } else if let Some(val) = plan_env.get(key) {
             LiveEnvValue::Utf8(val.clone())
         } else {
             read_live_env_value(key, live_env)
@@ -2969,10 +2973,20 @@ fn collect_dep_stamps(
 ) -> Option<(Vec<LeafPathStamp>, Vec<LeafPathStamp>)> {
     let mut non_leaf: BTreeMap<PathBuf, LeafPathStamp> = BTreeMap::new();
     let mut leaf: BTreeMap<PathBuf, LeafPathStamp> = BTreeMap::new();
+    let dep_info_canons: BTreeSet<PathBuf> = dep_info_paths
+        .iter()
+        .map(|raw_dep| canonicalize_clean(&resolve_against_base(raw_dep, cwd)))
+        .collect();
 
     for path in dep_files {
         let canon = canonicalize_clean(path);
-        if leaf_scope.owns(&canon) || manifest_paths.contains(&canon) {
+        // Only skip `leaf_scope.owns(&canon)` from `non_leaf` when this leaf target's own `.d`
+        // (`dep_info_canons`) actually includes it; a `--bin` target depending on the same
+        // package's `src/lib.rs` does NOT list `src/lib.rs` in its own `.d`, so `src/lib.rs`
+        // must remain in `non_leaf` to force a Cargo rebuild when edited.
+        if manifest_paths.contains(&canon)
+            || (leaf_scope.owns(&canon) && dep_info_canons.contains(&canon))
+        {
             continue;
         }
         let meta = fs::metadata(&canon).ok()?;
@@ -7015,6 +7029,117 @@ force = true
                 LeafReplayOutcome::Miss(_)
             ),
             "editing included config under invocation_cwd must invalidate replay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaf_replay_distinguishes_empty_mires_env_and_invalidates_bin_on_same_package_lib_edit() {
+        let fx = setup_mock_replay_fixture("cargo-mires-env-and-ownlib");
+
+        // 1. Empty string `MIRES_NATIVE_RC=""` vs unset must hash differently in plan keys AND
+        //    validate strictly against live env.
+        let unset_env: Vec<(OsString, OsString)> = Vec::new();
+        let empty_env: Vec<(OsString, OsString)> =
+            vec![(OsString::from("MIRES_NATIVE_RC"), OsString::new())];
+        assert_ne!(
+            collect_key_affecting_env_from(unset_env),
+            collect_key_affecting_env_from(empty_env),
+            "empty MIRES_* env var must remain distinct from unset"
+        );
+
+        // 2. Review A regression: a `--bin` target in the same package as `src/lib.rs` compiles
+        //    `src/lib.rs` as a separate crate, so `src/lib.rs` is NOT listed in the bin's own
+        //    `.d` dep-info even though it lives under the package's `src/` dir. Editing
+        //    `src/lib.rs` MUST invalidate the bin's leaf replay cache!
+        let app_dir = fx.root.join("crates").join("app");
+        let bin_dir = app_dir.join("src").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_rs = bin_dir.join("app_cli.rs");
+        fs::write(&bin_rs, "fn main() { let _ = app::answer(); }\n").unwrap();
+        settle_file_mtime(&bin_rs);
+
+        let own_lib_rs = app_dir.join("src").join("lib.rs");
+        fs::write(&own_lib_rs, "pub fn answer() -> u32 { 1 }\n").unwrap();
+        settle_file_mtime(&own_lib_rs);
+
+        // Simulate a bin compile whose `.d` lists ONLY `src/bin/app_cli.rs` (not `src/lib.rs`),
+        // while `dep_files` includes `src/lib.rs` via the separate lib crate compilation.
+        let mut ctx = fx.ctx.clone();
+        ctx.dep_files = vec![bin_rs.clone(), own_lib_rs.clone()];
+        let mut capture: WrapperLeafCapture =
+            serde_json::from_slice(&fs::read(&fx.capture_path).unwrap()).unwrap();
+        for arg in &mut capture.argv {
+            if arg.ends_with("crates/app/src/lib.rs") {
+                *arg = bin_rs.to_string_lossy().into_owned();
+            }
+        }
+        let dep_info_path = fx.root.join("target").join("app-bin.d");
+        fs::write(
+            &dep_info_path,
+            format!(
+                "{}: {}\n\n# env-dep:APP_MODE=dev\n",
+                dep_info_path.display(),
+                bin_rs.display()
+            ),
+        )
+        .unwrap();
+        capture.dep_info_path = Some(dep_info_path);
+        let bin_capture = fx.root.join("bin-capture.json");
+        wrapper::write_wrapper_leaf_capture(&bin_capture, &capture);
+
+        let id = LeafReplayIdentity {
+            ctx: &ctx,
+            cargo: &fx.cargo,
+            toolchain: &fx.toolchain,
+            target_dir: &ctx.target_directory,
+            invocation_cwd: &ctx.workspace_root,
+            build_fp: "b-ownlib",
+            link_fp: "l-ownlib",
+            react_report: false,
+            verbose: false,
+        };
+        let (key, plan_path) = compute_plan_key_and_path(&id).expect("bin plan key");
+        let live_env = BTreeMap::from([("APP_MODE".to_owned(), "dev".to_owned())]);
+        assert!(record_leaf_plan_with_env(
+            &id,
+            &key,
+            &plan_path,
+            &bin_capture,
+            &fx.uplifted,
+            Some(&ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env),
+        ));
+
+        // Unchanged -> Hit.
+        assert!(matches!(
+            try_replay_at(
+                &id,
+                &key,
+                &plan_path,
+                None,
+                SystemTime::now(),
+                Some(&live_env),
+            ),
+            LeafReplayOutcome::Hit { .. }
+        ));
+
+        // Edit same-package `src/lib.rs` -> MUST Miss so Cargo recompiles the lib crate!
+        fs::write(&own_lib_rs, "pub fn answer() -> u32 { 2 }\n").unwrap();
+        assert!(
+            matches!(
+                try_replay_at(
+                    &id,
+                    &key,
+                    &plan_path,
+                    None,
+                    SystemTime::now(),
+                    Some(&live_env),
+                ),
+                LeafReplayOutcome::Miss(_)
+            ),
+            "editing same-package src/lib.rs must invalidate --bin leaf replay"
         );
     }
 }

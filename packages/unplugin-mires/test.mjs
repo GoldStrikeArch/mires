@@ -6997,3 +6997,136 @@ test("DEFAULT_DEBOUNCE_MS is 15ms and Vite plugin coalesces rapid edits quickly 
     tmp.cleanup();
   }
 });
+
+test("Cargo.toml use-client = false (report.use_client = 'off') suppresses use client in core loadModule and turbopack-loader", async () => {
+  const tmp = makeTempWorkspace("use-client-off-");
+  try {
+    const srcDir = path.join(tmp.dir, "src");
+    const outDir = path.join(tmp.dir, "target", "mires");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const rsFile = path.join(srcDir, "lib.rs");
+    fs.writeFileSync(rsFile, "pub fn Counter() {}\n", "utf8");
+    const programPath = path.join(outDir, "app.mjs");
+    const reactModuleCode =
+      'import { createElement } from "react";\nexport function Counter() { return createElement("div", null, "hi"); }\n';
+    fs.writeFileSync(programPath, reactModuleCode, "utf8");
+
+    const report = {
+      program: programPath,
+      exports: ["Counter"],
+      entries: {},
+      dep_files: [rsFile],
+      use_client: "off",
+    };
+
+    // 1. Core `createMiresBuildSession` / `loadModule` (used by Webpack/Vite/Rollup/esbuild/Bun):
+    //    even with `useClientDefault: "auto"`, `report.use_client = "off"` must NOT prepend `"use client";`.
+    const sessionAutoDefault = createMiresBuildSession({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      useClientDefault: "auto",
+      execBuild: async () => report,
+    });
+    await sessionAutoDefault.ensureBuilt();
+    const loadedOff = await sessionAutoDefault.loadModule(programPath);
+    assert.ok(
+      !loadedOff.code.includes('"use client"'),
+      `expected Cargo.toml use-client=false (report.use_client="off") to suppress use client:\n${loadedOff.code}`
+    );
+
+    // Explicit `useClient: true` option still overrides `report.use_client = "off"`.
+    const sessionExplicitTrue = createMiresBuildSession({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      useClient: true,
+      execBuild: async () => report,
+    });
+    await sessionExplicitTrue.ensureBuilt();
+    const loadedExplicit = await sessionExplicitTrue.loadModule(programPath);
+    assert.ok(
+      loadedExplicit.code.startsWith('"use client";\n'),
+      `explicit useClient: true must override report.use_client="off":\n${loadedExplicit.code}`
+    );
+
+    // 2. Next.js Turbopack (`getMiresTurbopackConfig` + `turbopack-loader.cjs`), including dev fallback on error:
+    const mockBin = path.join(tmp.dir, "mock-cargo-mires.mjs");
+    const failFlag = path.join(tmp.dir, "should-fail");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const failFlag = ${JSON.stringify(failFlag)};`,
+        `const report = ${JSON.stringify(report)};`,
+        "if (fs.existsSync(failFlag)) { process.stderr.write('error[E0308]: mismatched types\\n'); process.exit(1); }",
+        "process.stdout.write(JSON.stringify(report));",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboCfg = getMiresTurbopackConfig({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const entrySentinelAbs = path.resolve(tmp.dir, turboCfg.resolveAlias["virtual:mires"]);
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoader = require(
+      path.isAbsolute(ruleLoader.loader)
+        ? ruleLoader.loader
+        : path.resolve(tmp.dir, ruleLoader.loader)
+    );
+
+    let loadedTurbo = null;
+    turboLoader.call(
+      {
+        resourcePath: entrySentinelAbs,
+        getOptions: () => ruleLoader.options,
+        addDependency: () => {},
+        addContextDependency: () => {},
+        callback: (err, code) => {
+          if (err) throw err;
+          loadedTurbo = code;
+        },
+      },
+      fs.readFileSync(entrySentinelAbs, "utf8")
+    );
+    assert.ok(
+      !loadedTurbo.includes('"use client"'),
+      `turbopack-loader must honor report.use_client="off":\n${loadedTurbo}`
+    );
+
+    // Trigger dev compile error fallback and verify fallback code ALSO respects `prevGoodReport.use_client = "off"`.
+    const nextMtime = new Date(Date.now() + 2000);
+    fs.writeFileSync(failFlag, "1", "utf8");
+    fs.writeFileSync(rsFile, "pub fn Counter() { broken }\n", "utf8");
+    fs.utimesSync(rsFile, nextMtime, nextMtime);
+    let emittedErr = null;
+    let fallbackTurbo = null;
+    turboLoader.call(
+      {
+        resourcePath: entrySentinelAbs,
+        mode: "development",
+        getOptions: () => ruleLoader.options,
+        addDependency: () => {},
+        addContextDependency: () => {},
+        emitError: (e) => {
+          emittedErr = e;
+        },
+        callback: (err, code) => {
+          if (err) throw err;
+          fallbackTurbo = code;
+        },
+      },
+      fs.readFileSync(entrySentinelAbs, "utf8")
+    );
+    assert.ok(emittedErr instanceof Error, "expected emitError on failed rebuild");
+    assert.ok(
+      typeof fallbackTurbo === "string" && !fallbackTurbo.includes('"use client"'),
+      `turbopack-loader dev fallback must honor prevGoodReport.use_client="off":\n${fallbackTurbo}`
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});

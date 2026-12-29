@@ -433,6 +433,7 @@ fn hash_heap_plan_ext(hasher: &mut Hasher128, ext: Option<&HeapPlanExt>) {
                 NativeRcPlan {
                     raw_map_handles,
                     count_observed_handles,
+                    disqualified_pointees,
                 },
             intrusive_native_rc_types,
             intrusive_native_rc_pointees,
@@ -446,6 +447,7 @@ fn hash_heap_plan_ext(hasher: &mut Hasher128, ext: Option<&HeapPlanExt>) {
                 rc_retyped,
                 raw_map_handles,
                 count_observed_handles,
+                disqualified_pointees,
             ] {
                 match ts {
                     TrackedSet::All => hasher.write(&[1]),

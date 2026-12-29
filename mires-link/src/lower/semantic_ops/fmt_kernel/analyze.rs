@@ -348,7 +348,7 @@ fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Si
 
     let (template_value, template_bytes) = view.const_bytes_root(template)?;
     let (pieces, specs) = decode_template(&template_bytes)?;
-    let (elements, list_spine) = view.list_elements(list)?;
+    let (elements, list_spine, dead_cells) = view.list_elements_with_cells(list)?;
     spine.extend(list_spine);
     if specs.len() != elements.len() || pieces.len() != elements.len() + 1 {
         return None;
@@ -444,6 +444,7 @@ fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Si
         renames,
         dead_derefs,
         dead_block_params,
+        dead_cells,
         args,
         callees,
     })

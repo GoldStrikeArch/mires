@@ -20,7 +20,8 @@ use crate::opt::cfg::Cfg;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
 use super::super::analysis::{
-    eq_class_of_with_rcfree, match_react_element_objlit, EqClass, ProgramReactFacts,
+    eq_class_of_with_rcfree, is_react_element_ctor_call, match_react_element_objlit, EqClass,
+    ProgramReactFacts,
 };
 use super::super::callbacks::static_str_of;
 use super::super::common::{
@@ -1576,7 +1577,7 @@ fn detect_nested_list_plan(
         func,
         interns,
         heap,
-        committed_rcfree,
+        env.facts,
         &du,
         &mut_info,
         &post_blocks,
@@ -1668,7 +1669,7 @@ fn collect_callee_call_extra_deps(
             func,
             interns,
             heap,
-            committed_rcfree,
+            env.facts,
             du,
             mut_info,
             post_blocks,
@@ -1987,7 +1988,7 @@ fn detect_nested_inline_loop_plan(
         func,
         interns,
         heap,
-        committed_rcfree,
+        env.facts,
         du,
         &mut_info,
         &post_blocks,
@@ -2097,7 +2098,7 @@ fn detect_nested_inline_loop_plan(
             func,
             interns,
             heap,
-            committed_rcfree,
+            env.facts,
             du,
             &mut_info,
             &post_blocks,
@@ -2430,7 +2431,7 @@ fn verify_vec_src_readonly_in_post(
     func: &Func,
     interns: &Interns,
     heap: &HeapPlan,
-    committed_rcfree: &BTreeSet<TypeId>,
+    facts: &ProgramReactFacts,
     du: &DefsAndUses,
     mut_info: &FuncMutInfo,
     post_blocks: &BTreeSet<RBlockId>,
@@ -2438,6 +2439,7 @@ fn verify_vec_src_readonly_in_post(
     exit_bb: Option<RBlockId>,
     vec_src: NestedVecSrc,
 ) -> bool {
+    let committed_rcfree = &facts.committed_rcfree;
     let is_post_loc = |b: RBlockId, o: usize| {
         if let Some((sb, so, _)) = entry_split {
             if b == sb {
@@ -2487,6 +2489,9 @@ fn verify_vec_src_readonly_in_post(
                         ..
                     } if *cc == c => {
                         saw_post_use = true;
+                        if let Some(res) = op.result {
+                            alias_work.push(res);
+                        }
                     }
                     OpKind::Drop { .. } => {}
                     _ => return false,
@@ -2547,7 +2552,11 @@ fn verify_vec_src_readonly_in_post(
                 }
                 OpKind::BorrowView { mutable: false, .. }
                 | OpKind::RawView { mutable: false, .. }
-                | OpKind::SliceView { .. } => {}
+                | OpKind::SliceView { .. } => {
+                    if let Some(res) = op.result {
+                        alias_work.push(res);
+                    }
+                }
                 OpKind::Aggregate { .. } => {
                     if let Some(res) = op.result {
                         alias_work.push(res);
@@ -2562,23 +2571,24 @@ fn verify_vec_src_readonly_in_post(
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::Erase
                                 | HostIntrinsic::Read
+                                | HostIntrinsic::ObjLit
+                                | HostIntrinsic::ArrLit
                         )
                     );
+                    let is_elem_ctor =
+                        is_react_element_ctor_call(op, interns, &facts.element_ctors);
                     let is_non_receiver_prop_val = matches!(
                         intrinsic,
                         Some(HostIntrinsic::PropSet | HostIntrinsic::SlotSet)
                     ) && args.first() != Some(&v);
                     let is_safe_call = is_direct_js_alias
+                        || is_elem_ctor
                         || is_non_receiver_prop_val
-                        || matches!(
-                            intrinsic,
-                            Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
-                        )
                         || is_jsx_element_creation_call(op, interns);
                     if !is_safe_call {
                         return false;
                     }
-                    if is_direct_js_alias {
+                    if is_direct_js_alias || is_elem_ctor {
                         if let Some(res) = op.result {
                             alias_work.push(res);
                         }
@@ -2624,7 +2634,7 @@ fn verify_indirect_dep_readonly_in_post(
     func: &Func,
     interns: &Interns,
     heap: &HeapPlan,
-    committed_rcfree: &BTreeSet<TypeId>,
+    facts: &ProgramReactFacts,
     du: &DefsAndUses,
     mut_info: &FuncMutInfo,
     post_blocks: &BTreeSet<RBlockId>,
@@ -2632,6 +2642,7 @@ fn verify_indirect_dep_readonly_in_post(
     entry_split: Option<(RBlockId, usize, bool)>,
     root_val: ValueId,
 ) -> bool {
+    let committed_rcfree = &facts.committed_rcfree;
     let is_post_loc = |b: RBlockId, o: usize| {
         if let Some((sb, so, _)) = entry_split {
             if b == sb {
@@ -2708,10 +2719,14 @@ fn verify_indirect_dep_readonly_in_post(
                         }
                     }
                 }
-                OpKind::Discriminant(_)
-                | OpKind::BorrowView { mutable: false, .. }
+                OpKind::Discriminant(_) => {}
+                OpKind::BorrowView { mutable: false, .. }
                 | OpKind::RawView { mutable: false, .. }
-                | OpKind::SliceView { .. } => {}
+                | OpKind::SliceView { .. } => {
+                    if let Some(res) = op.result {
+                        alias_work.push(res);
+                    }
+                }
                 OpKind::Call { args, .. } => {
                     let intrinsic = call_host_intrinsic(op, interns);
                     let is_direct_js_alias = matches!(
@@ -2721,25 +2736,26 @@ fn verify_indirect_dep_readonly_in_post(
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::Erase
                                 | HostIntrinsic::Read
+                                | HostIntrinsic::ObjLit
+                                | HostIntrinsic::ArrLit
                         )
                     );
+                    let is_elem_ctor =
+                        is_react_element_ctor_call(op, interns, &facts.element_ctors);
                     let is_non_receiver_prop_val = matches!(
                         intrinsic,
                         Some(HostIntrinsic::PropSet | HostIntrinsic::SlotSet)
                     ) && args.first() != Some(&v);
                     let is_safe_call = is_direct_js_alias
+                        || is_elem_ctor
                         || is_non_receiver_prop_val
-                        || matches!(
-                            intrinsic,
-                            Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
-                        )
                         || is_jsx_element_creation_call(op, interns)
                         || decode_extern_desc(op, interns)
                             .is_some_and(|d| is_read_only_extern_desc(&d));
                     if !is_safe_call {
                         return false;
                     }
-                    if is_direct_js_alias {
+                    if is_direct_js_alias || is_elem_ctor {
                         if let Some(res) = op.result {
                             alias_work.push(res);
                         }

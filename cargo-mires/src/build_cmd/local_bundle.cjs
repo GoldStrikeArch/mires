@@ -322,10 +322,22 @@ function extractStaticCjsExportNames(filePath) {
     }
   }
 
-  // `module.exports = { foo, bar: ... }`
-  const objAssignRe = /\bmodule\.exports\s*=\s*\{([\s\S]*?)\}/g;
-  while ((m = objAssignRe.exec(stripped)) !== null) {
-    const body = m[1];
+  // `module.exports = { foo, bar: ... }` — scan with balanced braces so nested `{}` in methods
+  // or nested object literals do not truncate the export object prematurely.
+  const objAssignStartRe = /\bmodule\.exports\s*=\s*\{/g;
+  while ((m = objAssignStartRe.exec(stripped)) !== null) {
+    const bodyStart = m.index + m[0].length;
+    let scanDepth = 1;
+    let scanIdx = bodyStart;
+    while (scanIdx < stripped.length && scanDepth > 0) {
+      const ch = stripped[scanIdx];
+      if (ch === "{") scanDepth += 1;
+      else if (ch === "}") scanDepth -= 1;
+      scanIdx += 1;
+    }
+    if (scanDepth !== 0) continue;
+    const body = stripped.slice(bodyStart, scanIdx - 1);
+    objAssignStartRe.lastIndex = scanIdx;
     let depth = 0;
     let token = "";
     const parts = [];

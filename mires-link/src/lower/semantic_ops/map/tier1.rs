@@ -136,12 +136,80 @@ fn emit_tier1_drop_loop(
         vec![jsast::ret_void()],
     ));
     stmts.push(jsast::const_("$nmc", jsast::member(map_expr.clone(), "c")));
-    stmts.push(jsast::const_("$nmv", jsast::member(map_expr.clone(), "v")));
     stmts.push(jsast::const_(
         "$nmn",
         jsast::member(jsast::id("$nmc"), "length"),
     ));
     stmts.push(jsast::let_("$nmi", start_idx));
+    if v_desc.layout.is_zst() {
+        // ZST values have `m.v === null` (`Tier1ValKind::None`); never index `m.v`. Count live
+        // slots, clear the map if requested, and invoke drop glue with a dangling aligned ZST ptr.
+        stmts.push(jsast::let_("$nmk", jsast::num(0)));
+        stmts.push(jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("$nmi"), jsast::id("$nmn")),
+            vec![
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::Ge,
+                        jsast::index(jsast::id("$nmc"), jsast::id("$nmi")),
+                        jsast::num(128),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Add,
+                        jsast::AssignTarget::ident("$nmk"),
+                        jsast::num(1),
+                    ))],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident("$nmi"),
+                    jsast::num(1),
+                )),
+            ],
+        ));
+        if clear_map {
+            stmts.push(jsast::expr_stmt(emit_rt_call(
+                helpers,
+                ShimHelper::T1Clear,
+                vec![map_expr, jsast::boolean(layout.val.is_js_array())],
+            )));
+        }
+        stmts.push(jsast::let_("$nmj", jsast::num(0)));
+        let make_loop = || {
+            jsast::while_(
+                jsast::binary(BinOp::Lt, jsast::id("$nmj"), jsast::id("$nmk")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("$nmj"),
+                        jsast::binary(BinOp::Add, jsast::id("$nmj"), jsast::num(1)),
+                    ),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id(glue.as_str()),
+                        vec![zst_ref_expr(v_desc)],
+                    )),
+                ],
+            )
+        };
+        stmts.push(Stmt::TryCatch {
+            body: vec![make_loop()],
+            binding: "$nme".to_owned(),
+            handler: vec![
+                Stmt::TryCatch {
+                    body: vec![make_loop()],
+                    binding: "$nme2".to_owned(),
+                    handler: vec![jsast::expr_stmt(emit_rt_call(
+                        helpers,
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("panic in a destructor during cleanup")],
+                    ))],
+                },
+                jsast::throw(jsast::id("$nme")),
+            ],
+        });
+        stmts.push(jsast::ret_void());
+        return stmts;
+    }
+    stmts.push(jsast::const_("$nmv", jsast::member(map_expr.clone(), "v")));
     let mut snap_body = vec![
         jsast::const_("$nma", jsast::array(vec![])),
         jsast::while_(
@@ -331,7 +399,7 @@ pub(super) fn emit_tier1_op(
                 )));
                 return Ok(stmts);
             }
-            let Some((_, v_desc)) = validated.val else {
+            let Some((raw_v_ty, v_desc)) = validated.val else {
                 return Err(SemanticDecline::UnknownElementLayout);
             };
             let clone_cfg = MapLowerConfig {
@@ -342,7 +410,7 @@ pub(super) fn emit_tier1_op(
                 },
                 preserve_key: false,
             };
-            let val_kind = classify_clone_val(cx, v_desc, clone_cfg, proofs)
+            let val_kind = classify_clone_val(cx, raw_v_ty, v_desc, clone_cfg, proofs)
                 .ok_or(SemanticDecline::WrongArgumentType(0))?;
             if let (CloneValKind::Plan(ValueClonePlan::CallFn { .. }), Some(glue)) =
                 (&val_kind, cx.element_glue)
@@ -1184,7 +1252,9 @@ pub(super) fn emit_tier1_aux_op(
         HashAuxOp::IterDrop(family) => {
             if matches!(
                 family,
-                HashIterFamily::MapIntoIter | HashIterFamily::MapIntoValues
+                HashIterFamily::MapIntoIter
+                    | HashIterFamily::MapIntoValues
+                    | HashIterFamily::MapIntoKeys
             ) && !validated.trivially_nonthrowing_drop
             {
                 let Some((_, v_desc)) = validated.val else {
@@ -1341,9 +1411,46 @@ pub(super) fn emit_tier1_aux_op(
                     let owned_v = tier1_val_owned(m, i, v_desc);
                     jsast::array(vec![owned_k, owned_v])
                 }
-                HashIterFamily::MapIntoKeys | HashIterFamily::SetIntoIter => {
-                    tier1_key_owned(cx, m, i, &validated, layout)?
+                HashIterFamily::MapIntoKeys => {
+                    let owned_k = tier1_key_owned(cx, m.clone(), i.clone(), &validated, layout)?;
+                    if !validated.trivially_nonthrowing_drop {
+                        let Some((_, v_desc)) = validated.val else {
+                            return Err(SemanticDecline::UnknownElementLayout);
+                        };
+                        let glue = cx
+                            .element_glue
+                            .ok_or(SemanticDecline::ElementDropRequired)?;
+                        refs.insert(glue.clone());
+                        stmts.push(jsast::const_("$nk", owned_k));
+                        let drop_arg = if v_desc.layout.is_zst() {
+                            zst_ref_expr(v_desc)
+                        } else {
+                            stmts.push(jsast::const_(
+                                "$nv",
+                                jsast::index(jsast::member(m.clone(), "v"), i.clone()),
+                            ));
+                            if layout.val.is_js_array() {
+                                stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::index(jsast::member(m, "v"), i),
+                                    jsast::undefined(),
+                                ));
+                            }
+                            if v_desc.js.is_indirect {
+                                jsast::id("$nv")
+                            } else {
+                                ptr::slot(jsast::array(vec![jsast::id("$nv")]), jsast::num(0))
+                            }
+                        };
+                        stmts.push(jsast::expr_stmt(jsast::call(
+                            jsast::id(glue.as_str()),
+                            vec![drop_arg],
+                        )));
+                        jsast::id("$nk")
+                    } else {
+                        owned_k
+                    }
                 }
+                HashIterFamily::SetIntoIter => tier1_key_owned(cx, m, i, &validated, layout)?,
                 HashIterFamily::MapIntoValues => {
                     let (_, v_desc) = validated.val.expect("checked above");
                     tier1_val_owned(m, i, v_desc)
@@ -2029,12 +2136,74 @@ fn emit_i64_drop_loop(
         vec![jsast::ret_void()],
     ));
     stmts.push(jsast::const_("$nmc", jsast::member(map_expr.clone(), "c")));
-    stmts.push(jsast::const_("$nmv", jsast::member(map_expr.clone(), "v")));
     stmts.push(jsast::const_(
         "$nmn",
         jsast::member(jsast::id("$nmc"), "length"),
     ));
     stmts.push(jsast::let_("$nmi", start_idx));
+    if v_desc.layout.is_zst() {
+        stmts.push(jsast::let_("$nmk", jsast::num(0)));
+        stmts.push(jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("$nmi"), jsast::id("$nmn")),
+            vec![
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::Ge,
+                        jsast::index(jsast::id("$nmc"), jsast::id("$nmi")),
+                        jsast::num(128),
+                    ),
+                    vec![jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Add,
+                        jsast::AssignTarget::ident("$nmk"),
+                        jsast::num(1),
+                    ))],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident("$nmi"),
+                    jsast::num(1),
+                )),
+            ],
+        ));
+        if clear_map {
+            stmts.extend(emit_i64_clear_stmts(map_expr, val));
+        }
+        stmts.push(jsast::let_("$nmj", jsast::num(0)));
+        let make_loop = || {
+            jsast::while_(
+                jsast::binary(BinOp::Lt, jsast::id("$nmj"), jsast::id("$nmk")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("$nmj"),
+                        jsast::binary(BinOp::Add, jsast::id("$nmj"), jsast::num(1)),
+                    ),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id(glue.as_str()),
+                        vec![zst_ref_expr(v_desc)],
+                    )),
+                ],
+            )
+        };
+        stmts.push(Stmt::TryCatch {
+            body: vec![make_loop()],
+            binding: "$nme".to_owned(),
+            handler: vec![
+                Stmt::TryCatch {
+                    body: vec![make_loop()],
+                    binding: "$nme2".to_owned(),
+                    handler: vec![jsast::expr_stmt(emit_rt_call(
+                        helpers,
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("panic in a destructor during cleanup")],
+                    ))],
+                },
+                jsast::throw(jsast::id("$nme")),
+            ],
+        });
+        stmts.push(jsast::ret_void());
+        return stmts;
+    }
+    stmts.push(jsast::const_("$nmv", jsast::member(map_expr.clone(), "v")));
     stmts.push(jsast::const_("$nma", jsast::array(vec![])));
     stmts.push(jsast::while_(
         jsast::binary(BinOp::Lt, jsast::id("$nmi"), jsast::id("$nmn")),
@@ -2181,7 +2350,7 @@ pub(super) fn emit_tier1_i64_op(
             let cloned_v = if is_set {
                 jsast::null()
             } else {
-                let Some((_, v_desc)) = validated.val else {
+                let Some((raw_v_ty, v_desc)) = validated.val else {
                     return Err(SemanticDecline::UnknownElementLayout);
                 };
                 let clone_cfg = MapLowerConfig {
@@ -2192,7 +2361,7 @@ pub(super) fn emit_tier1_i64_op(
                     },
                     preserve_key: false,
                 };
-                let val_kind = classify_clone_val(cx, v_desc, clone_cfg, proofs)
+                let val_kind = classify_clone_val(cx, raw_v_ty, v_desc, clone_cfg, proofs)
                     .ok_or(SemanticDecline::WrongArgumentType(0))?;
                 match val_kind {
                     CloneValKind::Zst | CloneValKind::DirectCopy => {
@@ -3024,7 +3193,9 @@ pub(super) fn emit_tier1_i64_aux_op(
         HashAuxOp::IterDrop(family) => {
             if matches!(
                 family,
-                HashIterFamily::MapIntoIter | HashIterFamily::MapIntoValues
+                HashIterFamily::MapIntoIter
+                    | HashIterFamily::MapIntoValues
+                    | HashIterFamily::MapIntoKeys
             ) && !validated.trivially_nonthrowing_drop
             {
                 let Some((_, v_desc)) = validated.val else {
@@ -3194,9 +3365,47 @@ pub(super) fn emit_tier1_i64_aux_op(
                     let owned_v = tier1_val_owned(m, i, v_desc);
                     jsast::array(vec![owned_k, owned_v])
                 }
-                HashIterFamily::MapIntoKeys | HashIterFamily::SetIntoIter => {
-                    emit_i64_reconstruct_key(m, i, signed, &validated)
+                HashIterFamily::MapIntoKeys => {
+                    let owned_k =
+                        emit_i64_reconstruct_key(m.clone(), i.clone(), signed, &validated);
+                    if !validated.trivially_nonthrowing_drop {
+                        let Some((_, v_desc)) = validated.val else {
+                            return Err(SemanticDecline::UnknownElementLayout);
+                        };
+                        let glue = cx
+                            .element_glue
+                            .ok_or(SemanticDecline::ElementDropRequired)?;
+                        refs.insert(glue.clone());
+                        stmts.push(jsast::const_("$nk", owned_k));
+                        let drop_arg = if v_desc.layout.is_zst() {
+                            zst_ref_expr(v_desc)
+                        } else {
+                            stmts.push(jsast::const_(
+                                "$nv",
+                                jsast::index(jsast::member(m.clone(), "v"), i.clone()),
+                            ));
+                            if val.is_js_array() {
+                                stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::index(jsast::member(m, "v"), i),
+                                    jsast::undefined(),
+                                ));
+                            }
+                            if v_desc.js.is_indirect {
+                                jsast::id("$nv")
+                            } else {
+                                ptr::slot(jsast::array(vec![jsast::id("$nv")]), jsast::num(0))
+                            }
+                        };
+                        stmts.push(jsast::expr_stmt(jsast::call(
+                            jsast::id(glue.as_str()),
+                            vec![drop_arg],
+                        )));
+                        jsast::id("$nk")
+                    } else {
+                        owned_k
+                    }
                 }
+                HashIterFamily::SetIntoIter => emit_i64_reconstruct_key(m, i, signed, &validated),
                 HashIterFamily::MapIntoValues => {
                     let (_, v_desc) = validated.val.expect("checked above");
                     tier1_val_owned(m, i, v_desc)

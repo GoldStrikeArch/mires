@@ -1136,6 +1136,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
     let mut boxed_locals = IndexVec::from_elem(false, body.locals.len());
     let mut indirect_borrowed = IndexVec::from_elem(false, body.locals.len());
     let mut needs_fresh_container = IndexVec::from_elem(false, body.locals.len());
+    let mut loop_whole_write_candidates = false;
 
     for (local, decl) in body.locals.iter_enumerated() {
         let u = &usage[local];
@@ -1144,14 +1145,18 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
             let is_indirect_borrowed = u.borrow == LocalBorrowKind::Indirect;
             indirect_borrowed[local] = is_indirect_borrowed;
             // Identity-preservation bailout: an indirect local that is borrowed and overwritten
-            // whole more than once (or argument overwritten whole, or mixed whole + proj write)
-            // may require `__rt.overwrite` identity preservation handled by full SSA.
+            // whole more than once (or argument overwritten whole, or mixed whole + proj write,
+            // or written inside a loop) requires `__rt.overwrite` identity preservation handled
+            // by full SSA.
             if is_indirect_borrowed
                 && (u.whole_writes > 1
                     || (decl.role == LocalRole::Argument && u.whole_writes > 0)
                     || (u.whole_writes > 0 && u.proj_writes > 0))
             {
                 return None;
+            }
+            if is_indirect_borrowed && u.whole_writes == 1 && !is_single_block {
+                loop_whole_write_candidates = true;
             }
             // Nested field-by-field assembly (`_0.a.b = v`) on an uninitialized non-argument local
             // needs recursive container initialization; fall back cleanly.
@@ -1177,6 +1182,10 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
         }
     }
 
+    if loop_whole_write_candidates && has_indirect_borrowed_loop_write(body, &indirect_borrowed) {
+        return None;
+    }
+
     let (local_names, spread_param_names, reserved_names) =
         allocate_local_names(input, &referenced_globals);
 
@@ -1196,6 +1205,72 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
         bstr_call_plans,
         location_keys: location_keys.into_option(),
     })
+}
+
+fn has_indirect_borrowed_loop_write(
+    body: &FnBody,
+    indirect_borrowed: &IndexVec<LocalId, bool>,
+) -> bool {
+    let in_loop = crate::analysis::graph::cyclic_nodes(body.blocks.len(), |i| {
+        let term = &body.blocks[mires_object::jir::semantic::BlockId(i as u32)].terminator;
+        let mut succs: Vec<usize> = match term {
+            Terminator::Goto(target) => vec![target.0 as usize],
+            Terminator::Switch {
+                targets, otherwise, ..
+            } => {
+                let mut v = Vec::with_capacity(targets.len() + 1);
+                for &(_, target) in targets {
+                    v.push(target.0 as usize);
+                }
+                v.push(otherwise.0 as usize);
+                v
+            }
+            Terminator::Call(call) => call.target.into_iter().map(|t| t.0 as usize).collect(),
+            Terminator::Drop { target, .. } | Terminator::Assert { target, .. } => {
+                vec![target.0 as usize]
+            }
+            Terminator::FalseEdge { real, .. } | Terminator::FalseUnwind { real, .. } => {
+                vec![real.0 as usize]
+            }
+            Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_) => Vec::new(),
+        };
+        if let Some(unwind) = cfg::cleanup_target(term) {
+            succs.push(unwind.0 as usize);
+        }
+        succs
+    });
+
+    for (bb_idx, block) in body.blocks.iter().enumerate() {
+        if !in_loop[bb_idx] {
+            continue;
+        }
+        for stmt in &block.statements {
+            if let StatementKind::Assign { destination, .. } = &stmt.kind {
+                if !matches!(destination.projection.first(), Some(Projection::Deref))
+                    && indirect_borrowed
+                        .get(destination.local)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Terminator::Call(call) = &block.terminator {
+            if !matches!(call.destination.projection.first(), Some(Projection::Deref))
+                && indirect_borrowed
+                    .get(call.destination.local)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

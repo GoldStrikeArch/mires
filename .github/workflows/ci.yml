@@ -189,6 +189,10 @@ jobs:
     timeout-minutes: 30
     env:
       MIRES_WITNESS_CHECK: "1"
+      # Bound Linux linker/rustc peak RAM across the 1M+ LOC `mires-link` unit-test binary while
+      # preserving file:line backtraces on test failures.
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

@@ -758,6 +758,8 @@ pub(super) struct InlineCx<'a, 'm> {
     /// Complete set of read-only `keep_set` callees loaded into `funcs` during incremental
     /// dirty-closure Phase O; never promoted into `active_eligible` or mutated.
     pub(super) read_only_callees: Option<&'a BTreeSet<JsName>>,
+    /// Pre-inline structural DAG shapes for read-only `keep_set` callees loaded at post-round-0.
+    pub(super) read_only_pre_shapes: Option<&'a BTreeMap<JsName, super::PreInlineCalleeShape>>,
     /// Compact imported callees promoted strictly by `expand_eligible_for_imported_preinline`.
     /// Because imported callees are never emitted into this partition's JS output, they run
     /// under a fixed local growth cap without charging `self.cost.growth`, recording into
@@ -879,6 +881,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             active_eligible: eligible_callers,
             dirty_work_set: None,
             read_only_callees: None,
+            read_only_pre_shapes: None,
             preinline_imported: HashSet::new(),
             active_wave_level: None,
             work_wave_info: HashMap::new(),
@@ -921,6 +924,14 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         read_only_callees: Option<&'a BTreeSet<JsName>>,
     ) -> Self {
         self.read_only_callees = read_only_callees;
+        self
+    }
+
+    pub(super) fn with_read_only_pre_shapes(
+        mut self,
+        read_only_pre_shapes: Option<&'a BTreeMap<JsName, super::PreInlineCalleeShape>>,
+    ) -> Self {
+        self.read_only_pre_shapes = read_only_pre_shapes;
         self
     }
 
@@ -1180,9 +1191,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 if has_param_carrier_mismatch(func, callee_func, args) {
                     continue;
                 }
+                let callee_is_trivial_leaf = self
+                    .read_only_pre_shapes
+                    .and_then(|shapes| shapes.get(callee))
+                    .map_or_else(|| trivial_pure_leaf(callee_func), |s| s.trivial_pure_leaf);
                 let is_hard = self.sizes.get(callee).is_none_or(|&b| b <= defer_margin)
                     || is_sole
-                    || trivial_pure_leaf(callee_func)
+                    || callee_is_trivial_leaf
                     || {
                         let looping = lazy_looping
                             .get_or_insert_with(|| IndexVec::from(Cfg::of(func).looping_blocks()));
@@ -1423,6 +1438,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) {
         if self.inlined_mutual_callees.contains(caller)
+            || self.read_only_callees.is_some_and(|ro| ro.contains(caller))
             || self
                 .active_eligible
                 .as_ref()
@@ -2308,20 +2324,25 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 let (Some(Ok(cf)), Some(cm)) = (funcs.get(callee), metadata.get(callee)) else {
                     return false;
                 };
+                let pre_shape = self.read_only_pre_shapes.and_then(|m| m.get(callee));
+                let is_inline_leaf =
+                    pre_shape.map_or_else(|| callee_is_inline_leaf(cf), |s| s.is_inline_leaf);
+                let max_loop_le_1 = pre_shape
+                    .map_or_else(|| callee_loop_shape(cf).0 <= 1, |s| s.max_loop_depth_le_1);
                 let callee_types = &self.pool.interns_of(cm).types;
                 if callee_bytes <= IMPORTED_PREINLINE_LEAF_MAX_BYTES {
-                    return callee_is_inline_leaf(cf)
+                    return is_inline_leaf
                         || cf.sig.abi.inline.wants_inline()
                         || callee_is_closure(cf, callee_types);
                 }
                 self.cost.is_speed()
                     && ((callee_bytes <= SPEED_SINGLE_LOOP_CLOSURE_HELPER_FOOTPRINT
                         && cf.sig.abi.inline.wants_inline()
-                        && callee_loop_shape(cf).0 <= 1
+                        && max_loop_le_1
                         && callee_takes_closure_param(cf, callee_types))
                         || (callee_bytes <= SPEED_EARLY_EXIT_SINGLE_LOOP_MAX_BYTES
-                            && callee_is_inline_leaf(cf)
-                            && callee_loop_shape(cf).0 <= 1))
+                            && is_inline_leaf
+                            && max_loop_le_1))
             });
             if has_compact_callee {
                 preinlined[node_i] = true;
@@ -4028,14 +4049,29 @@ impl<'a, 'm> InlineCx<'a, 'm> {
             } else {
                 SHARED_CALLEE_FOOTPRINT
             };
-            if bytes <= shrink_threshold || trivial_pure_leaf(&accepted.func) {
+            if !is_preinline && (bytes <= shrink_threshold || trivial_pure_leaf(&accepted.func)) {
                 if let Some(parents) = self.deferred_callers_of.get(caller) {
                     if !parents.is_empty() && self.track_item_growth {
                         self.fixup_shrunk_callees.insert(caller.clone());
                     }
                     for parent in parents {
+                        if self.read_only_callees.is_some_and(|ro| ro.contains(parent)) {
+                            continue;
+                        }
                         if let Some(eligible) = self.active_eligible.as_mut() {
                             if !eligible.contains(parent) {
+                                let safe_in_work_wave =
+                                    self.dirty_work_set.is_some_and(|ws| ws.contains(parent))
+                                        && self.active_wave_level.is_some_and(|cur_lvl| {
+                                            self.work_wave_info.get(parent).is_some_and(
+                                                |&(parent_lvl, parent_multi_scc)| {
+                                                    parent_lvl != cur_lvl || !parent_multi_scc
+                                                },
+                                            )
+                                        });
+                                if !safe_in_work_wave {
+                                    self.dynamic_external_eligible = true;
+                                }
                                 eligible.insert(parent.clone());
                             }
                         }
@@ -6118,6 +6154,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: true,
                 incremental_budget: None,
@@ -6225,6 +6262,7 @@ mod tests {
                     dirty_work_set: None,
                     read_only_post_sizes: None,
                     read_only_callees: None,
+                    read_only_pre_shapes: None,
                     prev_item_levels: None,
                     record_budget_trace: false,
                     incremental_budget: Some(InlineIncrementalBudget {
@@ -6284,6 +6322,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6556,6 +6595,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: true,
                 incremental_budget: None,
@@ -6643,6 +6683,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6717,6 +6758,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -6782,6 +6824,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -7117,6 +7160,7 @@ mod tests {
                 dirty_work_set: None,
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: true,
                 incremental_budget: None,
@@ -7215,6 +7259,7 @@ mod tests {
                 dirty_work_set: Some(&work_set),
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -7273,6 +7318,7 @@ mod tests {
                 dirty_work_set: Some(&narrow_ws),
                 read_only_post_sizes: None,
                 read_only_callees: None,
+                read_only_pre_shapes: None,
                 prev_item_levels: None,
                 record_budget_trace: false,
                 incremental_budget: Some(InlineIncrementalBudget {
@@ -7648,6 +7694,7 @@ mod tests {
                     dirty_work_set: None,
                     read_only_post_sizes: None,
                     read_only_callees: None,
+                    read_only_pre_shapes: None,
                     prev_item_levels: None,
                     record_budget_trace: false,
                     incremental_budget: Some(InlineIncrementalBudget {
@@ -7695,6 +7742,7 @@ mod tests {
                     dirty_work_set: None,
                     read_only_post_sizes: None,
                     read_only_callees: None,
+                    read_only_pre_shapes: None,
                     prev_item_levels: None,
                     record_budget_trace: false,
                     incremental_budget: Some(InlineIncrementalBudget {

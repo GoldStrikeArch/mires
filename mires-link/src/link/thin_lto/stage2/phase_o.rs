@@ -1784,10 +1784,15 @@ impl PartitionPhaseOState {
         let mut cg_dirty: BTreeSet<JsName> = BTreeSet::new();
 
         for round in 0..max_rounds {
-            // In dirty-closure mode, refresh read-only `keep_set` callees to their exact
-            // post-r0-i0 (round 0) or post-r1-i0 (round 1) boundary snapshot before inlining.
+            // In dirty-closure mode, capture pre-round structural DAG shapes for read-only
+            // `keep_set` callees BEFORE overwriting `self.funcs` with their post-r0-i0 /
+            // post-r1-i0 bodies so `build_inline_dag` matches a full partition build bit-for-bit.
+            let mut ro_pre_shapes: Option<
+                BTreeMap<JsName, crate::opt::inline::PreInlineCalleeShape>,
+            > = None;
             if let Some(ctx) = inc_ctx.as_deref_mut() {
                 let _prof = crate::profile::scope("phase_o.mid.ro_load");
+                let mut shapes = BTreeMap::new();
                 if round == 0 {
                     let to_load: Vec<&JsName> = ctx
                         .read_only_callees
@@ -1814,6 +1819,18 @@ impl PartitionPhaseOState {
                             !already_exact
                         })
                         .collect();
+                    for &callee in &to_load {
+                        if let Some(Ok(pre_vf)) = self
+                            .funcs
+                            .get(callee)
+                            .or_else(|| cfg.built_funcs.get(callee))
+                        {
+                            shapes.insert(
+                                callee.clone(),
+                                crate::opt::inline::pre_inline_callee_shape(pre_vf.as_func()),
+                            );
+                        }
+                    }
                     if !load_keep_callees_batch(
                         self,
                         &to_load,
@@ -1837,6 +1854,19 @@ impl PartitionPhaseOState {
                             )
                         })
                         .collect();
+                    for &callee in &to_load {
+                        if let Some((pre_func, _)) = lookup_keep_func_and_interns(
+                            ctx.prev,
+                            cfg,
+                            callee,
+                            PhaseOBoundary::PreR1,
+                        ) {
+                            shapes.insert(
+                                callee.clone(),
+                                crate::opt::inline::pre_inline_callee_shape(pre_func),
+                            );
+                        }
+                    }
                     if !load_keep_callees_batch(
                         self,
                         &to_load,
@@ -1851,6 +1881,9 @@ impl PartitionPhaseOState {
                         cg_dirty.insert(callee.clone());
                     }
                 }
+                if !shapes.is_empty() {
+                    ro_pre_shapes = Some(shapes);
+                }
             }
 
             let round_inline_applied = if run_inline {
@@ -1861,6 +1894,7 @@ impl PartitionPhaseOState {
                     self,
                     round,
                     inc_ctx.as_deref_mut(),
+                    ro_pre_shapes.as_ref(),
                     capture.as_mut(),
                     &mut cg_cache,
                     &mut cg_dirty,
@@ -4908,14 +4942,26 @@ fn compute_dirty_closure_plan(
             if keep_lookup.contains(cur.as_str()) {
                 if let Some(post_refs) = prev.item_post_inline_refs.get(&cur) {
                     for r in post_refs.iter() {
-                        if keep_lookup.contains(r.as_str()) && read_only_callees.insert(r.clone()) {
+                        if keep_lookup.contains(r.as_str()) {
+                            if read_only_callees.insert(r.clone()) {
+                                fwd_queue.push_back(r.clone());
+                            }
+                        } else if cur_import_jir_deps.contains_key(r)
+                            && seen_fwd_imports.insert(r.clone())
+                        {
                             fwd_queue.push_back(r.clone());
                         }
                     }
                 }
                 if let Some(devirt_callees) = prev.item_devirt_callees.get(&cur) {
                     for r in devirt_callees.iter() {
-                        if keep_lookup.contains(r.as_str()) && read_only_callees.insert(r.clone()) {
+                        if keep_lookup.contains(r.as_str()) {
+                            if read_only_callees.insert(r.clone()) {
+                                fwd_queue.push_back(r.clone());
+                            }
+                        } else if cur_import_jir_deps.contains_key(r)
+                            && seen_fwd_imports.insert(r.clone())
+                        {
                             fwd_queue.push_back(r.clone());
                         }
                     }
@@ -9208,6 +9254,7 @@ fn run_partition_inline(
     state: &mut PartitionPhaseOState,
     outer_round: usize,
     mut inc_ctx: Option<&mut IncrementalInlineCtx<'_>>,
+    read_only_pre_shapes: Option<&BTreeMap<JsName, crate::opt::inline::PreInlineCalleeShape>>,
     mut capture: Option<&mut InlineCapture>,
     cg_cache: &mut callgraph::IncrementalCallgraph,
     cg_dirty: &mut BTreeSet<JsName>,
@@ -9633,6 +9680,9 @@ fn run_partition_inline(
                         dirty_work_set: round_replay_work_set.as_ref(),
                         read_only_post_sizes: read_only_post_sizes.as_ref(),
                         read_only_callees: inc_ctx.as_deref().map(|ctx| ctx.read_only_callees),
+                        read_only_pre_shapes: (round == 0)
+                            .then_some(read_only_pre_shapes)
+                            .flatten(),
                         prev_item_levels,
                         record_budget_trace: outer_round < 2
                             && round < 3
@@ -14997,6 +15047,7 @@ mod tests {
                             &mut state,
                             0,
                             Some(&mut inc_ctx),
+                            None,
                             Some(&mut cap),
                             &mut cg_cache,
                             &mut cg_dirty,
@@ -15541,6 +15592,7 @@ mod tests {
                         &mut state,
                         outer_round,
                         Some(&mut inc_ctx),
+                        None,
                         Some(&mut cap),
                         &mut cg_cache,
                         &mut cg_dirty,
@@ -15907,6 +15959,7 @@ mod tests {
                 &mut state,
                 0,
                 Some(&mut inc_ctx),
+                None,
                 Some(&mut cap),
                 &mut cg_cache,
                 &mut cg_dirty,

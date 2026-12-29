@@ -397,9 +397,22 @@ fn hash_ext_slice(
         u8::from(ext.vec_internally_accessed.is_all()),
         u8::from(ext.vec_from_raw_disqualified.is_all()),
         u8::from(ext.rc_retyped.is_all()),
+        u8::from(ext.native_rc.disqualified_pointees.is_all()),
         u8::from(ext.boxed_array_elems.is_all()),
         u8::from(ext.isolated_raw_alloc_needs_byte_slice_ref),
     ]);
+    if let Some(exact) = ext
+        .native_rc
+        .disqualified_pointees
+        .exact()
+        .filter(|s| !s.is_empty())
+    {
+        hasher.write(&(exact.len() as u64).to_le_bytes());
+        for &ty in exact {
+            hasher.write(&ty.0.to_le_bytes());
+        }
+    }
+    hasher.write(&[0]);
     let vec_int_exact = ext
         .vec_internally_accessed
         .exact()

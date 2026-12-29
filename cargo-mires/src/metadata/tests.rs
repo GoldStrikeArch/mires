@@ -2321,3 +2321,213 @@ fn metadata_cache_tracks_recursive_cargo_config_includes_and_fails_closed() {
         "overly deep .cargo/config.toml include chain must refuse caching (fail closed)"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn metadata_cache_invalidates_on_same_size_edit_symlink_retarget_nested_glob_and_mid_run_race() {
+    use crate::metadata::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    let guard =
+        crate::util::TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-meta-regs")
+            .unwrap();
+    let ws = guard.path();
+    let crate_a = ws.join("crates").join("a").join("sub");
+    let crate_b_parent = ws.join("crates").join("b");
+    let cargo_dir = ws.join(".cargo");
+    fs::create_dir_all(crate_a.join("src")).unwrap();
+    fs::create_dir_all(&crate_b_parent).unwrap();
+    fs::create_dir_all(&cargo_dir).unwrap();
+
+    let ws_toml = ws.join("Cargo.toml");
+    let app_toml = crate_a.join("Cargo.toml");
+    fs::write(
+        &ws_toml,
+        "[workspace]\nmembers = [\"crates/*/sub\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let toml_v1 = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let toml_v2 = "[package]\nname = \"app\"\nversion = \"0.2.0\"\nedition = \"2021\"\n";
+    assert_eq!(toml_v1.len(), toml_v2.len());
+    fs::write(&app_toml, toml_v1).unwrap();
+    fs::write(crate_a.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let cfg_one = cargo_dir.join("cfg_one.toml");
+    let cfg_two = cargo_dir.join("cfg_two.toml");
+    fs::write(&cfg_one, "[net]\noffline = false\n").unwrap();
+    fs::write(&cfg_two, "[net]\noffline = false\n").unwrap();
+    let cfg_link = cargo_dir.join("config.toml");
+    symlink(&cfg_one, &cfg_link).unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    // Seed cache with settled mtimes so tests are deterministic.
+    let mut calls = 0usize;
+    let future_now = SystemTime::now() + Duration::from_secs(10);
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now,
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // 1. Retargeting symlink `.cargo/config.toml` from `cfg_one.toml` to identical-content
+    //    `cfg_two.toml` MUST invalidate because `canonical_path` changed!
+    fs::remove_file(&cfg_link).unwrap();
+    symlink(&cfg_two, &cfg_link).unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(5),
+        || {
+            calls += 1;
+            Ok(make_json("v2-symlink"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 2,
+        "retargeting symlinked config.toml must miss cache"
+    );
+
+    // 2. Same-length edit to `Cargo.toml` MUST invalidate via SHA-256 even if mtime matches!
+    let orig_meta = fs::metadata(&app_toml).unwrap();
+    let orig_mtime = orig_meta.modified().unwrap();
+    fs::write(&app_toml, toml_v2).unwrap();
+    let _ = fs::File::options()
+        .write(true)
+        .open(&app_toml)
+        .unwrap()
+        .set_modified(orig_mtime);
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(10),
+        || {
+            calls += 1;
+            Ok(make_json("v3-sha"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 3,
+        "same-size same-mtime Cargo.toml edit must invalidate via SHA-256"
+    );
+
+    // 3. Adding a new crate matching nested glob `crates/*/sub` inside already-existing
+    //    `crates/b` MUST invalidate!
+    let crate_b_sub = crate_b_parent.join("sub");
+    fs::create_dir_all(crate_b_sub.join("src")).unwrap();
+    fs::write(
+        crate_b_sub.join("Cargo.toml"),
+        "[package]\nname = \"b_sub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_b_sub.join("src").join("lib.rs"), "pub fn b() {}\n").unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(15),
+        || {
+            calls += 1;
+            Ok(make_json("v4-glob"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 4,
+        "creating a new crate under nested glob crates/*/sub must invalidate cache"
+    );
+
+    // 4. Mid-run mutation (replacing `Cargo.toml` while `run_fn` executes, even preserving an
+    //    older mtime as `mv` does!) MUST refuse to persist the stale metadata entry!
+    let staged_toml = ws.join("staged.toml");
+    fs::write(&staged_toml, toml_v1).unwrap();
+    let older_time = SystemTime::now() - Duration::from_secs(3600);
+    let _ = fs::File::options()
+        .write(true)
+        .open(&staged_toml)
+        .unwrap()
+        .set_modified(older_time);
+    // Force a cache miss first by clearing cache dir.
+    let cache_dir = target_dir.join("mires-meta-cache");
+    if cache_dir.is_dir() {
+        for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(20),
+        || {
+            calls += 1;
+            // Simulate concurrent `mv staged.toml crates/a/sub/Cargo.toml` mid-run!
+            fs::rename(&staged_toml, &app_toml).unwrap();
+            Ok(make_json("v5-racy-stale"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 5);
+    // Next call MUST NOT serve `v5-racy-stale` from cache!
+    let next_out = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(25),
+        || {
+            calls += 1;
+            Ok(make_json("v6-fresh"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 6, "mid-run mv race must not poison metadata cache");
+    assert!(String::from_utf8(next_out).unwrap().contains("v6-fresh"));
+}

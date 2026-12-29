@@ -107,6 +107,18 @@ where
     cyclic
 }
 
+/// Returns a dense mask marking every CFG block of `func` that sits on a directed cycle
+/// (either belongs to an SCC of size >= 2 or has a self-edge).
+pub fn cyclic_cfg_blocks(func: &crate::jir::repr::Func) -> Vec<bool> {
+    cyclic_nodes(func.blocks.len(), |b| {
+        let mut out = Vec::new();
+        func.blocks[RBlockId(b as u32)]
+            .term
+            .for_each_succ(|s| out.push(s.0 as usize));
+        out
+    })
+}
+
 /// Natural-loop bodies and nesting depths of a function's CFG.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LoopInfo {

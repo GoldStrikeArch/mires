@@ -4919,6 +4919,21 @@ const __rt = {{\n\
     return undefined;\n\
   }},\n\
   rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+  rc_bind(c) {{ return c; }},\n\
+  rc_detach_clone(oldCell, sizedIndirect, cloneFn) {{\n\
+    const v = oldCell.$v;\n\
+    const fresh = cloneFn !== undefined ? cloneFn(v) : v;\n\
+    return {{ $rc: 1, $wc: 1, $v: fresh }};\n\
+  }},\n\
+  rc_tombstone(c) {{\n\
+    const v = c.$v;\n\
+    if (v !== null && typeof v === 'object') {{\n\
+      if (c.$rp === undefined) c.$rp = v;\n\
+      if (Array.isArray(v)) v.length = 0;\n\
+    }} else if (Array.isArray(c.$rp)) {{\n\
+      c.$rp.length = 0;\n\
+    }}\n\
+  }},\n\
 }};\n\
 const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
 const dropped = [];\n\
@@ -5059,10 +5074,11 @@ assert.strictEqual(awPanic.$v, undefined);\n\
 assert.strictEqual(awPanic.$wc, 1);\n\
 wk_obj_drop(slot(awPanic));\n\
 \n\
-// 8. Sized ZST Rc<()>: distinct allocations have distinct deref slots\n\
+// 8. Sized ZST Rc<()>: distinct allocations have distinct stable deref sentinels matching Rc::as_ptr\n\
 const z1 = rc_zst_new(undefined);\n\
 const z2 = rc_zst_new(undefined);\n\
-assert.notStrictEqual(rc_zst_deref(slot(z1)).$b, rc_zst_deref(slot(z2)).$b);\n\
+assert.strictEqual(rc_zst_deref(slot(z1)), rc_zst_deref(slot(z1)));\n\
+assert.notStrictEqual(rc_zst_deref(slot(z1)), rc_zst_deref(slot(z2)));\n\
 console.log('OK');\n"
         );
         let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
@@ -5410,6 +5426,21 @@ const __rt = {{\n\
     return undefined;\n\
   }},\n\
   rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = {{ $rc: 0, $wc: 0, $v: undefined }}); }},\n\
+  rc_bind(c) {{ return c; }},\n\
+  rc_detach_clone(oldCell, sizedIndirect, cloneFn) {{\n\
+    const v = oldCell.$v;\n\
+    const fresh = cloneFn !== undefined ? cloneFn(v) : v;\n\
+    return {{ $rc: 1, $wc: 1, $v: fresh }};\n\
+  }},\n\
+  rc_tombstone(c) {{\n\
+    const v = c.$v;\n\
+    if (v !== null && typeof v === 'object') {{\n\
+      if (c.$rp === undefined) c.$rp = v;\n\
+      if (Array.isArray(v)) v.length = 0;\n\
+    }} else if (Array.isArray(c.$rp)) {{\n\
+      c.$rp.length = 0;\n\
+    }}\n\
+  }},\n\
   unwind_enter() {{ unwindDepth++; }},\n\
   unwind_exit() {{ unwindDepth--; }},\n\
   bstr_bytes_mut(s) {{\n\

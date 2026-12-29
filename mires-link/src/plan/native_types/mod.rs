@@ -7168,11 +7168,15 @@ fn emit_retain_tier1(
     let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref, inline_key)?;
     let mut del_stmts = Vec::new();
     let v_drop_arg = if let (Some(g), Some(vd)) = (element_glue, v_desc) {
-        del_stmts.push(jsast::const_(
-            "$dv",
-            jsast::index(jsast::member(nm.clone(), "v"), ni.clone()),
-        ));
-        Some((g, retain_drop_arg(jsast::id("$dv"), vd)))
+        if vd.layout.is_zst() {
+            Some((g, retain_zst_ref(vd)))
+        } else {
+            del_stmts.push(jsast::const_(
+                "$dv",
+                jsast::index(jsast::member(nm.clone(), "v"), ni.clone()),
+            ));
+            Some((g, retain_drop_arg(jsast::id("$dv"), vd)))
+        }
     } else {
         None
     };
@@ -7357,11 +7361,15 @@ fn emit_retain_tier1_i64(
     let call_expr = emit_retain_predicate_call(plan, f_ref, k_ref, v_ref, None)?;
     let mut del_stmts = Vec::new();
     let v_drop_arg = if let (Some(g), Some(vd)) = (element_glue, v_desc) {
-        del_stmts.push(jsast::const_(
-            "$dv",
-            jsast::index(jsast::member(nm.clone(), "v"), ni.clone()),
-        ));
-        Some((g, retain_drop_arg(jsast::id("$dv"), vd)))
+        if vd.layout.is_zst() {
+            Some((g, retain_zst_ref(vd)))
+        } else {
+            del_stmts.push(jsast::const_(
+                "$dv",
+                jsast::index(jsast::member(nm.clone(), "v"), ni.clone()),
+            ));
+            Some((g, retain_drop_arg(jsast::id("$dv"), vd)))
+        }
     } else {
         None
     };
@@ -8044,6 +8052,22 @@ fn try_emit_key_drop_override_body(
                 ]
             } else {
                 vec![
+                    jsast::if_(
+                        jsast::binary(
+                            BinOp::Or,
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(e.clone(), "n"),
+                                jsast::num(0),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(e.clone(), "it"),
+                                jsast::null(),
+                            ),
+                        ),
+                        vec![jsast::ret_void()],
+                    ),
                     jsast::const_(
                         "$nma",
                         jsast::method_call(
@@ -12842,8 +12866,14 @@ fn refine_drops_after_rcfree(
                     }
                 }
                 CollectionItemOp::Basic(
-                    map_op @ (MapOp::Drop | MapOp::Clear | MapOp::Insert | MapOp::Remove),
-                ) if matches!(map_op, MapOp::Drop | MapOp::Clear) || k_now_noop => {
+                    map_op @ (MapOp::Drop
+                    | MapOp::Clear
+                    | MapOp::IntoKeys
+                    | MapOp::Insert
+                    | MapOp::Remove),
+                ) if matches!(map_op, MapOp::Drop | MapOp::Clear | MapOp::IntoKeys)
+                    || k_now_noop =>
+                {
                     if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
                         map::try_build_ssa_op_with_proofs(
                             item_id,
@@ -12888,8 +12918,14 @@ fn refine_drops_after_rcfree(
                     }
                 }
                 CollectionItemOp::HashAux(
-                    aux_op @ (HashAuxOp::IterDrop(_) | HashAuxOp::OccupiedRemove),
-                ) if matches!(aux_op, HashAuxOp::IterDrop(_)) || k_now_noop => {
+                    aux_op @ (HashAuxOp::IterDrop(_)
+                    | HashAuxOp::IterNext(HashIterFamily::MapIntoKeys)
+                    | HashAuxOp::OccupiedRemove),
+                ) if matches!(
+                    aux_op,
+                    HashAuxOp::IterDrop(_) | HashAuxOp::IterNext(HashIterFamily::MapIntoKeys)
+                ) || k_now_noop =>
+                {
                     let aux_map_ty = info
                         .aux_ty
                         .and_then(|aux| iter_to_maps.get(&aux))

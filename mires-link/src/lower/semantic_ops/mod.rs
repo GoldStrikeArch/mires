@@ -559,8 +559,8 @@ pub fn call_effect_mask(
         let TypeKind::Adt { args: ty_args, .. } = &map_desc.kind else {
             return None;
         };
-        let key_desc = types.get(types.peeled(*ty_args.first()?))?;
-        let val_desc = types.get(types.peeled(*ty_args.get(1)?))?;
+        let key_desc = types.get(*ty_args.first()?)?;
+        let val_desc = types.get(*ty_args.get(1)?)?;
         let pure_clone = |d: &TypeDescriptor| {
             is_trivial_clone_primitive(d)
                 || is_shared_str(types, d.id)
@@ -603,7 +603,7 @@ pub fn call_effect_mask(
         return None;
     };
     let elem_ty = *ty_args.first()?;
-    let elem_desc = types.get(types.peeled(elem_ty))?;
+    let elem_desc = types.get(elem_ty)?;
     is_trivial_clone_primitive(elem_desc).then_some(effects)
 }
 

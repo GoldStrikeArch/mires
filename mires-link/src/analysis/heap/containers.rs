@@ -5764,9 +5764,12 @@ pub(crate) enum VecMethodIntercept {
     NativeVecAndString,
 }
 
-/// Whether `elem` is a trivial-copy, non-ZST, non-indirect, drop-free scalar/primitive element
-/// whose JS value can be copied directly by assignment (`bool`, `char`, integers, floats,
-/// fieldless primitive enums).
+/// Whether `elem` is an unpeeled built-in primitive (`bool`, `char`, integers, floats) whose
+/// `Clone` impl is guaranteed trivial bitwise copy with zero side effects.
+///
+/// Soundness: inspects UNPEELED `elem_desc.kind` rather than `table.peeled(elem)` so single-field
+/// transparent wrappers (`struct Wrap(u32)`) and user enums with custom `impl Clone` never bypass
+/// `Clone::clone` (verified pure transparent wrappers must flow through `PureTransparentClone`).
 pub fn is_trivial_copy_primitive_vec_elem(
     table: &TypeTable,
     interns: &Interns,
@@ -5789,21 +5792,10 @@ pub fn is_trivial_copy_primitive_vec_elem(
     {
         return false;
     }
-    let peeled = table.peeled(elem);
-    let Some(pdesc) = table.get(peeled) else {
-        return false;
-    };
-    table.is_primitive_enum(peeled)
-        || matches!(
-            table.enum_repr(peeled),
-            Some(EnumRepr::Specialized(
-                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_)
-            ))
-        )
-        || matches!(
-            pdesc.kind,
-            TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) | TypeKind::Integer { .. }
-        )
+    matches!(
+        elem_desc.kind,
+        TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) | TypeKind::Integer { .. }
+    )
 }
 
 /// Whether dropping `ty` can execute ONLY built-in `Global` container drops (`String`,
@@ -7812,9 +7804,20 @@ pub(super) fn scan_func_for_bare_arr_vecs_cached<'a>(
         Vec::new()
     };
 
+    let in_loop = if has_vec_cells {
+        crate::analysis::graph::cyclic_cfg_blocks(func)
+    } else {
+        Vec::new()
+    };
+
     for b_id in reachable_blocks(func, table) {
         let Some(block) = func.blocks.get(b_id) else {
             continue;
+        };
+        let store_weight: u32 = if in_loop.get(b_id.0 as usize).copied().unwrap_or(false) {
+            2
+        } else {
+            1
         };
         for op in block.all_ops() {
             if !*has_react_memo_anchor && is_react_memo_anchor_op(op, interns) {
@@ -8105,7 +8108,7 @@ pub(super) fn scan_func_for_bare_arr_vecs_cached<'a>(
                 OpKind::CellStore { cell, .. } if has_vec_cells => {
                     let idx = cell.0 as usize;
                     if idx < cell_stores.len() && cell_bare_vecs[idx].is_some() {
-                        cell_stores[idx] = cell_stores[idx].saturating_add(1);
+                        cell_stores[idx] = cell_stores[idx].saturating_add(store_weight);
                     }
                 }
                 OpKind::StoreThrough { ptr, v } => {

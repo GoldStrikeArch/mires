@@ -737,7 +737,8 @@ globalThis.__rt.erase_indirect = (p, size) => {
     typeof p.$b === "object" &&
     p.$s === undefined &&
     p.$w === undefined &&
-    (globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b))
+    (globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b)) &&
+    (globalThis.__rt._pod_view_of === null || !globalThis.__rt._pod_view_of.has(p.$b))
   ) {
     const v = p.$b[p.$o];
     if (v !== null && typeof v === "object") {
@@ -2160,8 +2161,14 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
-  if (p.$l === 0 && (p.$b === undefined || p.$b === null)) {
-    return { $b: new (signed ? Int8Array : Uint8Array)(0), $o: 0, $l: 0 };
+  if (p.$b === undefined || p.$b === null) {
+    const off = typeof p.$o === "number" ? p.$o : 0;
+    if (p.$b === null && off === 0) {
+      return p.$l !== undefined ? { $b: null, $o: 0, $l: p.$l } : 0;
+    }
+    const align = off > 0 ? off : 1;
+    const d = globalThis.__rt._dangling(align);
+    return p.$l !== undefined ? { $b: d.$b, $o: 0, $l: p.$l } : d;
   }
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {

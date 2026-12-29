@@ -142,7 +142,11 @@ impl<'a> BoxFuncScanner<'a> {
         let zst_erasure = direct_ref_zst_erasure_casts(env.func, env.table);
         let mut val_defs: Vec<Option<&'a OpKind>> = vec![None; env.func.values.len()];
         let mut cell_store_counts: Vec<u8> = vec![0; env.func.cells.len()];
-        for block in &env.func.blocks {
+        let in_loop = crate::analysis::graph::cyclic_cfg_blocks(env.func);
+        for (bb_idx, block) in env.func.blocks.iter().enumerate() {
+            // A `CellStore` inside a CFG cycle can execute on multiple iterations, overwriting
+            // the same stack slot after an earlier iteration took its address.
+            let store_weight: u8 = if in_loop[bb_idx] { 2 } else { 1 };
             for op in block.all_ops() {
                 if let Some(res) = op.result {
                     if let Some(slot) = val_defs.get_mut(res.0 as usize) {
@@ -151,7 +155,7 @@ impl<'a> BoxFuncScanner<'a> {
                 }
                 if let OpKind::CellStore { cell, .. } = op.kind {
                     if let Some(cnt) = cell_store_counts.get_mut(cell.0 as usize) {
-                        *cnt = cnt.saturating_add(1);
+                        *cnt = cnt.saturating_add(store_weight);
                     }
                 }
             }
@@ -2734,9 +2738,27 @@ impl<'a> BoxFuncScanner<'a> {
                     | StandardOperation::SliceReverse
                     | StandardOperation::SliceRevSwap
                     | StandardOperation::SliceCopyFromSlice
+                    | StandardOperation::SliceSort
+                    | StandardOperation::SliceSortCmp
                     | StandardOperation::PtrSwapNonOverlapping
+                    | StandardOperation::VecPush
+                    | StandardOperation::VecPushMut
+                    | StandardOperation::VecPop
+                    | StandardOperation::VecClear
+                    | StandardOperation::VecRemove
+                    | StandardOperation::VecSwapRemove
+                    | StandardOperation::VecInsert
+                    | StandardOperation::VecTruncate
+                    | StandardOperation::VecResize
+                    | StandardOperation::VecSplitOff
+                    | StandardOperation::VecAppend
+                    | StandardOperation::VecExtendFromSlice
+                    | StandardOperation::VecExtendFromVec
                     | StandardOperation::VecReplace
                     | StandardOperation::VecMemSwap
+                    | StandardOperation::NativeVecPush
+                    | StandardOperation::NativeVecPushMut
+                    | StandardOperation::NativeVecPop
             )
         ) {
             for &arg in args {
@@ -2775,13 +2797,18 @@ impl<'a> BoxFuncScanner<'a> {
         }
         match callee {
             RCallee::Virtual { .. } => {
-                // `call/mod.rs` emits `__rt.unref` only for owned by-value `dyn` receivers.
-                if let Some(ty) = args
-                    .first()
-                    .and_then(|a| func.ty(*a))
-                    .filter(|&ty| self.is_dyn_ty(ty))
-                {
-                    self.record_dyn_unref(ty);
+                // `call/mod.rs` emits `__rt.unref` for owned by-value `dyn` receivers AND raw-ptr
+                // `dyn` receivers (`Box<dyn Trait>`, `Pin<Box<dyn Trait>>`, `*[const|mut] dyn T`).
+                if let Some(ty) = args.first().and_then(|a| func.ty(*a)) {
+                    if self.is_dyn_ty(ty) {
+                        self.record_dyn_unref(ty);
+                    } else if let Some(TypeKind::RawPointer { pointee, .. }) =
+                        table.get(table.peeled(ty)).map(|d| &d.kind)
+                    {
+                        if self.is_dyn_ty(*pointee) {
+                            self.record_dyn_unref(*pointee);
+                        }
+                    }
                 }
             }
             RCallee::Runtime { member, .. } => {

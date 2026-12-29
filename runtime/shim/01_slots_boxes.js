@@ -110,7 +110,14 @@ let _has_boxed = false;
 globalThis.__rt.box = (value) => {
   if (value !== null && (typeof value === "object" || typeof value === "function")) {
     let slot = _box_fb === null ? value[_box_sym] : _box_get_fb(value);
-    if (slot !== undefined && slot.$b !== undefined && slot.$b[slot.$o] === value) {
+    if (
+      slot !== undefined &&
+      slot.$b !== undefined &&
+      (slot.$b[slot.$o] === value ||
+        (slot.$o === "$v" &&
+          slot.$b.$v === undefined &&
+          Object.prototype.hasOwnProperty.call(slot.$b, "$rc")))
+    ) {
       return slot;
     }
     const arr = [value];

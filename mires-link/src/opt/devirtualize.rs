@@ -4528,24 +4528,28 @@ impl<'a, S> PlanCx<'a, S> {
                         cast_to: None,
                     };
                 }
-                // For indirect/ZST concrete types, `fat.$p` holds the bare JS object (not a slot),
-                // so unwrap `VTableShim` -> `real_fn(c: Concrete, ...)` directly!
-                if let Some((real_item, real_str, cast_to)) = self
-                    .unwrap_vtable_shim_to_owned_target(
-                        target_func,
-                        target_str,
-                        callee_table,
-                        *concrete_pt,
-                        args,
-                        result,
-                    )
-                {
-                    return VtableMatch::Compatible {
-                        item: real_item,
-                        dispatch_target: real_str,
-                        witness_target: target_str,
-                        cast_to,
-                    };
+                // For indirect/ZST concrete types in an owned by-value `dyn` call (`FnOnce`),
+                // `fat.$p` holds the bare JS object (not a slot), so unwrap `VTableShim` ->
+                // `real_fn(c: Concrete, ...)` directly. Never unwrap for `self: Box<Self>`
+                // (`FatPtr { is_raw_ptr: true }`), which also owns and deallocates the box.
+                if matches!(receiver_shape, VirtualReceiverShape::OwnedDynDeref { .. }) {
+                    if let Some((real_item, real_str, cast_to)) = self
+                        .unwrap_vtable_shim_to_owned_target(
+                            target_func,
+                            target_str,
+                            callee_table,
+                            *concrete_pt,
+                            args,
+                            result,
+                        )
+                    {
+                        return VtableMatch::Compatible {
+                            item: real_item,
+                            dispatch_target: real_str,
+                            witness_target: target_str,
+                            cast_to,
+                        };
+                    }
                 }
                 VtableMatch::Unknown
             }

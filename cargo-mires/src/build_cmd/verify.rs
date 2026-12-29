@@ -716,6 +716,12 @@ pub(crate) fn verify_npm_package_static_with_bundled(
                     violations.push(format!(
                         "`{rel_js}` imports local JSON module `{spec}` without `with {{ type: \"json\" }}` (will fail with `ERR_IMPORT_ATTRIBUTE_MISSING` in Node.js)"
                     ));
+                } else if !is_json_path(&resolved)
+                    && esm_import_has_json_attribute(content, span.literal_end)
+                {
+                    violations.push(format!(
+                        "`{rel_js}` imports non-JSON module `{spec}` (`{resolved}`) with `with {{ type: \"json\" }}` (will fail with `ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE` in Node.js)"
+                    ));
                 }
                 return;
             }

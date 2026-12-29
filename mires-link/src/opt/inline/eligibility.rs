@@ -2652,10 +2652,10 @@ fn is_fast_clone_native_vec_elem(
         }
         ty
     };
-    let peeled_elem = peel_transparent_struct(elem_ty);
-    if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(table, interns, peeled_elem) {
+    if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(table, interns, elem_ty) {
         return true;
     }
+    let peeled_elem = peel_transparent_struct(elem_ty);
     if table.is_indirect(elem_ty) {
         return false;
     }

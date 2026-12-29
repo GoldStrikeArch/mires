@@ -843,8 +843,29 @@ fn emit_call_terminator(
             let mut iter = args.into_iter();
             let recv = iter.next()?;
             let r = expr::materialize_if_needed(em, op_indent, recv);
+            let raw_dyn_ptr = call
+                .arguments
+                .first()
+                .map(|a| table.peeled(a.ty))
+                .and_then(|peeled| table.get(peeled))
+                .is_some_and(|desc| {
+                    matches!(
+                        desc.kind,
+                        TypeKind::RawPointer { pointee, .. }
+                            if matches!(
+                                table.get(table.peeled(pointee)).map(|d| &d.kind),
+                                Some(TypeKind::Dynamic { .. })
+                            )
+                    )
+                });
             let mut vargs = Vec::with_capacity(iter.len() + 1);
-            vargs.push(PtrMember(&r, PtrProp::Ptr).to_string());
+            let data_expr = PtrMember(&r, PtrProp::Ptr).to_string();
+            if raw_dyn_ptr {
+                let unref = em.rt(ShimHelper::Unref);
+                vargs.push(format!("{unref}({data_expr})"));
+            } else {
+                vargs.push(data_expr);
+            }
             vargs.extend(iter);
             format!(
                 "{}[{slot}]({})",

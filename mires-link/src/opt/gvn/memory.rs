@@ -452,14 +452,26 @@ struct FreezeReadCx<'a> {
     val_flags: &'a IndexVec<ValueId, u8>,
 }
 
-/// Resolves `Copy`/`Move`, uncollapsed `BorrowView`, safe shared-ref casts, and indirect
+/// Resolves `Copy`/`Move`, uncollapsed immutable `BorrowView`, safe shared-ref casts, and indirect
 /// aggregate `Deref`/`Field` bases back to the underlying shared-reference SSA value and
 /// canonical path starting with `ProjKey::Deref`.
+///
+/// Soundness: under Rust NLL, an arbitrary `&T` returned by a call (such as `Vec::deref(&*v)` on
+/// `&mut Vec<T>` or `RefCell::borrow()`), loaded from mutable storage, or merged at a non-entry
+/// block parameter can end its borrow before a later mutation to the same bytes. Therefore this
+/// resolver ONLY accepts roots whose shared-borrow provenance traces strictly to a function entry
+/// parameter (`bb0`), a `'static` `Const`, or a verified shared-ref projection/deref (`Field`,
+/// `Deref`, `RcDeref`/`NativeRcDeref`, `VecAsSlice`/`NativeVecAsSlice`, `StringAsStr`/
+/// `NativeStrAsStr`, immutable `NativeMap::SlotReadRef`) rooted at one.
 fn resolve_freeze_shared_root(
     cx: FreezeReadCx<'_>,
     root: PlaceRoot,
     path: &[ProjKey],
+    depth: u8,
 ) -> Option<(ValueId, Option<Vec<ProjKey>>)> {
+    if depth > 4 {
+        return None;
+    }
     let PlaceRoot::Value(mut cur_v) = root else {
         return None;
     };
@@ -479,7 +491,9 @@ fn resolve_freeze_shared_root(
             }
             Some(OpKind::RawView { .. }) => return None,
             Some(OpKind::BorrowView {
-                root: br, path: bp, ..
+                root: br,
+                path: bp,
+                mutable: false,
             }) => {
                 if !starts_with_deref {
                     return None;
@@ -493,6 +507,7 @@ fn resolve_freeze_shared_root(
                 cur_v = inner;
                 owned_path = Some(merged);
             }
+            Some(OpKind::BorrowView { mutable: true, .. }) => return None,
             Some(OpKind::Cast {
                 kind,
                 v: src,
@@ -507,13 +522,9 @@ fn resolve_freeze_shared_root(
                     cur_v = *src;
                 } else if is_pure_str_to_bytes_cast(cx.table, *kind, *from, *to)
                     && shared_ref_pointee_unpeeled(cx.table, *to).is_some()
-                    && (cx.val_flags[*src] & FLAG_MUTATED) == 0
-                    && !matches!(
-                        def_kind_in(cx.func, cx.defs, *src),
-                        Some(OpKind::RawView { .. } | OpKind::BorrowView { .. })
-                    )
+                    && is_caller_rooted_shared_ref(cx, *src, depth + 1)
                 {
-                    break;
+                    return Some((cur_v, owned_path));
                 } else {
                     return None;
                 }
@@ -546,24 +557,228 @@ fn resolve_freeze_shared_root(
             _ => break,
         }
     }
-    if (cx.val_flags[cur_v] & FLAG_MUTATED) != 0
-        || matches!(
-            def_kind_in(cx.func, cx.defs, cur_v),
-            Some(OpKind::BorrowView { .. } | OpKind::RawView { .. })
-        )
-    {
+    if !is_caller_rooted_shared_ref(cx, cur_v, depth) {
         return None;
     }
     Some((cur_v, owned_path))
 }
 
+/// Returns `true` iff `cur_v` is a shared reference (`&T`) whose borrow lifetime is guaranteed to
+/// outlive the entire function body (either a `bb0` entry parameter, a `'static` `Const`, or a
+/// verified shared-ref derivation from one without crossing `&mut`, raw pointers, `UnsafeCell`,
+/// unions, local cells, arbitrary calls, or non-entry phis).
+fn is_caller_rooted_shared_ref(cx: FreezeReadCx<'_>, cur_v: ValueId, depth: u8) -> bool {
+    if depth > 4 || (cx.val_flags[cur_v] & FLAG_MUTATED) != 0 {
+        return false;
+    }
+    if shared_ref_pointee_unpeeled(cx.table, cx.func.values[cur_v].ty).is_none() {
+        return false;
+    }
+    match def_kind_in(cx.func, cx.defs, cur_v) {
+        None => cx.func.blocks[RBlockId(0)].params.contains(&cur_v),
+        Some(OpKind::Const(_)) => true,
+        Some(OpKind::Copy(src) | OpKind::Move(src))
+            if cx.func.values[*src].ty == cx.func.values[cur_v].ty =>
+        {
+            is_caller_rooted_shared_ref(cx, *src, depth + 1)
+        }
+        Some(OpKind::Cast {
+            kind,
+            v: src,
+            from,
+            to,
+        }) => {
+            ((*kind == CastKind::Subtype && shared_ref_pointee_unpeeled(cx.table, *from).is_some())
+                || (*kind == CastKind::PointerCoercion
+                    && is_shared_array_to_slice_coercion(cx.table, *from, *to))
+                || (is_pure_str_to_bytes_cast(cx.table, *kind, *from, *to)
+                    && shared_ref_pointee_unpeeled(cx.table, *to).is_some()))
+                && is_caller_rooted_shared_ref(cx, *src, depth + 1)
+        }
+        Some(OpKind::BorrowView {
+            root: Root::Value(inner),
+            path,
+            mutable: false,
+        }) => {
+            let Some(pointee) = shared_ref_pointee_unpeeled(cx.table, cx.func.values[cur_v].ty)
+            else {
+                return false;
+            };
+            let proj_keys: Vec<ProjKey> = path.iter().copied().map(proj_to_key).collect();
+            is_shared_read_place_path_at(
+                cx,
+                PlaceRoot::Value(*inner),
+                &proj_keys,
+                pointee,
+                depth + 1,
+            )
+        }
+        Some(OpKind::Deref(ptr)) => is_shared_read_place_path_at(
+            cx,
+            PlaceRoot::Value(*ptr),
+            &[ProjKey::Deref],
+            cx.func.values[cur_v].ty,
+            depth + 1,
+        ),
+        Some(OpKind::Field {
+            base,
+            variant,
+            field,
+        }) => {
+            field_step_is_freeze_safe(cx, *base, *variant, *field, cx.func.values[cur_v].ty)
+                && is_caller_rooted_container_val(cx, *base, depth + 1)
+        }
+        Some(OpKind::Call {
+            semantic:
+                CallSemantic::Standard(StandardOperation::RcDeref | StandardOperation::NativeRcDeref),
+            args,
+            ..
+        }) if args.len() == 1 => {
+            let rc_ref = args[0];
+            shared_ref_pointee_unpeeled(cx.table, cx.func.values[rc_ref].ty).is_some_and(|rc_ty| {
+                is_shared_rc_slot_place_at(
+                    cx,
+                    PlaceRoot::Value(rc_ref),
+                    &[ProjKey::Deref],
+                    rc_ty,
+                    depth + 1,
+                )
+            })
+        }
+        Some(OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::VecAsSlice
+                    | StandardOperation::NativeVecAsSlice
+                    | StandardOperation::StringAsStr
+                    | StandardOperation::NativeStrAsStr,
+                ),
+            args,
+            ..
+        }) if args.len() == 1 => {
+            let recv_ref = args[0];
+            shared_ref_pointee_unpeeled(cx.table, cx.func.values[recv_ref].ty).is_some_and(
+                |container_ty| {
+                    is_shared_read_place_path_at(
+                        cx,
+                        PlaceRoot::Value(recv_ref),
+                        &[ProjKey::Deref],
+                        container_ty,
+                        depth + 1,
+                    )
+                },
+            )
+        }
+        Some(OpKind::NativeMap(nm)) => match &nm.action {
+            crate::jir::repr::NativeMapAction::SlotReadRef {
+                map,
+                mutable: false,
+                ..
+            } => shared_ref_pointee_unpeeled(cx.table, cx.func.values[*map].ty).is_some_and(
+                |map_ty| {
+                    is_shared_read_place_path_at(
+                        cx,
+                        PlaceRoot::Value(*map),
+                        &[ProjKey::Deref],
+                        map_ty,
+                        depth + 1,
+                    )
+                },
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Checks whether a single `Field` step out of `base` does not cross an `UnsafeCell` or union.
+fn field_step_is_freeze_safe(
+    cx: FreezeReadCx<'_>,
+    base: ValueId,
+    variant: Option<u32>,
+    field: u32,
+    field_ty: TypeId,
+) -> bool {
+    let base_ty = cx.func.values[base].ty;
+    if cx.table.crosses_transparent_union(base_ty) {
+        return false;
+    }
+    let Some(desc) = cx.table.get(base_ty) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Tuple(_) => {
+            if variant.is_some() {
+                return false;
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            if variant.is_some()
+                || is_unsafe_cell_like_struct(cx.table, cx.interns, desc, field_ty, fields.len())
+            {
+                return false;
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } => {
+            if variant.is_none() || desc.js.transparent.is_some() {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    cx.table
+        .field(base_ty, variant.map(VariantIdx), FieldIdx(field))
+        .is_some_and(|fdesc| fdesc.ty == field_ty)
+}
+
+/// Returns `true` iff `val` is an unmutated by-value aggregate originating strictly from a caller
+/// `bb0` parameter, a `'static` `Const`, or a caller-rooted shared deref — so any `&'a T` field
+/// extracted from `val` carries a caller-outliving lifetime `'a`.
+fn is_caller_rooted_container_val(cx: FreezeReadCx<'_>, val: ValueId, depth: u8) -> bool {
+    if depth > 4 || (cx.val_flags[val] & FLAG_MUTATED) != 0 {
+        return false;
+    }
+    match def_kind_in(cx.func, cx.defs, val) {
+        None => cx.func.blocks[RBlockId(0)].params.contains(&val),
+        Some(OpKind::Const(_)) => true,
+        Some(OpKind::Copy(src) | OpKind::Move(src))
+            if cx.func.values[*src].ty == cx.func.values[val].ty =>
+        {
+            is_caller_rooted_container_val(cx, *src, depth + 1)
+        }
+        Some(OpKind::Deref(ptr)) => is_shared_read_place_path_at(
+            cx,
+            PlaceRoot::Value(*ptr),
+            &[ProjKey::Deref],
+            cx.func.values[val].ty,
+            depth + 1,
+        ),
+        Some(OpKind::Field {
+            base,
+            variant,
+            field,
+        }) => {
+            field_step_is_freeze_safe(cx, *base, *variant, *field, cx.func.values[val].ty)
+                && is_caller_rooted_container_val(cx, *base, depth + 1)
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` iff reading `(root, path)` of type `loaded_ty` traverses ONLY safe shared Rust
 /// references (`&T`, `mutable: false`, never `&mut`, never raw pointers, never local `Cell`
 /// roots, never `Union`s, and never crossing an `UnsafeCell` / `!Freeze`-transparent wrapper)
-/// and loads a `Freeze` type (`table.is_freeze(loaded_ty) == true`).
+/// rooted at a caller-outliving parameter or `'static` constant, and loads a `Freeze` type
+/// (`table.is_freeze(loaded_ty) == true`).
 ///
-/// Soundness: under Rust's aliasing and `core::marker::Freeze` rules, while a shared `&T` SSA
-/// value remains live across two reads (GVN) or across a loop body (LICM), no byte reachable
+/// Soundness: under Rust's aliasing and `core::marker::Freeze` rules, a caller-supplied shared
+/// `&'a T` (or `'static` constant) remains live for the entire function call, so no byte reachable
 /// from `&T` outside an `UnsafeCell` may be mutated by any call, store, or unrelated `&mut`
 /// reference — including `Freeze` fields of `!Freeze` structs that carry sibling `RefCell`/`Cell`
 /// fields.
@@ -584,7 +799,7 @@ pub(in crate::opt) fn is_freeze_shared_read_place(
     if !is_freeze_and_non_union_leaf(table, loaded_ty) {
         return false;
     }
-    is_shared_read_place_path(
+    is_shared_read_place_path_at(
         FreezeReadCx {
             func,
             table,
@@ -595,37 +810,49 @@ pub(in crate::opt) fn is_freeze_shared_read_place(
         root,
         path,
         loaded_ty,
+        0,
     )
 }
 
 /// Returns `true` iff `(root, path)` reaches a `RepresentationCandidate::Rc` slot strictly
-/// through live shared references without crossing any `UnsafeCell` or union. While the shared
-/// borrow is live, the `Rc` pointer slot itself cannot be overwritten (even if `Rc<T>` is marked
-/// `!Freeze` due to its interior refcount cell), so `Rc::deref` returns a stable `&T`.
+/// through caller-rooted live shared references without crossing any `UnsafeCell` or union. While
+/// the shared borrow is live, the `Rc` pointer slot itself cannot be overwritten (even if `Rc<T>`
+/// is marked `!Freeze` due to its interior refcount cell), so `Rc::deref` returns a stable `&T`.
 fn is_shared_rc_slot_place(
     cx: FreezeReadCx<'_>,
     root: PlaceRoot,
     path: &[ProjKey],
     rc_ty: TypeId,
 ) -> bool {
+    is_shared_rc_slot_place_at(cx, root, path, rc_ty, 0)
+}
+
+fn is_shared_rc_slot_place_at(
+    cx: FreezeReadCx<'_>,
+    root: PlaceRoot,
+    path: &[ProjKey],
+    rc_ty: TypeId,
+    depth: u8,
+) -> bool {
     let Some(desc) = cx.table.get(cx.table.peeled(rc_ty)) else {
         return false;
     };
     desc.candidate() == RepresentationCandidate::Rc
         && !cx.table.crosses_transparent_union(rc_ty)
-        && is_shared_read_place_path(cx, root, path, rc_ty)
+        && is_shared_read_place_path_at(cx, root, path, rc_ty, depth)
 }
 
-fn is_shared_read_place_path(
+fn is_shared_read_place_path_at(
     cx: FreezeReadCx<'_>,
     root: PlaceRoot,
     path: &[ProjKey],
     loaded_ty: TypeId,
+    depth: u8,
 ) -> bool {
     let table = cx.table;
     let interns = cx.interns;
     let func = cx.func;
-    let Some((cur_v, owned_path)) = resolve_freeze_shared_root(cx, root, path) else {
+    let Some((cur_v, owned_path)) = resolve_freeze_shared_root(cx, root, path, depth) else {
         return false;
     };
     let final_path = owned_path.as_deref().unwrap_or(path);
@@ -3282,6 +3509,121 @@ mod tests {
             add_operands(&func, sum),
             (d1, d2),
             "store through RawView must invalidate cached Discriminant"
+        );
+    }
+
+    #[test]
+    fn gvn_does_not_cse_shared_load_from_call_returned_ref_across_mutating_call() {
+        // Review B #1: a `&T` returned by a call (such as `Vec::deref(&v) -> &[T]`) only lives
+        // for the local borrow, NOT the whole function call. GVN must NOT classify it as a
+        // caller-rooted freeze-shared read and CSE a load across a mutating call.
+        const REF_U32: TypeId = TypeId(9);
+        const UNIT: TypeId = TypeId(10);
+        let mut table = make_enum_node_table();
+        table.insert(TypeDescriptor {
+            id: REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(REF_U32)
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 0xBEEF,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_REF_U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let p_mut = b.param(MUT_REF_U32, O);
+        let r1 = b.op(
+            entry,
+            OpKind::Call {
+                callee: crate::jir::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 1,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(1),
+                },
+                args: vec![p_mut],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: crate::jir::semantic::CallSemantic::Ordinary,
+            },
+            REF_U32,
+            O,
+        );
+        let v1 = b.op(entry, OpKind::Deref(r1), U32, O);
+        // Mutating call on `p_mut` invalidates the pointee.
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: crate::jir::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(2),
+                },
+                args: vec![p_mut],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: crate::jir::semantic::CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let v2 = b.op(entry, OpKind::Deref(r1), U32, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: v1,
+                r: v2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-GVN verifies");
+        assert!(
+            !gvn::run(&mut func, &table, None),
+            "GVN must NOT CSE Deref(call_returned_ref) across a mutating call"
+        );
+        assert_eq!(
+            add_operands(&func, sum),
+            (v1, v2),
+            "second Deref must not be replaced with stale first read"
         );
     }
 }

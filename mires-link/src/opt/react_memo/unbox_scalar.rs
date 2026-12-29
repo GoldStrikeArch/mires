@@ -629,11 +629,15 @@ fn compute_eligibility_facts(
     dead_intercepted: &BTreeSet<JsName>,
 ) -> UnboxEligibilityFacts {
     let mut has_active_string_drop = false;
+    let mut has_string_capacity_observed = false;
     let mut active_drop_tys: BTreeSet<TypeId> = BTreeSet::new();
     let mut committed_rc_candidates: BTreeSet<TypeId> = BTreeSet::new();
     let mut disqualified_rc: BTreeSet<TypeId> = BTreeSet::new();
 
-    // 1. Collect all types retaining an active `OpKind::Drop` after `PostReprPruneDrops`.
+    // 1. Collect all types retaining an active `OpKind::Drop` after `PostReprPruneDrops`,
+    //    and check whether any live function observes `String::capacity()`. Unboxing
+    //    `HostBox<String>` / `HostBox<Option<String>>` strips `.cap` and re-wraps with
+    //    `cap: s.length`, which is only observationally sound when `String::capacity` is dead.
     for fname in live {
         if dead_intercepted.contains(fname) {
             continue;
@@ -651,6 +655,18 @@ fn compute_eligibility_facts(
                 continue;
             }
             for op in blk.all_ops() {
+                if let OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::StringCapacity
+                            | StandardOperation::NativeStrCapacity,
+                        ),
+                    ..
+                } = &op.kind
+                {
+                    has_string_capacity_observed = true;
+                    continue;
+                }
                 let OpKind::Drop { root, path, glue } = &op.kind else {
                     continue;
                 };
@@ -738,6 +754,12 @@ fn compute_eligibility_facts(
                 }
             }
             Some(BodySemantic::Standard(std_op)) => {
+                if matches!(
+                    std_op,
+                    StandardOperation::StringCapacity | StandardOperation::NativeStrCapacity
+                ) {
+                    has_string_capacity_observed = true;
+                }
                 if let Some(sig) = item.jir.body_ref().and_then(BodyRef::fn_signature) {
                     if let Some((rc_ty, is_counted_op)) =
                         rc_ty_for_std_op(std_op, &sig.arguments, Some(sig.result), &interns.types)
@@ -767,6 +789,12 @@ fn compute_eligibility_facts(
         if !live.contains(&name) {
             continue;
         }
+        if matches!(
+            std_op,
+            StandardOperation::StringCapacity | StandardOperation::NativeStrCapacity
+        ) {
+            has_string_capacity_observed = true;
+        }
         let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
             continue;
         };
@@ -789,7 +817,7 @@ fn compute_eligibility_facts(
         .collect();
 
     UnboxEligibilityFacts {
-        allow_native_string: !has_active_string_drop,
+        allow_native_string: !has_active_string_drop && !has_string_capacity_observed,
         committed_rc_tys,
         active_drop_tys,
     }
@@ -1343,7 +1371,13 @@ fn classify_box_ref_func_abi(
         } else if let Some(TypeKind::Reference { pointee, mutable }) =
             callee_types.get(arg0).map(|d| &d.kind)
         {
-            if *pointee != clos_ty {
+            // `build_box_ref_direct_call` emits no `OpKind::Drop` for an `EnvPass::ByRef`
+            // closure; reject `Drop`-carrying closure environments so drop glue is never skipped.
+            if *pointee != clos_ty
+                || callee_types
+                    .get(clos_ty)
+                    .is_none_or(|d| d.layout.needs_drop())
+            {
                 return None;
             }
             EnvPass::ByRef {
@@ -2230,7 +2264,14 @@ fn hash_eligibility_env(
                 ]);
             }
             Some(BodySemantic::Standard(std_op)) => {
-                h.write(&[4, u8::from(matches!(std_op, StandardOperation::StringDrop))]);
+                h.write(&[
+                    4,
+                    u8::from(matches!(std_op, StandardOperation::StringDrop)),
+                    u8::from(matches!(
+                        std_op,
+                        StandardOperation::StringCapacity | StandardOperation::NativeStrCapacity
+                    )),
+                ]);
                 if let Some(sig) = item.jir.body_ref().and_then(BodyRef::fn_signature) {
                     if let Some((rc_ty, is_counted_op)) =
                         rc_ty_for_std_op(std_op, &sig.arguments, Some(sig.result), &interns.types)
@@ -2256,7 +2297,13 @@ fn hash_eligibility_env(
         if !live.contains(&name) {
             continue;
         }
-        h.write(&[u8::from(funcs.contains_key(&name))]);
+        h.write(&[
+            u8::from(funcs.contains_key(&name)),
+            u8::from(matches!(
+                std_op,
+                StandardOperation::StringCapacity | StandardOperation::NativeStrCapacity
+            )),
+        ]);
         let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
             h.write(&[0]);
             continue;
@@ -3761,5 +3808,85 @@ mod tests {
             touched.is_empty(),
             "an ordinary call into host_box_ref_i32 makes its body live, so its BoxAlive must disqualify i32"
         );
+    }
+
+    #[test]
+    fn string_capacity_disqualifies_native_string_unboxing_and_affects_eligibility_hash() {
+        let mut fx = build_host_box_stub_fixture();
+        let empty_dead = BTreeSet::new();
+        let base_facts = super::compute_eligibility_facts(
+            &fx.table,
+            &fx.funcs,
+            &fx.live,
+            &fx.items,
+            &empty_dead,
+        );
+        let mut h1 = mires_object::jir::hash::Hasher128::new();
+        super::hash_eligibility_env(&mut h1, &fx.table, &fx.funcs, &fx.live, &fx.items);
+        let digest_without_cap = h1.finish();
+
+        // Add a live function calling `StandardOperation::StringCapacity`.
+        let s_cap = fx.interns.intern_str("string_capacity_stub");
+        let id = mk_id(720);
+        let mut b = FuncBuilder::new(id, mk_sig(vec![U32], U32));
+        let arg = b.param(U32, O);
+        let cap = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(721),
+                    link_name: s_cap,
+                },
+                args: vec![arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(
+                    crate::jir::semantic::StandardOperation::StringCapacity,
+                ),
+            },
+            U32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cap)));
+        let jn = JsName::from("reads_string_capacity");
+        fx.table.insert(
+            jn.clone(),
+            mk_link_item(
+                "reads_string_capacity",
+                id,
+                &fx.interns,
+                &[],
+                Linkage::Exported {
+                    name: jn.clone(),
+                    chunk: None,
+                },
+            ),
+        );
+        fx.funcs.insert(
+            jn.clone(),
+            Ok(b.finish()
+                .into_verified::<PreAbi>(&fx.interns.types)
+                .expect("valid IR")),
+        );
+        fx.live.insert(jn);
+
+        let facts_with_cap = super::compute_eligibility_facts(
+            &fx.table,
+            &fx.funcs,
+            &fx.live,
+            &fx.items,
+            &empty_dead,
+        );
+        assert!(
+            !facts_with_cap.allow_native_string,
+            "live StringCapacity call must disable native String unboxing (cap preservation)"
+        );
+        let mut h2 = mires_object::jir::hash::Hasher128::new();
+        super::hash_eligibility_env(&mut h2, &fx.table, &fx.funcs, &fx.live, &fx.items);
+        assert_ne!(
+            digest_without_cap,
+            h2.finish(),
+            "hash_eligibility_env must include StringCapacity presence"
+        );
+        let _ = base_facts;
     }
 }

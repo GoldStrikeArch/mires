@@ -1028,7 +1028,10 @@ impl<'a> JsCx<'a> {
             let value = match super::super::ptr::unwrap_rt_box(
                 super::super::ptr::unwrap_offset_cond(value),
             ) {
-                Ok((prefix, inner)) if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs => {
+                Ok((prefix, inner))
+                    if !self.heap().needs_box_tracking(self.table, source)
+                        && (matches!(&inner, Expr::Array(_)) || !raw_byte_derefs) =>
+                {
                     return super::super::ptr::sequenced_vec(prefix, inner);
                 }
                 Ok((prefix, inner)) => super::super::ptr::sequenced_vec(

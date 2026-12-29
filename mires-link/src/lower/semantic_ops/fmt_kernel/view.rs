@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::item::{JsName, LinkItem};
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
-use crate::jir::semantic::{CastKind, ConstTree};
+use crate::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
+use crate::jir::semantic::{CastKind, ConstTree, DropGlue};
 use crate::jir::types::{
     AdtKind, FieldKey, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
     VariantIdx,
@@ -172,7 +172,19 @@ impl<'a> View<'a> {
     /// `NonNull<Argument>` transmuted from `&[Argument; N]`) chased to its array aggregate.
     /// Returns the chain values crossed, for the use-once check.
     pub(super) fn list_elements(&self, v: ValueId) -> Option<(Vec<ValueId>, Vec<ValueId>)> {
+        let (elems, spine, cells) = self.list_elements_with_cells(v)?;
+        cells.is_empty().then_some((elems, spine))
+    }
+
+    /// Like [`Self::list_elements`], also chasing through a single-store, single-borrow `Cell`
+    /// (such as a loop-body `[Argument; N]` temporary in `-O0` MIR) and returning any such cells
+    /// so `commit` can sweep their dead `CellStore` once `BorrowView` is removed.
+    pub(super) fn list_elements_with_cells(
+        &self,
+        v: ValueId,
+    ) -> Option<(Vec<ValueId>, Vec<ValueId>, Vec<CellId>)> {
         let mut spine = Vec::new();
+        let mut dead_cells = Vec::new();
         let mut at = v;
         loop {
             spine.push(at);
@@ -188,6 +200,20 @@ impl<'a> View<'a> {
                     path,
                     ..
                 } if is_borrow_or_reborrow(path) => at = *inner,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: false,
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: false,
+                } if is_borrow_or_reborrow(path) => {
+                    let stored = self.unique_cell_store_for_single_borrow(*cell, at)?;
+                    dead_cells.push(*cell);
+                    at = stored;
+                }
                 OpKind::Cast {
                     kind:
                         CastKind::Transmute
@@ -207,7 +233,7 @@ impl<'a> View<'a> {
                         at = fields[0];
                         continue;
                     }
-                    return Some((fields.clone(), spine));
+                    return Some((fields.clone(), spine, dead_cells));
                 }
                 OpKind::Const(tree) => {
                     // The empty argument list of `format!("literal")` is a constant. Note that
@@ -230,11 +256,78 @@ impl<'a> View<'a> {
                         ConstTree::Unit => true,
                         _ => false,
                     };
-                    return empty.then(|| (Vec::new(), spine));
+                    return empty.then(|| (Vec::new(), spine, dead_cells));
                 }
                 _ => return None,
             }
         }
+    }
+
+    /// If `cell` has exactly one `CellStore { cell, v }` in `self.func`, is read solely by the
+    /// single immutable `BorrowView`/`RawView` defining `borrow_val` in the same block strictly
+    /// after that store, and has no other loads, borrows, raw views, or non-`None` drops, returns
+    /// the stored value `v`.
+    fn unique_cell_store_for_single_borrow(
+        &self,
+        cell: CellId,
+        borrow_val: ValueId,
+    ) -> Option<ValueId> {
+        let mut store: Option<(RBlockId, usize, ValueId)> = None;
+        let mut borrow_loc: Option<(RBlockId, usize)> = None;
+        for (b, block) in self.func.blocks.iter_enumerated() {
+            for (i, op) in block.all_ops().enumerate() {
+                match &op.kind {
+                    OpKind::CellAlloc(c) if *c == cell => {}
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue: DropGlue::None,
+                        ..
+                    } if *c == cell => {}
+                    OpKind::CellStore { cell: c, v } if *c == cell => {
+                        if store.is_some() || i == block.plain_ops.len() {
+                            return None;
+                        }
+                        store = Some((b, i, *v));
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: false,
+                    } if *c == cell => {
+                        if borrow_loc.is_some()
+                            || op.result != Some(borrow_val)
+                            || !is_borrow_or_reborrow(path)
+                            || i == block.plain_ops.len()
+                        {
+                            return None;
+                        }
+                        borrow_loc = Some((b, i));
+                    }
+                    OpKind::CellLoad(c) if *c == cell => return None,
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == cell => return None,
+                    _ => {}
+                }
+            }
+        }
+        let (sb, si, stored_v) = store?;
+        let (bb, bi) = borrow_loc?;
+        (sb == bb && si < bi).then_some(stored_v)
     }
 
     /// Recognizes a MIR-inlined `core::fmt::Arguments { template, args }` struct aggregate,

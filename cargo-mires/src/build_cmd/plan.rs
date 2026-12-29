@@ -300,6 +300,14 @@ impl PublishedBuild {
                     extra_files: published.extra_files,
                     dep_files,
                     js_dir: ctx.js_dir.map(|dir| dir.to_string_lossy().into_owned()),
+                    use_client: Some(
+                        match ctx.config.use_client {
+                            crate::cli::UseClientMode::Always => "always",
+                            crate::cli::UseClientMode::Auto => "auto",
+                            crate::cli::UseClientMode::Off => "off",
+                        }
+                        .to_owned(),
+                    ),
                     elapsed_secs,
                 };
                 let json = serde_json::to_string(&output).map_err(|err| {
@@ -717,6 +725,7 @@ mod tests {
             extra_files: Vec::new(),
             dep_files: Vec::new(),
             js_dir: None,
+            use_client: None,
             elapsed_secs: 0.1,
         };
         let v_without: serde_json::Value =

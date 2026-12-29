@@ -18,7 +18,7 @@ mod tests;
 use std::collections::BTreeSet;
 
 use crate::jir::interns::Interns;
-use crate::jir::repr::{RBlockId, ValueId};
+use crate::jir::repr::{CellId, RBlockId, ValueId};
 use crate::jir::semantic::{ItemId, StandardOperation};
 use crate::jir::types::{
     AdtKind, EnumTagLayout, FieldIdx, TypeId, TypeKind, TypeTable, VariantIdx,
@@ -289,6 +289,10 @@ pub(crate) struct Site {
     /// `alloc::fmt::format` entry block; removed along with their incoming edge arguments once
     /// 0-use so the original `BorrowView(Value(args), [])` is swept cleanly.
     pub dead_block_params: Vec<(RBlockId, ValueId)>,
+    /// Single-store, single-borrow cells (e.g. a loop-body `[Argument; N]` array materialized into
+    /// a `Cell` when MIR lacks `StorageLive`) whose sole `CellStore` becomes dead once the
+    /// flattened `FormatArgsNew` replaces `Arguments::new`.
+    pub dead_cells: Vec<CellId>,
     pub args: Vec<DisplayArg>,
     /// The linked machinery items the site's calls resolve to.
     pub callees: BTreeSet<ItemId>,

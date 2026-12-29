@@ -12225,6 +12225,28 @@ fn compute_non_react_equiv_hash_inner(
                         mark_host_call_str_sensitivity(op, args, interns, &mut |u| {
                             marks.mark_str(u);
                         });
+                    } else if matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::BstrFindChar
+                                | StandardOperation::BstrRfindChar
+                                | StandardOperation::BstrFindStr
+                                | StandardOperation::BstrRfindStr
+                                | StandardOperation::StrChars
+                                | StandardOperation::StrEncodeUtf16
+                                | StandardOperation::StrLen
+                                | StandardOperation::StrIsCharBoundary
+                                | StandardOperation::StrByteAt
+                                | StandardOperation::StrSliceUnchecked
+                                | StandardOperation::StrIndex
+                                | StandardOperation::StrGet
+                        )
+                    ) {
+                        // B1 matchers (`classify_host_bstr_find_char`, `match_fresh_chars_aggregate`,
+                        // `match_encode_utf16_aggregate_with`) compare `text.len() == const_end`.
+                        for &a in args {
+                            marks.mark_str(a);
+                        }
                     }
                 }
                 OpKind::Intrinsic { name, args, .. } => {
@@ -12379,6 +12401,7 @@ fn compute_non_react_equiv_hash_inner(
                 OpKind::SliceView { ptr, len } => {
                     marks.mark_scalar(*ptr);
                     marks.mark_scalar(*len);
+                    marks.mark_str(*ptr);
                 }
                 OpKind::BorrowView {
                     root,
@@ -12499,10 +12522,33 @@ fn compute_non_react_equiv_hash_inner(
                         marks.mark_scalar(*v);
                     }
                 }
+                OpKind::Aggregate { ty, fields, .. } => {
+                    // `match_fresh_chars_aggregate` and `match_encode_utf16_aggregate_with`
+                    // inspect `ConstTree::Str` byte lengths and scalar `start`/`end` bounds
+                    // embedded in `Chars` / `EncodeUtf16` iterator aggregates.
+                    let is_str_iter_agg =
+                        interns
+                            .types
+                            .get(interns.types.peeled(*ty))
+                            .is_some_and(|d| {
+                                matches!(
+                                    &d.kind,
+                                    TypeKind::Adt {
+                                        kind: AdtKind::Struct { name, .. },
+                                        ..
+                                    } if matches!(interns.str(*name), Some("Chars" | "EncodeUtf16"))
+                                )
+                            });
+                    if is_str_iter_agg {
+                        for &f in fields {
+                            marks.mark_str(f);
+                            marks.mark_scalar(f);
+                        }
+                    }
+                }
                 OpKind::Copy(_)
                 | OpKind::Move(_)
                 | OpKind::Const(_)
-                | OpKind::Aggregate { .. }
                 | OpKind::Field { .. }
                 | OpKind::SetField { .. }
                 | OpKind::SetDiscriminant { .. }
@@ -23717,6 +23763,106 @@ mod tests {
                 )
                 .is_some(),
             "probe_native_types must still hit when only an unrelated user function edits a constant"
+        );
+    }
+
+    #[test]
+    fn equiv_hash_invalidates_on_str_length_change_for_str_ops_while_keeping_display_hits() {
+        let (mut interns, t_u32, _t_f64, _t_str, t_ref_str) = mk_basic_interns();
+        let s_short = interns.intern_str("ab");
+        let s_long = interns.intern_str("abcd");
+        let s_len_fn = interns.intern_str("str_len_stub");
+
+        let build_str_len = |sid| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 10,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: Vec::new(),
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let lit = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Str(sid)),
+                t_ref_str,
+                OriginId(0),
+            );
+            let len = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_len_fn,
+                    },
+                    args: vec![lit],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len)));
+            b.finish()
+        };
+
+        let build_display_return = |sid| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 12,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: Vec::new(),
+                    result: t_ref_str,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let lit = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Str(sid)),
+                t_ref_str,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(lit)));
+            b.finish()
+        };
+
+        // 1. String flowing into `StrLen` MUST change non-react equiv hash when length changes.
+        let interns_arc = Arc::new(interns);
+        let fn_name = JsName::new("test_str_fn".to_owned());
+        let item = mk_item(fn_name.as_str(), Arc::clone(&interns_arc));
+        let tt_digest = Hash128::of(b"tt");
+        let f_len_short = build_str_len(s_short);
+        let f_len_long = build_str_len(s_long);
+        assert_ne!(
+            compute_non_react_equiv_hash(&fn_name, &item, &f_len_short, &interns_arc, tt_digest),
+            compute_non_react_equiv_hash(&fn_name, &item, &f_len_long, &interns_arc, tt_digest),
+            "StrLen on different-length string constants must produce distinct equiv hashes"
+        );
+
+        // 2. Plain display string (not flowing into length/search/chars ops) still hits cache!
+        let f_disp_short = build_display_return(s_short);
+        let f_disp_long = build_display_return(s_long);
+        assert_eq!(
+            compute_non_react_equiv_hash(&fn_name, &item, &f_disp_short, &interns_arc, tt_digest),
+            compute_non_react_equiv_hash(&fn_name, &item, &f_disp_long, &interns_arc, tt_digest),
+            "display-only string edit must keep equiv hash identical for fast cache hits"
         );
     }
 }

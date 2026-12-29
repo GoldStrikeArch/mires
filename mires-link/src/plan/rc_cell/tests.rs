@@ -20405,6 +20405,7 @@ fn rc_slice_of_rc_dyn_and_layout_item_as_ptr_drop_free() {
     let nrc = NativeRcPlan {
         raw_map_handles: crate::analysis::heap::TrackedSet::empty(),
         count_observed_handles: crate::analysis::heap::TrackedSet::empty(),
+        disqualified_pointees: crate::analysis::heap::TrackedSet::empty(),
     };
     heap.set_ext(HeapPlanExt {
         noop_drop_dyn_tys: BTreeSet::from([dyn_clean]),
@@ -23351,6 +23352,7 @@ fn local_noop_drop_dyn_commits_rc_containing_fat_rc_slice_dyn_and_fails_closed()
             native_rc: NativeRcPlan {
                 raw_map_handles: TrackedSet::empty(),
                 count_observed_handles,
+                disqualified_pointees: TrackedSet::empty(),
             },
             ..HeapPlanExt::default()
         });
@@ -28255,6 +28257,7 @@ fn wave7b_task1_refcount_unobserved_inner_rc_slice_dyn_commits_and_fails_closed(
                             false,
                             BTreeSet::from([rc_dyn]),
                         ),
+                        disqualified_pointees: TrackedSet::empty(),
                     },
                     ..HeapPlanExt::default()
                 });

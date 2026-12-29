@@ -12,8 +12,8 @@ use crate::jir::types::{
 };
 use crate::jsast::{self, BinOp, Expr, Stmt};
 use crate::lower::semantic_ops::{
-    is_shared_str, is_trivial_clone_primitive, slot_type, type_get, unsigned_bits, LowerCx,
-    SemanticDecline, SignatureSlot,
+    is_trivial_clone_primitive, slot_type, type_get, unsigned_bits, LowerCx, SemanticDecline,
+    SignatureSlot,
 };
 use crate::ptr;
 
@@ -197,28 +197,45 @@ pub(super) fn check_ordered_config(
 
 pub(super) fn classify_clone_val(
     cx: &LowerCx<'_>,
+    raw_v_ty: TypeId,
     v_desc: &TypeDescriptor,
     cfg: MapLowerConfig,
     proofs: &MapProofs,
 ) -> Option<CloneValKind> {
-    if v_desc.layout.is_zst() {
+    // Inspect UNPEELED `raw_v_desc` before treating ZSTs, primitives, `&str`, or `String` as
+    // trivially copyable/clonable: a user ZST struct (`struct Probe;`) or transparent wrapper
+    // (`struct Wrap(u32)`) can define a custom `impl Clone` with observable side effects.
+    let raw_v_desc = cx.table.get(raw_v_ty)?;
+    if matches!(&raw_v_desc.kind, TypeKind::Tuple(elems) if elems.is_empty()) {
         return Some(CloneValKind::Zst);
     }
-    if !v_desc.js.is_indirect
-        && (is_trivial_clone_primitive(v_desc)
-            || (!cx.str_repr.is_fat() && is_shared_str(cx.table, v_desc.id)))
+    if !raw_v_desc.js.is_indirect
+        && (is_trivial_clone_primitive(raw_v_desc)
+            || (!cx.str_repr.is_fat()
+                && matches!(
+                    raw_v_desc.kind,
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    } if cx
+                        .table
+                        .get(cx.table.peeled(pointee))
+                        .is_some_and(|d| d.kind == TypeKind::Str)
+                )))
     {
         return Some(CloneValKind::DirectCopy);
     }
-    if v_desc.js.is_indirect
-        && v_desc.candidate() == RepresentationCandidate::String
-        && v_desc.allocator() == AllocatorIdentity::Global
+    if raw_v_desc.js.is_indirect
+        && raw_v_desc.candidate() == RepresentationCandidate::String
+        && raw_v_desc.allocator() == AllocatorIdentity::Global
+        && !raw_v_desc.layout.has_own_drop()
         && cx.native_string_enabled
         && cfg.str_repr.is_bytes()
         && !cx.str_repr.is_fat()
     {
         return Some(CloneValKind::NativeString);
     }
+    let _ = v_desc;
     proofs.value_clone.clone().map(CloneValKind::Plan)
 }
 

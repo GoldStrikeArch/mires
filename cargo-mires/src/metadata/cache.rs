@@ -23,9 +23,10 @@ use crate::cargo_config::{
 use crate::error::Result;
 use crate::util::{canonicalize_clean, update_hasher_os_str, write_file_atomic};
 
-const META_CACHE_SCHEMA: u32 = 4;
+const META_CACHE_SCHEMA: u32 = 5;
 const META_CACHE_DIR_NAME: &str = "mires-meta-cache";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+const MAX_GLOB_WATCH_DIRS: usize = 512;
 
 /// Cargo auto-discovered target set inside a package's `src/` directory:
 /// `src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, and `src/bin/*/main.rs`.
@@ -210,10 +211,12 @@ enum StampKind {
         len: u64,
         mtime_secs: u64,
         mtime_nanos: u32,
-        /// Populated only when the file was modified within `RACY_MTIME_WINDOW` of cache
-        /// creation so rapid back-to-back edits with identical length/mtime never hit stale cache.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        racy_sha256: Option<String>,
+        /// Canonical path resolved through any symlinks at capture time so retargeting a
+        /// manifest or config symlink immediately invalidates the cache.
+        canonical_path: PathBuf,
+        /// Unconditional SHA-256 digest of the manifest/config/lock file so equal-length edits
+        /// with preserved older mtimes still invalidate cleanly.
+        sha256: String,
     },
     Dir {
         mtime_secs: u64,
@@ -289,7 +292,7 @@ pub(super) fn load_or_run_cargo_metadata_with<F>(
 where
     F: FnOnce() -> Result<Vec<u8>>,
 {
-    let Some(manifest_canon) = resolve_manifest_path(req.manifest_path, cwd) else {
+    let Some((manifest_raw, manifest_canon)) = resolve_manifest_path(req.manifest_path, cwd) else {
         return run_fn();
     };
     let cwd_canon = cwd.map(canonicalize_clean);
@@ -303,6 +306,7 @@ where
         .map(PathBuf::from)
         .or_else(|| default_cargo_home.map(Path::to_path_buf));
     let cache_key = compute_cache_key(
+        &manifest_raw,
         &manifest_canon,
         cwd_canon.as_deref(),
         req.flags,
@@ -326,40 +330,58 @@ where
         }
     }
 
+    // Capture pre-run file snapshots BEFORE invoking `cargo metadata` so a concurrent edit saved
+    // while Cargo is running (including `mv` preserving an older mtime) cannot poison the newly
+    // written cache entry with old metadata paired against new stamps.
+    let pre_run_stamps = collect_pre_run_stamps(
+        &manifest_raw,
+        &manifest_canon,
+        cwd_canon.as_deref(),
+        cargo_home.as_deref(),
+        now,
+    );
+    let pre_run_wall = SystemTime::now();
     let before_run = now;
     let stdout = run_fn()?;
 
-    if let Ok(metadata_json) = String::from_utf8(stdout.clone()) {
-        if let Ok(summary) = serde_json::from_str::<CacheableMetaSummary>(&metadata_json) {
-            let lock_missing_for_dep_graph =
-                req.need_dep_graph && !summary.workspace_root.join("Cargo.lock").is_file();
-            if !lock_missing_for_dep_graph {
-                let write_target_dir =
-                    resolved_target_override.unwrap_or_else(|| summary.target_directory.clone());
-                if req.allow_create_target_dir || write_target_dir.is_dir() {
-                    let cache_dir = write_target_dir.join(META_CACHE_DIR_NAME);
-                    // Create the cache directory *before* capturing directory mtimes so creating
-                    // `<workspace_root>/target/mires-meta-cache/` does not immediately invalidate
-                    // the newly captured `workspace_root` / package directory stamp.
-                    if fs::create_dir_all(&cache_dir).is_ok() {
-                        if let Some(stamps) = collect_stamps(
-                            &manifest_canon,
-                            cwd_canon.as_deref(),
-                            &summary,
-                            req.need_dep_graph,
-                            cargo_home.as_deref(),
-                            before_run,
-                        ) {
-                            let entry = MetadataCacheEntry {
-                                schema: META_CACHE_SCHEMA,
-                                cache_key: cache_key.as_str().to_owned(),
-                                stamps,
-                                metadata_json,
-                            };
-                            if let Ok(serialized) = serde_json::to_vec(&entry) {
-                                let cache_file = cache_dir.join(&cache_filename);
-                                if write_file_atomic(&cache_file, &serialized).is_err() {
-                                    // Best-effort cache persistence; ignore read-only target dirs.
+    if let Some(pre_stamps) = pre_run_stamps {
+        if let Ok(metadata_json) = String::from_utf8(stdout.clone()) {
+            if let Ok(summary) = serde_json::from_str::<CacheableMetaSummary>(&metadata_json) {
+                let lock_missing_for_dep_graph =
+                    req.need_dep_graph && !summary.workspace_root.join("Cargo.lock").is_file();
+                if !lock_missing_for_dep_graph {
+                    let write_target_dir = resolved_target_override
+                        .unwrap_or_else(|| summary.target_directory.clone());
+                    if req.allow_create_target_dir || write_target_dir.is_dir() {
+                        let cache_dir = write_target_dir.join(META_CACHE_DIR_NAME);
+                        // Create the cache directory *before* capturing directory mtimes so creating
+                        // `<workspace_root>/target/mires-meta-cache/` does not immediately invalidate
+                        // the newly captured `workspace_root` / package directory stamp.
+                        if fs::create_dir_all(&cache_dir).is_ok() {
+                            if let Some(stamps) = collect_stamps(
+                                &manifest_raw,
+                                &manifest_canon,
+                                cwd_canon.as_deref(),
+                                &summary,
+                                req.need_dep_graph,
+                                cargo_home.as_deref(),
+                                before_run,
+                            ) {
+                                let stable_across_run = pre_run_stamps_unchanged(&pre_stamps)
+                                    && !any_file_modified_after(&stamps, pre_run_wall);
+                                if stable_across_run {
+                                    let entry = MetadataCacheEntry {
+                                        schema: META_CACHE_SCHEMA,
+                                        cache_key: cache_key.as_str().to_owned(),
+                                        stamps,
+                                        metadata_json,
+                                    };
+                                    if let Ok(serialized) = serde_json::to_vec(&entry) {
+                                        let cache_file = cache_dir.join(&cache_filename);
+                                        if write_file_atomic(&cache_file, &serialized).is_err() {
+                                            // Best-effort cache persistence; ignore read-only target dirs.
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -384,16 +406,23 @@ fn try_read_valid_cache(cache_file: &Path, expected_key: &str, now: SystemTime) 
     Some(entry.metadata_json.into_bytes())
 }
 
-fn resolve_manifest_path(explicit: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+fn resolve_manifest_path(
+    explicit: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<(PathBuf, PathBuf)> {
     if let Some(path) = explicit {
         let resolved = resolve_against_cwd(path, cwd);
-        return resolved.is_file().then(|| canonicalize_clean(&resolved));
+        return resolved.is_file().then(|| {
+            let canon = canonicalize_clean(&resolved);
+            (resolved, canon)
+        });
     }
     let mut cursor = cwd?.to_path_buf();
     loop {
         let candidate = cursor.join("Cargo.toml");
         if candidate.is_file() {
-            return Some(canonicalize_clean(&candidate));
+            let canon = canonicalize_clean(&candidate);
+            return Some((candidate, canon));
         }
         if !cursor.pop() {
             return None;
@@ -412,6 +441,7 @@ fn resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
 }
 
 fn compute_cache_key(
+    manifest_raw: &Path,
     manifest_canon: &Path,
     cwd_canon: Option<&Path>,
     flags: &[String],
@@ -420,7 +450,9 @@ fn compute_cache_key(
     env_map: &BTreeMap<OsString, OsString>,
 ) -> Sha256Hex {
     let mut hasher = Sha256::new();
-    hasher.update(b"mires-cargo-meta-cache-v5\0");
+    hasher.update(b"mires-cargo-meta-cache-v6\0");
+    update_hasher_os_str(&mut hasher, manifest_raw.as_os_str());
+    hasher.update([0u8]);
     update_hasher_os_str(&mut hasher, manifest_canon.as_os_str());
     hasher.update([0u8]);
     if let Some(cwd) = cwd_canon {
@@ -580,7 +612,511 @@ fn watch_auto_target_dir_and_subdirs(
     }
 }
 
+/// Extracts `[workspace]` `members = [...]` string patterns from `toml_text`.
+///
+/// Returns `Ok(patterns)` when `[workspace]` is absent, has no `members` key, or defines a clean
+/// string array, and `Err(())` (fail closed -> skip caching) on unrecognized/unparseable syntax.
+fn parse_workspace_member_patterns(toml_text: &str) -> std::result::Result<Vec<String>, ()> {
+    let bytes = toml_text.as_bytes();
+    let mut in_workspace = false;
+    let mut i = 0usize;
+    let mut found_members: Option<Vec<String>> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'\n' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                if bytes[i] == b'#' {
+                    break;
+                }
+                i += 1;
+            }
+            let header = toml_text[start..i].trim();
+            in_workspace = header == "[workspace]";
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let key_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b'\n' | b'#') {
+            i += 1;
+        }
+        let key = toml_text[key_start..i].trim();
+        let is_members_key = (in_workspace && key == "members") || key == "workspace.members";
+        if i >= bytes.len() || bytes[i] != b'=' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        if !is_members_key {
+            let mut bracket_depth = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'#' => {
+                        while i < bytes.len() && bytes[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'"' | b'\'' => {
+                        let q = bytes[i];
+                        let triple = i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
+                        i += if triple { 3 } else { 1 };
+                        while i < bytes.len() {
+                            if q == b'"' && bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                                continue;
+                            }
+                            if triple {
+                                if i + 2 < bytes.len()
+                                    && bytes[i] == q
+                                    && bytes[i + 1] == q
+                                    && bytes[i + 2] == q
+                                {
+                                    i += 3;
+                                    break;
+                                }
+                            } else if bytes[i] == q {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'[' => {
+                        bracket_depth += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'\n' if bracket_depth == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'[' {
+            return Err(());
+        }
+        i += 1;
+        let mut patterns = Vec::new();
+        loop {
+            while i < bytes.len() {
+                if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                } else if bytes[i] == b'#' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if i >= bytes.len() {
+                return Err(());
+            }
+            if bytes[i] == b']' {
+                i += 1;
+                break;
+            }
+            let quote = bytes[i];
+            if quote != b'"' && quote != b'\'' {
+                return Err(());
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                return Err(());
+            }
+            i += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\n' {
+                    return Err(());
+                }
+                if quote == b'"' && b == b'\\' {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return Err(());
+                    }
+                    match bytes[i] {
+                        b'"' => val.push('"'),
+                        b'\\' => val.push('\\'),
+                        b'/' => val.push('/'),
+                        _ => return Err(()),
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = toml_text[i..].chars().next().ok_or(())?;
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(());
+            }
+            patterns.push(val);
+
+            while i < bytes.len() {
+                if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                } else if bytes[i] == b'#' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                break;
+            } else {
+                return Err(());
+            }
+        }
+        found_members = Some(patterns);
+    }
+
+    Ok(found_members.unwrap_or_default())
+}
+
+fn segment_has_glob_meta(seg: &str) -> bool {
+    seg.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
+}
+
+fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(&p, pi, t[ti]) {
+                if matched {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            }
+            if let Some(sp) = star_pi {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp + 1;
+            } else {
+                return false;
+            }
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negate = matches!(p[i], '!' | '^');
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let first = i;
+    while i < p.len() {
+        if p[i] == ']' && i > first {
+            return Some((if negate { !matched } else { matched }, i + 1));
+        }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if ch >= p[i] && ch <= p[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == p[i] {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Watches every directory traversed by `[workspace] members` globs in `ws_root/Cargo.toml` so
+/// adding a new package under a multi-level glob (e.g. `crates/*/sub` inside an already-existing
+/// empty `crates/b` directory) immediately invalidates the metadata cache.
+fn watch_workspace_member_globs(
+    watched: &mut BTreeMap<PathBuf, StampExpectation>,
+    ws_root: &Path,
+) -> Option<()> {
+    let ws_toml = ws_root.join("Cargo.toml");
+    let toml_text = fs::read_to_string(&ws_toml).ok()?;
+    let patterns = parse_workspace_member_patterns(&toml_text).ok()?;
+    if patterns.is_empty() {
+        return Some(());
+    }
+
+    let mut dir_budget = MAX_GLOB_WATCH_DIRS;
+    let mut work: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    for pat in &patterns {
+        let trimmed = pat.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        let segs: Vec<&str> = trimmed
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segs.contains(&"..") {
+            return None;
+        }
+        work.push((ws_root.to_path_buf(), segs));
+    }
+
+    while let Some((dir, segs)) = work.pop() {
+        if dir_budget == 0 {
+            return None;
+        }
+        dir_budget -= 1;
+
+        match fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {
+                insert_expectation(watched, dir.clone(), StampExpectation::Dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                insert_expectation(watched, dir, StampExpectation::DirOrAbsent);
+                continue;
+            }
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
+
+        let Some((&head, tail)) = segs.split_first() else {
+            insert_expectation(
+                watched,
+                dir.join("Cargo.toml"),
+                StampExpectation::FileOrAbsent,
+            );
+            continue;
+        };
+
+        if head == "**" {
+            work.push((dir.clone(), tail.to_vec()));
+            let entries = fs::read_dir(&dir).ok()?;
+            for entry in entries {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                if name_str == ".git" || name_str == "target" {
+                    continue;
+                }
+                let child = entry.path();
+                if fs::metadata(&child).is_ok_and(|m| m.is_dir()) {
+                    work.push((child, segs.clone()));
+                }
+            }
+        } else if segment_has_glob_meta(head) {
+            let entries = fs::read_dir(&dir).ok()?;
+            for entry in entries {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                if glob_segment_matches(head, name_str) {
+                    let child = entry.path();
+                    if fs::metadata(&child).is_ok_and(|m| m.is_dir()) {
+                        work.push((child, tail.to_vec()));
+                    }
+                }
+            }
+        } else {
+            let child = dir.join(head);
+            work.push((child, tail.to_vec()));
+        }
+    }
+
+    Some(())
+}
+
+fn collect_pre_run_stamps(
+    manifest_raw: &Path,
+    manifest_canon: &Path,
+    cwd_canon: Option<&Path>,
+    cargo_home: Option<&Path>,
+    before_run: SystemTime,
+) -> Option<Vec<PathStamp>> {
+    let mut watched: BTreeMap<PathBuf, StampExpectation> = BTreeMap::new();
+    insert_expectation(
+        &mut watched,
+        manifest_raw.to_path_buf(),
+        StampExpectation::File,
+    );
+    insert_expectation(
+        &mut watched,
+        manifest_canon.to_path_buf(),
+        StampExpectation::File,
+    );
+
+    let ws_root = manifest_canon
+        .parent()
+        .map(find_enclosing_workspace_root)
+        .unwrap_or_else(|| manifest_canon.to_path_buf());
+    let ws_toml = ws_root.join("Cargo.toml");
+    if ws_toml.is_file() {
+        insert_expectation(&mut watched, ws_toml, StampExpectation::File);
+        insert_expectation(
+            &mut watched,
+            ws_root.join("Cargo.lock"),
+            StampExpectation::FileOrAbsent,
+        );
+        watch_workspace_member_globs(&mut watched, &ws_root)?;
+    }
+
+    let mut config_start_dirs: Vec<&Path> = Vec::with_capacity(3);
+    if let Some(dir) = manifest_canon.parent() {
+        config_start_dirs.push(dir);
+    }
+    config_start_dirs.push(&ws_root);
+    if let Some(cwd_dir) = cwd_canon {
+        config_start_dirs.push(cwd_dir);
+    }
+    watch_cargo_config_ancestors(&mut watched, &config_start_dirs, cargo_home)?;
+
+    let mut stamps = Vec::with_capacity(watched.len());
+    for (path, expectation) in watched {
+        if matches!(
+            expectation,
+            StampExpectation::File | StampExpectation::FileOrAbsent
+        ) {
+            stamps.push(capture_stamp(path, expectation, before_run)?);
+        }
+    }
+    Some(stamps)
+}
+
+fn pre_run_stamps_unchanged(pre_stamps: &[PathStamp]) -> bool {
+    for stamp in pre_stamps {
+        match &stamp.kind {
+            StampKind::Absent => match fs::metadata(&stamp.path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return false,
+            },
+            StampKind::File {
+                len,
+                mtime_secs,
+                mtime_nanos,
+                canonical_path,
+                sha256,
+            } => {
+                let Ok(meta) = fs::metadata(&stamp.path) else {
+                    return false;
+                };
+                if !meta.is_file() || meta.len() != *len {
+                    return false;
+                }
+                let Ok(since_epoch) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                    .ok_or(())
+                else {
+                    return false;
+                };
+                if since_epoch.as_secs() != *mtime_secs
+                    || since_epoch.subsec_nanos() != *mtime_nanos
+                {
+                    return false;
+                }
+                if canonicalize_clean(&stamp.path) != *canonical_path {
+                    return false;
+                }
+                let Ok(actual_sha) = mires_config::sha256_file(&stamp.path) else {
+                    return false;
+                };
+                if actual_sha.as_str() != sha256.as_str() {
+                    return false;
+                }
+            }
+            StampKind::Dir { .. } | StampKind::AutoTargetDir { .. } => {}
+        }
+    }
+    true
+}
+
+fn any_file_modified_after(stamps: &[PathStamp], cutoff: SystemTime) -> bool {
+    let Ok(cutoff_since_epoch) = cutoff.duration_since(UNIX_EPOCH) else {
+        return true;
+    };
+    let cutoff_key = (
+        cutoff_since_epoch.as_secs(),
+        cutoff_since_epoch.subsec_nanos(),
+    );
+    stamps.iter().any(|stamp| match &stamp.kind {
+        StampKind::File {
+            mtime_secs,
+            mtime_nanos,
+            ..
+        } => (*mtime_secs, *mtime_nanos) > cutoff_key,
+        StampKind::Absent | StampKind::Dir { .. } | StampKind::AutoTargetDir { .. } => false,
+    })
+}
+
 fn collect_stamps(
+    manifest_raw: &Path,
     manifest_canon: &Path,
     cwd_canon: Option<&Path>,
     summary: &CacheableMetaSummary,
@@ -592,11 +1128,22 @@ fn collect_stamps(
 
     insert_expectation(
         &mut watched,
+        manifest_raw.to_path_buf(),
+        StampExpectation::File,
+    );
+    insert_expectation(
+        &mut watched,
         manifest_canon.to_path_buf(),
         StampExpectation::File,
     );
 
-    let ws_root = canonicalize_clean(&summary.workspace_root);
+    let ws_root_raw = &summary.workspace_root;
+    let ws_root = canonicalize_clean(ws_root_raw);
+    insert_expectation(
+        &mut watched,
+        ws_root_raw.join("Cargo.toml"),
+        StampExpectation::File,
+    );
     insert_expectation(
         &mut watched,
         ws_root.join("Cargo.toml"),
@@ -607,6 +1154,7 @@ fn collect_stamps(
         ws_root.join("Cargo.lock"),
         StampExpectation::FileOrAbsent,
     );
+    watch_workspace_member_globs(&mut watched, &ws_root)?;
 
     // Track `.cargo/config.toml` and `.cargo/config` (plus all recursive `include` directives)
     // along `manifest_canon`, `ws_root`, and `cwd` ancestor chains as well as `$CARGO_HOME`.
@@ -624,7 +1172,11 @@ fn collect_stamps(
         if need_dep_graph && pkg.source.is_some() {
             continue;
         }
+        // Watch BOTH the original (potentially symlinked) manifest path reported by Cargo and its
+        // canonicalized target so retargeting a member `Cargo.toml` symlink always invalidates.
+        let pkg_manifest_raw = pkg.manifest_path.clone();
         let pkg_manifest = canonicalize_clean(&pkg.manifest_path);
+        insert_expectation(&mut watched, pkg_manifest_raw, StampExpectation::File);
         insert_expectation(&mut watched, pkg_manifest.clone(), StampExpectation::File);
 
         let Some(pkg_dir) = pkg_manifest.parent() else {
@@ -690,19 +1242,16 @@ fn capture_stamp(
                 if matches!(expectation, StampExpectation::Dir) {
                     return None;
                 }
-                let racy_sha256 = if is_settled {
-                    None
-                } else {
-                    let digest = mires_config::sha256_file(&path).ok()?;
-                    Some(digest.as_str().to_owned())
-                };
+                let canonical_path = canonicalize_clean(&path);
+                let digest = mires_config::sha256_file(&path).ok()?;
                 Some(PathStamp {
                     path,
                     kind: StampKind::File {
                         len: meta.len(),
                         mtime_secs,
                         mtime_nanos,
-                        racy_sha256,
+                        canonical_path,
+                        sha256: digest.as_str().to_owned(),
                     },
                 })
             } else if meta.is_dir() {
@@ -762,7 +1311,8 @@ fn stamps_still_valid(stamps: &[PathStamp], now: SystemTime) -> bool {
                 len,
                 mtime_secs,
                 mtime_nanos,
-                racy_sha256,
+                canonical_path,
+                sha256,
             } => {
                 let Ok(meta) = fs::metadata(&stamp.path) else {
                     return false;
@@ -785,13 +1335,14 @@ fn stamps_still_valid(stamps: &[PathStamp], now: SystemTime) -> bool {
                 {
                     return false;
                 }
-                if let Some(expected_sha) = racy_sha256 {
-                    let Ok(actual_sha) = mires_config::sha256_file(&stamp.path) else {
-                        return false;
-                    };
-                    if actual_sha.as_str() != expected_sha.as_str() {
-                        return false;
-                    }
+                if canonicalize_clean(&stamp.path) != *canonical_path {
+                    return false;
+                }
+                let Ok(actual_sha) = mires_config::sha256_file(&stamp.path) else {
+                    return false;
+                };
+                if actual_sha.as_str() != sha256.as_str() {
+                    return false;
                 }
             }
             StampKind::Dir {

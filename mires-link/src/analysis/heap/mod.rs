@@ -1442,6 +1442,7 @@ impl HeapPlan {
                 hash_tracked_tys(&ext.vec_internally_accessed, &mut h);
                 hash_tracked_tys(&ext.vec_from_raw_disqualified, &mut h);
                 hash_tracked_tys(&ext.rc_retyped, &mut h);
+                hash_tracked_tys(&ext.native_rc.disqualified_pointees, &mut h);
                 match &ext.boxed_array_elems {
                     TrackedSet::All => h.write(&[1]),
                     TrackedSet::Exact(s) => {
@@ -2404,6 +2405,45 @@ impl HeapPlan {
         false
     }
 
+    /// Whether any global `Rc<T>` / `Arc<T>` / `Weak<T>` for `pointee_ty` (anywhere in the
+    /// program, including sibling CGUs) was disqualified from `NativeRc`.
+    pub fn is_native_rc_pointee_disqualified(&self, table: &TypeTable, pointee_ty: TypeId) -> bool {
+        if !self.native_rc_enabled() {
+            return true;
+        }
+        let Some(ext) = self.ext() else {
+            return true;
+        };
+        let peeled_pt = table.peeled(pointee_ty);
+        if ext.native_rc.disqualified_pointees.contains(&pointee_ty)
+            || ext.native_rc.disqualified_pointees.contains(&peeled_pt)
+        {
+            return true;
+        }
+        if ext.rc_retyped.is_all() {
+            return true;
+        }
+        let Some(exact) = ext.rc_retyped.exact() else {
+            return true;
+        };
+        if exact.is_empty() {
+            return false;
+        }
+        for desc in table.iter() {
+            if !exact.contains(&desc.id) {
+                continue;
+            }
+            if let Some((pt, _)) =
+                native_rc::global_rc_or_weak_pointee_and_inner(table, desc.id, &self.std_crate_ids)
+            {
+                if pt == pointee_ty || table.peeled(pt) == peeled_pt {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether a `NativeRc*`/`NativeWeak*` hook call target is intercepted under this plan.
     pub(crate) fn is_native_rc_hook_target_active(
         &self,
@@ -2413,6 +2453,11 @@ impl HeapPlan {
         let Some(ext) = self.ext() else {
             return false;
         };
+        if let NativeRcHookTarget::Pointee(pt) = target {
+            if self.is_native_rc_pointee_disqualified(table, pt) {
+                return false;
+            }
+        }
         hook_target_is_native_rc(
             table,
             target,
@@ -2747,16 +2792,8 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
                 self.op_policy,
                 |vt| !self.heap.is_native_vec_ty(&interns.types, vt),
                 |target| {
-                    self.heap.ext().is_some_and(|ext| {
-                        hook_target_is_native_rc(
-                            &interns.types,
-                            target,
-                            self.heap.fat_str(),
-                            self.heap.utf16_str_enabled(),
-                            &self.heap.std_crate_ids,
-                            ext.rc_retyped.exact(),
-                        )
-                    })
+                    self.heap
+                        .is_native_rc_hook_target_active(&interns.types, target)
                 },
             );
             for dropped_ty in skipped_rc_drops {
@@ -4518,6 +4555,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         let has_fallback_fn = self.flags.has(HeapReachFlags::HAS_FALLBACK_FN);
         self.native_rc_plan = close_native_rc_plan(
             &self.native_rc_acc,
+            &self.native_rc_disqualified,
             &unique_tables,
             self.op_policy.fat_str(),
             false,

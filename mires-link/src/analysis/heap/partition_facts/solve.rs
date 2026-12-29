@@ -1900,7 +1900,12 @@ fn solve_native_rc_plan_and_intrusive_dense(
         &entry_by_handle,
     );
 
-    let plan = close_native_rc_plan_from_entries(&acc, entries.iter().copied(), has_fallback_fn);
+    let mut plan =
+        close_native_rc_plan_from_entries(&acc, entries.iter().copied(), has_fallback_fn);
+    plan.disqualified_pointees = super::super::native_rc::disqualified_rc_pointees_from_entries(
+        disqualified_rcs,
+        entries.iter().copied(),
+    );
     let (intrusive_handles, intrusive_pointees) = close_intrusive_native_rc_from_entries(
         &acc,
         &entries,

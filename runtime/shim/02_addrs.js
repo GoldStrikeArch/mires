@@ -440,7 +440,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
     if (
       slot !== undefined &&
       slot.$b !== key &&
-      slot.$b[slot.$o] === key &&
+      (slot.$b[slot.$o] === key ||
+        (slot.$o === "$v" &&
+          slot.$b.$v === undefined &&
+          Object.prototype.hasOwnProperty.call(slot.$b, "$rc"))) &&
       !(_has_boxed && globalThis.__rt._boxed.has(slot.$b))
     ) {
       const block = globalThis.__rt._blk_get(slot.$b);

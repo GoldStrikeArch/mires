@@ -1483,7 +1483,29 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
         let Some(item) = audit_cx.table.get(name) else {
             continue;
         };
+        let is_opaque_bodyless = || {
+            !matches!(
+                item.kind,
+                crate::item::ItemKind::Alloc
+                    | crate::item::ItemKind::Const
+                    | crate::item::ItemKind::Import
+            ) && !(item.kind == crate::item::ItemKind::Fn
+                && crate::link::compile::is_weak_getrandom_fallback(item))
+                && !matches!(
+                    item.synthesized,
+                    Some(mires_object::item::SynthesizedItem::AllocShim { .. })
+                )
+        };
         let Some(interns) = item.jir.interns() else {
+            if !outcome.bodies.contains_key(name)
+                && !outcome.ssa_bodies.contains_key(name)
+                && is_opaque_bodyless()
+            {
+                // Un-decoded (`SummaryOnly` / `Encoded`) reachable item with no interns:
+                // fail closed rather than silently trusting an unaudited body.
+                disq.rc.extend(view.active_rc.iter().copied());
+                disq.cell.extend(view.active_cell.iter().copied());
+            }
             continue;
         };
         let types = &interns.types;
@@ -1667,6 +1689,11 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
                             }
                         }
                     }
+                } else if is_opaque_bodyless() {
+                    // Un-decoded (`SummaryOnly` / `Encoded`) or unbuilt `EvictedFn` reachable
+                    // item: fail closed rather than assuming it never touches active Rc/Cell.
+                    disq.rc.extend(view.active_rc.iter().copied());
+                    disq.cell.extend(view.active_cell.iter().copied());
                 }
                 if audit_cx.explain && disq.cell.len() > b_item {
                     eprintln!("[rc_cell.disq] non-func item {name} kind={:?}", item.kind);

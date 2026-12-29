@@ -1604,6 +1604,9 @@ globalThis.__rt.rc_raw_get = (p, mode) => {
   }
   const map = globalThis.__rt.rc_raw_map();
   if (mode === 2) {
+    if (H.call(p, "$b") && p.$b !== null && typeof p.$b === "object" && H.call(p.$b, "$rc")) {
+      return p.$b;
+    }
     let c = map.get(p);
     if (c !== undefined) return c;
     if (H.call(p, "$b") && H.call(p, "$o") && p.$b !== null && typeof p.$b === "object") {
@@ -1648,5 +1651,71 @@ globalThis.__rt.rc_raw_get = (p, mode) => {
 let _rc_dead_cell = null;
 globalThis.__rt.rc_dead_cell = () =>
   _rc_dead_cell || (_rc_dead_cell = Object.freeze({ $rc: 0, $wc: 0, $v: void 0 }));
+globalThis.__rt.rc_bind = (c) => {
+  const v = c.$v;
+  if (v !== null && typeof v === "object" && globalThis.__rt._boxes !== null) {
+    const s = c.$rp || (c.$rp = { $b: c, $o: "$v" });
+    globalThis.__rt._boxes.set(v, s);
+  }
+  return c;
+};
+globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect) => {
+  const v = oldCell.$v;
+  let fresh = v;
+  if (v !== null && typeof v === "object") {
+    if (sizedIndirect) {
+      if (oldCell.$rp === undefined) oldCell.$rp = { $b: oldCell, $o: "$v" };
+    } else if (oldCell.$rp === undefined) {
+      oldCell.$rp = v;
+    }
+    if (Array.isArray(v)) {
+      fresh = v.slice();
+      if (!sizedIndirect) v.length = 0;
+    } else if (ArrayBuffer.isView(v)) {
+      fresh = v.slice();
+    } else if (v instanceof Map) {
+      fresh = new Map(v);
+      v.clear();
+    } else if (v instanceof Set) {
+      fresh = new Set(v);
+      v.clear();
+    } else {
+      const out = {};
+      const keys = Object.keys(v);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === "__proto__") {
+          Object.defineProperty(out, k, {
+            value: v[k],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          out[k] = v[k];
+        }
+      }
+      fresh = out;
+    }
+  }
+  const nc = { $rc: 1, $wc: 1, $v: fresh };
+  if (sizedIndirect && fresh !== null && typeof fresh === "object" && globalThis.__rt._boxes !== null) {
+    const oldSlot = globalThis.__rt._boxes.get(v);
+    if (oldSlot !== undefined && oldSlot.$b === oldCell) {
+      const ns = (nc.$rp = { $b: nc, $o: "$v" });
+      globalThis.__rt._boxes.set(fresh, ns);
+    }
+  }
+  return nc;
+};
+globalThis.__rt.rc_tombstone = (c) => {
+  const v = c.$v;
+  if (v !== null && typeof v === "object") {
+    if (c.$rp === undefined) c.$rp = v;
+    if (Array.isArray(v)) v.length = 0;
+  } else if (Array.isArray(c.$rp)) {
+    c.$rp.length = 0;
+  }
+};
 
 

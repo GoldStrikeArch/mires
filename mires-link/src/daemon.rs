@@ -4356,7 +4356,21 @@ pub fn collect_forwarded_env() -> BTreeMap<String, String> {
         env.insert(crate::env::ENV_RSC_CLIENT_SPECIFIERS_FILE.to_owned(), val);
     }
     if let Some(val) = crate::env::read_rsc_local_dirs_raw() {
-        env.insert(crate::env::ENV_RSC_LOCAL_DIRS.to_owned(), val);
+        let resolved: Vec<String> = crate::env::parse_rsc_local_dirs(&val)
+            .into_iter()
+            .map(|p| {
+                if p.is_relative() {
+                    if let Some(dir) = cwd.as_deref() {
+                        return dir.join(p).to_string_lossy().into_owned();
+                    }
+                }
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+        env.insert(
+            crate::env::ENV_RSC_LOCAL_DIRS.to_owned(),
+            resolved.join("\n"),
+        );
     }
     env
 }
@@ -4624,9 +4638,21 @@ impl DaemonProcessor {
                 };
             }
         };
-        let rsc_local_dirs = env
+        let rsc_local_dirs: Vec<PathBuf> = env
             .get(crate::env::ENV_RSC_LOCAL_DIRS)
-            .map(|raw| crate::env::parse_rsc_local_dirs(raw))
+            .map(|raw| {
+                crate::env::parse_rsc_local_dirs(raw)
+                    .into_iter()
+                    .map(|p| {
+                        if p.is_relative() {
+                            if let Some(dir) = cwd.as_deref() {
+                                return dir.join(p);
+                            }
+                        }
+                        p
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let _env_guard = ScopedEnvGuard::apply(env);
         let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
@@ -5070,19 +5096,33 @@ mod transport {
         }
     }
 
+    #[derive(Debug)]
+    pub(super) enum SendLinkError {
+        /// Failed before the `RunManifest` frame finished writing to the daemon (connect, ping,
+        /// encode, or write failure): safe to fall back to a local link.
+        PreDispatch(io::Error),
+        /// Failed while reading/decoding the daemon's reply after `RunManifest` was dispatched:
+        /// on a read timeout the daemon may still be actively writing `manifest.output`.
+        PostDispatchRead(io::Error),
+    }
+
     pub(super) fn send_request_with_timeouts(
         socket_path: &Path,
         request: &DaemonRequest,
         write_timeout: Option<Duration>,
         read_timeout: Option<Duration>,
-    ) -> io::Result<DaemonResponse> {
-        let mut stream = UnixStream::connect(socket_path)?;
-        stream.set_write_timeout(write_timeout)?;
-        stream.set_read_timeout(read_timeout)?;
-        let encoded = encode_request(request)?;
-        write_frame(&mut stream, &encoded)?;
-        let reply = read_frame(&mut stream)?;
-        decode_response(&reply)
+    ) -> Result<DaemonResponse, SendLinkError> {
+        let mut stream = UnixStream::connect(socket_path).map_err(SendLinkError::PreDispatch)?;
+        stream
+            .set_write_timeout(write_timeout)
+            .map_err(SendLinkError::PreDispatch)?;
+        stream
+            .set_read_timeout(read_timeout)
+            .map_err(SendLinkError::PreDispatch)?;
+        let encoded = encode_request(request).map_err(SendLinkError::PreDispatch)?;
+        write_frame(&mut stream, &encoded).map_err(SendLinkError::PreDispatch)?;
+        let reply = read_frame(&mut stream).map_err(SendLinkError::PostDispatchRead)?;
+        decode_response(&reply).map_err(SendLinkError::PostDispatchRead)
     }
 
     pub(super) fn send_control_request(
@@ -5095,6 +5135,9 @@ mod transport {
             Some(CONTROL_IO_TIMEOUT),
             Some(CONTROL_IO_TIMEOUT),
         )
+        .map_err(|err| match err {
+            SendLinkError::PreDispatch(e) | SendLinkError::PostDispatchRead(e) => e,
+        })
     }
 
     pub(super) fn send_link_request_with_timeouts(
@@ -5103,7 +5146,7 @@ mod transport {
         ping_timeout: Duration,
         write_timeout: Duration,
         read_timeout: Duration,
-    ) -> io::Result<DaemonResponse> {
+    ) -> Result<DaemonResponse, SendLinkError> {
         // Probe liveness first with a short timeout so a stopped (`SIGSTOP`) or wedged daemon
         // fails over promptly to local linking instead of hanging for the full link read budget.
         match send_request_with_timeouts(
@@ -5114,12 +5157,14 @@ mod transport {
         ) {
             Ok(DaemonResponse::Pong { .. }) => {}
             Ok(_) => {
-                return Err(io::Error::new(
+                return Err(SendLinkError::PreDispatch(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "daemon returned unexpected response to liveness ping",
-                ));
+                )));
             }
-            Err(err) => return Err(err),
+            Err(SendLinkError::PreDispatch(err) | SendLinkError::PostDispatchRead(err)) => {
+                return Err(SendLinkError::PreDispatch(err));
+            }
         }
         send_request_with_timeouts(
             socket_path,
@@ -5132,7 +5177,7 @@ mod transport {
     pub(super) fn send_link_request(
         socket_path: &Path,
         request: &DaemonRequest,
-    ) -> io::Result<DaemonResponse> {
+    ) -> Result<DaemonResponse, SendLinkError> {
         send_link_request_with_timeouts(
             socket_path,
             request,
@@ -5184,11 +5229,18 @@ mod transport {
         Err(unsupported())
     }
 
+    #[derive(Debug)]
+    pub(super) enum SendLinkError {
+        PreDispatch(io::Error),
+        #[allow(dead_code, reason = "constructed only on unix transport")]
+        PostDispatchRead(io::Error),
+    }
+
     pub(super) fn send_link_request(
         _socket_path: &Path,
         _request: &DaemonRequest,
-    ) -> io::Result<DaemonResponse> {
-        Err(unsupported())
+    ) -> Result<DaemonResponse, SendLinkError> {
+        Err(SendLinkError::PreDispatch(unsupported()))
     }
 
     pub(super) fn serve_daemon(
@@ -5293,10 +5345,29 @@ pub fn try_run_manifest_via_daemon(socket_path: &Path, args: &ManifestCliArgs) -
             stderr,
             stdout,
         },
+        // Once `RunManifest` has been written to a live daemon, a read timeout means the daemon
+        // may still be actively linking and writing `manifest.output`. Refuse to launch a
+        // concurrent local linker that would race on the same output files.
+        Err(transport::SendLinkError::PostDispatchRead(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            DaemonAttempt::Handled {
+                exit_code: 1,
+                stderr: format!(
+                    "error: mires-link daemon timed out waiting for link result ({err}); \
+                     refusing to run a concurrent local link against the same output\n"
+                ),
+                stdout: String::new(),
+            }
+        }
         Ok(DaemonResponse::FallbackRequired { .. })
         | Ok(DaemonResponse::Pong { .. })
         | Ok(DaemonResponse::ShuttingDown)
-        | Err(_) => DaemonAttempt::Fallback,
+        | Err(transport::SendLinkError::PreDispatch(_))
+        | Err(transport::SendLinkError::PostDispatchRead(_)) => DaemonAttempt::Fallback,
     }
 }
 
@@ -6095,6 +6166,9 @@ mod tests {
 
     #[test]
     fn daemon_env_partition_covers_every_env_knob_and_rejects_sticky_mismatches() {
+        let _lock = SERVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let per_link: std::collections::BTreeSet<EnvKnob> = per_link_knobs().collect();
         let sticky: std::collections::BTreeSet<EnvKnob> = sticky_knobs().collect();
         assert!(
@@ -6154,6 +6228,9 @@ mod tests {
 
     #[test]
     fn daemon_processor_forwards_rsc_split_per_request_without_protocol_bump() {
+        let _lock = SERVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("rsc_split_daemon");
         let obj_path = dir.join("mixed.o");
         let out_path = dir.join("mixed.mjs");
@@ -6548,6 +6625,9 @@ mod tests {
 
     #[test]
     fn daemon_captures_sink_diagnostics_and_falls_back_on_stderr_tracing_knobs() {
+        let _lock = SERVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("daemon_stderr_capture");
         let bad_obj = dir.join("missing.o");
         let out_js = dir.join("out.js");
@@ -7542,7 +7622,10 @@ mod tests {
             Duration::from_secs(5),
         );
         let elapsed = started.elapsed();
-        assert!(res.is_err(), "wedged daemon must fail over with an error");
+        assert!(
+            matches!(res, Err(transport::SendLinkError::PreDispatch(_))),
+            "wedged daemon ping timeout must report PreDispatch error (safe to fall back), got {res:?}"
+        );
         assert!(
             elapsed < Duration::from_secs(2),
             "wedged daemon ping took too long: {elapsed:?}"
@@ -7555,7 +7638,8 @@ mod tests {
             // Best-effort socket cleanup.
         }
 
-        // 2. Daemon that replies to `Ping` then stalls on `RunManifest` fails over on read timeout.
+        // 2. Daemon that replies to `Ping` then stalls on `RunManifest` returns `PostDispatchRead`
+        //    so the client NEVER spawns a concurrent local linker against the same output path.
         let mid_sock = short_socket_path("wedged-mid");
         if mid_sock.exists() {
             fs::remove_file(&mid_sock).expect("remove stale socket");
@@ -7592,8 +7676,8 @@ mod tests {
         );
         let elapsed_mid = started_mid.elapsed();
         assert!(
-            res_mid.is_err(),
-            "mid-link hung daemon must fail over with an error"
+            matches!(res_mid, Err(transport::SendLinkError::PostDispatchRead(_))),
+            "mid-link hung daemon read timeout must report PostDispatchRead (no concurrent local fallback), got {res_mid:?}"
         );
         assert!(
             elapsed_mid < Duration::from_secs(2),

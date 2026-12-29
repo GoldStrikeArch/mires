@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::OnceLock;
 
 use mires_jir_ssa::repr::{CellId, Func, OpKind, RCallee, Root, ValueId};
 use mires_object::jir::interns::Interns;
@@ -25,6 +24,7 @@ use super::{item_std_op, peel_ptr_pointee, walk_place_fields, HeapPlan, TrackedS
 
 /// Parses an optional raw `MIRES_NATIVE_RC` value (`0`/`false`/`no`/`off` disables; unset or
 /// truthy enables).
+#[cfg(test)]
 pub(crate) fn parse_native_rc_env(raw: Option<&str>) -> bool {
     let Some(raw) = raw else {
         return true;
@@ -32,33 +32,15 @@ pub(crate) fn parse_native_rc_env(raw: Option<&str>) -> bool {
     crate::env::parse_env_bool(raw.trim()).unwrap_or(true)
 }
 
-/// Process-wide `MIRES_NATIVE_RC` kill-switch (enabled by default; `MIRES_NATIVE_RC=0` disables).
+/// Per-link `MIRES_NATIVE_RC` kill-switch (enabled by default; `MIRES_NATIVE_RC=0` disables).
 pub(crate) fn native_rc_env_enabled() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "MIRES_NATIVE_RC kill-switch; EnvKnob registration in mires-config is outside this module's ownership"
-        )]
-        let raw = std::env::var("MIRES_NATIVE_RC").ok();
-        parse_native_rc_env(raw.as_deref())
-    })
+    crate::env::read_bool_knob(crate::env::EnvKnob::NativeRc) != Some(false)
 }
 
 /// Opt-in `MIRES_NATIVE_RC_DEBUG=1` diagnostic trace logging every disqualified
 /// `(item, reason, ty)` and closure propagation summary to `stderr`.
 pub(super) fn native_rc_debug_enabled() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "MIRES_NATIVE_RC_DEBUG opt-in diagnostic trace; EnvKnob registration in mires-config is outside this module's ownership"
-        )]
-        let raw = std::env::var("MIRES_NATIVE_RC_DEBUG").ok();
-        raw.as_deref()
-            .and_then(|s| crate::env::parse_env_bool(s.trim()))
-            .unwrap_or(false)
-    })
+    crate::env::knob_enabled(crate::env::EnvKnob::NativeRcDebug)
 }
 
 fn fmt_ty_label(ty: TypeId, table: &TypeTable, interns: Option<&Interns>) -> String {
@@ -130,6 +112,11 @@ impl RcFamilyEntry {
 pub(crate) struct NativeRcPlan {
     pub(crate) raw_map_handles: TrackedSet<TypeId>,
     pub(crate) count_observed_handles: TrackedSet<TypeId>,
+    /// Whole-program set of pointee `T` (and `peeled(T)`) types for which at least one global
+    /// `Rc<T>`/`Arc<T>`/`Weak<T>` handle was disqualified from `NativeRc`. Enables cross-CGU
+    /// `Rc::increment_strong_count`/`decrement_strong_count` and hook-reachability fail-closed
+    /// checks even when the local CGU's `TypeTable` does not contain `Rc<T>`.
+    pub(crate) disqualified_pointees: TrackedSet<TypeId>,
 }
 
 impl Default for NativeRcPlan {
@@ -148,6 +135,7 @@ impl NativeRcPlan {
         Self {
             raw_map_handles: TrackedSet::all(),
             count_observed_handles: TrackedSet::all(),
+            disqualified_pointees: TrackedSet::empty(),
         }
     }
 
@@ -158,6 +146,7 @@ impl NativeRcPlan {
         Self {
             raw_map_handles: TrackedSet::empty(),
             count_observed_handles: TrackedSet::empty(),
+            disqualified_pointees: TrackedSet::empty(),
         }
     }
 
@@ -3958,7 +3947,33 @@ pub(super) fn close_native_rc_plan_from_entries(
     NativeRcPlan {
         raw_map_handles,
         count_observed_handles,
+        disqualified_pointees: TrackedSet::empty(),
     }
+}
+
+/// Maps whole-program disqualified `Rc`/`Arc`/`Weak` handle `TypeId`s to their unpeeled and
+/// peeled pointee `TypeId`s across all reachable [`RcFamilyEntry`] catalogs.
+pub(super) fn disqualified_rc_pointees_from_entries(
+    disqualified_handles: &TrackedSet<TypeId>,
+    entries: impl IntoIterator<Item = RcFamilyEntry>,
+) -> TrackedSet<TypeId> {
+    if disqualified_handles.is_all() {
+        return TrackedSet::All;
+    }
+    let Some(exact) = disqualified_handles.exact() else {
+        return TrackedSet::All;
+    };
+    if exact.is_empty() {
+        return TrackedSet::empty();
+    }
+    let mut pointees = BTreeSet::new();
+    for entry in entries {
+        if exact.contains(&entry.handle_ty) {
+            pointees.insert(entry.pointee_ty);
+            pointees.insert(entry.peeled_pointee_ty);
+        }
+    }
+    TrackedSet::Exact(pointees)
 }
 
 /// Records any reachable address-taken `NativeRc*` / `NativeWeak*` hook items (including those
@@ -3997,14 +4012,19 @@ pub(super) fn record_addr_taken_rc_hooks(
 /// Monolithic helper computing [`NativeRcPlan`] across every unique reachable [`TypeTable`].
 pub(super) fn close_native_rc_plan(
     acc: &NativeRcAuditAcc,
+    disqualified_handles: &TrackedSet<TypeId>,
     tables: &[&TypeTable],
     fat_str: bool,
     utf16_str_enabled: bool,
     std_crate_ids: &BTreeSet<u64>,
     saturate_all: bool,
 ) -> NativeRcPlan {
-    if saturate_all || acc.disqualified_handles.is_all() {
-        return NativeRcPlan::conservative();
+    if saturate_all || acc.disqualified_handles.is_all() || disqualified_handles.is_all() {
+        let mut plan = NativeRcPlan::conservative();
+        if saturate_all || disqualified_handles.is_all() {
+            plan.disqualified_pointees = TrackedSet::All;
+        }
+        return plan;
     }
     let mut entries = Vec::new();
     for &table in tables {
@@ -4034,7 +4054,10 @@ pub(super) fn close_native_rc_plan(
             });
         }
     }
-    close_native_rc_plan_from_entries(acc, entries, saturate_all)
+    let mut plan = close_native_rc_plan_from_entries(acc, entries.iter().copied(), saturate_all);
+    plan.disqualified_pointees =
+        disqualified_rc_pointees_from_entries(disqualified_handles, entries.iter().copied());
+    plan
 }
 
 /// Solves `(intrusive_native_rc_types, intrusive_native_rc_pointees)` identically across
@@ -4953,8 +4976,10 @@ mod tests {
         }
 
         fn solve(&self, acc: &NativeRcAuditAcc, saturate_all: bool) -> NativeRcPlan {
+            let empty_disq = TrackedSet::default();
             close_native_rc_plan(
                 acc,
+                &empty_disq,
                 &[&self.interns.types],
                 false,
                 false,
@@ -5385,6 +5410,7 @@ mod tests {
         let obs_u32 = NativeRcPlan {
             raw_map_handles: TrackedSet::empty(),
             count_observed_handles: TrackedSet::Exact(BTreeSet::from([fx.rc_u32])),
+            disqualified_pointees: TrackedSet::empty(),
         };
         assert!(ty_effectively_needs_drop_for_heap_with_rc_plan(
             table,
@@ -5979,8 +6005,16 @@ mod tests {
                 None,
                 &mut acc,
             );
-            let plan =
-                close_native_rc_plan(&acc, &[&interns.types], false, false, &std_crates, false);
+            let empty_disq = TrackedSet::default();
+            let plan = close_native_rc_plan(
+                &acc,
+                &empty_disq,
+                &[&interns.types],
+                false,
+                false,
+                &std_crates,
+                false,
+            );
             (ephemeral, plan)
         };
 
@@ -6815,7 +6849,15 @@ mod tests {
         );
 
         let disq = close_disqualified_rcs(&acc, &[&interns.types], false, false, &std_crates);
-        let plan = close_native_rc_plan(&acc, &[&interns.types], false, false, &std_crates, false);
+        let plan = close_native_rc_plan(
+            &acc,
+            &disq,
+            &[&interns.types],
+            false,
+            false,
+            &std_crates,
+            false,
+        );
         let (intrusive_handles, intrusive_pointees) = close_intrusive_native_rc(
             &acc,
             &[interns.as_ref()],

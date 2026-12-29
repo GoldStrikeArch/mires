@@ -30,16 +30,7 @@ and `TrustedLen` / `IntoIter` specializations.
      // specific extend for `TrustedLen` iterators, called both by the specializations
 --- a/library/alloc/src/vec/spec_from_iter_nested.rs
 +++ b/library/alloc/src/vec/spec_from_iter_nested.rs
-@@ -1,8 +1,6 @@
- use core::iter::TrustedLen;
--use core::cmp;
- 
- use super::{SpecExtend, Vec};
--use crate::raw_vec::RawVec;
- 
- /// Another specialization trait for Vec::from_iter
- /// necessary to manually prioritize overlapping specializations
-@@ -15,27 +13,14 @@ impl<T, I> SpecFromIterNested<T, I> for Vec<T>
+@@ -15,27 +15,19 @@ impl<T, I> SpecFromIterNested<T, I> for Vec<T>
  where
      I: Iterator<Item = T>,
  {
@@ -64,9 +55,14 @@ and `TrustedLen` / `IntoIter` specializations.
 -        // to spec_from for empty Vecs
 -        <Vec<T> as SpecExtend<T, I>>::spec_extend(&mut vector, iterator);
 +    #[inline]
-+    default fn from_iter(iterator: I) -> Self {
++    default fn from_iter(mut iterator: I) -> Self {
++        let Some(first) = iterator.next() else {
++            return Vec::new();
++        };
 +        let (lower, _) = iterator.size_hint();
-+        let mut vector = Vec::with_capacity(lower);
++        let initial_capacity = cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, lower.saturating_add(1));
++        let mut vector = Vec::with_capacity(initial_capacity);
++        vector.push(first);
 +        iterator.for_each(|element| {
 +            vector.push(element);
 +        });

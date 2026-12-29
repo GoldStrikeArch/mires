@@ -8851,6 +8851,11 @@ pub(crate) struct FuncScan {
     /// `RawFromJs`, coupled independently of `str_repr_types` so container ADTs never collide with
     /// unrelated opaque callbacks.
     opaque_transfer_types: BTreeSet<TypeId>,
+    /// String-carrying `TypeId`s transferred across `HostBox` markers (`boxnew`/`boxval`/
+    /// `boxref`/`boxmut`/`boxtake`), coupled independently of `opaque_transfer_types` so `HostBox`
+    /// producers and consumers agree on `StrWireRepr` without colliding with unrelated
+    /// `OpaqueToJs`/`OpaqueFromJs` callbacks.
+    box_transfer_types: BTreeSet<TypeId>,
     /// Direct callees referenced via unconditionally-intercepted `CallSemantic::Host` calls whose
     /// Rust stub bodies are never entered when no non-host reference exists.
     host_intercepted_callees: BTreeSet<JsName>,
@@ -9320,9 +9325,10 @@ impl FuncScanCx<'_> {
         }) {
             scan.mark_requires_bytes(|| "host_payload_encode_or_chars".to_owned());
         }
-        // Couple `OpaqueToJs`/`OpaqueFromJs`/`RawToJs`/`RawFromJs` transfers of string-carrying
-        // types across functions (e.g., `Callback<String>` / `Callback<&str>` emit vs handler) so
-        // producer and consumer always agree on `StrWireRepr`.
+        // Couple `OpaqueToJs`/`OpaqueFromJs`/`RawToJs`/`RawFromJs` AND `HostBox` markers
+        // (`boxnew`/`boxval`/`boxref`/`boxmut`/`boxtake`) transferring string-carrying types
+        // across functions so producer and consumer always agree on `StrWireRepr` (preventing
+        // UTF-8 vs UTF-16 mojibake when one side requires bytes and the other uses host strings).
         let is_opaque_marker = matches!(
             payload,
             HostPayload::Marker { section, .. }
@@ -9336,6 +9342,20 @@ impl FuncScanCx<'_> {
                     )
                 )
         );
+        let is_box_marker = matches!(
+            payload,
+            HostPayload::Marker { section, .. }
+                if matches!(
+                    self.interns.str(*section),
+                    Some(
+                        "mires.host.boxnew"
+                            | "mires.host.boxval"
+                            | "mires.host.boxref"
+                            | "mires.host.boxmut"
+                            | "mires.host.boxtake"
+                    )
+                )
+        );
         if is_opaque_marker {
             for ty in args
                 .iter()
@@ -9345,6 +9365,29 @@ impl FuncScanCx<'_> {
                 if self.str_cache.carries(ty) {
                     scan.opaque_transfer_types.insert(ty);
                     scan.opaque_transfer_types.insert(self.types.peeled(ty));
+                }
+            }
+        }
+        if is_box_marker {
+            let mut record_box_ty = |ty: TypeId| {
+                if self.str_cache.carries(ty) {
+                    scan.box_transfer_types.insert(ty);
+                    scan.box_transfer_types.insert(self.types.peeled(ty));
+                }
+            };
+            for ty in args
+                .iter()
+                .map(|&a| self.func.values[a].ty)
+                .chain(result.map(|r| self.func.values[r].ty))
+            {
+                record_box_ty(ty);
+                // `boxref`/`boxmut` return `&T`/`&mut T` while `boxnew`/`boxval`/`boxtake`
+                // carry `T` by value; record the pointee `T` too so both sides couple on `T`.
+                if let Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) = value::kind(self.types, self.types.peeled(ty))
+                {
+                    record_box_ty(*pointee);
                 }
             }
         }
@@ -10584,6 +10627,7 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
         str_repr_callees: BTreeSet::new(),
         str_repr_types: BTreeSet::new(),
         opaque_transfer_types: BTreeSet::new(),
+        box_transfer_types: BTreeSet::new(),
         host_intercepted_callees: BTreeSet::new(),
         str_fn_ptrs: BTreeMap::new(),
         str_fn_ptr_sigs: BTreeSet::new(),
@@ -11086,6 +11130,7 @@ impl RegionFixpointCx<'_> {
                     || !scan.str_repr_callees.is_empty()
                     || !scan.str_repr_types.is_empty()
                     || !scan.opaque_transfer_types.is_empty()
+                    || !scan.box_transfer_types.is_empty()
                     || !scan.virtual_principals.is_empty()
                     || !scan.virtual_slot_calls.is_empty()
                     || !scan.str_unsize_principals.is_empty()
@@ -11577,11 +11622,13 @@ impl RegionFixpointCx<'_> {
             let mut bytes_repr_types: BTreeSet<TypeId> =
                 self.coupling.seed_bytes_repr_types.clone();
             let mut bytes_opaque_types: BTreeSet<TypeId> = BTreeSet::new();
+            let mut bytes_box_types: BTreeSet<TypeId> = BTreeSet::new();
             for b in &cur_bytes {
                 if let Some(s) = self.scans.get(b) {
                     bytes_repr_callees.extend(s.str_repr_callees.iter().cloned());
                     bytes_repr_types.extend(s.str_repr_types.iter().copied());
                     bytes_opaque_types.extend(s.opaque_transfer_types.iter().copied());
+                    bytes_box_types.extend(s.box_transfer_types.iter().copied());
                 }
             }
 
@@ -11660,6 +11707,10 @@ impl RegionFixpointCx<'_> {
                             .opaque_transfer_types
                             .iter()
                             .any(|ot| bytes_opaque_types.contains(ot))
+                        || scan
+                            .box_transfer_types
+                            .iter()
+                            .any(|bt| bytes_box_types.contains(bt))
                         || scan.coupled_items.iter().any(|ci| {
                             cur_bytes.contains(ci) && self.callee_carries_str_or_erased_ptr(ci)
                         })
