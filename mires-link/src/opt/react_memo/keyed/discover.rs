@@ -2581,16 +2581,21 @@ fn verify_vec_src_readonly_in_post(
                         intrinsic,
                         Some(HostIntrinsic::PropSet | HostIntrinsic::SlotSet)
                     ) && args.first() != Some(&v);
+                    let is_jsx_ctor = is_jsx_element_creation_call(op, interns);
                     let is_safe_call = is_direct_js_alias
                         || is_elem_ctor
                         || is_non_receiver_prop_val
-                        || is_jsx_element_creation_call(op, interns);
+                        || is_jsx_ctor;
                     if !is_safe_call {
                         return false;
                     }
-                    if is_direct_js_alias || is_elem_ctor {
+                    if is_direct_js_alias || is_elem_ctor || is_jsx_ctor {
                         if let Some(res) = op.result {
                             alias_work.push(res);
+                        }
+                    } else if is_non_receiver_prop_val {
+                        if let Some(&recv) = args.first() {
+                            alias_work.push(recv);
                         }
                     }
                 }
@@ -2746,18 +2751,23 @@ fn verify_indirect_dep_readonly_in_post(
                         intrinsic,
                         Some(HostIntrinsic::PropSet | HostIntrinsic::SlotSet)
                     ) && args.first() != Some(&v);
+                    let is_jsx_ctor = is_jsx_element_creation_call(op, interns);
                     let is_safe_call = is_direct_js_alias
                         || is_elem_ctor
                         || is_non_receiver_prop_val
-                        || is_jsx_element_creation_call(op, interns)
+                        || is_jsx_ctor
                         || decode_extern_desc(op, interns)
                             .is_some_and(|d| is_read_only_extern_desc(&d));
                     if !is_safe_call {
                         return false;
                     }
-                    if is_direct_js_alias || is_elem_ctor {
+                    if is_direct_js_alias || is_elem_ctor || is_jsx_ctor {
                         if let Some(res) = op.result {
                             alias_work.push(res);
+                        }
+                    } else if is_non_receiver_prop_val {
+                        if let Some(&recv) = args.first() {
+                            alias_work.push(recv);
                         }
                     }
                 }

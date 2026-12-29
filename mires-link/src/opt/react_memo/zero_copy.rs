@@ -5291,6 +5291,7 @@ fn emit_borrow_of_val(
         let cell = candidate.cells.push(CellDef {
             ty: val_ty,
             boxed: !types.is_zst(val_ty),
+            preserve_identity: false,
             origin,
         });
         prefix.push(Op {

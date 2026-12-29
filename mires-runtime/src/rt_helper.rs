@@ -809,7 +809,8 @@ define_runtime_registry! {
         RcRawGet => ("rc_raw_get", READ_ALLOC, true, arity!(2)),
         RcDeadCell => ("rc_dead_cell", ALLOC, true, arity!(0)),
         RcBind => ("rc_bind", READ_WRITE_ALLOC, true, arity!(1)),
-        RcDetachClone => ("rc_detach_clone", READ_WRITE_ALLOC, true, arity!(2)),
+        RcDetachClone => ("rc_detach_clone", READ_WRITE_ALLOC, true, arity!(2..=4)),
+        RcTryTake => ("rc_try_take", READ_WRITE_ALLOC, true, arity!(1..=2)),
         RcTombstone => ("rc_tombstone", READ_WRITE, true, arity!(1)),
         W2Alloc => ("w2_alloc", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2AllocZeroed => ("w2_alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
@@ -1253,6 +1254,7 @@ impl ShimHelper {
             | Self::RcDeadCell
             | Self::RcBind
             | Self::RcDetachClone
+            | Self::RcTryTake
             | Self::RcTombstone
             | Self::W2Alloc
             | Self::W2AllocZeroed

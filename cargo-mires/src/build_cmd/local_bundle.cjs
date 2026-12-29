@@ -7,6 +7,7 @@ const Module = require("module");
 const { pathToFileURL } = require("url");
 
 const JS_RESERVED_WORDS = new Set([
+  "arguments",
   "await",
   "break",
   "case",
@@ -20,6 +21,7 @@ const JS_RESERVED_WORDS = new Set([
   "do",
   "else",
   "enum",
+  "eval",
   "export",
   "extends",
   "false",
@@ -55,12 +57,12 @@ const JS_RESERVED_WORDS = new Set([
   "yield",
 ]);
 
+function isJsIdentName(name) {
+  return typeof name === "string" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+}
+
 function isValidJsIdentifier(name) {
-  return (
-    typeof name === "string" &&
-    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) &&
-    !JS_RESERVED_WORDS.has(name)
-  );
+  return isJsIdentName(name) && !JS_RESERVED_WORDS.has(name);
 }
 
 const REGEX_PREFIX_KEYWORDS = new Set([
@@ -358,8 +360,8 @@ function extractStaticCjsExportNames(filePath) {
     }
     if (token.trim()) parts.push(token);
     for (const part of parts) {
-      const keyMatch = part.trim().match(/^(?:async\s+)?(?:\*\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*[:,(]|\s*$)/);
-      if (keyMatch && isValidJsIdentifier(keyMatch[1])) {
+      const keyMatch = part.trim().match(/^(?:(?:async|get|set)\s+)?(?:\*\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*[:,(]|\s*$)/);
+      if (keyMatch && isJsIdentName(keyMatch[1]) && keyMatch[1] !== "default") {
         names.add(keyMatch[1]);
       }
     }
@@ -392,18 +394,17 @@ function prepareCjsFacades(entries) {
       continue;
     }
 
+    const exportNames = new Set();
     for (const bindingName of requested) {
-      if (!isValidJsIdentifier(bindingName)) {
-        fail(
-          `cannot generate ESM facade for CommonJS module \`${entry.inputPath}\`: invalid or reserved export identifier \`${bindingName}\``
-        );
+      if (typeof bindingName === "string" && bindingName.length > 0 && bindingName !== "default") {
+        exportNames.add(bindingName);
       }
     }
-
-    const exportNames = new Set(requested);
     if (namespaceImport) {
       for (const discovered of extractStaticCjsExportNames(entry.inputPath)) {
-        exportNames.add(discovered);
+        if (discovered !== "default") {
+          exportNames.add(discovered);
+        }
       }
     }
 
@@ -428,12 +429,45 @@ function prepareCjsFacades(entries) {
     const virtualId = `${CJS_FACADE_PREFIX}${virtualPath}`;
     const rolldownId = `\0${virtualId}`;
     const importSpec = `./${path.basename(origRealPath)}`;
-    const facadeSource = [
-      `import __mires_cjs from ${JSON.stringify(importSpec)};`,
-      "export default __mires_cjs;",
-      `export const { ${sortedNames.join(", ")} } = __mires_cjs;`,
-      "",
-    ].join("\n");
+    const usedBindings = new Set(sortedNames.filter((n) => isValidJsIdentifier(n)));
+    let cjsIdent = "__mires_cjs";
+    if (usedBindings.has(cjsIdent)) {
+      let idx = 0;
+      while (usedBindings.has(`__mires_cjs_${idx}`)) idx += 1;
+      cjsIdent = `__mires_cjs_${idx}`;
+    }
+    usedBindings.add(cjsIdent);
+    const identNames = [];
+    const specialNames = [];
+    for (const name of sortedNames) {
+      if (isValidJsIdentifier(name)) identNames.push(name);
+      else specialNames.push(name);
+    }
+    const facadeLines = [
+      `import ${cjsIdent} from ${JSON.stringify(importSpec)};`,
+      `export default ${cjsIdent};`,
+    ];
+    if (identNames.length > 0) {
+      facadeLines.push(`export const { ${identNames.join(", ")} } = ${cjsIdent};`);
+    }
+    let nextSpecialIdx = 0;
+    for (const special of specialNames) {
+      let local;
+      do {
+        local = `__mires_cjs_exp_${nextSpecialIdx}`;
+        nextSpecialIdx += 1;
+      } while (usedBindings.has(local));
+      usedBindings.add(local);
+      const lit = JSON.stringify(special);
+      facadeLines.push(`const ${local} = ${cjsIdent}[${lit}];`);
+      if (isJsIdentName(special)) {
+        facadeLines.push(`export { ${local} as ${special} };`);
+      } else {
+        facadeLines.push(`export { ${local} as ${lit} };`);
+      }
+    }
+    facadeLines.push("");
+    const facadeSource = facadeLines.join("\n");
 
     const virtualFacade = {
       virtualId,

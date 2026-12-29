@@ -16,6 +16,33 @@ pub(in crate::lower::js) fn field_key_name(interns: &Interns, key: FieldKey) -> 
     }
 }
 
+/// Whether `ty` (or any transparent wrapper layer along its peeling chain) is a
+/// [`PinnedBoundary::Host`] opaque JS handle (`mires::HostHandle`, `mires::JsValue`,
+/// `MaybeUninit<JsValue>`, `ManuallyDrop<JsValue>`, etc.).
+///
+/// At runtime these hold arbitrary JavaScript values (objects, arrays, Maps, functions, symbols)
+/// rather than the placeholder `u32` that `table.peeled(ty)` exposes, so they must never be
+/// coerced through numeric scalar byte views (`scale_scalar` / `unscale_scalar` / POD numeric
+/// byte leaves).
+pub fn is_host_boundary(table: &TypeTable, mut ty: TypeId) -> bool {
+    for _ in 0..32 {
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if desc.boundary() == PinnedBoundary::Host {
+            return true;
+        }
+        let Some(tf) = desc.js.transparent else {
+            return false;
+        };
+        if tf.ty == ty {
+            return false;
+        }
+        ty = tf.ty;
+    }
+    false
+}
+
 /// The JavaScript key of a field descriptor's `FieldKey::Name`.
 pub fn key_name(interns: &Interns, key: FieldKey) -> Option<String> {
     match key {

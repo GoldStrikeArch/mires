@@ -1166,6 +1166,7 @@ fn try_loopify_box_drop_glue<S: FuncStage>(
     let cur_slot = candidate.cells.push(CellDef {
         ty: box_ty,
         boxed: !active_interns.types.is_indirect(box_ty),
+        preserve_identity: false,
         origin: entry_origin,
     });
     let loop_header = split_entry_to_loop_header(&mut candidate);
@@ -1432,6 +1433,7 @@ fn try_loopify_already_inlined_box_drop<S: FuncStage>(
     let cur_slot = candidate.cells.push(CellDef {
         ty: box_ty,
         boxed: !table.is_indirect(box_ty),
+        preserve_identity: false,
         origin: entry_origin,
     });
     let loop_header = split_entry_to_loop_header(&mut candidate);

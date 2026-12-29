@@ -527,9 +527,10 @@ function _ptr_eq_slow(a, b) {
         ub = ub[0];
       }
       while (typeof ub === "object" && ub !== null && globalThis.__rt._boxes !== null) {
-        const slot = globalThis.__rt._boxes.get(ub);
+        const slot = globalThis.__rt._boxes.peek(ub);
         if (
           slot === undefined ||
+          slot.$b === undefined ||
           slot.$b === ub ||
           (slot.$b[slot.$o] !== ub &&
             !(slot.$o === "$v" &&
@@ -578,9 +579,10 @@ function _ptr_eq_slow(a, b) {
         : { $b: ev.buf, $o: ev.off };
     }
     if (globalThis.__rt._boxes !== null) {
-      const slot = globalThis.__rt._boxes.get(bare);
+      const slot = globalThis.__rt._boxes.peek(bare);
       if (
         slot !== undefined &&
+        slot.$b !== undefined &&
         (slot.$b[slot.$o] === bare ||
           (slot.$o === "$v" &&
             slot.$b.$v === undefined &&
@@ -639,9 +641,10 @@ function _ptr_eq_slow(a, b) {
     }
     const climbBoxes = (s, target) => {
       while (s.b !== target && typeof s.b === "object" && s.b !== null) {
-        const slot = globalThis.__rt._boxes.get(s.b);
+        const slot = globalThis.__rt._boxes.peek(s.b);
         if (
           slot === undefined ||
+          slot.$b === undefined ||
           slot.$b === s.b ||
           (slot.$b[slot.$o] !== s.b &&
             !(slot.$o === "$v" &&
@@ -700,8 +703,8 @@ function _ptr_eq_slow(a, b) {
   let lp = l, rp = r;
   while (lp.$pr !== undefined) lp = lp.$pr;
   while (rp.$pr !== undefined) rp = rp.$pr;
-  const lFieldDirect = lp.$f !== undefined && lp.$s === undefined && lp.$w === undefined && lp.$b !== null && typeof lp.$b === "object" && (!lInB || (lHasBo && lo === lp.$bo));
-  const rFieldDirect = rp.$f !== undefined && rp.$s === undefined && rp.$w === undefined && rp.$b !== null && typeof rp.$b === "object" && (!rInB || (rHasBo && ro === rp.$bo));
+  const lFieldDirect = lp.$s === undefined && lp.$w === undefined && lp.$b !== null && typeof lp.$b === "object" && (lp.$f !== undefined || (lp.$o === "$v" && Object.prototype.hasOwnProperty.call(lp.$b, "$rc"))) && (!lInB || (lHasBo && lo === lp.$bo));
+  const rFieldDirect = rp.$s === undefined && rp.$w === undefined && rp.$b !== null && typeof rp.$b === "object" && (rp.$f !== undefined || (rp.$o === "$v" && Object.prototype.hasOwnProperty.call(rp.$b, "$rc"))) && (!rInB || (rHasBo && ro === rp.$bo));
   if (lFieldDirect && rKey === undefined && !rInB && ro === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(lp.$b, lp.$o)) {
     const rBoxed = globalThis.__rt._boxed.has(rb) ? rb[0] : (globalThis.__rt._boxed.has(rp.$b) && rb === rp.$b[0] ? rb : undefined);
     if (rBoxed !== undefined && lp.$b[lp.$o] === rBoxed) return true;

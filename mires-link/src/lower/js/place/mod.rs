@@ -2374,7 +2374,7 @@ mod flat_fields_tests {
         );
 
         // 4. Repeated `CellStore` on a bare-borrowed `Node` cell (`cell_preserves_identity`).
-        let c_node = b.cell(node_ty, false, OriginId(0));
+        let c_node = b.cell_preserving_identity(node_ty, false, OriginId(0));
         b.effect(entry, OpKind::CellAlloc(c_node), OriginId(0));
         let id_7 = mk_u32(&mut b, 7);
         let id_99 = mk_u32(&mut b, 99);

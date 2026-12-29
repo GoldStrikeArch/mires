@@ -10289,7 +10289,7 @@ fn hash_func_body(
     hasher.write(&(func.cells.len() as u64).to_le_bytes());
     for cdef in &func.cells {
         hasher.write(&cdef.ty.0.to_le_bytes());
-        hasher.write(&[u8::from(cdef.boxed)]);
+        hasher.write(&[u8::from(cdef.boxed), u8::from(cdef.preserve_identity)]);
         if hash_origins {
             hasher.write(&cdef.origin.0.to_le_bytes());
         }
@@ -12240,10 +12240,31 @@ fn compute_non_react_equiv_hash_inner(
                                 | StandardOperation::StrSliceUnchecked
                                 | StandardOperation::StrIndex
                                 | StandardOperation::StrGet
+                                | StandardOperation::FormatArgsNew
+                                | StandardOperation::FormatArgsToString
+                                | StandardOperation::StringFmtWriteFmt
                         )
-                    ) {
+                    ) || op.result.into_iter().chain(args.iter().copied()).any(|v| {
+                        func.values.get(v).is_some_and(|vd| {
+                            let pt = crate::lower::js::value::pointee_of(&interns.types, vd.ty)
+                                .unwrap_or(vd.ty);
+                            interns
+                                .types
+                                .get(interns.types.peeled(pt))
+                                .is_some_and(|d| {
+                                    matches!(
+                                        &d.kind,
+                                        TypeKind::Adt {
+                                            kind: AdtKind::Struct { name, .. },
+                                            ..
+                                        } if interns.str(*name) == Some("Arguments")
+                                    )
+                                })
+                        })
+                    }) {
                         // B1 matchers (`classify_host_bstr_find_char`, `match_fresh_chars_aggregate`,
-                        // `match_encode_utf16_aggregate_with`) compare `text.len() == const_end`.
+                        // `match_encode_utf16_aggregate_with`, and `fmt_kernel` / `panic_fmt`
+                        // `core::fmt::Arguments` consumers) inspect `ConstTree::Str` contents/lengths.
                         for &a in args {
                             marks.mark_str(a);
                         }
@@ -12523,9 +12544,9 @@ fn compute_non_react_equiv_hash_inner(
                     }
                 }
                 OpKind::Aggregate { ty, fields, .. } => {
-                    // `match_fresh_chars_aggregate` and `match_encode_utf16_aggregate_with`
-                    // inspect `ConstTree::Str` byte lengths and scalar `start`/`end` bounds
-                    // embedded in `Chars` / `EncodeUtf16` iterator aggregates.
+                    // `match_fresh_chars_aggregate`, `match_encode_utf16_aggregate_with`, and
+                    // MIR-inlined `core::fmt::Arguments` consumers inspect `ConstTree::Str` byte
+                    // contents/lengths and scalar bounds embedded in these aggregates.
                     let is_str_iter_agg =
                         interns
                             .types
@@ -12536,7 +12557,10 @@ fn compute_non_react_equiv_hash_inner(
                                     TypeKind::Adt {
                                         kind: AdtKind::Struct { name, .. },
                                         ..
-                                    } if matches!(interns.str(*name), Some("Chars" | "EncodeUtf16"))
+                                    } if matches!(
+                                        interns.str(*name),
+                                        Some("Chars" | "EncodeUtf16" | "Arguments")
+                                    )
                                 )
                             });
                     if is_str_iter_agg {

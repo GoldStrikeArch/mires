@@ -1693,6 +1693,9 @@ fn emit_ref_value_to_raw(em: &mut Emitter<'_>, pointee: TypeId, value: String) -
 }
 
 fn scalar_view_kind(table: &TypeTable, ty: TypeId) -> Option<String> {
+    if value::is_host_boundary(table, ty) {
+        return None;
+    }
     match value::kind(table, table.peeled(ty)) {
         Some(TypeKind::Integer { signed, width }) if *width > IntWidth::W8 => Some(format!(
             "\"{}{}\"",

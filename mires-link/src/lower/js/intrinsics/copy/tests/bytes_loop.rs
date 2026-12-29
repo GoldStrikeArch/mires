@@ -150,6 +150,7 @@ fn build_cell_unsize_func(fx: &BytesLoopFixture) -> Func {
         cells: IndexVec::from(vec![CellDef {
             ty: fx.arr_u8_4,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         values: IndexVec::from(vec![

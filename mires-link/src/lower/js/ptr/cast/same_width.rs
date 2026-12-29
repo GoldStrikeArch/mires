@@ -1738,6 +1738,9 @@ impl<'a> JsCx<'a> {
     /// A missing kind keeps aggregates, pointers, enums, and other semantic values on the precise
     /// refusal path in `__rt.unscale`; their size alone does not describe a JavaScript value.
     pub(in super::super) fn scalar_view_kind(&self, ty: TypeId) -> Option<Expr> {
+        if value::is_host_boundary(self.table, ty) {
+            return None;
+        }
         let kind =
             match value::kind(self.table, self.table.peeled(ty)) {
                 Some(TypeKind::Integer { signed, width }) if *width > IntWidth::W8 => Some(

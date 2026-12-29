@@ -60,7 +60,27 @@ impl FuncBuilder {
 
     /// Declares a cell.
     pub fn cell(&mut self, ty: TypeId, boxed: bool, origin: OriginId) -> CellId {
-        self.func.cells.push(CellDef { ty, boxed, origin })
+        self.func.cells.push(CellDef {
+            ty,
+            boxed,
+            preserve_identity: false,
+            origin,
+        })
+    }
+
+    /// Declares an unboxed indirect cell whose JS object identity must be preserved across writes.
+    pub fn cell_preserving_identity(
+        &mut self,
+        ty: TypeId,
+        boxed: bool,
+        origin: OriginId,
+    ) -> CellId {
+        self.func.cells.push(CellDef {
+            ty,
+            boxed,
+            preserve_identity: !boxed,
+            origin,
+        })
     }
 
     /// Adds an empty block terminated by `Unreachable` until `terminate` replaces that.

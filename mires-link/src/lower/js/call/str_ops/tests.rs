@@ -274,6 +274,7 @@ fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
         cells: IndexVec::from(vec![CellDef {
             ty: arr4_ty,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         values: IndexVec::from(vec![
@@ -1083,6 +1084,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         cells: IndexVec::from(vec![CellDef {
             ty: bool_ty,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         values: IndexVec::from(vec![
@@ -1452,6 +1454,7 @@ fn folds_const_encode_utf8_immutable_str_reborrow_to_literal_for_opaque_call() {
             ty: arr4_ty,
             origin: OriginId(0),
             boxed: false,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vec![
             v(u8_ty),           // 0: 0u8
@@ -1857,6 +1860,7 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
                 ty: arr_ty,
                 origin: OriginId(0),
                 boxed: false,
+                preserve_identity: false,
             }]),
             values: IndexVec::from(vec![
                 v(u8_ty),           // 0: 0u8

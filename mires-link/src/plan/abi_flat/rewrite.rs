@@ -151,6 +151,7 @@ fn rewrite_callee_params(
                 let cell = func.cells.push(CellDef {
                     ty: flat.ty,
                     boxed: true,
+                    preserve_identity: false,
                     origin,
                 });
                 entry_ops.push(Op {
@@ -184,6 +185,7 @@ fn rewrite_callee_params(
                 let cell = func.cells.push(CellDef {
                     ty: flat.ty,
                     boxed: true,
+                    preserve_identity: false,
                     origin,
                 });
                 entry_ops.push(Op {
@@ -358,6 +360,7 @@ fn rebuild_closure_node_param(
             let cell = func.cells.push(CellDef {
                 ty: *pointee_ty,
                 boxed: true,
+                preserve_identity: false,
                 origin,
             });
             entry_ops.push(Op {
@@ -486,6 +489,7 @@ fn rewrite_opt_direct_ref_callee_uses(
                 let cell = func.cells.push(CellDef {
                     ty: shape.pointee_ty,
                     boxed: true,
+                    preserve_identity: false,
                     origin,
                 });
                 alloc_ops.push(Op {

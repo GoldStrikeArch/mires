@@ -1590,3 +1590,313 @@ fn loop_reassigned_borrowed_indirect_local_preserves_identity_without_aliasing_m
     }
     assert_eq!(observed_lens, vec![(3, 2, 4), (5, 4, 8), (2, 1, 2)]);
 }
+
+#[test]
+fn loop_drop_flag_cell_and_moved_nested_field_overwrite_preserve_values() {
+    use std::collections::BTreeMap;
+
+    // 1. Loop-scoped key with a non-trivial Drop moved into a BTreeMap (matches
+    //    `BTreeMap::bulk_build_from_sorted_iter` unwind-drop-flag `Cell` where `drop_inline`
+    //    introduces a `BorrowView` on the loop-scoped cell). Each iteration must produce an
+    //    independent key without overwriting previously inserted keys in place.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct DropKey {
+        origin: u32,
+        tag: u32,
+    }
+    impl Drop for DropKey {
+        fn drop(&mut self) {
+            black_box(self.origin);
+        }
+    }
+
+    let items: Vec<(DropKey, u32)> = (0..black_box(12u32))
+        .map(|i| {
+            (
+                DropKey {
+                    origin: i,
+                    tag: i * 3 + 1,
+                },
+                i * 10,
+            )
+        })
+        .collect();
+    let map: BTreeMap<DropKey, u32> = items.into_iter().collect();
+    assert_eq!(map.len(), 12);
+    for (idx, (k, v)) in map.iter().enumerate() {
+        let i = idx as u32;
+        assert_eq!(k.origin, i);
+        assert_eq!(k.tag, i * 3 + 1);
+        assert_eq!(*v, i * 10);
+    }
+
+    // 2. Moved-out 2-level nested indirect field (`o.mid.inner`) overwritten afterwards must
+    //    NOT mutate the moved-out value in place.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Inner {
+        x: i32,
+        y: i32,
+    }
+    struct Mid {
+        inner: Inner,
+        extra: i32,
+    }
+    struct Outer {
+        mid: Mid,
+        other: i32,
+    }
+    let mut o = black_box(Outer {
+        mid: Mid {
+            inner: Inner { x: 1, y: 2 },
+            extra: 3,
+        },
+        other: 4,
+    });
+    let moved_nested = o.mid.inner;
+    o.mid.inner = black_box(Inner { x: 99, y: 100 });
+    assert_eq!(moved_nested, Inner { x: 1, y: 2 });
+    assert_eq!(o.mid.inner, Inner { x: 99, y: 100 });
+    assert_eq!((o.mid.extra, o.other), (3, 4));
+
+    // 3. Moved-out unborrowed field of an initialized struct overwritten afterwards (including
+    //    across a loop) must NOT mutate the previously moved-out value in place.
+    struct Assembled {
+        a: Inner,
+        b: Inner,
+    }
+    let mut asm = black_box(Assembled {
+        a: Inner { x: 10, y: 20 },
+        b: Inner { x: 30, y: 40 },
+    });
+    let moved_a = asm.a;
+    asm.a = black_box(Inner { x: 77, y: 88 });
+    assert_eq!(moved_a, Inner { x: 10, y: 20 });
+    assert_eq!(asm.a, Inner { x: 77, y: 88 });
+    assert_eq!(asm.b, Inner { x: 30, y: 40 });
+}
+
+#[test]
+fn native_rc_pointer_identity_arrays_weak_unsizing_try_unwrap_and_dev_make_mut() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Weak as SyncWeak};
+
+    // 1. Fixed-size arrays in Rc and Arc: Rc::as_ptr(&r) == &*r and Weak::as_ptr agrees before
+    //    and after drop, and works in HashSet<*const [i32; 3]>.
+    let r_arr = Rc::new([1i32, black_box(2), 3]);
+    let p_rc = Rc::as_ptr(&r_arr);
+    let p_ref: *const [i32; 3] = &*r_arr;
+    assert!(core::ptr::eq(p_rc, p_ref), "Rc<[i32; 3]> as_ptr != &*r");
+    let w_arr = Rc::downgrade(&r_arr);
+    assert!(core::ptr::eq(w_arr.as_ptr(), p_rc));
+    assert!(core::ptr::eq(w_arr.as_ptr(), p_ref));
+    let mut ptr_set = HashSet::new();
+    ptr_set.insert(p_rc);
+    assert!(ptr_set.contains(&p_ref));
+    assert!(ptr_set.contains(&w_arr.as_ptr()));
+    let addr_before = p_rc.addr();
+    assert_eq!(addr_before, p_ref.addr());
+    drop(r_arr);
+    assert!(core::ptr::eq(w_arr.as_ptr(), p_rc));
+    assert_eq!(w_arr.as_ptr().addr(), addr_before);
+
+    let a_arr = Arc::new([4i32, black_box(5), 6]);
+    assert!(core::ptr::eq(Arc::as_ptr(&a_arr), &*a_arr));
+    let aw_arr: SyncWeak<[i32; 3]> = Arc::downgrade(&a_arr);
+    let ap_rc = Arc::as_ptr(&a_arr);
+    drop(a_arr);
+    assert!(core::ptr::eq(aw_arr.as_ptr(), ap_rc));
+
+    // 2. Read-only Vec and Struct in Rc with live Weak.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ReadOnlyBoxed {
+        a: i32,
+        b: i32,
+    }
+    let r_vec = Rc::new(vec![black_box(10i32), 20, 30]);
+    assert!(core::ptr::eq(Rc::as_ptr(&r_vec), &*r_vec));
+    let w_vec = Rc::downgrade(&r_vec);
+    let pv = Rc::as_ptr(&r_vec);
+    drop(r_vec);
+    assert!(core::ptr::eq(w_vec.as_ptr(), pv));
+
+    let r_ro = Rc::new(ReadOnlyBoxed {
+        a: black_box(7),
+        b: 8,
+    });
+    assert!(core::ptr::eq(Rc::as_ptr(&r_ro), &*r_ro));
+    let w_ro = Rc::downgrade(&r_ro);
+    let pro = Rc::as_ptr(&r_ro);
+    drop(r_ro);
+    assert!(core::ptr::eq(w_ro.as_ptr(), pro));
+
+    // 3. Rc::try_unwrap / into_inner with and without live Weak: moved-out value must never
+    //    reuse the dead Rc cell slot when taking its address or mutating via raw pointer.
+    let r_take = Rc::new(ReadOnlyBoxed {
+        a: black_box(42),
+        b: 43,
+    });
+    let w_take = Rc::downgrade(&r_take);
+    let p_old = Rc::as_ptr(&r_take);
+    let mut owned = Rc::try_unwrap(r_take).expect("unique Rc");
+    let p_owned: *const ReadOnlyBoxed = &owned;
+    assert!(!core::ptr::eq(p_owned, p_old));
+    assert!(!core::ptr::eq(p_owned, w_take.as_ptr()));
+    owned.a = 99;
+    assert_eq!(owned, ReadOnlyBoxed { a: 99, b: 43 });
+
+    let r_inner = Rc::new(ReadOnlyBoxed {
+        a: black_box(55),
+        b: 56,
+    });
+    let p_inner = Rc::as_ptr(&r_inner);
+    let p_inner_ref: *const ReadOnlyBoxed = &*r_inner;
+    assert!(core::ptr::eq(p_inner, p_inner_ref));
+    let owned2 = Rc::into_inner(r_inner).expect("unique Rc");
+    let p_owned2: *const ReadOnlyBoxed = &owned2;
+    assert!(!core::ptr::eq(p_owned2, p_inner));
+    assert!(!core::ptr::eq(p_owned2, p_inner_ref));
+    assert_eq!(owned2.a, 55);
+
+    // 3b. Pointer-identity checks computed BEFORE Rc::make_mut / drop and consumed AFTER must
+    //     not sink `&*r as *const T` (`__rt.box`) past the detach or drop.
+    #[inline(never)]
+    fn check_fixed_before_drop() -> bool {
+        let r = Rc::new([1, black_box(2), 3]);
+        core::ptr::eq(Rc::as_ptr(&r), &*r)
+    }
+    #[inline(never)]
+    fn check_vec_before_drop() -> bool {
+        let r = Rc::new(vec![1, black_box(2), 3]);
+        core::ptr::eq(Rc::as_ptr(&r), &*r)
+    }
+    #[inline(never)]
+    fn check_array_and_vec_with_weak_make_mut() -> (u32, u32) {
+        let arr_bits = {
+            let mut r = Rc::new([1, black_box(2), 3]);
+            let w = Rc::downgrade(&r);
+            let p = w.as_ptr();
+            let q = r.as_ptr();
+            let before =
+                core::ptr::eq(p, &*r) as u32 + 2 * (core::ptr::eq(Rc::as_ptr(&r), &*r) as u32);
+            Rc::make_mut(&mut r)[1] += 1;
+            before
+                + 4 * (!core::ptr::eq(q, r.as_ptr()) as u32)
+                + 8 * (core::ptr::eq(p, w.as_ptr()) as u32)
+                + 16 * (!core::ptr::eq(p, Rc::as_ptr(&r)) as u32)
+                + 32 * (core::ptr::eq(Rc::as_ptr(&r), &*r) as u32)
+                + 64 * ((r[1] == 3) as u32)
+        };
+        let vec_bits = {
+            let mut r = Rc::new(vec![1, black_box(2), 3]);
+            let w = Rc::downgrade(&r);
+            let p = w.as_ptr();
+            let q = r.as_ptr();
+            let before =
+                core::ptr::eq(p, &*r) as u32 + 2 * (core::ptr::eq(Rc::as_ptr(&r), &*r) as u32);
+            Rc::make_mut(&mut r)[1] += 1;
+            before
+                + 4 * (core::ptr::eq(q, r.as_ptr()) as u32)
+                + 8 * (core::ptr::eq(p, w.as_ptr()) as u32)
+                + 16 * (!core::ptr::eq(p, Rc::as_ptr(&r)) as u32)
+                + 32 * (core::ptr::eq(Rc::as_ptr(&r), &*r) as u32)
+                + 64 * ((r[1] == 3) as u32)
+        };
+        (arr_bits, vec_bits)
+    }
+    assert!(check_fixed_before_drop());
+    assert!(check_vec_before_drop());
+    assert_eq!(check_array_and_vec_with_weak_make_mut(), (127, 127));
+
+    // 4. Unsizing Rc<[i32; 3]> -> Rc<[i32]> and Rc<T> -> Rc<dyn Trait> in both drop orders
+    //    must keep $rp (sized slot) and $tp (unsized tombstone) disjoint and consistent.
+    let r1: Rc<[i32; 3]> = Rc::new([1, black_box(2), 3]);
+    let p_s1 = Rc::as_ptr(&r1);
+    let w_s1 = Rc::downgrade(&r1);
+    let r1_sl: Rc<[i32]> = r1.clone();
+    let p_sl1 = Rc::as_ptr(&r1_sl);
+    let w_sl1 = Rc::downgrade(&r1_sl);
+    assert!(core::ptr::eq(p_s1 as *const i32, p_sl1 as *const i32));
+    drop(r1_sl);
+    drop(r1);
+    assert!(core::ptr::eq(w_s1.as_ptr(), p_s1));
+    assert!(core::ptr::eq(
+        w_sl1.as_ptr() as *const i32,
+        p_sl1 as *const i32
+    ));
+    assert!(core::ptr::eq(
+        w_s1.as_ptr() as *const i32,
+        w_sl1.as_ptr() as *const i32
+    ));
+
+    trait Val {
+        fn val(&self) -> i32;
+    }
+    impl Val for ReadOnlyBoxed {
+        fn val(&self) -> i32 {
+            self.a + self.b
+        }
+    }
+    let r_dyn_src = Rc::new(ReadOnlyBoxed {
+        a: black_box(3),
+        b: 4,
+    });
+    let p_conc = Rc::as_ptr(&r_dyn_src);
+    let w_conc = Rc::downgrade(&r_dyn_src);
+    let r_dyn: Rc<dyn Val> = r_dyn_src.clone();
+    let p_dyn = Rc::as_ptr(&r_dyn);
+    let w_dyn = Rc::downgrade(&r_dyn);
+    assert_eq!(r_dyn.val(), 7);
+    drop(r_dyn);
+    drop(r_dyn_src);
+    assert!(core::ptr::eq(w_conc.as_ptr(), p_conc));
+    assert!(core::ptr::eq(
+        w_dyn.as_ptr() as *const (),
+        p_dyn as *const ()
+    ));
+    assert!(core::ptr::eq(
+        w_conc.as_ptr() as *const (),
+        w_dyn.as_ptr() as *const ()
+    ));
+
+    // 5. ZST arrays and non-array ZSTs in Rc: as_ptr, &*r, Weak::as_ptr, and make_mut detach.
+    let mut r_z0: Rc<[i32; 0]> = Rc::new([]);
+    let p_z0 = Rc::as_ptr(&r_z0);
+    assert!(core::ptr::eq(p_z0, &*r_z0));
+    let w_z0 = Rc::downgrade(&r_z0);
+    assert!(core::ptr::eq(w_z0.as_ptr(), p_z0));
+    let _ = Rc::make_mut(&mut r_z0);
+    assert!(!core::ptr::eq(Rc::as_ptr(&r_z0), w_z0.as_ptr()));
+    assert!(core::ptr::eq(Rc::as_ptr(&r_z0), &*r_z0));
+
+    let mut r_zu: Rc<[(); 3]> = Rc::new([(), (), ()]);
+    assert!(core::ptr::eq(Rc::as_ptr(&r_zu), &*r_zu));
+    let w_zu = Rc::downgrade(&r_zu);
+    let _ = Rc::make_mut(&mut r_zu);
+    assert!(!core::ptr::eq(Rc::as_ptr(&r_zu), w_zu.as_ptr()));
+
+    // 6. Rc::make_mut with live Weak on nested inline struct/array and borrowed array (dev crash).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct NestedArr {
+        arr: [i32; 3],
+        tag: i32,
+    }
+    let mut r_nest = Rc::new(NestedArr {
+        arr: [1, black_box(2), 3],
+        tag: 10,
+    });
+    let w_nest = Rc::downgrade(&r_nest);
+    let p_old_nest = Rc::as_ptr(&r_nest);
+    let p_old_inner: *const [i32; 3] = &r_nest.arr;
+    Rc::make_mut(&mut r_nest).arr[1] = 99;
+    assert!(!core::ptr::eq(Rc::as_ptr(&r_nest), p_old_nest));
+    assert!(!core::ptr::eq(&r_nest.arr as *const [i32; 3], p_old_inner));
+    assert!(core::ptr::eq(w_nest.as_ptr(), p_old_nest));
+    assert_eq!(r_nest.arr, [1, 99, 3]);
+
+    let backing = black_box([10i32, 20, 30]);
+    let r_bor: Rc<&[i32; 3]> = Rc::new(&backing);
+    let mut r_bor2 = r_bor.clone();
+    let m = Rc::make_mut(&mut r_bor2);
+    assert_eq!(**m, [10, 20, 30]);
+    assert_eq!(**r_bor, [10, 20, 30]);
+}

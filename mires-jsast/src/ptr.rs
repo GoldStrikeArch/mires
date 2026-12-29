@@ -58,8 +58,12 @@ pub enum PtrProp {
     RcStrong,
     /// `"$wc"`: weak reference count on a GC-native `Rc`/`Arc`/`Weak` cell.
     RcWeak,
-    /// `"$rp"`: cached stable raw-pointer slot or ZST address token on a GC-native `Rc`/`Arc`/`Weak` cell.
+    /// `"$rp"`: cached stable raw-pointer slot on a GC-native `Rc`/`Arc`/`Weak` cell.
     RcRawPtr,
+    /// `"$tp"`: tombstoned unsized payload or ZST address token on a GC-native `Rc`/`Arc`/`Weak` cell.
+    RcTombstone,
+    /// `"$u"`: uninitialized object-shell factory carrier on a non-zeroable `_retype` / `t_alloc_z` `mk` object.
+    UninitFactory,
 }
 
 impl PtrProp {
@@ -88,6 +92,8 @@ impl PtrProp {
         Self::RcStrong,
         Self::RcWeak,
         Self::RcRawPtr,
+        Self::RcTombstone,
+        Self::UninitFactory,
     ];
 
     /// Returns the JavaScript property name for this tag (e.g. `"$b"`).
@@ -117,6 +123,8 @@ impl PtrProp {
             Self::RcStrong => "$rc",
             Self::RcWeak => "$wc",
             Self::RcRawPtr => "$rp",
+            Self::RcTombstone => "$tp",
+            Self::UninitFactory => "$u",
         }
     }
 
@@ -147,6 +155,8 @@ impl PtrProp {
             "$rc" => Self::RcStrong,
             "$wc" => Self::RcWeak,
             "$rp" => Self::RcRawPtr,
+            "$tp" => Self::RcTombstone,
+            "$u" => Self::UninitFactory,
             _ => return None,
         })
     }

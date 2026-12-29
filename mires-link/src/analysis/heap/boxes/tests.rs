@@ -6433,3 +6433,139 @@ fn immut_dyn_any_downcast_to_native_rc_from_raw_avoids_dyn_unref_and_fails_close
         );
     }
 }
+
+#[test]
+fn native_rc_as_ptr_on_fixed_array_marks_boxed_array_elems_and_disables_plain_box_only() {
+    let mut interns = Interns::new();
+    let o0 = OriginId(0);
+    let i32_ty = TypeId(1);
+    let arr_ty = TypeId(2);
+    let raw_arr_ty = TypeId(3);
+    let rc_arr_ty = TypeId(4);
+    let ref_rc_arr_ty = TypeId(5);
+    let rc_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 99,
+    };
+    let rc_name = interns.intern_str("Rc");
+    let as_ptr_sym = interns.intern_str("alloc::rc::Rc::as_ptr");
+
+    interns.types.insert(mk_desc(
+        i32_ty,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        arr_ty,
+        TypeKind::Array {
+            element: i32_ty,
+            length: 3,
+        },
+        12,
+        true,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        raw_arr_ty,
+        TypeKind::RawPointer {
+            mutable: false,
+            pointee: arr_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    // Global `Rc<[i32; 3]>` whose peeled type is `raw_arr_ty` (matching rustc transparent-wrapper
+    // layout peeling) so the scanner MUST inspect the unpeeled `Rc` ADT rather than the peeled ptr.
+    let mut rc_desc = mk_struct_desc(
+        rc_arr_ty,
+        rc_def,
+        rc_name,
+        vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: raw_arr_ty,
+            offset: 0,
+        }],
+        4,
+        false,
+        StructMeta {
+            candidate: StructCandidate::Rc(HeapAllocator::Global),
+            ..StructMeta::default()
+        },
+    );
+    if let TypeKind::Adt { args, .. } = &mut rc_desc.kind {
+        args.push(arr_ty);
+    }
+    rc_desc.js.peeled = raw_arr_ty;
+    rc_desc.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: raw_arr_ty,
+    });
+    interns.types.insert(rc_desc);
+    interns.types.insert(mk_desc(
+        ref_rc_arr_ty,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: rc_arr_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+
+    let fn_item = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 77,
+        },
+        instantiation: 0,
+    };
+    let sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_rc_arr_ty],
+        result: raw_arr_ty,
+    };
+    let mut fb = FuncBuilder::new(fn_item, sig);
+    let r = fb.param(ref_rc_arr_ty, o0);
+    let p = fb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: fn_item,
+                link_name: as_ptr_sym,
+            },
+            semantic: CallSemantic::Standard(StandardOperation::NativeRcAsPtr),
+            args: vec![r],
+            track_caller: CallerLocation::None,
+        },
+        raw_arr_ty,
+        o0,
+    );
+    fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+    let func = fb.finish();
+
+    let mut acc = BoxScanAcc::default();
+    scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+    let plan = acc.finalize(BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    });
+    assert!(
+        !plan.boxed_array_elems.is_empty(),
+        "NativeRcAsPtr on Rc<[i32; 3]> must mark array pointee in boxed_array_elems"
+    );
+    assert!(
+        !plan.plain_box_only,
+        "boxed_array_elems must disable plain_box_only so __rt.rc_bind tracks the array in _boxes"
+    );
+}

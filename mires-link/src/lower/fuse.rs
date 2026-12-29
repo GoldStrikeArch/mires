@@ -253,6 +253,26 @@ fn op_purity_with_ctx(
             return Purity::Read;
         }
     }
+    if let OpKind::Binary {
+        op:
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Cmp,
+        ty,
+        ..
+    } = kind
+    {
+        if matches!(
+            table.get(table.peeled(*ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. } | TypeKind::FnPtr { .. })
+        ) {
+            return Purity::Read;
+        }
+    }
     op_purity_with_interns(kind, interns)
 }
 

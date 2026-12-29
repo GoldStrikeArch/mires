@@ -589,6 +589,7 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
             ty: u16_ty,
             origin: OriginId(0),
             boxed: true,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vec![
             vdef(ptr_u8),
@@ -685,6 +686,7 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
             ty: u64_ty,
             origin: OriginId(0),
             boxed: true,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vec![
             vdef(ptr_mut_u8),
@@ -1777,11 +1779,13 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
             CellDef {
                 ty: sid_ty,
                 boxed: false,
+                preserve_identity: false,
                 origin: OriginId(0),
             },
             CellDef {
                 ty: sid_ty,
                 boxed: false,
+                preserve_identity: false,
                 origin: OriginId(0),
             },
         ]),

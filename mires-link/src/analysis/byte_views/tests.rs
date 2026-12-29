@@ -867,6 +867,7 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
         ty: t_u16,
         origin: OriginId(0),
         boxed: true,
+        preserve_identity: false,
     });
     let hits = find_local_scalar_byte_copies(&f_le, &interns);
     assert_eq!(hits.len(), 1, "expected 1 local scalar byte copy: {hits:?}");
@@ -1192,6 +1193,7 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
         ty: t_u64,
         origin: OriginId(0),
         boxed: true,
+        preserve_identity: false,
     });
     let hits = find_local_scalar_byte_copies(&f_partial, &interns);
     assert_eq!(hits.len(), 1, "expected partial u64 store hit: {hits:?}");
@@ -1274,6 +1276,7 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
         ty: t_u64,
         origin: OriginId(0),
         boxed: true,
+        preserve_identity: false,
     });
     assert!(find_local_scalar_byte_copies(&f_partial_load, &interns).is_empty());
 
@@ -1394,6 +1397,7 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
         ty: t_f64,
         origin: OriginId(0),
         boxed: true,
+        preserve_identity: false,
     });
     assert!(find_local_scalar_byte_copies(&f_float, &interns).is_empty());
 }
@@ -2311,6 +2315,7 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                 cells.push(CellDef {
                     ty: t_ptr_u8,
                     boxed: true,
+                    preserve_identity: false,
                     origin: OriginId(0),
                 });
                 (

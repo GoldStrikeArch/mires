@@ -957,9 +957,10 @@ fn init_counter_one(table: &TypeTable, interns: &Interns, ty: TypeId, depth: u8)
 }
 
 /// Lightweight uninitialized container shell for `Box::<T>::new_uninit()` (`TypedAlloc` with
-/// `zeroed == 0`). Provides arrays for fixed-array fields (so `BTreeMap` `LeafNode` / `vec![...]`
-/// element writes have a target container) without deep zero-initializing element structs.
-fn uninit_shell(
+/// `zeroed == 0`) and fresh non-zeroed heap blocks retyped to non-zeroable indirect structs
+/// (such as `RcInner<&[T; N]>` in dev `Rc::make_mut`). Provides arrays for fixed-array fields
+/// without deep zero-initializing element structs.
+pub(in crate::lower::js) fn uninit_shell(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
@@ -2609,6 +2610,7 @@ mod tests {
             cells: IndexVec::from(vec![CellDef {
                 ty: box_quad,
                 boxed: true,
+                preserve_identity: false,
                 origin: OriginId(0),
             }]),
             values,

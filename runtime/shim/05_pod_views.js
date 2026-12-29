@@ -4243,6 +4243,9 @@ globalThis.__rt.unwindow = (p, width) => {
     return { $b: held, $o: 0 };
   }
   const held = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
+  if (held === undefined && Object.prototype.hasOwnProperty.call(buf, "$rc")) {
+    return buf.$tp !== undefined ? { $b: buf.$tp, $o: 0 } : p;
+  }
   if (held === undefined && (width === 0 || p.$bo !== undefined)) {
     return p;
   }

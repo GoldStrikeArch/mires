@@ -9191,11 +9191,26 @@ fn apply_inner_round_ro_reloads(
     opts: &crate::opts::Opts,
     sizes: &BTreeMap<JsName, u64>,
     read_only_post_sizes: &mut Option<BTreeMap<JsName, u64>>,
+    reloaded_ro_pre_shapes: &mut Option<BTreeMap<JsName, crate::opt::inline::PreInlineCalleeShape>>,
     cg_dirty: &mut BTreeSet<JsName>,
 ) -> bool {
     if ro_to_load.is_empty() {
         return true;
     }
+    let mut shapes = BTreeMap::new();
+    for callee in ro_to_load {
+        if let Some(Ok(pre_vf)) = state
+            .funcs
+            .get(callee)
+            .or_else(|| cfg.built_funcs.get(callee))
+        {
+            shapes.insert(
+                callee.clone(),
+                crate::opt::inline::pre_inline_callee_shape(pre_vf.as_func()),
+            );
+        }
+    }
+    *reloaded_ro_pre_shapes = (!shapes.is_empty()).then_some(shapes);
     let refs: Vec<&JsName> = ro_to_load.iter().collect();
     if !load_keep_callees_batch(state, &refs, ctx.prev, cfg, post_boundary) {
         ctx.bail("ro_r0_inner_later");
@@ -9522,6 +9537,9 @@ fn run_partition_inline(
     let mut ran_inner = [false; MAX_INLINE_ROUNDS];
     let mut verified_inner_sole = [false; MAX_INLINE_ROUNDS];
     let mut round = 0usize;
+    let mut reloaded_ro_pre_shapes: Option<
+        BTreeMap<JsName, crate::opt::inline::PreInlineCalleeShape>,
+    > = None;
 
     // Two-level epoch loop: `metadata` borrows `&state.interns/origins/summaries` immutably while
     // mutating `&mut state.funcs` directly, reusing the full 1,000+-entry `metadata` map across
@@ -9680,9 +9698,11 @@ fn run_partition_inline(
                         dirty_work_set: round_replay_work_set.as_ref(),
                         read_only_post_sizes: read_only_post_sizes.as_ref(),
                         read_only_callees: inc_ctx.as_deref().map(|ctx| ctx.read_only_callees),
-                        read_only_pre_shapes: (round == 0)
-                            .then_some(read_only_pre_shapes)
-                            .flatten(),
+                        read_only_pre_shapes: if round == 0 {
+                            read_only_pre_shapes
+                        } else {
+                            reloaded_ro_pre_shapes.as_ref()
+                        },
                         prev_item_levels,
                         record_budget_trace: outer_round < 2
                             && round < 3
@@ -10038,6 +10058,7 @@ fn run_partition_inline(
                                 opts,
                                 &sizes,
                                 &mut read_only_post_sizes,
+                                &mut reloaded_ro_pre_shapes,
                                 cg_dirty,
                             ) {
                                 return total_stats;
@@ -10058,6 +10079,7 @@ fn run_partition_inline(
                     opts,
                     &sizes,
                     &mut read_only_post_sizes,
+                    &mut reloaded_ro_pre_shapes,
                     cg_dirty,
                 ) {
                     return total_stats;

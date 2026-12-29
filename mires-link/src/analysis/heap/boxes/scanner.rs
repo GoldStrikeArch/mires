@@ -297,7 +297,7 @@ impl<'a> BoxFuncScanner<'a> {
                 semantic,
                 args,
                 ..
-            } => self.scan_call(callee, semantic, args),
+            } => self.scan_call(op.result, callee, semantic, args),
             // Pure value, cell alloc/load, aggregate, deref, unary, drop, assert, spill,
             // native-map, and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`,
             // raw pointer address/identity observation, or in-place slot overwrites.
@@ -2726,7 +2726,13 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn scan_call(&mut self, callee: &RCallee, semantic: &CallSemantic, args: &[ValueId]) {
+    fn scan_call(
+        &mut self,
+        result: Option<ValueId>,
+        callee: &RCallee,
+        semantic: &CallSemantic,
+        args: &[ValueId],
+    ) {
         let table = self.env.table;
         let func = self.env.func;
         if matches!(
@@ -2832,6 +2838,66 @@ impl<'a> BoxFuncScanner<'a> {
             }
             RCallee::Foreign { .. } => self.mark_raw_call_args(args),
             RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Nop => {}
+        }
+        if let CallSemantic::Standard(
+            op @ (StandardOperation::NativeRcAsPtr
+            | StandardOperation::NativeRcIntoRaw
+            | StandardOperation::NativeRcFromRaw
+            | StandardOperation::NativeWeakAsPtr
+            | StandardOperation::NativeWeakIntoRaw
+            | StandardOperation::NativeWeakFromRaw),
+        ) = semantic
+        {
+            let rc_or_weak_ty = if matches!(
+                op,
+                StandardOperation::NativeRcFromRaw | StandardOperation::NativeWeakFromRaw
+            ) {
+                result.and_then(|r| func.ty(r))
+            } else {
+                args.first()
+                    .and_then(|&a| func.ty(a))
+                    .map(|ty| value::pointee_of(table, table.peeled(ty)).unwrap_or(ty))
+            };
+            if let Some(outer_ty) = rc_or_weak_ty {
+                let pointee =
+                    crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                        table,
+                        outer_ty,
+                        &BTreeSet::new(),
+                    )
+                    .map(|(pt, _)| pt)
+                    .or_else(|| {
+                        if let Some(TypeKind::Adt {
+                            args: type_args, ..
+                        }) = table.get(outer_ty).map(|d| &d.kind)
+                        {
+                            type_args.first().copied()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(pointee) = pointee {
+                    let peeled_pt = table.peeled(pointee);
+                    if self.is_dyn_ty(peeled_pt) {
+                        self.acc.has_identity_only_raw_ptrs = true;
+                        self.record_dyn_unref(peeled_pt);
+                    } else if let Some(TypeKind::Slice(elem)) =
+                        table.get(peeled_pt).map(|d| &d.kind)
+                    {
+                        self.acc.has_identity_only_raw_ptrs = true;
+                        self.acc
+                            .boxed
+                            .boxed_array_elems
+                            .insert(crate::analysis::heap::non_adt_elem_key(table, *elem));
+                    } else if !table.is_zst(peeled_pt)
+                        && table.is_indirect(peeled_pt)
+                        && value::is_slot_pointee(table, peeled_pt)
+                    {
+                        self.acc.has_identity_only_raw_ptrs = true;
+                        self.mark(peeled_pt);
+                    }
+                }
+            }
         }
         if matches!(
             semantic,

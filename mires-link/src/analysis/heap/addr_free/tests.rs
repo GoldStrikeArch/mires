@@ -451,6 +451,7 @@ fn addr_free_ref_params_soundness_and_precision_matrix() {
             ty: t_ref_inner,
             origin: O,
             boxed: false,
+            preserve_identity: false,
         }],
         vec![vdef(t_ref_inner), vdef(t_ref_inner), vdef(t_inner)],
         vec![
@@ -485,6 +486,7 @@ fn addr_free_ref_params_soundness_and_precision_matrix() {
             ty: t_ref_inner,
             origin: O,
             boxed: false,
+            preserve_identity: false,
         }],
         vec![vdef(t_ref_inner), vdef(t_ref_ref_inner), vdef(t_usize)],
         vec![
@@ -2535,6 +2537,7 @@ fn dyn_debug_unsize_vtable_and_fmt_placeholder_soundness() {
         cells: IndexVec::from(vec![mires_jir_ssa::repr::CellDef {
             ty: t_ref_dyn_debug,
             boxed: false,
+            preserve_identity: false,
             origin: O,
         }]),
         values: IndexVec::from(vec![
@@ -2712,6 +2715,7 @@ fn dyn_debug_unsize_vtable_and_fmt_placeholder_soundness() {
             cells: IndexVec::from(vec![mires_jir_ssa::repr::CellDef {
                 ty: err_ty,
                 boxed: false,
+                preserve_identity: false,
                 origin: O,
             }]),
             values: IndexVec::from(vec![

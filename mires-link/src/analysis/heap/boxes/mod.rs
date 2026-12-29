@@ -968,7 +968,9 @@ impl BoxScanAcc {
         let plain_box_only = can_prune_identity_free_defs
             && !raw_alloc_reachable
             && !self.has_identity_only_raw_ptrs
-            && self.boxed.boxed_defs.is_empty();
+            && self.boxed.boxed_defs.is_empty()
+            && !self.boxed.all_arrays_boxed
+            && self.boxed.boxed_array_elems.is_empty();
         let any_boxed = self.boxed.any_boxed();
         if debug_enabled() {
             eprintln!(

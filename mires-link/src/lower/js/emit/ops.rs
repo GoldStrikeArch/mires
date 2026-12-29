@@ -9658,7 +9658,7 @@ mod tests {
             );
             let e = FuncBuilder::ENTRY;
             let n = b.param(t_u32, origin);
-            let cell = b.cell(t_payload, false, origin);
+            let cell = b.cell_preserving_identity(t_payload, false, origin);
             b.effect(e, OpKind::CellAlloc(cell), origin);
             let init_val = b.op(
                 e,

@@ -2007,6 +2007,8 @@ function indexDevEsmPartsForModule(modulePath, emitted) {
         path: absPart,
         sourceMap: isExistingFile(candidateMap) ? candidateMap : null,
         kind: isRuntimePart ? "runtime" : "chunk",
+        chunkName: null,
+        isInternalPart: !isRuntimePart,
         isLocalAsset: false,
         refreshEligible: !isRuntimePart,
       });
@@ -2044,6 +2046,8 @@ export function indexEmittedFiles(report) {
         : isSharedChunk && !isRscClientBoundaryChunk
           ? "shared"
           : "chunk",
+      chunkName: chunk.name,
+      isInternalPart: false,
       isLocalAsset: false,
       refreshEligible: !isSharedChunk || isRscClientBoundaryChunk,
     });
@@ -2119,6 +2123,8 @@ export function indexEmittedFiles(report) {
             : isSharedArtifact && !isRscClientArtifact
               ? "shared"
               : "chunk",
+          chunkName: manifestEntry?.name ?? null,
+          isInternalPart: false,
           isLocalAsset: false,
           refreshEligible: !isRuntimeArtifact && (isEntryArtifact || isRscClientArtifact),
         });
@@ -2852,11 +2858,21 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     // When `useClient: true` is paired with separate client chunks (either a synthesized
     // `<crate>.client` boundary or manual `chunk = "..."` client entries), avoid forcing
     // `"use client";` onto a pure-server primary module; fall back to `"auto"` inspection for
-    // the primary entry while keeping single-entry crates unconditionally tagged.
+    // the primary entry while keeping single-entry crates unconditionally tagged. Secondary
+    // named chunks mirror `cargo-mires`'s `chunk_should_emit_use_client`: never tag `ssr`,
+    // shared/runtime, or internal `.parts` files, and cap `true` to `"auto"` so server-only
+    // secondary chunks (e.g. `logic`) are not forced into client boundaries.
+    const isSsrChunk =
+      typeof entry.chunkName === "string" && entry.chunkName.toLowerCase() === "ssr";
     let effectiveUseClientMode = rawUseClientMode;
-    if (rawUseClientMode === true && entry.kind === "entry" && chunksByName.size > 0) {
+    if (rawUseClientMode === true && entry.kind === "chunk") {
+      effectiveUseClientMode = "auto";
+    } else if (rawUseClientMode === true && entry.kind === "entry" && chunksByName.size > 0) {
       let hasSeparateClientChunk = false;
       for (const chunk of chunksByName.values()) {
+        if (typeof chunk.name === "string" && chunk.name.toLowerCase() === "ssr") {
+          continue;
+        }
         if (chunk.kind === "shared" && chunk.name.endsWith(".client")) {
           hasSeparateClientChunk = true;
           break;
@@ -2882,6 +2898,8 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     }
     const prependClient =
       !entry.isLocalAsset &&
+      !entry.isInternalPart &&
+      !isSsrChunk &&
       entry.kind !== "runtime" &&
       entry.kind !== "shared" &&
       shouldPrependUseClient(code, effectiveUseClientMode, entry.path);

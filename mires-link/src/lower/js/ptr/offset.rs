@@ -1089,6 +1089,32 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Zero factory when `ty` is zeroable, otherwise `{ $u: () => <uninit shell> }` for indirect
+    /// non-zeroable aggregates (e.g. `RcInner<&[T; N]>`) so fresh non-zeroed heap blocks can
+    /// materialize an object shell on first retype while `alloc_zeroed` still fails closed.
+    pub(in super::super) fn zero_or_uninit_factory(&self, ty: TypeId) -> Expr {
+        if let Some(value) = self.zero_value_for_heap_plan(ty, self.heap()) {
+            return jsast::arrow(Vec::new(), value);
+        }
+        if self.table.is_indirect(ty) {
+            if let Some(shell) = super::super::call::typed_heap::uninit_shell(
+                self.table,
+                self.interns,
+                ty,
+                0,
+                self.heap(),
+                self.plans.soa,
+                self.plans.pod_flat,
+            ) {
+                return jsast::object_of(vec![(
+                    ptr::PtrProp::UninitFactory.as_str(),
+                    jsast::arrow(Vec::new(), shell),
+                )]);
+            }
+        }
+        jsast::null()
+    }
+
     /// The header factory `__rt.retype_rc` takes (`alloc_support.rs::header_factory`).
     pub(super) fn header_factory(&self, ty: TypeId) -> Expr {
         let table = self.table;
@@ -1598,9 +1624,10 @@ impl<'a> JsCx<'a> {
 
     fn is_standalone_flat_buf_ident(&self, name: &str) -> bool {
         !self.heap().any_boxed()
-            && self
-                .unique_ident_raw_ty(name)
-                .is_some_and(|raw_ty| self.is_flat_buf_or_safe_ref_ty(raw_ty))
+            && self.unique_ident_raw_ty(name).is_some_and(|raw_ty| {
+                self.is_flat_buf_or_safe_ref_ty(raw_ty)
+                    && !self.heap().ty_needs_box_tracking(self.table, raw_ty)
+            })
     }
 
     /// Matches an SSA value defined by an owned-field `OpKind::RawView` projecting a non-union,

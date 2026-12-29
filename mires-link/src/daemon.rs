@@ -5232,7 +5232,7 @@ mod transport {
     #[derive(Debug)]
     pub(super) enum SendLinkError {
         PreDispatch(io::Error),
-        #[allow(dead_code, reason = "constructed only on unix transport")]
+        #[expect(dead_code, reason = "constructed only on unix transport")]
         PostDispatchRead(io::Error),
     }
 

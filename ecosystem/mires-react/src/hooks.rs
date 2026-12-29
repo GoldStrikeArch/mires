@@ -745,67 +745,21 @@ fn make_subscribe_js_fn<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'st
 fn same_boxed_subscriber_val(prev_box: JsValue, next_val: JsValue) -> bool {
     let cmp: JsFn<(JsValue, JsValue), bool> = mires::js_once(|| {
         mires::js!(
-            r#"(() => {
-  const H = Object.prototype.hasOwnProperty;
-  const P = Object.prototype;
-  const isPlain = (x) =>
-    x !== null && typeof x === "object" && Object.getPrototypeOf(x) === P;
-  const samePtrSlot = (a, b) => {
-    if (!H.call(a, "$b") || !H.call(a, "$o") || !H.call(b, "$b") || !H.call(b, "$o")) {
-      return false;
-    }
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    for (let i = 0; i < ka.length; i++) {
-      const k = ka[i];
-      if (!H.call(b, k) || !Object.is(a[k], b[k])) return false;
+            r#"(() => (prevBox, nextVal) => {
+  if (!prevBox || typeof prevBox.$b !== "number" || prevBox.$b === -2) {
+    return false;
+  }
+  const a = prevBox.$v;
+  if (Object.is(a, nextVal)) return true;
+  if (Array.isArray(a) && Array.isArray(nextVal)) {
+    const n = a.length;
+    if (n !== nextVal.length) return false;
+    for (let i = 0; i < n; i++) {
+      if (!Object.is(a[i], nextVal[i])) return false;
     }
     return true;
-  };
-  const samePtrChain = (a, b, depth) => {
-    // Only treat a `{ ptr }` / `{ pointer }` chain as identical when it terminates in a genuine
-    // Mires pointer slot (`{ $b, $o }`), never on arbitrary JS objects such as `{ ptr: 1 }` or
-    // distinct host objects sharing an inner reference.
-    if (depth <= 0 || !isPlain(a) || !isPlain(b)) return false;
-    if (samePtrSlot(a, b)) return true;
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    let ptrKey = null;
-    for (let i = 0; i < ka.length; i++) {
-      const k = ka[i];
-      if (!H.call(b, k)) return false;
-      if (k === "ptr" || k === "pointer") {
-        if (ptrKey !== null) return false;
-        ptrKey = k;
-      } else if (a[k] !== undefined || b[k] !== undefined) {
-        return false;
-      }
-    }
-    return ptrKey !== null && samePtrChain(a[ptrKey], b[ptrKey], depth - 1);
-  };
-  const sameUpvar = (a, b) => {
-    if (Object.is(a, b)) return true;
-    if (!isPlain(a) || !isPlain(b)) return false;
-    return samePtrChain(a, b, 3);
-  };
-  return (prevBox, nextVal) => {
-    if (!prevBox || typeof prevBox.$b !== "number" || prevBox.$b === -2) {
-      return false;
-    }
-    const a = prevBox.$v;
-    if (Object.is(a, nextVal)) return true;
-    if (Array.isArray(a) && Array.isArray(nextVal)) {
-      const n = a.length;
-      if (n !== nextVal.length) return false;
-      for (let i = 0; i < n; i++) {
-        if (!sameUpvar(a[i], nextVal[i])) return false;
-      }
-      return true;
-    }
-    return sameUpvar(a, nextVal);
-  };
+  }
+  return false;
 })()"#
         )
         .read()
@@ -864,10 +818,11 @@ fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static
         // order stays static.
         use_stable_js_fn(move || make_subscribe_js_fn(subscribe))
     } else {
-        // Capturing closures (and `fn` pointers) reuse their cached JS subscriber wrapper while
-        // every captured upvar remains shallowly identical (e.g. the same `Rc<Store>` handle or
-        // unchanged prop/key), and allocate a fresh JS wrapper whenever any captured value changes
-        // so React unsubscribes and re-subscribes cleanly.
+        // Capturing closures (and `fn` pointers) reuse their cached JS subscriber wrapper only
+        // when every captured upvar is identical by strict `Object.is` (avoiding property probes
+        // or duck-typing on arbitrary host objects and `Proxy` instances), and allocate a fresh
+        // JS wrapper whenever any captured value changes so React unsubscribes and re-subscribes
+        // cleanly.
         #[cfg(mires)]
         {
             use_cached_capturing_subscribe_js(subscribe)

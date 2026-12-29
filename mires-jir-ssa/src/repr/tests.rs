@@ -697,6 +697,7 @@ fn dominators_exposes_deduped_preds_succs_and_guards_corrupt_idom() {
     let cell_id = func.cells.push(CellDef {
         ty: TypeId(1),
         boxed: false,
+        preserve_identity: false,
         origin: OriginId(0),
     });
     assert!(!func.cell(cell_id).boxed);

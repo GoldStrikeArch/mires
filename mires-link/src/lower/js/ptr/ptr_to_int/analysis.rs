@@ -1714,6 +1714,7 @@ mod non_null_tests {
         cells.push(CellDef {
             ty: u8_ty,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         });
 

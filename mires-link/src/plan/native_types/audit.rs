@@ -19781,7 +19781,11 @@ pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
         }
 
         for (&cell, &stores) in &cell_stores {
-            if cell_has_view.contains(&cell) && (stores > 1 || cell_has_load.contains(&cell)) {
+            if cell_has_view.contains(&cell)
+                && (func.cells[cell].preserve_identity
+                    || stores > 1
+                    || cell_has_load.contains(&cell))
+            {
                 return false;
             }
         }

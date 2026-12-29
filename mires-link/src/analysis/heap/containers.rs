@@ -8302,7 +8302,11 @@ pub(super) fn scan_func_for_bare_arr_vecs_cached<'a>(
     if has_vec_cells {
         for (idx, vec_opt) in cell_bare_vecs.into_iter().enumerate() {
             if let Some(vec_ty) = vec_opt {
-                if cell_stores[idx] > 1 && cell_borrowed[idx] {
+                let preserve_identity = func
+                    .cells
+                    .get(mires_jir_ssa::repr::CellId(idx as u32))
+                    .is_some_and(|c| c.preserve_identity);
+                if (preserve_identity || cell_stores[idx] > 1) && cell_borrowed[idx] {
                     disqualified.insert(vec_ty);
                 }
             }

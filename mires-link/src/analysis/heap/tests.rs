@@ -656,6 +656,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
     func.cells.push(mires_jir_ssa::repr::CellDef {
         ty: adt_ty,
         boxed: true,
+        preserve_identity: false,
         origin: OriginId(0),
     });
 
@@ -4922,6 +4923,7 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
                 root_cells.push(CellDef {
                     ty: ref_u8_ty,
                     boxed: false,
+                    preserve_identity: false,
                     origin: OriginId(0),
                 });
                 let loaded_ref = push_val(&mut root_vals, ref_u8_ty);
@@ -5094,6 +5096,7 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
                 root_cells.push(CellDef {
                     ty: ref_u8_ty,
                     boxed: true,
+                    preserve_identity: false,
                     origin: OriginId(0),
                 });
                 let cell_ref = push_val(&mut root_vals, ref_ref_u8_ty);
@@ -5650,6 +5653,7 @@ fn windowed_chunk_slice_params_fixpoint_and_adversarial_escapes() {
             ty: ref_slice_arr64_ty,
             origin: OriginId(0),
             boxed: false,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vec![
             vd(ref_slice_arr64_ty),
@@ -5790,6 +5794,7 @@ fn windowed_chunk_slice_params_fixpoint_and_adversarial_escapes() {
             ty: ref_slice_arr64_ty,
             origin: OriginId(0),
             boxed: false,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vec![vd(ref_slice_arr64_ty), vd(ref_slice_arr64_ty)]),
         blocks: IndexVec::from(vec![RBlock {
@@ -7746,6 +7751,7 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
                 entry_cells.push(CellDef {
                     ty: ptr_u8_ty,
                     boxed: false,
+                    preserve_identity: false,
                     origin: OriginId(0),
                 });
                 // 8: &mut RawTableInner, 9: &mut table.ctrl, 10: Copy(9), 11: phi(&mut ctrl),

@@ -1864,6 +1864,7 @@ fn repr_verifier_rejects_broken_functions() {
             let cell = f.cells.push(CellDef {
                 ty: I32,
                 boxed: true,
+                preserve_identity: false,
                 origin: ORIGIN,
             });
             let v = f.values.push(ValueDef {

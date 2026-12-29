@@ -466,7 +466,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
       }
       throw __rt.abort_error(new Error("mires: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
     }
-    if (block.zeroed && mk == null) {
+    if (block.zeroed && typeof mk !== "function") {
       throw __rt.abort_error(new Error("mires: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
     }
     const length = Math.floor(block.bytes / size);
@@ -537,8 +537,8 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
           typed[i] = v;
           if (v !== null && typeof v === "object" && !block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(v, { $b: typed, $o: i });
         }
-      } else if (block.bytes === size && typeof mk === "function") {
-        const shell = mk();
+      } else if (block.bytes === size && mk != null) {
+        const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
         if (shell !== null && typeof shell === "object") {
           typed[0] = shell;
           if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: typed, $o: 0 });
@@ -554,8 +554,8 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
         if (kind !== undefined) block.sk = kind;
         if (cl !== undefined) block.cl = cl;
         target = raw;
-        if (!block.zeroed && block.bytes === size && typeof mk === "function") {
-          const shell = mk();
+        if (!block.zeroed && block.bytes === size && mk != null) {
+          const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
           if (shell !== null && typeof shell === "object") {
             raw[0] = shell;
             if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: raw, $o: 0 });
@@ -582,15 +582,24 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
           }
         }
         target = typed;
-        if (!block.zeroed && block.bytes === size && typeof mk === "function") {
-          const shell = mk();
+        if (!block.zeroed && block.bytes === size && mk != null) {
+          const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
           if (shell !== null && typeof shell === "object") {
             typed[0] = shell;
             if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: typed, $o: 0 });
           }
         }
       }
-    } else if (cl !== undefined && block.cl === undefined) block.cl = cl;
+    } else {
+      if (cl !== undefined && block.cl === undefined) block.cl = cl;
+      if (!block.zeroed && block.bytes === size && mk != null && target[0] === undefined) {
+        const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
+        if (shell !== null && typeof shell === "object") {
+          target[0] = shell;
+          if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: target, $o: 0 });
+        }
+      }
+    }
     block.fresh = false;
     if (block.zeroed) {
       for (let i = 0; i < length; i++) {
@@ -1397,7 +1406,7 @@ globalThis.__rt.t_alloc_arr = (cap, mk, tracked) => {
 globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
   const buf = new Array(cap);
   if (zeroed) {
-    if (mk == null) {
+    if (typeof mk !== "function") {
       throw __rt.abort_error(new Error(
         "mires: a zeroed heap block cannot be initialized for this element type",
       ));
@@ -1409,8 +1418,8 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
         globalThis.__rt._boxes.set(v, { $b: buf, $o: i });
       }
     }
-  } else if (cap === 1 && typeof mk === "function") {
-    const shell = mk();
+  } else if (cap === 1 && mk != null) {
+    const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
     if (shell !== null && typeof shell === "object") {
       buf[0] = shell;
       if (tracked && globalThis.__rt._boxes !== null) {
@@ -1659,17 +1668,20 @@ globalThis.__rt.rc_bind = (c) => {
   }
   return c;
 };
-globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect) => {
-  const v = oldCell.$v;
+function _rc_clone_payload(v, sizedIndirect, cloner) {
   let fresh = v;
-  if (v !== null && typeof v === "object") {
-    if (sizedIndirect) {
-      if (oldCell.$rp === undefined) oldCell.$rp = { $b: oldCell, $o: "$v" };
-    } else if (oldCell.$rp === undefined) {
-      oldCell.$rp = v;
-    }
+  if (sizedIndirect && typeof cloner === "function") {
+    fresh = cloner(v);
+  }
+  if (fresh === v) {
     if (Array.isArray(v)) {
-      fresh = v.slice();
+      if (!sizedIndirect && typeof cloner === "function") {
+        const len = v.length;
+        fresh = new Array(len);
+        for (let i = 0; i < len; i++) fresh[i] = cloner(v[i]);
+      } else {
+        fresh = v.slice();
+      }
       if (!sizedIndirect) v.length = 0;
     } else if (ArrayBuffer.isView(v)) {
       fresh = v.slice();
@@ -1697,24 +1709,56 @@ globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect) => {
       }
       fresh = out;
     }
+  } else if (!sizedIndirect && Array.isArray(v)) {
+    v.length = 0;
+  }
+  return fresh;
+}
+globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect, cloner, bind) => {
+  const v = oldCell.$v;
+  let fresh = v;
+  if (v !== null && typeof v === "object") {
+    if (sizedIndirect) {
+      if (oldCell.$rp === undefined) oldCell.$rp = { $b: oldCell, $o: "$v" };
+    }
+    if (oldCell.$tp === undefined) oldCell.$tp = v;
+    fresh = _rc_clone_payload(v, sizedIndirect, cloner);
   }
   const nc = { $rc: 1, $wc: 1, $v: fresh };
   if (sizedIndirect && fresh !== null && typeof fresh === "object" && globalThis.__rt._boxes !== null) {
-    const oldSlot = globalThis.__rt._boxes.get(v);
-    if (oldSlot !== undefined && oldSlot.$b === oldCell) {
+    const oldSlot = globalThis.__rt._boxes.peek(v);
+    if (bind || (oldSlot !== undefined && oldSlot.$b === oldCell)) {
       const ns = (nc.$rp = { $b: nc, $o: "$v" });
       globalThis.__rt._boxes.set(fresh, ns);
     }
   }
   return nc;
 };
+globalThis.__rt.rc_try_take = (c, cloner) => {
+  const v = c.$v;
+  let out = v;
+  if (v !== null && typeof v === "object") {
+    if (c.$wc > 1) {
+      if (c.$rp === undefined) c.$rp = { $b: c, $o: "$v" };
+      if (c.$tp === undefined) c.$tp = v;
+      out = _rc_clone_payload(v, true, cloner);
+      if (out === v && Array.isArray(v)) out = v.slice();
+    } else if (globalThis.__rt._boxes !== null) {
+      globalThis.__rt._boxes.delete(v);
+    }
+  }
+  c.$rc = 0;
+  c.$v = undefined;
+  c.$wc -= 1;
+  return out;
+};
 globalThis.__rt.rc_tombstone = (c) => {
   const v = c.$v;
   if (v !== null && typeof v === "object") {
-    if (c.$rp === undefined) c.$rp = v;
+    if (c.$tp === undefined) c.$tp = v;
     if (Array.isArray(v)) v.length = 0;
-  } else if (Array.isArray(c.$rp)) {
-    c.$rp.length = 0;
+  } else if (Array.isArray(c.$tp)) {
+    c.$tp.length = 0;
   }
 };
 

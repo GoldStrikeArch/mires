@@ -2434,11 +2434,12 @@ fn metadata_cache_invalidates_on_same_size_edit_symlink_retarget_nested_glob_and
     let orig_meta = fs::metadata(&app_toml).unwrap();
     let orig_mtime = orig_meta.modified().unwrap();
     fs::write(&app_toml, toml_v2).unwrap();
-    let _ = fs::File::options()
+    fs::File::options()
         .write(true)
         .open(&app_toml)
         .unwrap()
-        .set_modified(orig_mtime);
+        .set_modified(orig_mtime)
+        .unwrap();
     let _ = load_or_run_cargo_metadata_with(
         &req,
         Some(ws),
@@ -2488,11 +2489,12 @@ fn metadata_cache_invalidates_on_same_size_edit_symlink_retarget_nested_glob_and
     let staged_toml = ws.join("staged.toml");
     fs::write(&staged_toml, toml_v1).unwrap();
     let older_time = SystemTime::now() - Duration::from_secs(3600);
-    let _ = fs::File::options()
+    fs::File::options()
         .write(true)
         .open(&staged_toml)
         .unwrap()
-        .set_modified(older_time);
+        .set_modified(older_time)
+        .unwrap();
     // Force a cache miss first by clearing cache dir.
     let cache_dir = target_dir.join("mires-meta-cache");
     if cache_dir.is_dir() {
@@ -2530,4 +2532,190 @@ fn metadata_cache_invalidates_on_same_size_edit_symlink_retarget_nested_glob_and
     .unwrap();
     assert_eq!(calls, 6, "mid-run mv race must not poison metadata cache");
     assert!(String::from_utf8(next_out).unwrap().contains("v6-fresh"));
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_cache_handles_quoted_toml_workspace_members_symlinked_manifest_and_dir_race() {
+    use crate::metadata::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    let guard =
+        crate::util::TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-meta-layout")
+            .unwrap();
+    let ws = guard.path();
+    let crate_a = ws.join("crates").join("a");
+    let crate_b = ws.join("crates").join("b");
+    let real_manifest_dir = ws.join("shared_manifests");
+    fs::create_dir_all(crate_a.join("src")).unwrap();
+    fs::create_dir_all(&real_manifest_dir).unwrap();
+
+    // Workspace manifest with:
+    //  - multiline string decoy containing `[workspace]`
+    //  - quoted `"members"` key and spaces around `=`
+    let ws_toml = ws.join("Cargo.toml");
+    fs::write(
+        &ws_toml,
+        concat!(
+            "[package.metadata]\n",
+            "note = \"\"\"\n",
+            "[workspace]\n",
+            "members = [\"decoy/*\"]\n",
+            "\"\"\"\n",
+            "\n",
+            "[workspace]\n",
+            "\"members\" = [\"crates/*\"]\n",
+            "resolver = \"2\"\n",
+        ),
+    )
+    .unwrap();
+
+    // Symlinked package Cargo.toml whose logical parent `crates/a` holds `src/`.
+    let real_a_toml = real_manifest_dir.join("a.toml");
+    fs::write(
+        &real_a_toml,
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let app_toml = crate_a.join("Cargo.toml");
+    symlink(&real_a_toml, &app_toml).unwrap();
+    fs::write(crate_a.join("src").join("lib.rs"), "pub fn a() {}\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("a 0.1.0 ({tag})"),
+                "name": "a",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "a", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("a 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("a 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let future_now = SystemTime::now() + Duration::from_secs(10);
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now,
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // 1. Adding a new crate under `crates/*` (parsed from quoted `"members"` after multiline
+    //    `[workspace]` decoy) MUST invalidate!
+    fs::create_dir_all(crate_b.join("src")).unwrap();
+    fs::write(
+        crate_b.join("Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_b.join("src").join("lib.rs"), "pub fn b() {}\n").unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(5),
+        || {
+            calls += 1;
+            Ok(make_json("v2-quoted-glob"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 2,
+        "creating a new crate under quoted [workspace] \"members\" must invalidate cache"
+    );
+
+    // 2. Adding `crates/a/src/bin/extra.rs` next to the SYMLINKED `crates/a/Cargo.toml` MUST
+    //    invalidate (logical parent, not `shared_manifests/`)!
+    let bin_dir = crate_a.join("src").join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("extra.rs"), "fn main() {}\n").unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(10),
+        || {
+            calls += 1;
+            Ok(make_json("v3-symlink-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 3,
+        "adding src/bin/extra.rs under symlinked Cargo.toml logical parent must invalidate cache"
+    );
+
+    // 3. Mid-run creation of `src/bin/racy.rs` while `run_fn` executes MUST refuse to cache!
+    let cache_dir = target_dir.join("mires-meta-cache");
+    if cache_dir.is_dir() {
+        for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(15),
+        || {
+            calls += 1;
+            fs::write(bin_dir.join("racy.rs"), "fn main() {}\n").unwrap();
+            Ok(make_json("v4-racy-dir"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+    let next_out = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        future_now + Duration::from_secs(20),
+        || {
+            calls += 1;
+            Ok(make_json("v5-fresh-after-dir-race"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 5,
+        "mid-run creation of src/bin/racy.rs must refuse to persist stale metadata"
+    );
+    assert!(String::from_utf8(next_out)
+        .unwrap()
+        .contains("v5-fresh-after-dir-race"));
 }

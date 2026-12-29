@@ -7194,6 +7194,7 @@ mod tests {
             cells: IndexVec::from(vec![CellDef {
                 ty: box_dyn_any_ty,
                 boxed: false,
+                preserve_identity: false,
                 origin: OriginId(0),
             }]),
             blocks: IndexVec::from(vec![RBlock {

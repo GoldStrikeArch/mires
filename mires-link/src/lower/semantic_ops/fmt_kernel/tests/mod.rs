@@ -317,6 +317,7 @@ fn build_overlay_fmt_func(
             ty: TypeId(2),
             origin: OriginId(0),
             boxed: false,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vals),
         blocks: IndexVec::from(vec![RBlock {

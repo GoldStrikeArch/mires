@@ -650,6 +650,7 @@ fn build_inlined_format_inner_func(fx: &InlinedFmtFixture) -> Func {
             ty: fx.t_i32,
             origin: OriginId(0),
             boxed: false,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vals),
         blocks: IndexVec::from(vec![
@@ -838,6 +839,7 @@ fn build_inlined_spec_write_fmt_func(fx: &InlinedFmtFixture) -> Func {
             ty: fx.t_ref_u8,
             origin: OriginId(0),
             boxed: false,
+            preserve_identity: false,
         }]),
         values: IndexVec::from(vals),
         blocks: IndexVec::from(vec![RBlock {

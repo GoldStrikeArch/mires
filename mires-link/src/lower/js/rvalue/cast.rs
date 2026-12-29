@@ -386,6 +386,9 @@ impl<'a> JsCx<'a> {
         value: Expr,
     ) -> Result<Expr, Expr> {
         let table = self.table;
+        if value::is_host_boundary(table, to_pointee) {
+            return Err(value);
+        }
         let to = table.peeled(to_pointee);
         if table.is_zst(to) || table.is_indirect(to) {
             return Err(value);
@@ -396,14 +399,20 @@ impl<'a> JsCx<'a> {
         let Some(to_kind) = reinterp_scalar_kind(table, to) else {
             return Err(value);
         };
+        let mut from_raw = from_pointee;
         let mut from = table.peeled(from_pointee);
         let mut unwrap_arrays = 0u32;
         for _ in 0..16 {
+            if value::is_host_boundary(table, from_raw) {
+                return Err(value);
+            }
             match value::kind(table, from) {
                 Some(TypeKind::Slice(element)) => {
+                    from_raw = *element;
                     from = table.peeled(*element);
                 }
                 Some(TypeKind::Array { element, .. }) => {
+                    from_raw = *element;
                     from = table.peeled(*element);
                     unwrap_arrays += 1;
                 }
@@ -1029,7 +1038,7 @@ impl<'a> JsCx<'a> {
                 super::super::ptr::unwrap_offset_cond(value),
             ) {
                 Ok((prefix, inner))
-                    if !self.heap().needs_box_tracking(self.table, source)
+                    if !self.heap().ty_needs_box_tracking(self.table, source)
                         && (matches!(&inner, Expr::Array(_)) || !raw_byte_derefs) =>
                 {
                     return super::super::ptr::sequenced_vec(prefix, inner);
@@ -1039,7 +1048,7 @@ impl<'a> JsCx<'a> {
                     shim_call(ShimHelper::Box, vec![inner]),
                 ),
                 Err(other) => {
-                    if !self.heap().needs_box_tracking(self.table, source) {
+                    if !self.heap().ty_needs_box_tracking(self.table, source) {
                         match unwrap_plain_slot_literal(other) {
                             Ok((prefix, inner))
                                 if matches!(&inner, Expr::Array(_)) || !raw_byte_derefs =>
@@ -2624,6 +2633,7 @@ mod bool_to_int_tests {
         // Positive: clean `ElideScaleScalar` + unboxed `Box<[u32; 1]>` elides `__rt.array_ref`,
         // `__rt.box`, and `__rt.unwindow_slice`.
         let heap_unboxed = crate::analysis::heap::HeapPlan::default()
+            .with_no_boxes()
             .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
             .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
             .with_unboxed_box_types(BTreeSet::from([t_box_arr1]));

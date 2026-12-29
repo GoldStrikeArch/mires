@@ -3564,7 +3564,7 @@ fn collect_sink_facts(func: &Func, table: &TypeTable) -> SinkFacts {
                         kind: CastKind::PointerCoercion | CastKind::DynUpcast { .. },
                         v,
                         from,
-                        ..
+                        to,
                     } => {
                         if func
                             .values
@@ -3573,6 +3573,7 @@ fn collect_sink_facts(func: &Func, table: &TypeTable) -> SinkFacts {
                             && !moved.contains(*v)
                             && !mutated_base.contains(*v)
                             && is_unsize_ptr_or_rc_box_ty(table, *from)
+                            && !is_thin_ref_to_raw_box_cast(table, *from, *to)
                         {
                             local_pure_alloc.insert(res);
                         }
@@ -3699,6 +3700,77 @@ fn is_pure_slot_ptr_transmute(table: &TypeTable, from: TypeId, to: TypeId) -> Op
     Some(to_is_mut_ref)
 }
 
+/// True when converting `from` -> `to` promotes a thin JS reference (`&T`, represented as the
+/// bare JS object itself) into a raw pointer (`*const/mut ...`), which lowers through
+/// `ref_to_raw` / `__rt.box(v)` and reads/mutates `_boxes` and live `slot.$b[slot.$o]` ownership.
+fn is_thin_ref_to_raw_box_cast(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let Some(from_desc) = peeled_desc(table, from) else {
+        return false;
+    };
+    let Some(to_desc) = peeled_desc(table, to) else {
+        return false;
+    };
+    matches!(from_desc.kind, TypeKind::Reference { .. })
+        && from_desc.js.pointer_form() == Some(PointerForm::Thin)
+        && matches!(to_desc.kind, TypeKind::RawPointer { .. })
+}
+
+/// True when `OpKind::RawView` takes a raw pointer to the thin JS reference object itself
+/// (`&raw const *r` or transparent wrapper projections over `*r`), lowering via `ref_to_raw` /
+/// `__rt.box(v)` rather than constructing a direct `{ $b, $o }` index/field slot.
+fn is_thin_ref_raw_view_box(
+    table: &TypeTable,
+    src_ty: TypeId,
+    path: &[Proj],
+    res_ty: TypeId,
+) -> bool {
+    if !is_thin_ref_to_raw_box_cast(table, src_ty, res_ty) {
+        return false;
+    }
+    match path {
+        [Proj::Deref] => true,
+        [Proj::Deref, rest @ ..] => {
+            !rest.is_empty()
+                && table
+                    .pointee(src_ty)
+                    .is_some_and(|pt| resolve_transparent_field_projs(table, pt, rest).is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Pure, non-throwing `CastKind::PtrToPtr` casts that neither consult `_boxes` via `ref_to_raw`
+/// nor inspect/retype `p.$b[p.$o]` (`unwindow`, `_retype`, byte views, field views).
+fn is_sinkable_ptr_to_ptr_cast(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    if is_thin_ref_to_raw_box_cast(table, from, to) {
+        return false;
+    }
+    if crate::opt::gvn::is_pure_str_to_bytes_cast(table, CastKind::PtrToPtr, from, to) {
+        return true;
+    }
+    let (Some(from_pt), Some(to_pt)) = (table.pointee(from), table.pointee(to)) else {
+        return false;
+    };
+    let from_peeled = table.peeled(from_pt);
+    let to_peeled = table.peeled(to_pt);
+    if from_peeled == to_peeled {
+        return true;
+    }
+    if let Some(TypeKind::Slice(elem)) = table.get(from_peeled).map(|d| &d.kind) {
+        if table.peeled(*elem) == to_peeled {
+            return true;
+        }
+    }
+    table.is_zst(to_peeled)
+}
+
+fn is_ptr_or_fn_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. } | TypeKind::FnPtr { .. })
+    )
+}
+
 fn is_sinkable_pure_op(
     func: &Func,
     table: &TypeTable,
@@ -3760,12 +3832,14 @@ fn is_sinkable_pure_op(
             path,
             mutable: false,
         } => {
+            let is_raw_view = matches!(op.kind, OpKind::RawView { .. });
             let is_ptr_deref = func.values.get(*v).is_some_and(|d| {
                 is_pure_address_proj(table, d.ty, path)
                     && matches!(
                         peeled_desc(table, d.ty).map(|td| &td.kind),
                         Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
                     )
+                    && (!is_raw_view || !is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
             });
             let is_immutable_local_arr_view = {
                 facts.local_scalar_array.contains(*v)
@@ -3776,10 +3850,21 @@ fn is_sinkable_pure_op(
             is_ptr_deref || is_immutable_local_arr_view
         }
         OpKind::Cast {
-            kind:
-                CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion | CastKind::IntToInt,
+            kind: CastKind::Subtype | CastKind::IntToInt,
             ..
         } => true,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            from,
+            to,
+            ..
+        } => !is_thin_ref_to_raw_box_cast(table, *from, *to),
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            from,
+            to,
+            ..
+        } => is_sinkable_ptr_to_ptr_cast(table, *from, *to),
         OpKind::Unary {
             op: UnaryOp::PtrMetadata | UnaryOp::Not | UnaryOp::Neg,
             ..
@@ -3795,15 +3880,15 @@ fn is_sinkable_pure_op(
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
-                | BinaryOp::Shr
-                | BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge,
+                | BinaryOp::Shr,
             ..
         } => true,
+        OpKind::Binary {
+            op:
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
+            ty,
+            ..
+        } => !is_ptr_or_fn_ptr_ty(table, *ty),
         _ => false,
     }
 }
@@ -6539,6 +6624,7 @@ fn apply_ptr_param_merge_plans(func: &mut FuncMut<'_>, plans: Vec<PtrParamGroupP
                 let cell_id = raw.cells.push(CellDef {
                     ty: rc_proj.field_ty,
                     boxed: true,
+                    preserve_identity: false,
                     origin: sub_origin,
                 });
                 let mut ops = Vec::with_capacity(rc_proj.steps.len() + 3);
@@ -16749,6 +16835,169 @@ mod tests {
                     bv_op.kind
                 );
             }
+        }
+    }
+
+    #[test]
+    fn refuses_to_sink_thin_ref_raw_view_ref_to_raw_cast_and_pointer_eq_across_drop() {
+        const ARR_I32_3: TypeId = TypeId(70);
+        const REF_ARR_I32_3: TypeId = TypeId(71);
+        const PTR_ARR_I32_3: TypeId = TypeId(72);
+
+        let mut interns = mk_world();
+        interns.intern_type(TypeDescriptor {
+            id: ARR_I32_3,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 3,
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..js_facts(ARR_I32_3)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_ARR_I32_3,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ARR_I32_3,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..js_facts(REF_ARR_I32_3)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: PTR_ARR_I32_3,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: ARR_I32_3,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..js_facts(PTR_ARR_I32_3)
+            },
+        });
+        let drop_sym = interns.intern_str("rc_drop_or_detach");
+        let sig = Signature {
+            arguments: vec![REF_ARR_I32_3, PTR_ARR_I32_3, BOOL],
+            result: BOOL,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(910), sig);
+        let entry = FuncBuilder::ENTRY;
+        let r_ref = b.param(REF_ARR_I32_3, O);
+        let rc_as_ptr = b.param(PTR_ARR_I32_3, O);
+        let cond = b.param(BOOL, O);
+        let drop_bb = b.block();
+        let ret_bb = b.block();
+
+        let raw_view = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(r_ref),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            PTR_ARR_I32_3,
+            O,
+        );
+        let raw_cast = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: r_ref,
+                from: REF_ARR_I32_3,
+                to: PTR_ARR_I32_3,
+            },
+            PTR_ARR_I32_3,
+            O,
+        );
+        let eq1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: rc_as_ptr,
+                r: raw_view,
+                ty: PTR_ARR_I32_3,
+            },
+            BOOL,
+            O,
+        );
+        let eq2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: rc_as_ptr,
+                r: raw_cast,
+                ty: PTR_ARR_I32_3,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, drop_bb)],
+                default: BlockTarget::bare(ret_bb),
+            },
+        );
+        let _ = b.op(
+            drop_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(911),
+                    link_name: drop_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(drop_bb, RTerm::Goto(BlockTarget::bare(ret_bb)));
+
+        let both = b.op(
+            ret_bb,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: eq1,
+                r: eq2,
+                ty: BOOL,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(ret_bb, RTerm::Return(Some(both)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre verify");
+        assert!(
+            !sink_pure_ops_standalone(&mut func, &interns.types),
+            "SOUNDNESS: thin-ref RawView, thin-ref-to-raw PtrToPtr, and pointer Eq must NEVER sink past drop/detach"
+        );
+        func.verify(&interns.types).expect("post verify");
+        for pinned in [raw_view, raw_cast, eq1, eq2] {
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(pinned)),
+                "op {pinned:?} must remain in entry block before drop_bb"
+            );
         }
     }
 }

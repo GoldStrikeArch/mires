@@ -1011,3 +1011,214 @@ fn per_callee_erased_adt_safety_isolates_safe_and_nested_formatters_from_unsafe_
     assert!(stage2_bad.safe_erased_adt_callees.is_empty());
     assert!(stage2_bad.adt_key_fn_fidx.is_empty());
 }
+
+#[test]
+fn host_boundary_handles_and_wrappers_are_never_classified_as_numeric_scalar_byte_views() {
+    use mires_object::jir::types::{
+        AdtKind, FieldIdx, IntFacts, JsShape, NominalAbi, PinnedBoundary, StructMeta,
+        TransparentField,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let host_ty = TypeId(2);
+    let wrap_ty = TypeId(3);
+    let u8_ty = TypeId(4);
+    let ptr_host_ty = TypeId(5);
+    let ptr_u8_ty = TypeId(6);
+
+    let host_name = interns.intern_str("JsValue");
+    let wrap_name = interns.intern_str("MaybeUninit");
+    let field_name = interns.intern_str("handle");
+
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(u32_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: host_ty,
+        name: Some(host_name),
+        kind: TypeKind::Adt {
+            def: test_item(901).definition,
+            args: Vec::new(),
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: host_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: u32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            peeled: u32_ty,
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: u32_ty,
+            }),
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(host_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: wrap_ty,
+        name: Some(wrap_name),
+        kind: TypeKind::Adt {
+            def: test_item(902).definition,
+            args: vec![host_ty],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: wrap_name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(field_name),
+                    ty: host_ty,
+                    offset: 0,
+                }]),
+                opaque: false,
+            },
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            peeled: u32_ty,
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: host_ty,
+            }),
+            crosses_transparent_union: true,
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(wrap_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: u8_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+            ..JsFacts::plain(u8_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ptr_host_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: host_ty,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(ptr_host_ty)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ptr_u8_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            mutable: false,
+            pointee: u8_ty,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(ptr_u8_ty)
+        },
+    });
+
+    assert!(!crate::lower::js::value::is_host_boundary(
+        &interns.types,
+        u32_ty
+    ));
+    assert!(crate::lower::js::value::is_host_boundary(
+        &interns.types,
+        host_ty
+    ));
+    assert!(crate::lower::js::value::is_host_boundary(
+        &interns.types,
+        wrap_ty
+    ));
+
+    let func = Func {
+        item: test_item(903),
+        sig: Signature {
+            arguments: vec![ptr_host_ty],
+            result: ptr_u8_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(ptr_host_ty), vdef(ptr_u8_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![Op::value(
+                ValueId(1),
+                OriginId(0),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: ptr_host_ty,
+                    to: ptr_u8_ty,
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+    let opts = crate::opts::Opts::default();
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("host_boundary_test"), None);
+    let mut cx = JsCx::for_test(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        crate::lower::js::TestLowerConfig::default(),
+    );
+    assert!(cx.scalar_view_kind(u32_ty).is_some());
+    assert!(
+        cx.scalar_view_kind(host_ty).is_none(),
+        "JsValue (PinnedBoundary::Host) must never use scale_scalar"
+    );
+    assert!(
+        cx.scalar_view_kind(wrap_ty).is_none(),
+        "MaybeUninit<JsValue> must never use scale_scalar"
+    );
+    let cast_expr = cx
+        .cast_pointer(host_ty, u8_ty, mires_jsast::jsast::id("p"))
+        .expect("cast *const JsValue -> *const u8 must succeed");
+    let cast_js = mires_jsast::jsast::expr_to_string(&cast_expr);
+    assert!(
+        !cast_js.contains("scale_scalar"),
+        "cast *const JsValue -> *const u8 must NOT emit scale_scalar: {cast_js}"
+    );
+}

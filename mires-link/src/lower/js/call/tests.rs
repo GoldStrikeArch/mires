@@ -2306,6 +2306,7 @@ fn dynamic_encode_utf8_and_bstr_char_affix_fast_paths() {
         cells: IndexVec::from(vec![mires_jir_ssa::repr::CellDef {
             ty: arr4_ty,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         values: IndexVec::from(vec![
@@ -3518,6 +3519,7 @@ fn known_none_option_drop_elision_and_fail_closed() {
                 cells.push(CellDef {
                     ty: t_opt,
                     boxed: true,
+                    preserve_identity: false,
                     origin: OriginId(0),
                 });
                 values.push(ValueDef {
@@ -5666,6 +5668,7 @@ console.log('OK');\n"
                 cells: IndexVec::from(vec![mires_jir_ssa::repr::CellDef {
                     ty: val_ty,
                     boxed: true,
+                    preserve_identity: false,
                     origin: OriginId(0),
                 }]),
                 blocks: IndexVec::from(vec![RBlock {
@@ -5898,7 +5901,7 @@ console.log('OK');\n"
              {inline_rc_js}{inline_opt_js}{inline_wk_js}\
              {vec_u32_clone}{vec_u32_clear}{vec_obj_clone}{vec_obj_trunc}\n\
 const assert = require('node:assert/strict');\n\
-const __rt = {{ _nv_ea: Object.freeze([]) }};\n\
+const __rt = {{ _nv_ea: Object.freeze([]), rc_tombstone: (c) => {{ const v = c.$v; if (v !== null && typeof v === 'object') {{ if (c.$tp === undefined) c.$tp = v; if (Array.isArray(v)) v.length = 0; }} }} }};\n\
 const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
 const dropped = [];\n\
 function drop_obj_glue(obj) {{ dropped.push(obj.id); }}\n\
@@ -6313,6 +6316,7 @@ const __rt = {{\n\
     return undefined;\n\
   }},\n\
   rc_dead_cell() {{ return _rcDeadCell || (_rcDeadCell = Object.freeze({{ $rc: 0, $wc: 0, $v: undefined }})); }},\n\
+  rc_tombstone(c) {{ const v = c.$v; if (v !== null && typeof v === 'object') {{ if (c.$tp === undefined) c.$tp = v; if (Array.isArray(v)) v.length = 0; }} }},\n\
 }};\n\
 const slot = (v) => ({{ $b: [v], $o: 0 }});\n\
 \n\

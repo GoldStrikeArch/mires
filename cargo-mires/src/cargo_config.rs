@@ -465,6 +465,123 @@ pub(crate) fn parse_cargo_config(text: &str) -> Option<ParsedCargoConfig> {
     Some(ParsedCargoConfig { env_keys, includes })
 }
 
+/// Minimal workspace metadata extracted fail-closed from a `Cargo.toml` manifest.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ParsedWorkspaceManifest {
+    pub(crate) has_workspace: bool,
+    pub(crate) members: Vec<String>,
+}
+
+/// Fail-closed TOML parser for `[workspace]` presence and `[workspace] members = [...]` patterns
+/// in `Cargo.toml`. Uses the full [`TomlScanner`] so multiline strings, inline tables, quoted
+/// keys, and dotted keys (`workspace.members = [...]`) are handled accurately, returning `None`
+/// on malformed or unsupported syntax so the metadata cache fails closed.
+pub(crate) fn parse_workspace_manifest_toml(toml_text: &str) -> Option<ParsedWorkspaceManifest> {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Section {
+        Root,
+        Workspace,
+        Other,
+    }
+
+    let mut scanner = TomlScanner::new(toml_text);
+    let mut section = Section::Root;
+    let mut has_workspace = false;
+    let mut members: Option<Vec<String>> = None;
+
+    loop {
+        scanner.skip_ws_and_comments();
+        let Some(b) = scanner.peek() else {
+            break;
+        };
+
+        if b == b'[' {
+            let is_array = scanner.starts_with(b"[[");
+            scanner.pos += if is_array { 2 } else { 1 };
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if is_array {
+                if !scanner.starts_with(b"]]") {
+                    return None;
+                }
+                scanner.pos += 2;
+            } else {
+                if scanner.peek() != Some(b']') {
+                    return None;
+                }
+                scanner.pos += 1;
+            }
+            scanner.skip_line_tail()?;
+
+            if path[0] == "workspace" {
+                if is_array && path.len() == 1 {
+                    return None;
+                }
+                has_workspace = true;
+                section = if !is_array && path.len() == 1 {
+                    Section::Workspace
+                } else {
+                    Section::Other
+                };
+            } else {
+                section = Section::Other;
+            }
+        } else {
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if scanner.peek() != Some(b'=') {
+                return None;
+            }
+            scanner.pos += 1;
+
+            match section {
+                Section::Workspace => {
+                    if path.len() == 1 && path[0] == "members" {
+                        if members.is_some() {
+                            return None;
+                        }
+                        members = Some(scanner.parse_string_array()?);
+                    } else {
+                        scanner.skip_value(0)?;
+                    }
+                }
+                Section::Root => {
+                    if path.len() == 1 && path[0] == "workspace" {
+                        has_workspace = true;
+                        let inline_members = scanner.parse_workspace_inline_table()?;
+                        if let Some(m) = inline_members {
+                            if members.is_some() {
+                                return None;
+                            }
+                            members = Some(m);
+                        }
+                    } else if path.len() == 2 && path[0] == "workspace" && path[1] == "members" {
+                        has_workspace = true;
+                        if members.is_some() {
+                            return None;
+                        }
+                        members = Some(scanner.parse_string_array()?);
+                    } else if path[0] == "workspace" {
+                        has_workspace = true;
+                        scanner.skip_value(0)?;
+                    } else {
+                        scanner.skip_value(0)?;
+                    }
+                }
+                Section::Other => {
+                    scanner.skip_value(0)?;
+                }
+            }
+            scanner.skip_line_tail()?;
+        }
+    }
+
+    Some(ParsedWorkspaceManifest {
+        has_workspace,
+        members: members.unwrap_or_default(),
+    })
+}
+
 struct TomlScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -1029,6 +1146,79 @@ impl<'a> TomlScanner<'a> {
             path: path?,
             optional: optional.unwrap_or(false),
         })
+    }
+
+    fn parse_string_array(&mut self) -> Option<Vec<String>> {
+        self.skip_hws();
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Some(out);
+            }
+            out.push(self.parse_string()?);
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_workspace_inline_table(&mut self) -> Option<Option<Vec<String>>> {
+        self.skip_hws();
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws_and_comments();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(None);
+        }
+        let mut members: Option<Vec<String>> = None;
+        loop {
+            self.skip_ws_and_comments();
+            let key = self.parse_dotted_key()?;
+            self.skip_hws();
+            if self.peek() != Some(b'=') {
+                return None;
+            }
+            self.pos += 1;
+            if key.len() == 1 && key[0] == "members" {
+                if members.is_some() {
+                    return None;
+                }
+                members = Some(self.parse_string_array()?);
+            } else {
+                self.skip_value(1)?;
+            }
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Some(members);
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Some(members);
+                }
+                _ => return None,
+            }
+        }
     }
 
     fn parse_include_value(&mut self, includes: &mut Vec<CargoConfigInclude>) -> Option<()> {

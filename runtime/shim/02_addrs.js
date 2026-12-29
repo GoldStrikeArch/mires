@@ -436,9 +436,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   }
   const byteOff = inBytes ? off : off * step;
   if (typeof key === "object" && key !== null && globalThis.__rt._boxes !== null) {
-    const slot = globalThis.__rt._boxes.get(key);
+    const slot = globalThis.__rt._boxes.peek(key);
     if (
       slot !== undefined &&
+      slot.$b !== undefined &&
       slot.$b !== key &&
       (slot.$b[slot.$o] === key ||
         (slot.$o === "$v" &&

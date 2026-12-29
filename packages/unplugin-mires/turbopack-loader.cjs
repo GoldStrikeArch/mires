@@ -880,6 +880,9 @@ function reportHasSeparateClientChunk(report, targetPath) {
     if (!chunk || typeof chunk !== "object") {
       continue;
     }
+    if (typeof chunk.name === "string" && chunk.name.toLowerCase() === "ssr") {
+      continue;
+    }
     if (chunk.kind === "shared" && typeof chunk.name === "string" && chunk.name.endsWith(".client")) {
       return true;
     }
@@ -1767,7 +1770,51 @@ module.exports = function miresTurbopackLoader(source) {
     }
     return opts.useClientDefault ?? "auto";
   };
-  const useClient = resolveEffectiveUseClient(null);
+  const resolveTargetUseClient = (report, targetPath) => {
+    const resolved = resolveEffectiveUseClient(report);
+    if (resolved === false) {
+      return false;
+    }
+    const resolvedTarget = targetPath ? path.resolve(targetPath) : null;
+    const matchedChunk =
+      report && Array.isArray(report.chunks) && resolvedTarget
+        ? report.chunks.find(
+            (c) =>
+              c && typeof c.path === "string" && path.resolve(c.path) === resolvedTarget
+          ) ?? null
+        : null;
+    const effectiveChunkName =
+      chunkName ??
+      (matchedChunk && typeof matchedChunk.name === "string" ? matchedChunk.name : null);
+    if (
+      typeof effectiveChunkName === "string" &&
+      effectiveChunkName.toLowerCase() === "ssr"
+    ) {
+      return false;
+    }
+    if (
+      matchedChunk &&
+      matchedChunk.kind === "shared" &&
+      !(typeof matchedChunk.name === "string" && matchedChunk.name.endsWith(".client"))
+    ) {
+      return false;
+    }
+    const isPrimaryTarget =
+      !chunkName &&
+      report &&
+      typeof report.program === "string" &&
+      resolvedTarget !== null &&
+      path.resolve(report.program) === resolvedTarget;
+    if (resolved === true) {
+      if (!isPrimaryTarget) {
+        return "auto";
+      }
+      if (reportHasSeparateClientChunk(report, targetPath)) {
+        return "auto";
+      }
+    }
+    return resolved;
+  };
   const args = buildLoaderCargoArgs(opts, crateDir, profile);
   const configKey =
     typeof opts.configKey === "string" && opts.configKey.length > 0
@@ -1924,7 +1971,7 @@ module.exports = function miresTurbopackLoader(source) {
       if (
         shouldPrependUseClient(
           outcome.fallbackRawCode,
-          resolveEffectiveUseClient(outcome.prevGoodReport),
+          resolveTargetUseClient(outcome.prevGoodReport, outcome.fallbackTargetPath),
           outcome.fallbackTargetPath
         )
       ) {
@@ -1967,18 +2014,7 @@ module.exports = function miresTurbopackLoader(source) {
     code = stripSourceMappingUrl(code);
   }
 
-  const resolvedUseClient = resolveEffectiveUseClient(outcome.report);
-  const isPrimaryTarget =
-    !opts.chunk &&
-    outcome.report &&
-    typeof outcome.report.program === "string" &&
-    path.resolve(outcome.report.program) === path.resolve(outcome.targetPath);
-  const effectiveUseClient =
-    resolvedUseClient === true &&
-    isPrimaryTarget &&
-    reportHasSeparateClientChunk(outcome.report, outcome.targetPath)
-      ? "auto"
-      : resolvedUseClient;
+  const effectiveUseClient = resolveTargetUseClient(outcome.report, outcome.targetPath);
 
   if (shouldPrependUseClient(outcome.rawCode, effectiveUseClient, outcome.targetPath)) {
     code = `"use client";\n${code}`;

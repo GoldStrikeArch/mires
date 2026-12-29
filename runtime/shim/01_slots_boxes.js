@@ -113,10 +113,7 @@ globalThis.__rt.box = (value) => {
     if (
       slot !== undefined &&
       slot.$b !== undefined &&
-      (slot.$b[slot.$o] === value ||
-        (slot.$o === "$v" &&
-          slot.$b.$v === undefined &&
-          Object.prototype.hasOwnProperty.call(slot.$b, "$rc")))
+      slot.$b[slot.$o] === value
     ) {
       return slot;
     }

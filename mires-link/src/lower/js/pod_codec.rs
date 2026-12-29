@@ -1826,7 +1826,7 @@ impl<'a> PodByteDagBuilder<'a> {
     }
 
     fn build(&mut self, ty: TypeId, depth: usize) -> Option<usize> {
-        if depth >= MAX_POD_DEPTH {
+        if depth >= MAX_POD_DEPTH || value::is_host_boundary(self.table, ty) {
             return None;
         }
         let peeled = self.table.peeled(ty);
@@ -2098,6 +2098,7 @@ struct PodElemDagBuilder<'a> {
     interns: &'a Interns,
     pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     elem_ty: TypeId,
+    elem_is_host_boundary: bool,
     elem_size: u64,
     leaf_code: u8,
     require_array_like: bool,
@@ -2111,31 +2112,37 @@ impl<'a> PodElemDagBuilder<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         elem_ty: TypeId,
+        elem_is_host_boundary: bool,
         elem_size: u64,
         require_array_like: bool,
         pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     ) -> Self {
-        let leaf_code = match value::kind(table, elem_ty) {
-            Some(TypeKind::Integer { width, .. }) if width.bits() > 32 => 3,
-            Some(TypeKind::Integer { .. } | TypeKind::Float(..) | TypeKind::Char) => 0,
-            Some(TypeKind::Bool) => 4,
-            Some(TypeKind::Adt {
-                kind: AdtKind::Enum { .. },
-                ..
-            }) if matches!(
-                table.enum_repr(elem_ty),
-                Some(EnumRepr::Wire(WireEnumRepr::Number { .. }))
-            ) =>
-            {
-                0
+        let leaf_code = if elem_is_host_boundary {
+            5
+        } else {
+            match value::kind(table, elem_ty) {
+                Some(TypeKind::Integer { width, .. }) if width.bits() > 32 => 3,
+                Some(TypeKind::Integer { .. } | TypeKind::Float(..) | TypeKind::Char) => 0,
+                Some(TypeKind::Bool) => 4,
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Enum { .. },
+                    ..
+                }) if matches!(
+                    table.enum_repr(elem_ty),
+                    Some(EnumRepr::Wire(WireEnumRepr::Number { .. }))
+                ) =>
+                {
+                    0
+                }
+                _ => 5,
             }
-            _ => 5,
         };
         Self {
             table,
             interns,
             pod_flat,
             elem_ty,
+            elem_is_host_boundary,
             elem_size,
             leaf_code,
             require_array_like,
@@ -2159,13 +2166,23 @@ impl<'a> PodElemDagBuilder<'a> {
         if depth >= MAX_POD_DEPTH {
             return None;
         }
+        let ty_is_host = value::is_host_boundary(self.table, ty);
         let peeled = self.table.peeled(ty);
-        if let Some(&id) = self.memo.get(&peeled) {
-            return Some(id);
-        }
         if peeled == self.elem_ty {
+            if ty_is_host != self.elem_is_host_boundary {
+                return None;
+            }
+            if let Some(&id) = self.memo.get(&peeled) {
+                return Some(id);
+            }
             self.has_leaf = true;
             return self.push_node(peeled, jsast::num(f64::from(self.leaf_code)));
+        }
+        if ty_is_host {
+            return None;
+        }
+        if let Some(&id) = self.memo.get(&peeled) {
+            return Some(id);
         }
         let desc = self.table.get(peeled)?;
         if !desc.layout.is_sized() || desc.layout.is_zst() {
@@ -2385,10 +2402,12 @@ pub(crate) fn classify_pod_elem_dag_with_pod_flat(
     if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
         return None;
     }
+    let elem_is_host_boundary = value::is_host_boundary(table, elem_ty);
     let mut builder = PodElemDagBuilder::new(
         table,
         interns,
         elem,
+        elem_is_host_boundary,
         elem_size,
         require_array_like,
         pod_flat,
@@ -2436,7 +2455,16 @@ pub(crate) fn classify_nested_array_elem_dag(
     if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
         return None;
     }
-    let mut builder = PodElemDagBuilder::new(table, interns, elem, elem_size, false, None);
+    let elem_is_host_boundary = value::is_host_boundary(table, elem_ty);
+    let mut builder = PodElemDagBuilder::new(
+        table,
+        interns,
+        elem,
+        elem_is_host_boundary,
+        elem_size,
+        false,
+        None,
+    );
     let root = builder.build(arr, 0)?;
     if root + 1 != builder.nodes.len() || !builder.has_leaf {
         return None;

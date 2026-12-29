@@ -317,29 +317,19 @@ fn ensure_persistent_daemon_at(
         // socket, and non-socket regular files left at `sock_path` (`ENOTSOCK`/`EPROTOTYPE`).
         // Never unlink a Unix socket on `Dead` (the spawned daemon's `BoundDaemonServer::bind`
         // performs `(dev, ino)`-verified stale socket recovery), but DO unlink a stale regular
-        // file after verifying its `(dev, ino)` so a stray file cannot block daemon startup.
+        // file so a stray file cannot block daemon startup.
         DaemonProbe::Dead => {
             if let Ok(meta) = fs::symlink_metadata(sock_path) {
                 if !meta.file_type().is_symlink() && meta.is_file() {
-                    let orig_dev = meta.dev();
-                    let orig_ino = meta.ino();
-                    let same_regular_file = fs::symlink_metadata(sock_path).is_ok_and(|m| {
-                        !m.file_type().is_symlink()
-                            && m.is_file()
-                            && m.dev() == orig_dev
-                            && m.ino() == orig_ino
-                    });
-                    if same_regular_file {
-                        if let Err(err) = fs::remove_file(sock_path) {
-                            if err.kind() != std::io::ErrorKind::NotFound {
-                                if verbose {
-                                    eprintln!(
-                                        "cargo-mires: failed to remove stale regular file at daemon socket path `{}`: {err}",
-                                        sock_path.display()
-                                    );
-                                }
-                                return None;
+                    if let Err(err) = fs::remove_file(sock_path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            if verbose {
+                                eprintln!(
+                                    "cargo-mires: failed to remove stale regular file at daemon socket path `{}`: {err}",
+                                    sock_path.display()
+                                );
                             }
+                            return None;
                         }
                     }
                 }

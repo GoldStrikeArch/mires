@@ -2975,6 +2975,7 @@ fn lines_like_diamond_merge_and_same_iter_cell_stay_primitive() {
         cells: IndexVec::from(vec![CellDef {
             ty: fb.ref_str_ty,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         blocks: IndexVec::from(vec![
@@ -3259,6 +3260,7 @@ fn loop_carried_cell_and_mut_ref_str_subslice_trigger_fat_decoupled() {
         cells: IndexVec::from(vec![CellDef {
             ty: fb.ref_str_ty,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         blocks: IndexVec::from(vec![

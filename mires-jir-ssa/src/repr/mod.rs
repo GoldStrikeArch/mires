@@ -208,6 +208,12 @@ pub struct CellDef {
     /// whose references need a slot to point at. An unboxed cell is a plain `let` the lowerer
     /// reads and writes by name.
     pub boxed: bool,
+    /// Whether an unboxed indirect cell must overwrite its JS object in place on subsequent
+    /// `CellStore`s to keep synthetic addresses stable. Set only when every `Move` out of this
+    /// cell has been cloned via `OpKind::Copy` during SSA construction (or in targeted unit tests),
+    /// so post-SSA transforms such as `drop_inline`, inlining, or loop unrolling can never turn a
+    /// clean-rebinding cell into an in-place overwrite that aliases a moved-out value.
+    pub preserve_identity: bool,
     /// The origin of the MIR local the cell stands for.
     pub origin: OriginId,
 }

@@ -649,10 +649,11 @@ fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
     out
 }
 
-const RC_STRONG: &str = "$rc";
-const RC_WEAK: &str = "$wc";
-const RC_VAL: &str = "$v";
-const RC_RAW_SENTINEL: &str = "$rp";
+const RC_STRONG: &str = ptr::PtrProp::RcStrong.as_str();
+const RC_WEAK: &str = ptr::PtrProp::RcWeak.as_str();
+const RC_VAL: &str = ptr::PtrProp::BoxVal.as_str();
+const RC_RAW_SENTINEL: &str = ptr::PtrProp::RcRawPtr.as_str();
+const RC_TOMBSTONE: &str = ptr::PtrProp::RcTombstone.as_str();
 pub(in super::super) const VTABLE_DIRECT_FLAG: &str = "$r";
 
 /// Maximum number of GC-holding payload fields cleared inline at a `try_lower_inline_native_rc_drop`
@@ -1496,6 +1497,7 @@ fn build_native_rc_drop_stmts_with_options(
         NativeRcPointee::Str => release_stmts_for(cell, None, count_observed, true),
         NativeRcPointee::Sized {
             ty,
+            zst,
             indirect,
             field_keys,
             gc_field_keys,
@@ -1504,9 +1506,16 @@ fn build_native_rc_drop_stmts_with_options(
             let is_intrusive =
                 field_keys.is_some() && is_intrusive_native_rc_pointee_in_plans(table, plans, ty);
             let intrusive_gc_keys = is_intrusive.then_some(gc_field_keys.as_slice());
+            let tombstone_unsized = !is_intrusive
+                && (indirect
+                    || (zst
+                        && matches!(
+                            value::kind(table, table.peeled(ty)),
+                            Some(TypeKind::Array { .. })
+                        )));
             match resolve_native_rc_drop_glue_inner(table, plans, ty) {
                 NativeRcDropGlue::Noop => {
-                    release_stmts_for(cell, intrusive_gc_keys, count_observed, false)
+                    release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized)
                 }
                 NativeRcDropGlue::Unavailable => return None,
                 NativeRcDropGlue::Call(glue) => {
@@ -1522,7 +1531,7 @@ fn build_native_rc_drop_stmts_with_options(
                         cell,
                         intrusive_gc_keys,
                         count_observed,
-                        false,
+                        tombstone_unsized,
                         vec![drop_stmt],
                         track_unwind,
                         alloc_temp,
@@ -1751,11 +1760,22 @@ fn rc_raw_sentinel_expr(cell: &Expr, init: Expr) -> Expr {
     )
 }
 
-fn rc_raw_val_or_sentinel_expr(cell: &Expr, val_id: Expr, init: Expr) -> Expr {
+fn rc_tombstone_sentinel_expr(cell: &Expr, init: Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::member(cell.clone(), RC_TOMBSTONE),
+        jsast::assign(
+            jsast::AssignTarget::member(cell.clone(), RC_TOMBSTONE),
+            init,
+        ),
+    )
+}
+
+fn rc_tombstone_val_or_sentinel_expr(cell: &Expr, val_id: Expr, init: Expr) -> Expr {
     jsast::cond(
         jsast::binary(BinOp::StrictNe, val_id.clone(), jsast::undefined()),
         val_id,
-        rc_raw_sentinel_expr(cell, init),
+        rc_tombstone_sentinel_expr(cell, init),
     )
 }
 
@@ -2277,7 +2297,7 @@ impl JsCx<'_> {
             val_expr
         };
         let cell = rc_cell_literal(1.0, 1.0, stored);
-        let cell = if !zst && indirect && self.heap().needs_box_tracking(self.table, ty) {
+        let cell = if !zst && indirect && self.heap().ty_needs_box_tracking(self.table, ty) {
             shim_call(ShimHelper::RcBind, vec![cell])
         } else {
             cell
@@ -2338,7 +2358,7 @@ impl JsCx<'_> {
                     jsast::member(carrier, RC_VAL)
                 } else {
                     let c_id = self.bind_ident_or_temp(carrier, &mut prelude);
-                    rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new()))
+                    rc_tombstone_sentinel_expr(&c_id, jsast::object_of(Vec::new()))
                 }
             }
             NativeRcPointee::Sized {
@@ -2716,26 +2736,59 @@ impl JsCx<'_> {
         } else {
             old_id.clone()
         };
-        let sized_indirect = matches!(
-            pointee,
-            NativeRcPointee::Sized {
-                indirect: true,
-                zst: false,
-                ..
-            }
-        );
         let (b_fresh, fresh_id) = match &pointee {
+            NativeRcPointee::Sized { ty, zst: true, .. } => {
+                if let Some(empty_buf) = self.empty_zst_array_buf_expr(*ty) {
+                    stmts.push(jsast::expr_stmt(rc_tombstone_sentinel_expr(
+                        &old_cell,
+                        jsast::member(old_cell.clone(), RC_VAL),
+                    )));
+                    self.temp(rc_cell_literal(1.0, 1.0, empty_buf))
+                } else {
+                    self.temp(rc_cell_literal(1.0, 1.0, jsast::undefined()))
+                }
+            }
             NativeRcPointee::Sized {
                 indirect: false, ..
-            }
-            | NativeRcPointee::Sized { zst: true, .. } => self.temp(rc_cell_literal(
+            } => self.temp(rc_cell_literal(
                 1.0,
                 1.0,
                 jsast::member(old_cell.clone(), RC_VAL),
             )),
+            NativeRcPointee::Sized {
+                ty,
+                indirect: true,
+                zst: false,
+                ..
+            } => {
+                let cloner = jsast::arrow(
+                    vec!["$v".to_owned()],
+                    self.clone_value(*ty, jsast::id("$v")),
+                );
+                let bind = self.heap().ty_needs_box_tracking(self.table, *ty);
+                self.temp(shim_call(
+                    ShimHelper::RcDetachClone,
+                    vec![old_cell.clone(), Expr::Bool(true), cloner, Expr::Bool(bind)],
+                ))
+            }
+            NativeRcPointee::Slice {
+                elem_ty,
+                elem_zst: false,
+                elem_indirect: true,
+                ..
+            } => {
+                let cloner = jsast::arrow(
+                    vec!["$v".to_owned()],
+                    self.clone_value(*elem_ty, jsast::id("$v")),
+                );
+                self.temp(shim_call(
+                    ShimHelper::RcDetachClone,
+                    vec![old_cell.clone(), Expr::Bool(false), cloner],
+                ))
+            }
             _ => self.temp(shim_call(
                 ShimHelper::RcDetachClone,
-                vec![old_cell.clone(), Expr::Bool(sized_indirect)],
+                vec![old_cell.clone(), Expr::Bool(false)],
             )),
         };
         stmts.push(b_fresh);
@@ -2769,6 +2822,7 @@ impl JsCx<'_> {
         let Some(NativeRcPointee::Sized {
             ty,
             zst,
+            indirect,
             field_keys,
             gc_field_keys,
             ..
@@ -2785,6 +2839,8 @@ impl JsCx<'_> {
         let intrusive_keys = self.intrusive_field_keys_for_sized(ty, &field_keys);
         let intrusive_gc_keys = intrusive_keys.is_some().then_some(gc_field_keys.as_slice());
         let mut ok_stmts = Vec::new();
+        let mut released_by_helper = false;
+        let mut tombstone_zst_array = false;
         let val_expr = if let Some(keys) = intrusive_keys {
             let unwrapped = jsast::object(
                 keys.iter()
@@ -2795,7 +2851,19 @@ impl JsCx<'_> {
             ok_stmts.push(b_v);
             v_id
         } else if zst {
-            jsast::undefined()
+            if let Some(empty_buf) = self.empty_zst_array_buf_expr(ty) {
+                tombstone_zst_array = true;
+                empty_buf
+            } else {
+                jsast::undefined()
+            }
+        } else if indirect {
+            let cloner = jsast::arrow(vec!["$v".to_owned()], self.clone_value(ty, jsast::id("$v")));
+            let (b_v, v_id) =
+                self.temp(shim_call(ShimHelper::RcTryTake, vec![c_id.clone(), cloner]));
+            ok_stmts.push(b_v);
+            released_by_helper = true;
+            v_id
         } else {
             let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
             ok_stmts.push(b_v);
@@ -2815,11 +2883,18 @@ impl JsCx<'_> {
                 "NativeRcTryTake could not encode Result::Err variant",
             ));
         };
-        ok_stmts.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
-            jsast::num(0),
-        ));
-        ok_stmts.extend(release_stmts_for(&c_id, intrusive_gc_keys, true, false));
+        if !released_by_helper {
+            ok_stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
+                jsast::num(0),
+            ));
+            ok_stmts.extend(release_stmts_for(
+                &c_id,
+                intrusive_gc_keys,
+                true,
+                tombstone_zst_array,
+            ));
+        }
         ok_stmts.push(jsast::assign_stmt(
             jsast::AssignTarget::ident(out_name.clone()),
             ok_wrapped,
@@ -3098,13 +3173,21 @@ impl JsCx<'_> {
         prelude: &mut Vec<Stmt>,
     ) -> Res<Expr> {
         match pointee {
-            NativeRcPointee::Sized { zst: true, .. } => {
-                // ZST payloads store `undefined` in `cell.$v` (invalid as a `WeakMap` key and
-                // unable to distinguish distinct `Rc`/`Arc` allocations), so materialize a stable
-                // per-cell `$rp` sentinel object matching `emit_weak_cell_to_raw_ptr` and `Dyn`.
+            NativeRcPointee::Sized { ty, zst: true, .. } => {
+                // ZST array payloads store their empty buffer in `cell.$v` (matching `deref` and
+                // unsized `Rc<[T]>`); non-array ZSTs store `undefined` and materialize a stable
+                // per-cell `$tp` sentinel object matching `deref`, `Weak::as_ptr`, and `Dyn`.
                 let c_id = self.bind_ident_or_temp(carrier, prelude);
-                let (b_k, k_id) =
-                    self.temp(rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new())));
+                let (b_k, k_id) = if let Some(empty_buf) = self.empty_zst_array_buf_expr(ty) {
+                    let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                    prelude.push(b_v);
+                    self.temp(rc_tombstone_val_or_sentinel_expr(&c_id, v_id, empty_buf))
+                } else {
+                    self.temp(rc_tombstone_sentinel_expr(
+                        &c_id,
+                        jsast::object_of(Vec::new()),
+                    ))
+                };
                 prelude.push(b_k);
                 if needs_raw_map {
                     let map_id = self.bind_rc_raw_map(prelude);
@@ -3157,7 +3240,7 @@ impl JsCx<'_> {
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
                 // `Rc<[T; 0]>` and `Rc<[ZST; N]>` may carry `$v: undefined` in older cells; guard
                 // with a typed empty buffer `$rp` sentinel matching `Weak<[T]>`.
-                let (b_b, b_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                let (b_b, b_id) = self.temp(rc_tombstone_val_or_sentinel_expr(
                     &c_id,
                     v_id,
                     empty_slice_buf_expr(elem_ta),
@@ -3218,7 +3301,7 @@ impl JsCx<'_> {
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
                 // Concrete ZST pointees omit `vtable.$r` and store `$v: undefined`; fall back to
                 // the per-cell `$rp` sentinel matching `Sized { zst: true }` and `Weak<dyn Trait>`.
-                let (b_k, k_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                let (b_k, k_id) = self.temp(rc_tombstone_val_or_sentinel_expr(
                     &c_id,
                     v_id,
                     jsast::object_of(Vec::new()),
@@ -3612,7 +3695,7 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(c_id.clone(), RC_VAL),
             stored,
         ));
-        if !zst && indirect && self.heap().needs_box_tracking(self.table, ty) {
+        if !zst && indirect && self.heap().ty_needs_box_tracking(self.table, ty) {
             prelude.push(jsast::expr_stmt(shim_call(
                 ShimHelper::RcBind,
                 vec![c_id.clone()],
@@ -3946,8 +4029,16 @@ impl JsCx<'_> {
                 let out_id = jsast::id(out_name.clone());
                 let mut non_dangling = Vec::new();
                 let k_id = if zst {
-                    let (b_k, k_id) =
-                        self.temp(rc_raw_sentinel_expr(&c_id, jsast::object_of(Vec::new())));
+                    let (b_k, k_id) = if let Some(empty_buf) = self.empty_zst_array_buf_expr(ty) {
+                        let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
+                        non_dangling.push(b_v);
+                        self.temp(rc_tombstone_val_or_sentinel_expr(&c_id, v_id, empty_buf))
+                    } else {
+                        self.temp(rc_tombstone_sentinel_expr(
+                            &c_id,
+                            jsast::object_of(Vec::new()),
+                        ))
+                    };
                     non_dangling.push(b_k);
                     if needs_raw_map {
                         let map_id = self.bind_rc_raw_map(&mut non_dangling);
@@ -4010,8 +4101,11 @@ impl JsCx<'_> {
                 }
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
                 non_dangling.push(b_v);
-                let (b_k, k_id) =
-                    self.temp(rc_raw_val_or_sentinel_expr(&c_id, v_id, sentinel_init));
+                let (b_k, k_id) = self.temp(rc_tombstone_val_or_sentinel_expr(
+                    &c_id,
+                    v_id,
+                    sentinel_init,
+                ));
                 non_dangling.push(b_k);
                 if needs_raw_map {
                     let map_id = self.bind_rc_raw_map(&mut non_dangling);
@@ -4048,7 +4142,7 @@ impl JsCx<'_> {
                 let data_name = self.alloc_temp();
                 let data_id = jsast::id(data_name.clone());
                 let (b_v, v_id) = self.temp(jsast::member(c_id.clone(), RC_VAL));
-                let (b_k, k_id) = self.temp(rc_raw_val_or_sentinel_expr(
+                let (b_k, k_id) = self.temp(rc_tombstone_val_or_sentinel_expr(
                     &c_id,
                     v_id,
                     jsast::object_of(Vec::new()),

@@ -719,6 +719,7 @@ fn mixed_straddling_and_corrupted_plan_rejection() {
         vec![CellDef {
             ty: tt.u8_ty,
             boxed: true,
+            preserve_identity: false,
             origin: OriginId(0),
         }],
         vec![
@@ -1911,6 +1912,7 @@ fn world2_thin_ptr_store_fails_closed_for_world1_and_allows_world2() {
         vec![CellDef {
             ty: tt.u32_ty,
             boxed: true,
+            preserve_identity: false,
             origin: OriginId(0),
         }],
         vec![RBlock {
@@ -3657,6 +3659,7 @@ fn adt_field_isolates_distinct_generic_instantiations_and_unifies_same_instantia
         vec![CellDef {
             ty: tt_a.dirty_struct_ty,
             boxed: true,
+            preserve_identity: false,
             origin: OriginId(0),
         }],
         vec![RBlock {
@@ -4615,6 +4618,7 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
         vec![CellDef {
             ty: tup_ptr_u8_usize,
             boxed: true,
+            preserve_identity: false,
             origin: OriginId(0),
         }],
         vec![RBlock {
@@ -4752,6 +4756,7 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
         vec![CellDef {
             ty: tup_ptr_u8_usize,
             boxed: true,
+            preserve_identity: false,
             origin: OriginId(0),
         }],
         vec![RBlock {
@@ -4848,11 +4853,13 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
             CellDef {
                 ty: tup_ptr_u8_usize,
                 boxed: true,
+                preserve_identity: false,
                 origin: OriginId(0),
             },
             CellDef {
                 ty: tup_ptr_u8_usize,
                 boxed: true,
+                preserve_identity: false,
                 origin: OriginId(0),
             },
         ],
@@ -5552,11 +5559,13 @@ fn typed_swap_nonoverlapping_preserves_inner_ptr_field_scalar_only_raw_alloc() {
             CellDef {
                 ty: table_ty,
                 boxed: true,
+                preserve_identity: false,
                 origin: OriginId(0),
             },
             CellDef {
                 ty: table_ty,
                 boxed: true,
+                preserve_identity: false,
                 origin: OriginId(0),
             },
         ],

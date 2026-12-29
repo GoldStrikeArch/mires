@@ -30,7 +30,7 @@ mod native_string;
 mod native_vec;
 mod slice_ops;
 pub(crate) mod str_ops;
-mod typed_heap;
+pub(in crate::lower::js) mod typed_heap;
 
 #[cfg(test)]
 mod tests;

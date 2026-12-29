@@ -1562,13 +1562,43 @@ fn build_leaf_compile_plan(
         }
     }
 
-    let local_dep_pkgs = collect_local_dep_packages(
+    let mut local_dep_pkgs = collect_local_dep_packages(
         &dep_files,
         &leaf_crate_dir,
         &nested_pkg_dirs,
         &id.ctx.workspace_root,
     )
     .ok_or("local path dependency has build.rs or invalid manifest")?;
+
+    // When replaying a `--bin` target in a package that also has a library target linked via
+    // `--extern <lib>=.../lib<lib>-<hash>.rlib`, include the own-package library in
+    // `local_dep_pkgs` so `lib<lib>-<hash>.d` (including `include_str!`/`include_bytes!` files and
+    // `# env-dep:` variables consumed by the library) is verified in `non_leaf_dep_stamps` and
+    // `non_leaf_env_deps`.
+    if matches!(id.ctx.target, SelectedTarget::Bin { .. }) {
+        let leaf_manifest = canonicalize_clean(&id.ctx.package.manifest_path);
+        match parse_local_dep_manifest(&leaf_manifest) {
+            Some(ParsedLocalDepManifest::Package(mut own_pkg)) => {
+                own_pkg.pkg_dir = leaf_crate_dir.clone();
+                let links_own_lib = externs
+                    .direct_externs
+                    .iter()
+                    .any(|art| artifact_crate_name(art) == Some(own_pkg.crate_name.as_str()));
+                if links_own_lib {
+                    if own_pkg.has_build_script || id.ctx.package.has_build_script {
+                        return Err("own-package library has build script");
+                    }
+                    if !local_dep_pkgs
+                        .iter()
+                        .any(|p| p.pkg_dir == own_pkg.pkg_dir && p.crate_name == own_pkg.crate_name)
+                    {
+                        local_dep_pkgs.push(own_pkg);
+                    }
+                }
+            }
+            _ => return Err("failed to parse own package manifest for bin leaf replay"),
+        }
+    }
 
     let (manifest_stamps, config_env_keys) = collect_manifest_stamps(
         &id.ctx.package.manifest_path,
@@ -7140,6 +7170,111 @@ force = true
                 LeafReplayOutcome::Miss(_)
             ),
             "editing same-package src/lib.rs must invalidate --bin leaf replay"
+        );
+
+        // 3. When a `--bin` links its own package's library via `--extern app=.../libapp-<hash>.rlib`,
+        //    the sibling `libapp-<hash>.d` dep-info (including `include_str!` files and
+        //    `# env-dep:` variables consumed by `src/lib.rs`) MUST ALSO be stamped and verified!
+        let deps_dir = fx.root.join("target").join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let own_lib_rlib = deps_dir.join("libapp-0123456789abcdef.rlib");
+        let own_lib_dep = deps_dir.join("app-0123456789abcdef.d");
+        let own_lib_data = app_dir.join("data.txt");
+        fs::write(&own_lib_data, "hello-v1\n").unwrap();
+        settle_file_mtime(&own_lib_data);
+        fs::write(&own_lib_rlib, b"rlib").unwrap();
+        settle_file_mtime(&own_lib_rlib);
+        fs::write(
+            &own_lib_dep,
+            format!(
+                "{}: {} {}\n\n# env-dep:OWN_LIB_VAR=alpha\n",
+                own_lib_rlib.display(),
+                own_lib_rs.display(),
+                own_lib_data.display(),
+            ),
+        )
+        .unwrap();
+        settle_file_mtime(&own_lib_dep);
+        settle_file_mtime(&own_lib_rs);
+
+        let mut bin_ctx = ctx.clone();
+        bin_ctx.target = SelectedTarget::Bin {
+            name: "app_cli".to_owned(),
+        };
+        let mut own_capture = capture.clone();
+        own_capture.argv.push("--extern".to_owned());
+        own_capture
+            .argv
+            .push(format!("app={}", own_lib_rlib.display()));
+        let own_bin_capture = fx.root.join("bin-ownlib-capture.json");
+        wrapper::write_wrapper_leaf_capture(&own_bin_capture, &own_capture);
+
+        let id_bin = LeafReplayIdentity {
+            ctx: &bin_ctx,
+            ..id
+        };
+        let (key_bin, plan_path_bin) = compute_plan_key_and_path(&id_bin).expect("bin ownlib key");
+        let live_env_own = BTreeMap::from([
+            ("APP_MODE".to_owned(), "dev".to_owned()),
+            ("OWN_LIB_VAR".to_owned(), "alpha".to_owned()),
+        ]);
+        assert!(record_leaf_plan_with_env(
+            &id_bin,
+            &key_bin,
+            &plan_path_bin,
+            &own_bin_capture,
+            &fx.uplifted,
+            Some(&bin_ctx.dep_files),
+            SystemTime::now(),
+            Some(&live_env_own),
+        ));
+        assert!(matches!(
+            try_replay_at(
+                &id_bin,
+                &key_bin,
+                &plan_path_bin,
+                None,
+                SystemTime::now(),
+                Some(&live_env_own),
+            ),
+            LeafReplayOutcome::Hit { .. }
+        ));
+
+        // Changing env var read by own-package lib (`OWN_LIB_VAR`) -> MUST Miss!
+        let live_env_changed = BTreeMap::from([
+            ("APP_MODE".to_owned(), "dev".to_owned()),
+            ("OWN_LIB_VAR".to_owned(), "beta".to_owned()),
+        ]);
+        assert!(
+            matches!(
+                try_replay_at(
+                    &id_bin,
+                    &key_bin,
+                    &plan_path_bin,
+                    None,
+                    SystemTime::now(),
+                    Some(&live_env_changed),
+                ),
+                LeafReplayOutcome::Miss(_)
+            ),
+            "changing # env-dep var from own-package lib .d must invalidate --bin leaf replay"
+        );
+
+        // Editing included file (`data.txt`) from own-package lib .d -> MUST Miss!
+        fs::write(&own_lib_data, "hello-v2\n").unwrap();
+        assert!(
+            matches!(
+                try_replay_at(
+                    &id_bin,
+                    &key_bin,
+                    &plan_path_bin,
+                    None,
+                    SystemTime::now(),
+                    Some(&live_env_own),
+                ),
+                LeafReplayOutcome::Miss(_)
+            ),
+            "editing include_str! file from own-package lib .d must invalidate --bin leaf replay"
         );
     }
 }

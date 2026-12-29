@@ -2161,15 +2161,19 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
-  if (p.$b === undefined || p.$b === null) {
+  if (p.$b === null) {
     const off = typeof p.$o === "number" ? p.$o : 0;
-    if (p.$b === null && off === 0) {
+    const byteOff = (p.$s !== undefined ? off : off * size) >>> 0;
+    if (byteOff === 0) {
       return p.$l !== undefined ? { $b: null, $o: 0, $l: p.$l } : 0;
     }
-    const align = off > 0 ? off : 1;
-    const d = globalThis.__rt._dangling(align);
-    return p.$l !== undefined ? { $b: d.$b, $o: 0, $l: p.$l } : d;
+    if (byteOff < 4096) {
+      const d = globalThis.__rt._dangling(byteOff);
+      return p.$l !== undefined ? { $b: d.$b, $o: 0, $l: p.$l } : d;
+    }
+    return p.$l !== undefined ? { $b: byteOff, $o: 0, $l: p.$l } : byteOff;
   }
+  if (p.$b === undefined) return p;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);

@@ -2869,6 +2869,7 @@ fn sink_cold_cell_borrows(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
             let cold_cell = func.cells.push(crate::jir::repr::CellDef {
                 ty: cell_def.ty,
                 boxed: true,
+                preserve_identity: false,
                 origin: cell_def.origin,
             });
             per_block_remap
@@ -7751,7 +7752,12 @@ impl Rewriter<'_> {
             self.builder.block();
         }
         for cell in &old.cells {
-            self.builder.cell(cell.ty, cell.boxed, cell.origin);
+            if cell.preserve_identity {
+                self.builder
+                    .cell_preserving_identity(cell.ty, cell.boxed, cell.origin);
+            } else {
+                self.builder.cell(cell.ty, cell.boxed, cell.origin);
+            }
         }
         for &param in &old.blocks[FuncBuilder::ENTRY].params {
             let def = old.values[param];

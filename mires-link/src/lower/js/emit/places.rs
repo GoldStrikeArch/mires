@@ -66,6 +66,26 @@ fn path_stays_on_root(
     true
 }
 
+/// Exact single-field projection `(downcast, field)`, mirroring `ssa/mod.rs::single_field`.
+fn single_field_proj(path: &[Proj]) -> Option<(Option<u32>, u32)> {
+    match path {
+        [Proj::Field { field, .. }] => Some((None, *field)),
+        [Proj::Downcast { variant }, Proj::Field { field, .. }] => Some((Some(*variant), *field)),
+        _ => None,
+    }
+}
+
+/// Leading non-`Deref` field projection `(downcast, field)`, mirroring `ssa/mod.rs::leading_field`.
+fn leading_field_proj(path: &[Proj]) -> Option<(Option<u32>, u32)> {
+    match path {
+        [Proj::Field { field, .. }, ..] => Some((None, *field)),
+        [Proj::Downcast { variant }, Proj::Field { field, .. }, ..] => {
+            Some((Some(*variant), *field))
+        }
+        _ => None,
+    }
+}
+
 fn op_reads_pointer_twice(kind: &OpKind, v: ValueId) -> bool {
     match kind {
         OpKind::Deref(pointer) | OpKind::StoreThrough { ptr: pointer, .. } => *pointer == v,
@@ -2237,18 +2257,29 @@ impl<'a> JsCx<'a> {
                 }) if path.is_empty()
             );
         let inline_indirect_field_borrow = self.is_inline(pointer)
-            && matches!(
-                self.def_of(pointer),
+            && match self.def_of(pointer) {
                 Some(Op {
-                    kind: OpKind::BorrowView {
-                        root: Root::Value(_) | Root::Cell(_),
-                        path,
-                        ..
-                    },
+                    kind:
+                        OpKind::BorrowView {
+                            root: Root::Value(_),
+                            path,
+                            ..
+                        },
                     ..
-                }) if !path.is_empty()
-                    && path.iter().all(|p| matches!(p, Proj::Field { .. }))
-            );
+                }) => single_field_proj(path).is_some(),
+                Some(Op {
+                    kind:
+                        OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            path,
+                            ..
+                        },
+                    ..
+                }) => single_field_proj(path).is_some_and(|(downcast, field)| {
+                    self.cell_field_has_external_borrow(*cell, pointer, downcast, field)
+                }),
+                _ => false,
+            };
         let walk = self.pointee_place(pointer)?;
         if let super::super::place::JsPlace::SplitI64Field {
             base,
@@ -2616,15 +2647,24 @@ impl<'a> JsCx<'a> {
         false
     }
 
-    /// Whether an unboxed indirect cell holds a struct/tuple/array that is both bare-borrowed and
-    /// overwritten multiple times, so subsequent stores must overwrite the existing JS object in
-    /// place to keep synthetic addresses stable. Must match `ssa/mod.rs::identity_preserved_locals`
-    /// (which only clones moves of bare-borrowed locals, never field-only-borrowed locals).
+    /// Whether an unboxed indirect cell holds a struct/tuple/array whose MIR local was marked
+    /// `preserve_identity` (so every `Move` out of it was cloned in `ssa/mod.rs`) and is still
+    /// bare-borrowed, so subsequent stores must overwrite the existing JS object in place to keep
+    /// synthetic addresses stable.
     pub(super) fn cell_preserves_identity(&mut self, cell: CellId, cell_ty: TypeId) -> bool {
         if !cell_type_eligible_for_identity(self.env.table, self.env.plans.pod_flat, cell_ty) {
             return false;
         }
         debug_assert_eq!(self.env.func.cells.get(cell).map(|c| c.ty), Some(cell_ty));
+        if !self
+            .env
+            .func
+            .cells
+            .get(cell)
+            .is_some_and(|c| c.preserve_identity)
+        {
+            return false;
+        }
         let env = &self.env;
         let preserved = self.state.cell_preserves_identity.get_or_insert_with(|| {
             let n = env.func.cells.len();
@@ -2632,20 +2672,15 @@ impl<'a> JsCx<'a> {
                 .func
                 .cells
                 .iter()
-                .map(|c| cell_type_eligible_for_identity(env.table, env.plans.pod_flat, c.ty))
+                .map(|c| {
+                    c.preserve_identity
+                        && cell_type_eligible_for_identity(env.table, env.plans.pod_flat, c.ty)
+                })
                 .collect();
-            let mut stores = IndexVec::from_elem(0u32, n);
             let mut bare_borrowed = IndexVec::from_elem(false, n);
-            let in_loop = crate::analysis::graph::cyclic_cfg_blocks(env.func);
-            for (bb_idx, block) in env.func.blocks.iter().enumerate() {
-                let store_weight: u32 = if in_loop[bb_idx] { 2 } else { 1 };
+            for block in &env.func.blocks {
                 for op in block.all_ops() {
                     match &op.kind {
-                        OpKind::CellStore { cell: c, .. }
-                            if eligible.get(*c).copied().unwrap_or(false) =>
-                        {
-                            stores[*c] = stores[*c].saturating_add(store_weight);
-                        }
                         OpKind::BorrowView {
                             root: Root::Cell(c),
                             path,
@@ -2665,14 +2700,95 @@ impl<'a> JsCx<'a> {
                     }
                 }
             }
-            (0..n)
-                .map(|i| {
-                    let c = CellId(i as u32);
-                    stores[c] > 1 && bare_borrowed[c]
-                })
-                .collect()
+            bare_borrowed
         });
         preserved.get(cell).copied().unwrap_or(false)
+    }
+
+    /// Whether `cell` has any borrow/raw view other than `store_ptr` (and other synthetic
+    /// `StoreThrough`-ptr-only field writes) overlapping `(target_downcast, target_field)`.
+    /// Mirrors `ssa/mod.rs::identity_preserved_fields` so unborrowed fields of an assembled or
+    /// drop-flag `Cell` cleanly rebind without overwriting moved-out values in place.
+    fn cell_field_has_external_borrow(
+        &self,
+        cell: CellId,
+        store_ptr: ValueId,
+        target_downcast: Option<u32>,
+        target_field: u32,
+    ) -> bool {
+        let Some(cell_def) = self.env.func.cells.get(cell) else {
+            return false;
+        };
+        let cell_ty = cell_def.ty;
+        for block in &self.env.func.blocks {
+            for op in block.all_ops() {
+                if op.result == Some(store_ptr) {
+                    continue;
+                }
+                let (is_raw, root, path) = match &op.kind {
+                    OpKind::RawView { root, path, .. } => (true, *root, path.as_slice()),
+                    OpKind::BorrowView { root, path, .. } => (false, *root, path.as_slice()),
+                    _ => continue,
+                };
+                if root != Root::Cell(cell) {
+                    continue;
+                }
+                let on_root = path_stays_on_root(self.env.table, cell_ty, path);
+                let on_field = leading_field_proj(path) == Some((target_downcast, target_field));
+                if !on_root && !on_field {
+                    continue;
+                }
+                if is_raw || on_root {
+                    return true;
+                }
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if !self.value_only_used_as_store_through_ptr(res) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn value_only_used_as_store_through_ptr(&self, target: ValueId) -> bool {
+        let mut saw_store_ptr = false;
+        for block in &self.env.func.blocks {
+            for op in &block.plain_ops {
+                match &op.kind {
+                    OpKind::StoreThrough { ptr, v } => {
+                        if *v == target {
+                            return false;
+                        }
+                        if *ptr == target {
+                            saw_store_ptr = true;
+                        }
+                    }
+                    _ => {
+                        let mut used = false;
+                        op.kind.for_each_use(|v| {
+                            if v == target {
+                                used = true;
+                            }
+                        });
+                        if used {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let mut used_in_term = false;
+            block.term.for_each_use(|v| {
+                if v == target {
+                    used_in_term = true;
+                }
+            });
+            if used_in_term {
+                return false;
+            }
+        }
+        saw_store_ptr
     }
 
     fn value_has_set_field(&self, v: ValueId) -> bool {

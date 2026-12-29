@@ -847,6 +847,8 @@ fn format_single_line_js_string(value: &str, preferred_quote: u8) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if c == quote => {
                 out.push('\\');
                 out.push(c);
@@ -2598,6 +2600,7 @@ pub(crate) fn scan_cjs_dependencies(src: &str) -> CjsScanSummary {
 }
 
 const JS_RESERVED_WORDS: &[&str] = &[
+    "arguments",
     "await",
     "break",
     "case",
@@ -2611,6 +2614,7 @@ const JS_RESERVED_WORDS: &[&str] = &[
     "do",
     "else",
     "enum",
+    "eval",
     "export",
     "extends",
     "false",
@@ -2777,8 +2781,25 @@ fn collect_cjs_object_literal_keys(
 /// Emit a pure-Rust ESM facade re-exporting a CommonJS module's default export and requested
 /// named bindings without requiring `esbuild` or `rolldown`.
 fn build_cjs_esm_facade(cjs_import_spec: &str, export_names: &BTreeSet<String>) -> String {
+    let mut used_bindings: BTreeSet<String> = export_names
+        .iter()
+        .filter(|name| name.as_str() != "default" && is_valid_js_binding_ident(name))
+        .cloned()
+        .collect();
+    let cjs_ident = if used_bindings.insert("__mires_cjs".to_owned()) {
+        "__mires_cjs".to_owned()
+    } else {
+        let mut idx = 0usize;
+        loop {
+            let cand = format!("__mires_cjs_{idx}");
+            if used_bindings.insert(cand.clone()) {
+                break cand;
+            }
+            idx += 1;
+        }
+    };
     let mut out = format!(
-        "import __mires_cjs from {};\nexport default __mires_cjs;\n",
+        "import {cjs_ident} from {};\nexport default {cjs_ident};\n",
         format_single_line_js_string(cjs_import_spec, b'"')
     );
     let mut ident_names: Vec<&str> = Vec::new();
@@ -2795,14 +2816,21 @@ fn build_cjs_esm_facade(cjs_import_spec: &str, export_names: &BTreeSet<String>) 
     }
     if !ident_names.is_empty() {
         out.push_str(&format!(
-            "export const {{ {} }} = __mires_cjs;\n",
+            "export const {{ {} }} = {cjs_ident};\n",
             ident_names.join(", ")
         ));
     }
-    for (idx, special) in special_names.into_iter().enumerate() {
+    let mut next_special_idx = 0usize;
+    for special in special_names {
         let lit = format_single_line_js_string(special, b'"');
-        let local = format!("__mires_cjs_exp_{idx}");
-        out.push_str(&format!("const {local} = __mires_cjs[{lit}];\n"));
+        let local = loop {
+            let cand = format!("__mires_cjs_exp_{next_special_idx}");
+            next_special_idx += 1;
+            if used_bindings.insert(cand.clone()) {
+                break cand;
+            }
+        };
+        out.push_str(&format!("const {local} = {cjs_ident}[{lit}];\n"));
         if is_js_ident_name(special) {
             out.push_str(&format!("export {{ {local} as {special} }};\n"));
         } else {
@@ -2931,14 +2959,14 @@ fn validate_json_asset(path: &Path) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Validate a JSON file and wrap it as a portable ES module (`export default <json>;`) that works
-/// across all Node.js versions and bundlers without requiring `with { type: "json" }` attributes.
+/// Validate a JSON file and wrap it as a portable ES module (`export default JSON.parse(...);`)
+/// that works across all Node.js versions and bundlers without requiring `with { type: "json" }`
+/// attributes and preserves exact `JSON.parse` semantics (including `"__proto__"` own properties
+/// and duplicate keys).
 fn build_json_esm_facade(path: &Path) -> Result<Vec<u8>> {
     let trimmed = validate_json_asset(path)?;
-    let escaped = trimmed
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    Ok(format!("export default {escaped};\n").into_bytes())
+    let literal = format_single_line_js_string(&trimmed, b'"');
+    Ok(format!("export default JSON.parse({literal});\n").into_bytes())
 }
 
 fn has_uri_scheme(url: &str) -> bool {
@@ -3514,9 +3542,17 @@ fn has_cross_dir_symlink(
     }
     let norm_base = normalize_lexical_path(entry_base_dir);
     let norm_logical = normalize_lexical_path(logical_dir);
-    let rel_logical = relative_posix_between(&norm_base, &norm_logical)
-        .or_else(|| relative_posix_between(canon_base, &norm_logical));
-    let rel_canon = relative_posix_between(canon_base, canon_dir);
+    let rel_logical = norm_logical
+        .strip_prefix(canon_base)
+        .or_else(|_| norm_logical.strip_prefix(&norm_base))
+        .ok();
+    let rel_canon = canon_dir.strip_prefix(canon_base).ok();
+    if rel_logical.is_none() && rel_canon.is_none() {
+        let fallback_logical = relative_posix_between(&norm_base, &norm_logical)
+            .or_else(|| relative_posix_between(canon_base, &norm_logical));
+        let fallback_canon = relative_posix_between(canon_base, canon_dir);
+        return fallback_logical != fallback_canon;
+    }
     rel_logical != rel_canon
 }
 
@@ -4040,6 +4076,7 @@ fn walk_plain_graph(
     ctx: &PlainWalkCtx<'_>,
     entry_src: &Path,
     entry_logical: &Path,
+    entry_raw_specifier: &str,
     entry_label: &str,
     requested: Option<&RequestedSpecBindings>,
 ) -> Result<PlainGraphWalk> {
@@ -4081,7 +4118,9 @@ fn walk_plain_graph(
             files,
             css_files: BTreeSet::new(),
             external_imports: BTreeSet::new(),
-            entry_rewrite_out_rel: (!ctx.out_prefix.is_empty()).then_some(entry_out_rel),
+            entry_rewrite_out_rel: (!ctx.out_prefix.is_empty()
+                || format!("./{entry_out_rel}") != entry_raw_specifier)
+                .then_some(entry_out_rel),
         });
     }
 
@@ -4110,7 +4149,9 @@ fn walk_plain_graph(
         }
     }
 
-    let mut entry_rewrite_out_rel = (!ctx.out_prefix.is_empty()).then_some(entry_out_rel.clone());
+    let mut entry_rewrite_out_rel = (!ctx.out_prefix.is_empty()
+        || format!("./{entry_out_rel}") != entry_raw_specifier)
+        .then_some(entry_out_rel.clone());
 
     if entry_kind == PlainNodeKind::Cjs {
         if let Some(req) = requested {
@@ -4180,7 +4221,9 @@ fn walk_plain_esm_graph(
         tsconfig,
         known_emitted,
     };
-    walk_plain_graph(&ctx, entry_src, entry_src, entry_label, None)
+    let raw_spec = relative_posix_between(entry_base_dir, entry_src)
+        .map_or_else(|| entry_label.to_owned(), |rel| format!("./{rel}"));
+    walk_plain_graph(&ctx, entry_src, entry_src, &raw_spec, entry_label, None)
 }
 
 // ============================================================================
@@ -4617,14 +4660,13 @@ struct PlainCandidate {
     external_imports: BTreeSet<String>,
 }
 
-fn walk_plain_entry_with_overlap_staging(
+fn walk_plain_entry_with_prefix(
     plan: &LocalAssetsPlan<'_>,
     env: &NpmProjectEnv,
     entry: &DiscoveredLocalEntry,
     label: &str,
     requested: Option<&RequestedSpecBindings>,
-    sibling_prefix: &str,
-    plain_staged_prefix: &str,
+    out_prefix: &str,
 ) -> Result<PlainGraphWalk> {
     let is_sibling_rel = entry.raw_specifier.starts_with("../");
     let walk_base = if is_sibling_rel {
@@ -4637,10 +4679,10 @@ fn walk_plain_entry_with_overlap_staging(
         entry.base_dir.clone()
     };
     let canon_base = canonicalize_clean(&walk_base);
-    let mut walk_res = walk_plain_graph(
+    walk_plain_graph(
         &PlainWalkCtx {
-            canon_base: canon_base.clone(),
-            out_prefix: if is_sibling_rel { sibling_prefix } else { "" },
+            canon_base,
+            out_prefix,
             entry_base_dir: &walk_base,
             allowed_roots: &env.allowed_roots,
             own_pkg_dirs: &env.own_pkg_dirs,
@@ -4650,45 +4692,24 @@ fn walk_plain_entry_with_overlap_staging(
         },
         &entry.source_path,
         &entry.logical_path,
+        &entry.raw_specifier,
         label,
         requested,
-    )?;
-    // When `--out-dir` overlaps the source tree (e.g. `--out-dir .`) and a plain module
-    // needed specifier rewriting (JSON/CJS/symlink), re-stage the plain graph under
-    // `_mires_local/plain/` instead of overwriting the user's source helper in place.
-    if !is_sibling_rel {
-        let would_overwrite_source = matches!(
-            &walk_res,
-            PlainGraphWalk::Plain { files, .. }
-                if files.iter().any(|(out_rel, out)| {
-                    out.is_generated_overwrite_risk()
-                        && same_existing_file(
-                            out.source_dep(),
-                            &join_posix_relative(plan.out_dir, out_rel),
-                        )
-                })
-        );
-        if would_overwrite_source {
-            let staged_ctx = PlainWalkCtx {
-                canon_base,
-                out_prefix: plain_staged_prefix,
-                entry_base_dir: &walk_base,
-                allowed_roots: &env.allowed_roots,
-                own_pkg_dirs: &env.own_pkg_dirs,
-                declared_packages: &env.declared_packages,
-                tsconfig: env.tsconfig.as_ref(),
-                known_emitted: plan.known_emitted,
-            };
-            walk_res = walk_plain_graph(
-                &staged_ctx,
-                &entry.source_path,
-                &entry.logical_path,
-                label,
-                requested,
-            )?;
-        }
-    }
-    Ok(walk_res)
+    )
+}
+
+fn plain_walk_would_overwrite_source(out_dir: &Path, walk_res: &PlainGraphWalk) -> bool {
+    matches!(
+        walk_res,
+        PlainGraphWalk::Plain { files, .. }
+            if files.iter().any(|(out_rel, out)| {
+                out.is_generated_overwrite_risk()
+                    && same_existing_file(
+                        out.source_dep(),
+                        &join_posix_relative(out_dir, out_rel),
+                    )
+            })
+    )
 }
 
 fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
@@ -4701,14 +4722,17 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         collect_requested_bindings_by_spec(plan.out_dir, &published_js_artifacts);
 
     // Partition discovered local entries into pure plain ESM / CJS / CSS / JSON subgraphs vs
-    // transpilable/bundlable subgraphs. Use two passes so duplicate plain helper output
-    // paths with conflicting content or sources are detected and promoted cleanly instead of
-    // silently overwriting one another.
+    // transpilable/bundlable subgraphs. Decide `--out-dir` overlap staging globally across all
+    // non-sibling plain entries so shared stateful modules (e.g. `./state.mjs`) are never
+    // duplicated between root and `_mires_local/plain/`.
     let mut plain_candidates: Vec<PlainCandidate> = Vec::new();
     let mut out_rel_outputs: BTreeMap<String, Vec<PlainOutput>> = BTreeMap::new();
     let mut transpilable: Vec<DiscoveredLocalEntry> = Vec::new();
     let sibling_prefix = format!("{LOCAL_BUNDLE_SUBDIR}/sibling/");
     let plain_staged_prefix = format!("{LOCAL_BUNDLE_SUBDIR}/plain/");
+
+    let mut pass1_walks: Vec<(DiscoveredLocalEntry, String, bool, PlainGraphWalk)> = Vec::new();
+    let mut stage_all_non_sibling_plain = false;
 
     for (_, entry) in entries_by_spec {
         if entry.force_bundle {
@@ -4723,16 +4747,37 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
                 .map_or(plan.primary_out_name, String::as_str),
             entry.raw_specifier
         );
+        let is_sibling_rel = entry.raw_specifier.starts_with("../");
         let requested = requested_bindings.get(&entry.raw_specifier);
-        let walk_res = walk_plain_entry_with_overlap_staging(
+        let walk_res = walk_plain_entry_with_prefix(
             plan,
             &env,
             &entry,
             &label,
             requested,
-            &sibling_prefix,
-            &plain_staged_prefix,
+            if is_sibling_rel { &sibling_prefix } else { "" },
         )?;
+        if !is_sibling_rel && plain_walk_would_overwrite_source(plan.out_dir, &walk_res) {
+            stage_all_non_sibling_plain = true;
+        }
+        pass1_walks.push((entry, label, is_sibling_rel, walk_res));
+    }
+
+    for (entry, label, is_sibling_rel, mut walk_res) in pass1_walks {
+        if stage_all_non_sibling_plain
+            && !is_sibling_rel
+            && matches!(walk_res, PlainGraphWalk::Plain { .. })
+        {
+            let requested = requested_bindings.get(&entry.raw_specifier);
+            walk_res = walk_plain_entry_with_prefix(
+                plan,
+                &env,
+                &entry,
+                &label,
+                requested,
+                &plain_staged_prefix,
+            )?;
+        }
         match walk_res {
             PlainGraphWalk::Plain {
                 files,
@@ -6559,7 +6604,10 @@ export function fnAfterDefault() {}
             "bare JSON import without `with {{ type: \"json\" }}` must emit a portable `.mjs` facade"
         );
         let facade_src = fs::read_to_string(&json_facade).unwrap();
-        assert_eq!(facade_src, "export default {\"ok\": true};\n");
+        assert_eq!(
+            facade_src,
+            "export default JSON.parse(\"{\\\"ok\\\": true}\");\n"
+        );
         let rewritten_app = fs::read_to_string(out_dir.join("app.mjs")).unwrap();
         assert!(
             rewritten_app.contains("./_mires_local/src/data.json.mjs"),
@@ -7074,5 +7122,200 @@ export function fnAfterDefault() {}
             rewritten_app.contains("_mires_local/plain/helper.mjs"),
             "app.mjs must import staged helper under _mires_local/plain/:\n{rewritten_app}"
         );
+    }
+
+    #[test]
+    fn npm_out_dir_dot_deduplicates_shared_stateful_module_and_escapes_json_proto_and_cjs_reserved()
+    {
+        let dir = crate::util::TempDirGuard::create_unique(
+            &std::env::temp_dir(),
+            "mires-local-state-proto-cjs",
+        )
+        .unwrap();
+        let npm_cfg = ResolvedNpmConfig::default();
+
+        // 1. `--out-dir .` with two entries sharing a stateful JS helper:
+        //    - `entry_a.mjs` imports `./needs_rewrite.mjs` (which imports `./cfg.json` & `./state.mjs`)
+        //    - `entry_b.mjs` imports `./state.mjs` directly
+        //    Both entries MUST converge on the SAME staged `_mires_local/plain/state.mjs` module
+        //    instance, without duplicating state or overwriting any source file!
+        let dot_root = dir.path().join("dot-shared-state");
+        fs::create_dir_all(&dot_root).unwrap();
+        let orig_state =
+            "export let count = 0;\nexport function inc() { count += 1; return count; }\n";
+        let orig_rewrite =
+            "import cfg from \"./cfg.json\";\nimport { inc } from \"./state.mjs\";\nexport function bump() { return inc() + cfg.base; }\n";
+        fs::write(dot_root.join("cfg.json"), "{\"base\":10}\n").unwrap();
+        fs::write(dot_root.join("state.mjs"), orig_state).unwrap();
+        fs::write(dot_root.join("needs_rewrite.mjs"), orig_rewrite).unwrap();
+        fs::write(
+            dot_root.join("app.mjs"),
+            "import { bump } from \"./needs_rewrite.mjs\";\nimport { inc } from \"./state.mjs\";\nexport { bump, inc };\n",
+        )
+        .unwrap();
+        let dot_art = mires_config::Artifact {
+            kind: mires_config::ArtifactKind::Program,
+            bytes: fs::metadata(dot_root.join("app.mjs")).unwrap().len(),
+            sha256: mires_config::Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            imports: BTreeMap::from([
+                ("./needs_rewrite.mjs".to_owned(), None),
+                ("./state.mjs".to_owned(), None),
+            ]),
+            source_map: None,
+            declarations: None,
+            items: BTreeSet::new(),
+            exports: BTreeSet::from(["bump".to_owned(), "inc".to_owned()]),
+            runtime: None,
+        };
+        let dot_doc = mires_config::ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("app.mjs".to_owned(), dot_art)]),
+            react: None,
+        };
+        let known = BTreeSet::from(["app.mjs".to_owned()]);
+        publish_local_assets(&LocalAssetsPlan {
+            out_dir: &dot_root,
+            manifest_dir: &dot_root,
+            js_dir: None,
+            workspace_root: &dot_root,
+            npm_config: Some(&npm_cfg),
+            doc: &dot_doc,
+            primary_raw_name: Some("app.mjs"),
+            primary_out_name: "app.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "parts",
+            known_emitted: &known,
+        })
+        .expect("--out-dir . shared stateful module must stage globally without duplication");
+        assert_eq!(
+            fs::read_to_string(dot_root.join("state.mjs")).unwrap(),
+            orig_state
+        );
+        assert_eq!(
+            fs::read_to_string(dot_root.join("needs_rewrite.mjs")).unwrap(),
+            orig_rewrite
+        );
+        let rewritten_app = fs::read_to_string(dot_root.join("app.mjs")).unwrap();
+        let staged_rewrite = fs::read_to_string(
+            dot_root
+                .join("_mires_local")
+                .join("plain")
+                .join("needs_rewrite.mjs"),
+        )
+        .unwrap();
+        assert!(
+            rewritten_app.contains("_mires_local/plain/state.mjs"),
+            "app.mjs must import staged _mires_local/plain/state.mjs:\n{rewritten_app}"
+        );
+        assert!(
+            staged_rewrite.contains("\"./state.mjs\""),
+            "staged needs_rewrite.mjs must share the same _mires_local/plain/state.mjs:\n{staged_rewrite}"
+        );
+
+        // 2. JSON with own `"__proto__"` and U+2028/U+2029 + CJS exporting `"eval"`, `"arguments"`,
+        //    `"__mires_cjs"`, and `"__mires_cjs_exp_0"`.
+        let edge_src = dir.path().join("edge-src");
+        let edge_out = dir.path().join("edge-out");
+        fs::create_dir_all(&edge_src).unwrap();
+        fs::create_dir_all(&edge_out).unwrap();
+        fs::write(
+            edge_src.join("proto.json"),
+            "{\"__proto__\":{\"ok\":true},\"line\":\"a\u{2028}b\u{2029}c\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            edge_src.join("reserved.cjs"),
+            "module.exports = { eval: 1, arguments: 2, __mires_cjs: 3, __mires_cjs_exp_0: 4 };\n",
+        )
+        .unwrap();
+        let app_js = concat!(
+            "import p from \"./proto.json\";\n",
+            "import { eval as ev, arguments as args, __mires_cjs as mc, __mires_cjs_exp_0 as e0 } from \"./reserved.cjs\";\n",
+            "export { p, ev, args, mc, e0 };\n",
+        );
+        fs::write(edge_out.join("app.mjs"), app_js).unwrap();
+        let edge_art = mires_config::Artifact {
+            kind: mires_config::ArtifactKind::Program,
+            bytes: app_js.len() as u64,
+            sha256: mires_config::Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+            imports: BTreeMap::from([
+                ("./proto.json".to_owned(), None),
+                ("./reserved.cjs".to_owned(), None),
+            ]),
+            source_map: None,
+            declarations: None,
+            items: BTreeSet::new(),
+            exports: BTreeSet::from([
+                "p".to_owned(),
+                "ev".to_owned(),
+                "args".to_owned(),
+                "mc".to_owned(),
+                "e0".to_owned(),
+            ]),
+            runtime: None,
+        };
+        let edge_doc = mires_config::ArtifactManifest {
+            schema: mires_config::ARTIFACT_SCHEMA,
+            object_format: 1,
+            jir_schema: 1,
+            semantic_policy: "default".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::from([("app.mjs".to_owned(), edge_art)]),
+            react: None,
+        };
+        let outcome = publish_local_assets(&LocalAssetsPlan {
+            out_dir: &edge_out,
+            manifest_dir: &edge_src,
+            js_dir: None,
+            workspace_root: &edge_src,
+            npm_config: Some(&npm_cfg),
+            doc: &edge_doc,
+            primary_raw_name: Some("app.mjs"),
+            primary_out_name: "app.mjs",
+            rewrite_parts_from: None,
+            out_parts_name: "parts",
+            known_emitted: &known,
+        })
+        .expect("proto JSON and reserved-name CJS facades must publish cleanly");
+
+        let json_facade =
+            fs::read_to_string(edge_out.join("_mires_local").join("proto.json.mjs")).unwrap();
+        assert!(
+            json_facade.contains("JSON.parse("),
+            "JSON facade must use JSON.parse to preserve own __proto__:\n{json_facade}"
+        );
+        assert!(
+            !json_facade.contains('\u{2028}') && !json_facade.contains('\u{2029}'),
+            "JSON facade must escape U+2028/U+2029 line separators:\n{json_facade}"
+        );
+
+        let cjs_facade =
+            fs::read_to_string(edge_out.join("_mires_local").join("reserved.cjs.mjs")).unwrap();
+        assert!(
+            !cjs_facade.contains("const eval =") && !cjs_facade.contains("const arguments ="),
+            "CJS facade must not declare strict-mode reserved locals `eval`/`arguments`:\n{cjs_facade}"
+        );
+        let mut files = vec!["app.mjs".to_owned()];
+        files.extend(outcome.copied_outputs.iter().map(|(_, rel, _)| rel.clone()));
+        fs::write(
+            edge_out.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "edge-facades",
+                "version": "0.1.0",
+                "type": "module",
+                "main": "./app.mjs",
+                "files": files,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        super::super::verify::verify_npm_package_full(&edge_out, true)
+            .expect("published package with proto JSON and reserved CJS facade must verify");
     }
 }

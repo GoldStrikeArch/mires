@@ -1161,6 +1161,9 @@ pub(super) fn is_byte_int(table: &TypeTable, ty: TypeId) -> bool {
 /// Returns [`ScalarView::IntOrChar`] for wide integer/char scalars, [`ScalarView::Float`] for
 /// `f32`/`f64`, and `None` for non-scalar types.
 pub(super) fn scalar_view_origin(table: &TypeTable, ty: TypeId) -> Option<ScalarView> {
+    if value::is_host_boundary(table, ty) {
+        return None;
+    }
     let peeled = table.peeled(ty);
     match value::kind(table, peeled)? {
         TypeKind::Integer { signed, width } => {

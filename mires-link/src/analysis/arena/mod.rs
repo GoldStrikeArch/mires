@@ -1968,7 +1968,7 @@ fn compute_bounds_skeleton_hash(func: &Func, interns: &Interns) -> Hash128 {
     h.write(&(func.cells.len() as u64).to_le_bytes());
     for cdef in &func.cells {
         h.write(&cdef.ty.0.to_le_bytes());
-        h.write(&[u8::from(cdef.boxed)]);
+        h.write(&[u8::from(cdef.boxed), u8::from(cdef.preserve_identity)]);
         root_tys.push(cdef.ty);
     }
 

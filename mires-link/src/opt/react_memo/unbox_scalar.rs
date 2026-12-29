@@ -1928,6 +1928,7 @@ fn build_box_ref_direct_call(
         let tmp_cell = candidate.cells.push(CellDef {
             ty: inner_ty,
             boxed: true,
+            preserve_identity: false,
             origin,
         });
         prefix.push(Op {
@@ -1994,6 +1995,7 @@ fn build_box_ref_direct_call(
                 let c = candidate.cells.push(CellDef {
                     ty: plan.clos_ty,
                     boxed: !types.is_zst(plan.clos_ty),
+                    preserve_identity: false,
                     origin,
                 });
                 prefix.push(Op {

@@ -2841,7 +2841,7 @@ fn hash_func_impl<T: TypeCollector>(
     hasher.write(&(func.cells.len() as u64).to_le_bytes());
     for cdef in &func.cells {
         hasher.write(&cdef.ty.0.to_le_bytes());
-        hasher.write(&[u8::from(cdef.boxed)]);
+        hasher.write(&[u8::from(cdef.boxed), u8::from(cdef.preserve_identity)]);
         if hash_origins {
             hasher.write(&cdef.origin.0.to_le_bytes());
         }

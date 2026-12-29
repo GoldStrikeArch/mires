@@ -3788,11 +3788,10 @@ fn audit_dead_single_owner_cell(
 
     // Whether `CellStore(cell_id, new_val)` cleanly rebinds `cell_id` to a fresh JS object rather
     // than overwriting the previous JS object's fields in place (`cell_preserves_identity`).
-    // Unboxed bare-borrowed cells lower multi-store `CellStore`s as in-place `overwrite_indirect`,
-    // and later passes (such as loop unrolling or inlining) may duplicate a single `CellStore`, so
-    // any unboxed bare-borrowed cell must treat subsequent `CellStore`s as in-place mutations
-    // rather than clean kills. `CellAlloc` emits nothing in JS and never kills a cell.
-    let cell_rebinds_cleanly = cell_def.boxed || !bare_borrowed;
+    // Unboxed bare-borrowed cells with `preserve_identity` lower `CellStore`s as in-place
+    // `overwrite_indirect`, so subsequent `CellStore`s mutate in place rather than killing.
+    // `CellAlloc` emits nothing in JS and never kills a cell.
+    let cell_rebinds_cleanly = cell_def.boxed || !cell_def.preserve_identity || !bare_borrowed;
 
     // 2. Kill-aware forward reachability from right after `(copy_bb, copy_idx)`, stopping ONLY at
     //    a clean-rebinding `CellStore { cell: cell_id, .. }`. Any reachable read, borrow, in-place
@@ -7441,7 +7440,7 @@ mod tests {
             );
             let e = FuncBuilder::ENTRY;
             let flag = b.param(BOOL, O);
-            let cell = b.cell(ISSUE, false, O);
+            let cell = b.cell_preserving_identity(ISSUE, false, O);
             b.effect(e, OpKind::CellAlloc(cell), O);
             let hdr = b.block();
             let exit = b.block();

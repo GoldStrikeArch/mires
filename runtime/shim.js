@@ -283,10 +283,7 @@ globalThis.__rt.box = (value) => {
     if (
       slot !== undefined &&
       slot.$b !== undefined &&
-      (slot.$b[slot.$o] === value ||
-        (slot.$o === "$v" &&
-          slot.$b.$v === undefined &&
-          Object.prototype.hasOwnProperty.call(slot.$b, "$rc")))
+      slot.$b[slot.$o] === value
     ) {
       return slot;
     }
@@ -1099,9 +1096,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   }
   const byteOff = inBytes ? off : off * step;
   if (typeof key === "object" && key !== null && globalThis.__rt._boxes !== null) {
-    const slot = globalThis.__rt._boxes.get(key);
+    const slot = globalThis.__rt._boxes.peek(key);
     if (
       slot !== undefined &&
+      slot.$b !== undefined &&
       slot.$b !== key &&
       (slot.$b[slot.$o] === key ||
         (slot.$o === "$v" &&
@@ -2408,9 +2406,10 @@ function _ptr_eq_slow(a, b) {
         ub = ub[0];
       }
       while (typeof ub === "object" && ub !== null && globalThis.__rt._boxes !== null) {
-        const slot = globalThis.__rt._boxes.get(ub);
+        const slot = globalThis.__rt._boxes.peek(ub);
         if (
           slot === undefined ||
+          slot.$b === undefined ||
           slot.$b === ub ||
           (slot.$b[slot.$o] !== ub &&
             !(slot.$o === "$v" &&
@@ -2459,9 +2458,10 @@ function _ptr_eq_slow(a, b) {
         : { $b: ev.buf, $o: ev.off };
     }
     if (globalThis.__rt._boxes !== null) {
-      const slot = globalThis.__rt._boxes.get(bare);
+      const slot = globalThis.__rt._boxes.peek(bare);
       if (
         slot !== undefined &&
+        slot.$b !== undefined &&
         (slot.$b[slot.$o] === bare ||
           (slot.$o === "$v" &&
             slot.$b.$v === undefined &&
@@ -2520,9 +2520,10 @@ function _ptr_eq_slow(a, b) {
     }
     const climbBoxes = (s, target) => {
       while (s.b !== target && typeof s.b === "object" && s.b !== null) {
-        const slot = globalThis.__rt._boxes.get(s.b);
+        const slot = globalThis.__rt._boxes.peek(s.b);
         if (
           slot === undefined ||
+          slot.$b === undefined ||
           slot.$b === s.b ||
           (slot.$b[slot.$o] !== s.b &&
             !(slot.$o === "$v" &&
@@ -2581,8 +2582,8 @@ function _ptr_eq_slow(a, b) {
   let lp = l, rp = r;
   while (lp.$pr !== undefined) lp = lp.$pr;
   while (rp.$pr !== undefined) rp = rp.$pr;
-  const lFieldDirect = lp.$f !== undefined && lp.$s === undefined && lp.$w === undefined && lp.$b !== null && typeof lp.$b === "object" && (!lInB || (lHasBo && lo === lp.$bo));
-  const rFieldDirect = rp.$f !== undefined && rp.$s === undefined && rp.$w === undefined && rp.$b !== null && typeof rp.$b === "object" && (!rInB || (rHasBo && ro === rp.$bo));
+  const lFieldDirect = lp.$s === undefined && lp.$w === undefined && lp.$b !== null && typeof lp.$b === "object" && (lp.$f !== undefined || (lp.$o === "$v" && Object.prototype.hasOwnProperty.call(lp.$b, "$rc"))) && (!lInB || (lHasBo && lo === lp.$bo));
+  const rFieldDirect = rp.$s === undefined && rp.$w === undefined && rp.$b !== null && typeof rp.$b === "object" && (rp.$f !== undefined || (rp.$o === "$v" && Object.prototype.hasOwnProperty.call(rp.$b, "$rc"))) && (!rInB || (rHasBo && ro === rp.$bo));
   if (lFieldDirect && rKey === undefined && !rInB && ro === 0 && _has_boxed && Object.prototype.hasOwnProperty.call(lp.$b, lp.$o)) {
     const rBoxed = globalThis.__rt._boxed.has(rb) ? rb[0] : (globalThis.__rt._boxed.has(rp.$b) && rb === rp.$b[0] ? rb : undefined);
     if (rBoxed !== undefined && lp.$b[lp.$o] === rBoxed) return true;
@@ -6294,15 +6295,19 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
-  if (p.$b === undefined || p.$b === null) {
+  if (p.$b === null) {
     const off = typeof p.$o === "number" ? p.$o : 0;
-    if (p.$b === null && off === 0) {
+    const byteOff = (p.$s !== undefined ? off : off * size) >>> 0;
+    if (byteOff === 0) {
       return p.$l !== undefined ? { $b: null, $o: 0, $l: p.$l } : 0;
     }
-    const align = off > 0 ? off : 1;
-    const d = globalThis.__rt._dangling(align);
-    return p.$l !== undefined ? { $b: d.$b, $o: 0, $l: p.$l } : d;
+    if (byteOff < 4096) {
+      const d = globalThis.__rt._dangling(byteOff);
+      return p.$l !== undefined ? { $b: d.$b, $o: 0, $l: p.$l } : d;
+    }
+    return p.$l !== undefined ? { $b: byteOff, $o: 0, $l: p.$l } : byteOff;
   }
+  if (p.$b === undefined) return p;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);
@@ -10807,6 +10812,9 @@ globalThis.__rt.unwindow = (p, width) => {
     return { $b: held, $o: 0 };
   }
   const held = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
+  if (held === undefined && Object.prototype.hasOwnProperty.call(buf, "$rc")) {
+    return buf.$tp !== undefined ? { $b: buf.$tp, $o: 0 } : p;
+  }
   if (held === undefined && (width === 0 || p.$bo !== undefined)) {
     return p;
   }
@@ -14373,7 +14381,7 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
       }
       throw __rt.abort_error(new Error("mires: byte offset " + byte_off + " is not a multiple of " + size + ", so it does not name an element"));
     }
-    if (block.zeroed && mk == null) {
+    if (block.zeroed && typeof mk !== "function") {
       throw __rt.abort_error(new Error("mires: a zeroed heap block cannot be read as " + size + "-byte elements, because this backend cannot spell a zero one"));
     }
     const length = Math.floor(block.bytes / size);
@@ -14444,8 +14452,8 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
           typed[i] = v;
           if (v !== null && typeof v === "object" && !block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(v, { $b: typed, $o: i });
         }
-      } else if (block.bytes === size && typeof mk === "function") {
-        const shell = mk();
+      } else if (block.bytes === size && mk != null) {
+        const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
         if (shell !== null && typeof shell === "object") {
           typed[0] = shell;
           if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: typed, $o: 0 });
@@ -14461,8 +14469,8 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
         if (kind !== undefined) block.sk = kind;
         if (cl !== undefined) block.cl = cl;
         target = raw;
-        if (!block.zeroed && block.bytes === size && typeof mk === "function") {
-          const shell = mk();
+        if (!block.zeroed && block.bytes === size && mk != null) {
+          const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
           if (shell !== null && typeof shell === "object") {
             raw[0] = shell;
             if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: raw, $o: 0 });
@@ -14489,15 +14497,24 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl, sv) => {
           }
         }
         target = typed;
-        if (!block.zeroed && block.bytes === size && typeof mk === "function") {
-          const shell = mk();
+        if (!block.zeroed && block.bytes === size && mk != null) {
+          const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
           if (shell !== null && typeof shell === "object") {
             typed[0] = shell;
             if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: typed, $o: 0 });
           }
         }
       }
-    } else if (cl !== undefined && block.cl === undefined) block.cl = cl;
+    } else {
+      if (cl !== undefined && block.cl === undefined) block.cl = cl;
+      if (!block.zeroed && block.bytes === size && mk != null && target[0] === undefined) {
+        const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
+        if (shell !== null && typeof shell === "object") {
+          target[0] = shell;
+          if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: target, $o: 0 });
+        }
+      }
+    }
     block.fresh = false;
     if (block.zeroed) {
       for (let i = 0; i < length; i++) {
@@ -15304,7 +15321,7 @@ globalThis.__rt.t_alloc_arr = (cap, mk, tracked) => {
 globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
   const buf = new Array(cap);
   if (zeroed) {
-    if (mk == null) {
+    if (typeof mk !== "function") {
       throw __rt.abort_error(new Error(
         "mires: a zeroed heap block cannot be initialized for this element type",
       ));
@@ -15316,8 +15333,8 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
         globalThis.__rt._boxes.set(v, { $b: buf, $o: i });
       }
     }
-  } else if (cap === 1 && typeof mk === "function") {
-    const shell = mk();
+  } else if (cap === 1 && mk != null) {
+    const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
     if (shell !== null && typeof shell === "object") {
       buf[0] = shell;
       if (tracked && globalThis.__rt._boxes !== null) {
@@ -15566,17 +15583,20 @@ globalThis.__rt.rc_bind = (c) => {
   }
   return c;
 };
-globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect) => {
-  const v = oldCell.$v;
+function _rc_clone_payload(v, sizedIndirect, cloner) {
   let fresh = v;
-  if (v !== null && typeof v === "object") {
-    if (sizedIndirect) {
-      if (oldCell.$rp === undefined) oldCell.$rp = { $b: oldCell, $o: "$v" };
-    } else if (oldCell.$rp === undefined) {
-      oldCell.$rp = v;
-    }
+  if (sizedIndirect && typeof cloner === "function") {
+    fresh = cloner(v);
+  }
+  if (fresh === v) {
     if (Array.isArray(v)) {
-      fresh = v.slice();
+      if (!sizedIndirect && typeof cloner === "function") {
+        const len = v.length;
+        fresh = new Array(len);
+        for (let i = 0; i < len; i++) fresh[i] = cloner(v[i]);
+      } else {
+        fresh = v.slice();
+      }
       if (!sizedIndirect) v.length = 0;
     } else if (ArrayBuffer.isView(v)) {
       fresh = v.slice();
@@ -15604,24 +15624,56 @@ globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect) => {
       }
       fresh = out;
     }
+  } else if (!sizedIndirect && Array.isArray(v)) {
+    v.length = 0;
+  }
+  return fresh;
+}
+globalThis.__rt.rc_detach_clone = (oldCell, sizedIndirect, cloner, bind) => {
+  const v = oldCell.$v;
+  let fresh = v;
+  if (v !== null && typeof v === "object") {
+    if (sizedIndirect) {
+      if (oldCell.$rp === undefined) oldCell.$rp = { $b: oldCell, $o: "$v" };
+    }
+    if (oldCell.$tp === undefined) oldCell.$tp = v;
+    fresh = _rc_clone_payload(v, sizedIndirect, cloner);
   }
   const nc = { $rc: 1, $wc: 1, $v: fresh };
   if (sizedIndirect && fresh !== null && typeof fresh === "object" && globalThis.__rt._boxes !== null) {
-    const oldSlot = globalThis.__rt._boxes.get(v);
-    if (oldSlot !== undefined && oldSlot.$b === oldCell) {
+    const oldSlot = globalThis.__rt._boxes.peek(v);
+    if (bind || (oldSlot !== undefined && oldSlot.$b === oldCell)) {
       const ns = (nc.$rp = { $b: nc, $o: "$v" });
       globalThis.__rt._boxes.set(fresh, ns);
     }
   }
   return nc;
 };
+globalThis.__rt.rc_try_take = (c, cloner) => {
+  const v = c.$v;
+  let out = v;
+  if (v !== null && typeof v === "object") {
+    if (c.$wc > 1) {
+      if (c.$rp === undefined) c.$rp = { $b: c, $o: "$v" };
+      if (c.$tp === undefined) c.$tp = v;
+      out = _rc_clone_payload(v, true, cloner);
+      if (out === v && Array.isArray(v)) out = v.slice();
+    } else if (globalThis.__rt._boxes !== null) {
+      globalThis.__rt._boxes.delete(v);
+    }
+  }
+  c.$rc = 0;
+  c.$v = undefined;
+  c.$wc -= 1;
+  return out;
+};
 globalThis.__rt.rc_tombstone = (c) => {
   const v = c.$v;
   if (v !== null && typeof v === "object") {
-    if (c.$rp === undefined) c.$rp = v;
+    if (c.$tp === undefined) c.$tp = v;
     if (Array.isArray(v)) v.length = 0;
-  } else if (Array.isArray(c.$rp)) {
-    c.$rp.length = 0;
+  } else if (Array.isArray(c.$tp)) {
+    c.$tp.length = 0;
   }
 };
 

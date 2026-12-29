@@ -32,6 +32,9 @@ pub(super) fn is_raw_dealloc_or_realloc_shim(name: &str) -> bool {
 /// Mirrors `lower/js/ptr.rs::scalar_view_kind`: types where `*const/mut u8 -> *const/mut To`
 /// lowers to `__rt.unscale_scalar`, which works natively on unregistered Tier-A buffers.
 fn is_scalar_view_ty(table: &TypeTable, ty: TypeId) -> bool {
+    if value::is_host_boundary(table, ty) {
+        return false;
+    }
     matches!(
         value::kind(table, table.peeled(ty)),
         Some(TypeKind::Integer { width, .. }) if *width != IntWidth::W8

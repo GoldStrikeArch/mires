@@ -3312,6 +3312,7 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
         cells: IndexVec::from(vec![CellDef {
             ty: t_outer16,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         values: IndexVec::from(vec![ValueDef {
@@ -4444,6 +4445,7 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         cells: IndexVec::from(vec![CellDef {
             ty: t_usize,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         blocks: IndexVec::from(vec![RBlock {
@@ -4756,6 +4758,7 @@ fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
         cells: IndexVec::from(vec![CellDef {
             ty: t_pf64,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         }]),
         values: IndexVec::from(vec![

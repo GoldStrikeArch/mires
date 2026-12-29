@@ -823,6 +823,7 @@ fn rejects_stack_ref_escape_and_unsizing_and_raw_parts_and_export_and_escaping_b
         func.cells.push(crate::jir::repr::CellDef {
             ty: f.t_node,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         });
         let res = ValueId(func.values.len() as u32);
@@ -882,6 +883,7 @@ fn rejects_stack_ref_escape_and_unsizing_and_raw_parts_and_export_and_escaping_b
         func.cells.push(crate::jir::repr::CellDef {
             ty: t_outer,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         });
         let res = ValueId(func.values.len() as u32);
@@ -3719,6 +3721,7 @@ fn soa_v2_accepts_internal_repr_c_boxed_slice_and_rejects_box_t_custom_alloc_and
         func.cells.push(crate::jir::repr::CellDef {
             ty: f.t_arr2_node,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         });
         let res = ValueId(func.values.len() as u32);
@@ -15082,6 +15085,7 @@ fn plan_with_pod_flat_cached_drains_disqualifications_identically_to_uncached() 
         func.cells.push(crate::jir::repr::CellDef {
             ty: t_outer,
             boxed: false,
+            preserve_identity: false,
             origin: OriginId(0),
         });
         let res = ValueId(func.values.len() as u32);

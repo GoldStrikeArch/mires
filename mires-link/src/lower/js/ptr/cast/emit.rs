@@ -3121,10 +3121,14 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
+        let is_scalar_target = !table.crosses_transparent_union(from_pointee)
+            && self.scalar_view_kind(to_pointee).is_some();
         let mk = if skip_zero_factory {
             jsast::null()
-        } else {
+        } else if is_scalar_target {
             self.zero_factory(to_pointee)
+        } else {
+            self.zero_or_uninit_factory(to_pointee)
         };
         if table.crosses_transparent_union(from_pointee) {
             let clone_arg = self.non_scalar_clone_arg(to_pointee);

@@ -498,13 +498,10 @@ struct Analysis {
     /// borrowed, or their enclosing local borrowed) and overwritten as a single field: must
     /// overwrite in place instead of rebinding the JS property so synthetic addresses stay stable.
     identity_preserved_fields: BTreeSet<(LocalId, Option<u32>, u32)>,
-    /// Dense flags for indirect bare locals that are borrowed and assigned more than once:
-    /// subsequent writes overwrite in place so synthetic addresses stay stable.
+    /// Dense flags for indirect bare locals that are borrowed and can be overwritten without an
+    /// intervening `StorageLive`: subsequent writes overwrite in place so synthetic addresses stay
+    /// stable, and every `Move` out of the local is cloned via `OpKind::Copy`.
     identity_preserved_locals: Vec<bool>,
-    /// Dense flags for indirect bare locals that are explicitly reference/pointer-borrowed and
-    /// whole-assigned inside a loop: if such a local is (or is later demoted to) a `Cell`,
-    /// `places.rs::cell_preserves_identity` will overwrite it in place, so `Move` must clone.
-    cell_loop_identity_locals: Vec<bool>,
     has_identity_preserved_locals: bool,
     /// Where the locals assembled field by field need a fresh container.
     assembly: super::assembly::Assembly,
@@ -635,15 +632,13 @@ fn written_twice_without_storage_live(
 
 struct LoopIdentityLocals {
     identity_preserved: Vec<bool>,
-    cell_loop_identity: Vec<bool>,
     force_cell: Vec<bool>,
     any: bool,
 }
 
-/// Identifies explicitly reference/pointer-borrowed indirect locals whole-written inside a loop.
-/// Populates `cell_loop_identity` for all such locals (so any `Cell` demotion clones on `Move` to
-/// match `places.rs::cell_preserves_identity`), and marks `identity_preserved` + `force_cell` for
-/// those that can be overwritten across iterations without an intervening `StorageLive`.
+/// Identifies explicitly reference/pointer-borrowed indirect locals whole-written inside a loop
+/// that can be overwritten across iterations without an intervening `StorageLive`, marking them
+/// `identity_preserved` + `force_cell` so moves clone and JS lowering overwrites in place.
 fn collect_loop_identity_locals(
     blocks: &BlockTable,
     locals: &LocalTable,
@@ -652,7 +647,6 @@ fn collect_loop_identity_locals(
 ) -> LoopIdentityLocals {
     let n_locals = locals.len();
     let mut identity_preserved = vec![false; n_locals];
-    let mut cell_loop_identity = vec![false; n_locals];
     let mut force_cell = vec![false; n_locals];
     let succs: Vec<Vec<usize>> = (0..blocks.len())
         .map(|i| {
@@ -705,8 +699,6 @@ fn collect_loop_identity_locals(
         {
             continue;
         }
-        cell_loop_identity[idx] = true;
-        any = true;
         if written_twice_without_storage_live(
             blocks,
             &succs,
@@ -715,11 +707,11 @@ fn collect_loop_identity_locals(
         ) {
             identity_preserved[idx] = true;
             force_cell[idx] = true;
+            any = true;
         }
     }
     LoopIdentityLocals {
         identity_preserved,
-        cell_loop_identity,
         force_cell,
         any,
     }
@@ -866,7 +858,6 @@ impl Analysis {
             };
         let LoopIdentityLocals {
             identity_preserved: mut identity_preserved_locals,
-            cell_loop_identity: cell_loop_identity_locals,
             force_cell: force_loop_identity_cell,
             any: mut has_identity_preserved_locals,
         } = if any_ref_borrowed_indirect_local {
@@ -874,7 +865,6 @@ impl Analysis {
         } else {
             LoopIdentityLocals {
                 identity_preserved: vec![false; n_locals],
-                cell_loop_identity: vec![false; n_locals],
                 force_cell: vec![false; n_locals],
                 any: false,
             }
@@ -885,7 +875,11 @@ impl Analysis {
                 if !borrowed_indirect_locals[idx] || identity_preserved_locals[idx] {
                     continue;
                 }
-                if uses[idx].defs + u32::from(decl.role == LocalRole::Argument) > 1
+                let write_count = uses[idx].defs
+                    + u32::from(decl.role == LocalRole::Argument)
+                    + u32::from(uses[idx].proj_defs > 0);
+                if uses[idx].defs > 0
+                    && write_count > 1
                     && is_identity_eligible_indirect_ty(table, decl.ty)
                 {
                     identity_preserved_locals[idx] = true;
@@ -932,7 +926,6 @@ impl Analysis {
             boxed,
             identity_preserved_fields,
             identity_preserved_locals,
-            cell_loop_identity_locals,
             has_identity_preserved_locals,
             assembly,
             references: RefCell::new(RefLookup::default()),
@@ -1369,7 +1362,19 @@ impl<'a> Builder<'a> {
                     .and_then(|origins| origins.locals.get(local_id).copied())
                     .unwrap_or(NO_ORIGIN);
                 let boxed = analysis.boxed.get(idx).copied().unwrap_or(false);
-                kinds.push(LocalKind::Cell(fb.cell(local.ty, boxed, origin)));
+                let preserve_identity = !boxed
+                    && analysis.has_identity_preserved_locals
+                    && analysis
+                        .identity_preserved_locals
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(false);
+                let cell = if preserve_identity {
+                    fb.cell_preserving_identity(local.ty, boxed, origin)
+                } else {
+                    fb.cell(local.ty, boxed, origin)
+                };
+                kinds.push(LocalKind::Cell(cell));
             } else {
                 kinds.push(LocalKind::Value);
             }
@@ -2580,19 +2585,12 @@ impl<'a> Builder<'a> {
                 let preserved = if place.projection.is_empty() {
                     let idx = place.local.0 as usize;
                     self.analysis.has_identity_preserved_locals
-                        && (self
+                        && self
                             .analysis
                             .identity_preserved_locals
                             .get(idx)
                             .copied()
                             .unwrap_or(false)
-                            || (matches!(self.kinds[idx], LocalKind::Cell(_))
-                                && self
-                                    .analysis
-                                    .cell_loop_identity_locals
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or(false)))
                 } else if !self.analysis.identity_preserved_fields.is_empty() {
                     let (downcast, field) = single_field(&place.projection);
                     field.is_some_and(|field| {

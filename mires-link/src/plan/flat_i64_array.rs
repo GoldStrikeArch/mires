@@ -3919,6 +3919,7 @@ mod tests {
             func_cells.push(CellDef {
                 ty,
                 boxed: false,
+                preserve_identity: false,
                 origin: OriginId(0),
             });
         }

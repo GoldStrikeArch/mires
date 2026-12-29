@@ -3302,7 +3302,7 @@ fn hash_func_and_scan_dual_into<'a, 'b>(
     canon.write(&(func.cells.len() as u64).to_le_bytes());
     for cdef in &func.cells {
         canon.write(&cdef.ty.0.to_le_bytes());
-        canon.write(&[u8::from(cdef.boxed)]);
+        canon.write(&[u8::from(cdef.boxed), u8::from(cdef.preserve_identity)]);
         if cx.hash_origins {
             canon.write(&cdef.origin.0.to_le_bytes());
         }
@@ -3752,7 +3752,7 @@ fn hash_func_and_scan_with_mode<'a, 'b>(
     hasher.write(&(func.cells.len() as u64).to_le_bytes());
     for cdef in &func.cells {
         hasher.write(&cdef.ty.0.to_le_bytes());
-        hasher.write(&[u8::from(cdef.boxed)]);
+        hasher.write(&[u8::from(cdef.boxed), u8::from(cdef.preserve_identity)]);
         if cx.hash_origins {
             hasher.write(&cdef.origin.0.to_le_bytes());
         }
@@ -5735,7 +5735,7 @@ fn hash_ptr_world_slice(
     let resolved_hash =
         if let (Some(pc), Some(pw_d)) = (phase_c_cache, env_hash.ptr_world_digest(pw)) {
             let mut k = Hasher128::new();
-            k.write(b"mires.phase_c.pw_resolve.v2\0");
+            k.write(b"mires.phase_c.pw_resolve.v3\0");
             k.write(&exe_fingerprint().to_bytes());
             k.write(&func_canon_hash.to_bytes());
             k.write(&closure_canon_hash.to_bytes());
@@ -5808,6 +5808,24 @@ fn hash_ptr_world_slice(
                         if native_rc_on {
                             for &ty in closure.visited_tys() {
                                 k.write(&[u8::from(heap.is_rc_retyped(ty))]);
+                            }
+                        }
+                    }
+                }
+                if native_rc_on {
+                    if let Some(ext) = heap.cache_observable().ext {
+                        let dp = &ext.native_rc.disqualified_pointees;
+                        k.write(&[u8::from(dp.is_all())]);
+                        if let crate::analysis::heap::TrackedSet::Exact(set) = dp {
+                            k.write(&[u8::from(!set.is_empty())]);
+                            if !set.is_empty() {
+                                for &ty in closure
+                                    .peeled_tys()
+                                    .iter()
+                                    .chain(closure.visited_tys().iter())
+                                {
+                                    k.write(&[u8::from(set.contains(&ty))]);
+                                }
                             }
                         }
                     }
@@ -6254,6 +6272,7 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                 u8::from(any_exact_ext_ty_sets),
             ]);
             if let TrackedSet::Exact(set) = disqualified_pointees {
+                hasher.write(&[u8::from(!set.is_empty())]);
                 if !set.is_empty() {
                     for &ty in input
                         .closure
@@ -8310,7 +8329,7 @@ fn hash_func_raw_only(h: &mut Hasher128, func: &Func, hash_origins: bool) {
     h.write(&(func.cells.len() as u64).to_le_bytes());
     for cdef in &func.cells {
         h.write(&cdef.ty.0.to_le_bytes());
-        h.write(&[u8::from(cdef.boxed)]);
+        h.write(&[u8::from(cdef.boxed), u8::from(cdef.preserve_identity)]);
         if hash_origins {
             h.write(&cdef.origin.0.to_le_bytes());
         }

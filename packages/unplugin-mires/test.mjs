@@ -7130,3 +7130,162 @@ test("Cargo.toml use-client = false (report.use_client = 'off') suppresses use c
     tmp.cleanup();
   }
 });
+
+test("Next.js Webpack and Turbopack keep secondary server/ssr chunks and dev error fallback off use-client", async () => {
+  const tmp = makeTempWorkspace("next-chunks-fallback-");
+  try {
+    const outDir = path.join(tmp.dir, "out");
+    const partsDir = path.join(outDir, "app.parts");
+    fs.mkdirSync(partsDir, { recursive: true });
+    const rsFile = path.join(tmp.dir, "lib.rs");
+    fs.writeFileSync(rsFile, "pub fn server_fn() -> i32 { 1 }\n", "utf8");
+
+    const primaryPath = path.join(outDir, "app.mjs");
+    const ssrPath = path.join(outDir, "ssr.mjs");
+    const logicPath = path.join(outDir, "logic.mjs");
+    const clientPath = path.join(outDir, "app.client.mjs");
+    const partPath = path.join(partsDir, "p0.mjs");
+    fs.writeFileSync(primaryPath, "export function serverEntry() { return 1; }\n", "utf8");
+    fs.writeFileSync(
+      ssrPath,
+      'import { useState } from "react";\nexport function renderSsr() { return useState; }\n',
+      "utf8"
+    );
+    fs.writeFileSync(logicPath, "export function compute() { return 42; }\n", "utf8");
+    fs.writeFileSync(
+      clientPath,
+      '"use client";\nimport { useState } from "react";\nexport function Widget() { return useState(0); }\n',
+      "utf8"
+    );
+    fs.writeFileSync(
+      partPath,
+      'import { useState } from "react";\nexport function internalPart() { return useState; }\n',
+      "utf8"
+    );
+
+    const makeReport = (useClientMode) => ({
+      program: primaryPath,
+      source_map: null,
+      runtime_file: null,
+      out_dir: outDir,
+      use_client: useClientMode,
+      dep_files: [rsFile],
+      entries: {
+        ssr: ssrPath,
+        logic: logicPath,
+        "app.client": clientPath,
+      },
+      chunks: [
+        { name: "ssr", kind: "entry", path: ssrPath, source_map: null },
+        { name: "logic", kind: "entry", path: logicPath, source_map: null },
+        { name: "app.client", kind: "shared", path: clientPath, source_map: null },
+      ],
+    });
+
+    // 1. Even under `useClient: true` / `use_client: "always"`, when a separate client chunk
+    //    (`app.client`) is present, primary server entry, secondary server chunks (`logic`),
+    //    `ssr` chunks, and `.parts/*.mjs` internal dev-ESM files MUST NOT be force-tagged `"use client"`.
+    const sessionAlways = createMiresBuildSession({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      useClient: true,
+      execBuild: async () => makeReport("always"),
+    });
+    await sessionAlways.ensureBuilt();
+
+    for (const [label, filePath] of [
+      ["primary server entry", primaryPath],
+      ["ssr", ssrPath],
+      ["logic", logicPath],
+      ["internal part", partPath],
+    ]) {
+      const loaded = await sessionAlways.loadModule(filePath);
+      assert.ok(
+        !loaded.code.startsWith('"use client"'),
+        `Webpack/core must not tag ${label} as "use client":\n${loaded.code}`
+      );
+    }
+    const loadedClient = await sessionAlways.loadModule(clientPath);
+    assert.ok(
+      loadedClient.code.startsWith('"use client"'),
+      `client chunk must retain "use client":\n${loadedClient.code}`
+    );
+
+    // 2. Under `useClient: "auto"` with a server primary entry, Turbopack must keep primary, `ssr`,
+    //    and `logic` off `"use client"`, AND a dev compile-error fallback must NOT flip primary to `"use client"`.
+    const autoReport = makeReport("auto");
+    const mockBin = path.join(tmp.dir, "mock-cargo-mires.mjs");
+    const failFlag = path.join(tmp.dir, "should-fail");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const failFlag = ${JSON.stringify(failFlag)};`,
+        `const report = ${JSON.stringify(autoReport)};`,
+        "if (fs.existsSync(failFlag)) { process.stderr.write('error[E0308]: broken\\n'); process.exit(1); }",
+        "process.stdout.write(JSON.stringify(report));",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboCfg = getMiresTurbopackConfig({
+      projectRoot: tmp.dir,
+      crateDir: tmp.dir,
+      useClient: "auto",
+      chunks: ["ssr", "logic"],
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoader = require(
+      path.isAbsolute(ruleLoader.loader)
+        ? ruleLoader.loader
+        : path.resolve(tmp.dir, ruleLoader.loader)
+    );
+    const runTurbo = (aliasKey, mode = "development") => {
+      const sentinelAbs = path.resolve(tmp.dir, turboCfg.resolveAlias[aliasKey]);
+      let out = null;
+      let emittedErr = null;
+      turboLoader.call(
+        {
+          resourcePath: sentinelAbs,
+          mode,
+          getOptions: () => ruleLoader.options,
+          addDependency: () => {},
+          addContextDependency: () => {},
+          emitError: (e) => {
+            emittedErr = e;
+          },
+          callback: (err, code) => {
+            if (err) throw err;
+            out = code;
+          },
+        },
+        fs.readFileSync(sentinelAbs, "utf8")
+      );
+      return { code: out, emittedErr };
+    };
+
+    for (const aliasKey of ["virtual:mires", "virtual:mires/ssr", "virtual:mires/logic"]) {
+      const res = runTurbo(aliasKey);
+      assert.equal(res.emittedErr, null);
+      assert.ok(
+        !res.code.startsWith('"use client"'),
+        `Turbopack must not tag ${aliasKey} as "use client":\n${res.code}`
+      );
+    }
+
+    // Trigger dev compile error fallback on primary server module: must remain server (no "use client").
+    const nextMtime = new Date(Date.now() + 2000);
+    fs.writeFileSync(failFlag, "1", "utf8");
+    fs.writeFileSync(rsFile, "pub fn server_fn() -> i32 { broken }\n", "utf8");
+    fs.utimesSync(rsFile, nextMtime, nextMtime);
+    const fb = runTurbo("virtual:mires");
+    assert.ok(fb.emittedErr instanceof Error, "expected emitError on failed rebuild");
+    assert.ok(
+      typeof fb.code === "string" && !fb.code.startsWith('"use client"'),
+      `Turbopack dev fallback must keep primary server module off "use client":\n${fb.code}`
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});

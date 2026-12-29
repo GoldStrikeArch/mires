@@ -19,9 +19,9 @@ use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 pub(super) use classify::field_key_name;
 pub use classify::{
     align_of, can_omit_zst_struct_fields, compares_by_value, define_proto_prop, field_expr,
-    float_bits, is_bool, is_char, is_const_str_ptr, is_mut_str_ptr, is_mutable_ptr, is_pointer,
-    is_raw, is_slot, is_slot_pointee, is_str, is_u8, is_uninhabited, key_name, kind, pointee_of,
-    size_of, strip_zst_struct_fields,
+    float_bits, is_bool, is_char, is_const_str_ptr, is_host_boundary, is_mut_str_ptr,
+    is_mutable_ptr, is_pointer, is_raw, is_slot, is_slot_pointee, is_str, is_u8, is_uninhabited,
+    key_name, kind, pointee_of, size_of, strip_zst_struct_fields,
 };
 
 pub(super) use clone::clone_expr_with_flat_plans;
