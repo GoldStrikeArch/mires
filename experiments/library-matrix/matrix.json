@@ -399,6 +399,170 @@
       "normalisation": null,
       "environments": ["chrome", "firefox", "safari"],
       "bench": { "iterations": { "bench-small": 6, "bench-medium": 2, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/react-flow/bench-variant.mjs" }
+    },
+    "acorn": {
+      "label": "acorn 8.19.2",
+      "npm": { "package": "acorn", "version": "8.19.2", "entry": "dist/acorn.mjs", "modules": "harness" },
+      "reference": "libraries/acorn/reference.mjs",
+      "contract": "libraries/acorn/CONTRACT.md",
+      "corpus": "libraries/acorn/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 1, "bench-large": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large"],
+        "baseIterations": 1,
+        "variant": "libraries/acorn/bench-variant.mjs",
+        "restricted": "libraries/acorn/restricted.mjs"
+      }
+    },
+    "cmdk": {
+      "label": "cmdk",
+      "npm": { "package": "cmdk", "version": "1.1.1", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/cmdk/reference.mjs",
+      "contract": "libraries/cmdk/CONTRACT.md",
+      "corpus": "libraries/cmdk/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 2, "bench-large": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large"],
+        "baseIterations": 1,
+        "variant": "libraries/cmdk/bench-variant.mjs",
+        "restricted": "libraries/cmdk/restricted.mjs"
+      }
+    },
+    "excalidraw": {
+      "label": "Excalidraw scene logic",
+      "npm": {
+        "package": "@excalidraw/element",
+        "version": "0.18.0-f0063e113",
+        "entry": "matrix-entry.mjs",
+        "modules": "harness"
+      },
+      "reference": "libraries/excalidraw/reference.mjs",
+      "contract": "libraries/excalidraw/CONTRACT.md",
+      "corpus": "libraries/excalidraw/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 1, "bench-large": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large"],
+        "baseIterations": 1,
+        "variant": "libraries/excalidraw/bench-variant.mjs",
+        "restricted": "libraries/excalidraw/restricted.mjs"
+      }
+    },
+    "preact": {
+      "label": "Preact renderer",
+      "npm": { "package": "preact", "version": "11.3.0", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/preact/reference.mjs",
+      "contract": "libraries/preact/CONTRACT.md",
+      "corpus": "libraries/preact/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 2, "bench-large": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large"],
+        "baseIterations": 1,
+        "variant": "libraries/preact/bench-variant.mjs",
+        "restricted": "libraries/preact/restricted.mjs"
+      }
+    },
+    "prosemirror": {
+      "label": "ProseMirror model + transform",
+      "npm": {
+        "package": "prosemirror-transform",
+        "version": "1.13.1",
+        "entry": "matrix-entry.mjs",
+        "modules": "harness"
+      },
+      "reference": "libraries/prosemirror/reference.mjs",
+      "contract": "libraries/prosemirror/CONTRACT.md",
+      "corpus": "libraries/prosemirror/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 1, "bench-large": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large"],
+        "baseIterations": 1,
+        "variant": "libraries/prosemirror/bench-variant.mjs",
+        "restricted": "libraries/prosemirror/restricted.mjs"
+      }
+    },
+    "react-grid-layout": {
+      "label": "React Grid Layout",
+      "npm": { "package": "react-grid-layout", "version": "3.1.0", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/react-grid-layout/reference.mjs",
+      "contract": "libraries/react-grid-layout/CONTRACT.md",
+      "corpus": "libraries/react-grid-layout/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 2, "bench-large": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large"],
+        "baseIterations": 1,
+        "variant": "libraries/react-grid-layout/bench-variant.mjs",
+        "restricted": "libraries/react-grid-layout/restricted.mjs"
+      }
+    },
+    "xterm": {
+      "label": "xterm.js core 6.0.0",
+      "npm": {
+        "package": "@xterm/headless",
+        "version": "6.0.0",
+        "entry": "matrix-entry.mjs",
+        "modules": "harness"
+      },
+      "reference": "libraries/xterm/reference.mjs",
+      "contract": "libraries/xterm/CONTRACT.md",
+      "corpus": "libraries/xterm/corpus.json",
+      "output": {
+        "form": "json",
+        "async": false
+      },
+      "normalisation": null,
+      "environments": [
+        "node"
+      ],
+      "bench": {
+        "iterations": {
+          "bench-small": 6,
+          "bench-medium": 1,
+          "bench-large": 1
+        },
+        "cases": [
+          "bench-small",
+          "bench-medium",
+          "bench-large"
+        ],
+        "baseIterations": 1,
+        "variant": "libraries/xterm/bench-variant.mjs",
+        "restricted": "libraries/xterm/restricted.mjs"
+      }
+    },
+    "zod": {
+      "label": "Zod 4.6.7 (core)",
+      "npm": { "package": "zod", "version": "4.6.7", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/zod/reference.mjs",
+      "contract": "libraries/zod/CONTRACT.md",
+      "corpus": "libraries/zod/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node"],
+      "bench": {
+        "iterations": { "bench-small": 6, "bench-medium": 1, "bench-large": 1, "bench-union": 1 },
+        "cases": ["bench-small", "bench-medium", "bench-large", "bench-union"],
+        "baseIterations": 1,
+        "variant": "libraries/zod/bench-variant.mjs",
+        "restricted": "libraries/zod/restricted.mjs"
+      }
     }
   },
   "ports": {
@@ -430,6 +594,14 @@
     "tanstack-table": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
     "dagre": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
     "yjs": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
-    "react-flow": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"]
+    "react-flow": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "acorn": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "cmdk": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "excalidraw": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "preact": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "prosemirror": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "react-grid-layout": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "xterm": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "zod": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"]
   }
 }

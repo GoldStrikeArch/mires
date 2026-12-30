@@ -1,9 +1,22 @@
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { parseArgs } from 'node:util'
+import commonjs from '@rollup/plugin-commonjs'
+
+const { values: { library: only } } = parseArgs({ options: { library: { type: 'string' } } })
+const { libraries } = JSON.parse(readFileSync(new URL('../matrix.json', import.meta.url), 'utf8'))
+if (only && !Object.hasOwn(libraries, only)) throw Error('Unknown library: ' + only)
+
+if (!only || only === 'acorn') {
+  await import('../libraries/acorn/corpus/make.mjs')
+  await import('../libraries/acorn/prepare.mjs')
+}
+if (!only || only === 'excalidraw') await import('../libraries/excalidraw/prepare.mjs')
+
 // These two npm releases publish only CommonJS/UMD. Put an ESM loading facade
 // beside each installed source, so Node and WebDriver execute identical bytes.
 // Both the source and the facade are included in the harness's package digest.
-import { readFileSync, writeFileSync } from 'node:fs'
-
 for (const [name, entry] of [['lz-string','libs/lz-string.js'], ['jmespath','jmespath.js']]) {
+  if (only && only !== name) continue
   const dir = new URL('../node_modules/' + name + '/', import.meta.url)
   const source = readFileSync(new URL(entry,dir),'utf8')
   const facade = 'const module = { exports: {} };\n(function(module, exports, define) {\n' +
@@ -15,7 +28,7 @@ for (const [name, entry] of [['lz-string','libs/lz-string.js'], ['jmespath','jme
 // in dependency order in a private module namespace. FetchEvent is a native
 // global in a service worker. The page driver uses Workbox's {event,request}
 // overload, which still checks instanceof FetchEvent before reading its options.
-{
+if (!only || only === 'workbox') {
   const names = ['core', 'routing', 'strategies', 'precaching']
   const root = new URL('../node_modules/', import.meta.url)
   let code = 'const workbox = {};\nconst scope = {workbox};\nconst FetchEvent = globalThis.FetchEvent ?? class FetchEvent {};\n'
@@ -36,7 +49,7 @@ const { createRequire } = await import('node:module')
 const { fileURLToPath } = await import('node:url')
 const { dirname, relative } = await import('node:path')
 const modulesRoot = new URL('../node_modules/', import.meta.url)
-{
+if (!only || only === 'react-pilot') {
   const files = {
     react: 'react/cjs/react.production.js',
     'react/jsx-runtime': 'react/cjs/react-jsx-runtime.production.js',
@@ -89,6 +102,14 @@ export const ReactDOMClient = load('react-dom/client');
     '@tanstack/react-table': '@tanstack/react-table', '@tanstack/react-virtual': '@tanstack/react-virtual', '@xyflow/react': '@xyflow/react',
     '@xyflow/system': '@xyflow/system',
   }
+  // Explicit entry points select a subset of exports or include multiple packages.
+  const entries = new Map()
+  for (const [id, library] of Object.entries(libraries)) {
+    const entry = new URL(`../libraries/${id}/entry.mjs`, import.meta.url)
+    if (!existsSync(entry)) continue
+    const pkg = library.npm.package
+    entries.set(pkg, fileURLToPath(entry))
+  }
   const cjs = file => readFileSync(new URL('use-sync-external-store/cjs/' + file, modulesRoot), 'utf8')
   const withSelector = `import React from 'react';
 const shim = { exports: {} };
@@ -98,10 +119,12 @@ const selector = { exports: {} };
 export const useSyncExternalStoreWithSelector = selector.exports.useSyncExternalStoreWithSelector;
 export default selector.exports;
 `
-  for (const [pkg, specifier] of Object.entries(bundles)) {
+  for (const pkg of [...Object.keys(bundles), ...entries.keys()]) {
+    const specifier = bundles[pkg]
+    if (only && libraries[only].npm?.package !== pkg) continue
     const output = fileURLToPath(new URL(pkg + '/matrix-entry.mjs', modulesRoot))
     const bundle = await rollup({
-      input: 'matrix-entry', onwarn(w) { if (!['CIRCULAR_DEPENDENCY', 'THIS_IS_UNDEFINED', 'MODULE_LEVEL_DIRECTIVE'].includes(w.code)) throw Error(pkg + ': ' + w.message) },
+      input: entries.get(pkg) ?? 'matrix-entry', onwarn(w) { if (!['CIRCULAR_DEPENDENCY', 'THIS_IS_UNDEFINED', 'MODULE_LEVEL_DIRECTIVE'].includes(w.code)) throw Error(pkg + ': ' + w.message) },
       plugins: [{
         name: 'matrix-entry',
         resolveId(id) {
@@ -119,10 +142,15 @@ export default selector.exports;
           if (/use-sync-external-store\/shim\/with-selector\.js$/.test(id)) return { code: withSelector, map: null }
           return code.includes('process.env.NODE_ENV') ? { code: code.replaceAll('process.env.NODE_ENV', '"production"'), map: null } : null
         },
-      }, nodeResolve({ browser: true, exportConditions: ['browser', 'import', 'module', 'default'], rootDir: fileURLToPath(new URL('..', import.meta.url)), modulePaths: [fileURLToPath(modulesRoot)] })],
+      }, nodeResolve({ browser: true, exportConditions: ['browser', 'import', 'module', 'default'], rootDir: fileURLToPath(new URL('..', import.meta.url)), modulePaths: [fileURLToPath(modulesRoot)] }),
+      entries.has(pkg) && commonjs()],
     })
-    await bundle.write({ file: output, format: 'es', sourcemap: false,
+    await bundle.write({ file: output, format: 'es', sourcemap: false, inlineDynamicImports: entries.has(pkg),
       paths: id => (id.startsWith(reactViews) ? relative(dirname(output), id).replaceAll('\\', '/') : id) })
     await bundle.close()
+    if (pkg === 'prosemirror-transform') {
+      const { matched } = await import('../libraries/prosemirror/prepare.mjs')
+      writeFileSync(new URL(pkg + '/matrix-restricted.mjs', modulesRoot), matched(readFileSync(output, 'utf8')))
+    }
   }
 }

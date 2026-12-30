@@ -1,6 +1,6 @@
 # Public comparisons
 
-The [library matrix](library-matrix/README.md) covers 25 npm libraries, an offline application
+The [library matrix](library-matrix/README.md) covers 33 npm libraries, an offline application
 (Explorer), two pilots (including React) and a runtime floor. [FingerprintJS](fingerprintjs-compare/README.md)
 has separate browser, package and kernel checks. Both use Rust through Mires, ReScript,
 Melange, js_of_ocaml, Scala.js, Dart, Kotlin/JS, Elm and GopherJS.
