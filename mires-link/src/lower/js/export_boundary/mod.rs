@@ -46,6 +46,15 @@ pub(super) fn rt_member(helper: ShimHelper) -> Expr {
     jsast::member(jsast::id("__rt"), helper.name())
 }
 
+/// Converts a Rust `alloc::string::String` expression into a primitive JS string expression
+/// using the active heap and string wire representation (`NativeString`, `NativeVec`, or baseline
+/// `RawVec`). Used by `SameCaptureIdentity` to compare captured `String` values by content.
+pub(super) fn string_rust_to_js_expr(cx: &BoundaryCx<'_>, expr: Expr, str_ty: TypeId) -> Expr {
+    let mut pool = MarshalRecorder::default().finalize();
+    let mut emitter = MarshalEmitter::new_export_out(cx, &mut pool);
+    emitter.string_rust_to_js(expr, str_ty)
+}
+
 /// Type and runtime-representation context for JS↔Rust boundary marshaling.
 pub struct BoundaryCx<'a> {
     pub table: &'a TypeTable,

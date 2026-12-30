@@ -1014,6 +1014,10 @@ pub const UNIFORM_INT_TAG_MAX_KEYS: usize = 12;
 /// Only consider compact shapes when the union contains more than this many payload keys.
 pub const COMPACT_ENUM_MIN_UNION_KEYS: usize = 4;
 
+/// Minimum variant count before a sparse positionally-packed enum switches from
+/// [`IntTagShape::Uniform`] back to [`IntTagShape::CompactPerVariant`].
+const SPARSE_COMPACT_MIN_VARIANTS: usize = 16;
+
 /// Maximum number of variants for which [`IntTagShape::CompactPerVariant`] emits inline
 /// per-variant overwrite switches in `overwrite.rs`.
 pub const COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS: usize = 32;
@@ -1141,11 +1145,26 @@ pub fn int_tag_shape(
     if union_keys.is_empty() {
         return None;
     }
-    let use_compact = variants.len() >= 3
-        && union_keys.len() > COMPACT_ENUM_MIN_UNION_KEYS
-        && max_variant_fields < union_keys.len()
-        && (union_keys.len() > UNIFORM_INT_TAG_MAX_KEYS
-            || !prefer_uniform_dispatch(&compact_variants));
+    // Keys suffixed with `$f` come from `split_float_keys_on_int_tag_enums` to keep float fields
+    // stably `Double` inside a uniform hidden class; do not let float isolation alone tip a
+    // positionally packed enum back to `CompactPerVariant`.
+    let non_float_split_keys = union_keys.iter().filter(|k| !k.ends_with("$f")).count();
+    let total_payload_fields: usize = compact_variants.iter().map(|v| v.keys.len()).sum();
+    // Large positionally-packed enums (`>= 16` variants, `>= 4` union keys) already share one V8
+    // hidden class per arity under `CompactPerVariant`; when average occupancy across all variants
+    // is below half of `max_variant_fields`, `Uniform` pads most small variants with unused `null`
+    // slots and bloats live heap/GC.
+    let large_sparse_packed = variants.len() >= SPARSE_COMPACT_MIN_VARIANTS
+        && union_keys.len() >= COMPACT_ENUM_MIN_UNION_KEYS
+        && max_variant_fields >= non_float_split_keys
+        && total_payload_fields.saturating_mul(2)
+            < variants.len().saturating_mul(max_variant_fields);
+    let use_compact = large_sparse_packed
+        || (variants.len() >= 3
+            && union_keys.len() > COMPACT_ENUM_MIN_UNION_KEYS
+            && (union_keys.len() > UNIFORM_INT_TAG_MAX_KEYS
+                || (max_variant_fields < non_float_split_keys
+                    && !prefer_uniform_dispatch(&compact_variants))));
     if use_compact {
         return Some(IntTagShape::CompactPerVariant {
             variants: compact_variants,
@@ -1991,6 +2010,159 @@ mod tagged_int_bounded_tests {
                 Some(0x4000_0000),
             )),
             "p * 2 + 1"
+        );
+    }
+}
+
+#[cfg(test)]
+mod int_tag_shape_sparsity_tests {
+    use super::*;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        EnumMeta, FieldDescriptor, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        TypeDescriptor,
+    };
+    use std::num::NonZeroU64;
+
+    fn mk_u32(id: TypeId) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(id)
+            },
+        }
+    }
+
+    fn mk_positional_int_tag_enum(
+        interns: &mut Interns,
+        id: TypeId,
+        hash: u64,
+        arities: &[usize],
+        field_ty: TypeId,
+    ) -> TypeDescriptor {
+        let variants: Vec<VariantDescriptor> = arities
+            .iter()
+            .enumerate()
+            .map(|(vi, &arity)| {
+                let fields: Vec<FieldDescriptor> = (0..arity)
+                    .map(|fi| FieldDescriptor {
+                        key: FieldKey::Name(interns.intern_str(&format!("_{fi}"))),
+                        ty: field_ty,
+                        offset: 4 + (fi * 4) as u64,
+                    })
+                    .collect();
+                VariantDescriptor {
+                    name: interns.intern_str(&format!("V{vi}")),
+                    fields: IndexVec::from(fields),
+                    logical_discr: vi as i128,
+                }
+            })
+            .collect();
+        interns
+            .types
+            .set_specialized_enum_repr(id, SpecializedEnumRepr::IntTag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(variants),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(20, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(id)
+            },
+        }
+    }
+
+    #[test]
+    fn large_sparse_positional_enum_uses_compact_while_small_and_dense_stay_uniform() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        interns.intern_type(mk_u32(u32_ty));
+
+        // 16-variant sparse positional enum: 15 1-field variants + 1 4-field variant
+        // (total 19 payload fields -> avg 1.19 < 2.0 = half of 4) => `CompactPerVariant`.
+        let sparse_large = TypeId(10);
+        let mut sparse_arities = vec![1; 15];
+        sparse_arities.push(4);
+        let d_sparse =
+            mk_positional_int_tag_enum(&mut interns, sparse_large, 100, &sparse_arities, u32_ty);
+        interns.intern_type(d_sparse);
+        assert!(
+            matches!(
+                int_tag_shape(&interns.types, &interns, sparse_large),
+                Some(IntTagShape::CompactPerVariant {
+                    ref variants,
+                    ref union_keys,
+                }) if variants.len() == 16 && union_keys.len() == 4
+            ),
+            "16+ variant sparse positional enum must pick CompactPerVariant"
+        );
+        assert_eq!(
+            uniform_int_tag_keys(&interns.types, &interns, sparse_large),
+            None
+        );
+
+        // Small 8-variant positional enum (7 1-field + 1 4-field) keeps `Uniform`.
+        let sparse_small = TypeId(11);
+        let small_arities = [1, 1, 1, 1, 1, 1, 1, 4];
+        let d_small =
+            mk_positional_int_tag_enum(&mut interns, sparse_small, 101, &small_arities, u32_ty);
+        interns.intern_type(d_small);
+        assert_eq!(
+            int_tag_shape(&interns.types, &interns, sparse_small),
+            Some(IntTagShape::Uniform(vec![
+                "_0".to_owned(),
+                "_1".to_owned(),
+                "_2".to_owned(),
+                "_3".to_owned(),
+            ])),
+            "small (< 16 variants) positional enum must stay Uniform"
+        );
+
+        // Dense 16-variant positional enum (4 each of 1, 2, 3, 4 fields -> avg 2.5 >= 2.0)
+        // keeps `Uniform`.
+        let dense_large = TypeId(12);
+        let dense_arities = [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
+        let d_dense =
+            mk_positional_int_tag_enum(&mut interns, dense_large, 102, &dense_arities, u32_ty);
+        interns.intern_type(d_dense);
+        assert_eq!(
+            int_tag_shape(&interns.types, &interns, dense_large),
+            Some(IntTagShape::Uniform(vec![
+                "_0".to_owned(),
+                "_1".to_owned(),
+                "_2".to_owned(),
+                "_3".to_owned(),
+            ])),
+            "dense 16+ variant positional enum must stay Uniform"
         );
     }
 }

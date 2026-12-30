@@ -70,8 +70,8 @@ const MAX_MULTI_ARM_OPEN_PIC_CALLER_OPS: usize = 250;
 const MAX_HOT_EXHAUSTIVE_PIC_TARGETS: usize = 12;
 const MAX_HOT_EXHAUSTIVE_PIC_CHECKS_PER_CALLER: usize = 12;
 const MAX_HOT_OPEN_PIC_TARGETS: usize = 8;
-const MAX_HOT_PIC_CALLER_BLOCKS: usize = 64;
-const MAX_HOT_PIC_CALLER_OPS: usize = 250;
+const MAX_HOT_PIC_CALLER_BLOCKS: usize = 160;
+const MAX_HOT_PIC_CALLER_OPS: usize = 750;
 
 /// Policy knobs for [`run_with_config`] and [`run_with_world_and_config`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3914,7 +3914,8 @@ impl<'a, S> PlanCx<'a, S> {
             return false;
         }
         if exhaustive {
-            matched_vtables <= MAX_HOT_EXHAUSTIVE_PIC_TARGETS
+            (matched_vtables <= MAX_HOT_EXHAUSTIVE_PIC_TARGETS
+                || checks_needed < MAX_HOT_EXHAUSTIVE_PIC_TARGETS)
                 && self.pic_checks_used.saturating_add(checks_needed)
                     <= MAX_HOT_EXHAUSTIVE_PIC_CHECKS_PER_CALLER
         } else {
@@ -4473,6 +4474,7 @@ impl<'a, S> PlanCx<'a, S> {
         let callee_arg0_kind = callee_table
             .get(callee_table.peeled(callee_arg0_ty))
             .map(|d| &d.kind);
+        let param0_unused = param_is_unused(target_func, target_param0);
         match (receiver_shape, callee_arg0_kind) {
             (
                 VirtualReceiverShape::FatPtr { .. },
@@ -4481,13 +4483,21 @@ impl<'a, S> PlanCx<'a, S> {
                     ..
                 }),
             ) => {
-                if callee_table.peeled(*concrete_pt) != callee_table.peeled(vtable_body.concrete) {
-                    return VtableMatch::Unknown;
-                }
                 let Some(concrete_desc) = callee_table.get(*concrete_pt) else {
                     return VtableMatch::Unknown;
                 };
-                if !concrete_desc.layout.is_sized() || concrete_desc.layout.is_zst() {
+                if !concrete_desc.layout.is_sized() {
+                    return VtableMatch::Unknown;
+                }
+                // Deduplicated constant-return trait methods (e.g. shared `fn is_class(&self) ->
+                // bool { false }`) and ZST impls never read `param0`, so calling `target_str(fat.$p,
+                // ...)` directly is identically equivalent to virtual dispatch `fat.$m[slot](fat.$p,
+                // ...)` even when `vtable_body.concrete` differs from `*concrete_pt` or is a ZST.
+                if !param0_unused
+                    && (callee_table.peeled(*concrete_pt)
+                        != callee_table.peeled(vtable_body.concrete)
+                        || concrete_desc.layout.is_zst())
+                {
                     return VtableMatch::Unknown;
                 }
                 VtableMatch::Compatible {
@@ -4507,15 +4517,32 @@ impl<'a, S> PlanCx<'a, S> {
                     ..
                 }),
             ) => {
-                if callee_table.peeled(*concrete_pt) != callee_table.peeled(vtable_body.concrete) {
-                    return VtableMatch::Unknown;
-                }
                 let Some(concrete_desc) = callee_table.get(*concrete_pt) else {
                     return VtableMatch::Unknown;
                 };
-                if !concrete_desc.layout.is_sized()
-                    || callee_table.crosses_transparent_union(*concrete_pt)
+                if !concrete_desc.layout.is_sized() {
+                    return VtableMatch::Unknown;
+                }
+                if param0_unused
+                    && matches!(
+                        receiver_shape,
+                        VirtualReceiverShape::FatPtr {
+                            is_raw_ptr: true,
+                            ..
+                        }
+                    )
                 {
+                    return VtableMatch::Compatible {
+                        item: method.item,
+                        dispatch_target: target_str,
+                        witness_target: target_str,
+                        cast_to: None,
+                    };
+                }
+                if callee_table.peeled(*concrete_pt) != callee_table.peeled(vtable_body.concrete) {
+                    return VtableMatch::Unknown;
+                }
+                if callee_table.crosses_transparent_union(*concrete_pt) {
                     return VtableMatch::Unknown;
                 }
                 // For direct non-ZST concrete types, `fat.$p` is ALREADY a `{ $b, $o }` slot,
@@ -4931,6 +4958,43 @@ impl<'a, S> PlanCx<'a, S> {
             witnesses,
         })
     }
+}
+
+/// Returns `true` iff `param` has zero uses anywhere in `func` (plain ops, invoke op, or
+/// terminators, including branch arguments).
+fn param_is_unused(func: &Func, param: ValueId) -> bool {
+    let mut used = false;
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            op.kind.for_each_use(|v| {
+                if v == param {
+                    used = true;
+                }
+            });
+            if used {
+                return false;
+            }
+        }
+        if let Some(inv_op) = block.invoke_op() {
+            inv_op.kind.for_each_use(|v| {
+                if v == param {
+                    used = true;
+                }
+            });
+            if used {
+                return false;
+            }
+        }
+        block.term.for_each_use(|v| {
+            if v == param {
+                used = true;
+            }
+        });
+        if used {
+            return false;
+        }
+    }
+    true
 }
 
 /// Receiver operand shape at a `RCallee::Virtual` call site.
@@ -10757,5 +10821,389 @@ mod tests {
                 "open-world 11-vtable trait must fail closed (cannot absorb 8 vtables into default)"
             );
         }
+    }
+
+    #[test]
+    fn deduplicated_unused_param0_methods_participate_in_grouped_pic_and_fail_closed() {
+        const REF_UNIT: TypeId = TypeId(17);
+
+        let mut base = pic_interns();
+        base.intern_type(TypeDescriptor {
+            id: REF_UNIT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: UNIT_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).expect("non-zero")),
+            js: JsFacts::plain(REF_UNIT),
+        });
+        let shared = Arc::new(base);
+
+        let mk_unused_const_method = |local_hash: u64, recv_ty: TypeId, ret_val: i32| -> Func {
+            let mut b = FuncBuilder::new(
+                item(local_hash),
+                Signature {
+                    arguments: vec![recv_ty],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let _unused_self = b.param(recv_ty, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: ret_val as u32 as u128,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            b.finish()
+        };
+
+        let mk_used_method = |local_hash: u64, recv_ty: TypeId| -> Func {
+            let mut b = FuncBuilder::new(
+                item(local_hash),
+                Signature {
+                    arguments: vec![recv_ty],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let self_p = b.param(recv_ty, O);
+            let loaded = b.op(FuncBuilder::ENTRY, OpKind::Deref(self_p), I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+            b.finish()
+        };
+
+        // 1. Positive: 5 closed-world vtables across distinct concrete types (`I32`, `U32`,
+        //    `U64_TY`, and ZST `UNIT_TY`) where 3 share deduplicated `const_false(&I32) -> 0`
+        //    and 2 share deduplicated `const_true(&UNIT_TY) -> 1` (both unused `param0`).
+        //    Grouped exhaustive PIC must emit only 2 `VtableEq` checks + default arm (0 virtual calls).
+        {
+            let mut funcs: PreAbiFuncMap = BTreeMap::new();
+            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            for (name, fid, recv_ty, val) in [
+                ("const_false", 9920, REF_I32, 0),
+                ("const_true", 9921, REF_UNIT, 1),
+            ] {
+                funcs.insert(
+                    JsName::from(name),
+                    Ok(mk_unused_const_method(fid, recv_ty, val)
+                        .into_verified(&shared.types)
+                        .expect("const method verifies")),
+                );
+                items.insert(
+                    JsName::from(name),
+                    link_item(name, ItemKind::Fn, Arc::clone(&shared)),
+                );
+            }
+            for (vt_name, vid, concrete_ty, target_id, target_name) in [
+                ("vt_f_i32", 9930, I32, 9920, "const_false"),
+                ("vt_f_u32", 9931, U32, 9920, "const_false"),
+                ("vt_f_zst", 9932, UNIT_TY, 9920, "const_false"),
+                ("vt_t_u64", 9933, U64_TY, 9921, "const_true"),
+                ("vt_t_zst", 9934, UNIT_TY, 9921, "const_true"),
+            ] {
+                items.insert(
+                    JsName::from(vt_name),
+                    make_vtable_item_full(
+                        vt_name,
+                        vid,
+                        concrete_ty,
+                        Some((item(target_id), target_name)),
+                        None,
+                    ),
+                );
+            }
+            let caller = make_repeated_virtual_call_caller(9929, 1);
+            funcs.insert(
+                JsName::from("caller"),
+                Ok(caller
+                    .into_verified(&shared.types)
+                    .expect("caller verifies")),
+            );
+            items.insert(
+                JsName::from("caller"),
+                link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.applied, 1,
+                "deduplicated unused-param0 methods across mismatched/ZST concrete types must emit grouped PIC"
+            );
+            let caller_func = funcs[&JsName::from("caller")].as_ref().unwrap().as_func();
+            assert_eq!(
+                count_plain_vtable_eqs(caller_func),
+                2,
+                "2-vtable const_true checked, 3-vtable const_false absorbed into default arm"
+            );
+            let virtuals = caller_func
+                .blocks
+                .iter()
+                .flat_map(|b| b.plain_ops.iter())
+                .filter(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Virtual { .. },
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                virtuals, 0,
+                "exhaustive grouped PIC must eliminate virtual call"
+            );
+        }
+
+        // 2. Negative: a method that DOES use `param0` with mismatched concrete type (`U32` vtable
+        //    pointing to `&I32` method) MUST still fail closed!
+        {
+            let mut funcs: PreAbiFuncMap = BTreeMap::new();
+            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            funcs.insert(
+                JsName::from("used_i32"),
+                Ok(mk_used_method(9940, REF_I32)
+                    .into_verified(&shared.types)
+                    .expect("used_i32 verifies")),
+            );
+            items.insert(
+                JsName::from("used_i32"),
+                link_item("used_i32", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            items.insert(
+                JsName::from("vt_bad_concrete"),
+                make_vtable_item_full(
+                    "vt_bad_concrete",
+                    9941,
+                    U32,
+                    Some((item(9940), "used_i32")),
+                    None,
+                ),
+            );
+            let caller = make_repeated_virtual_call_caller(9942, 1);
+            funcs.insert(
+                JsName::from("caller"),
+                Ok(caller
+                    .into_verified(&shared.types)
+                    .expect("caller verifies")),
+            );
+            items.insert(
+                JsName::from("caller"),
+                link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            let stats = run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            );
+            assert_eq!(
+                stats.applied, 0,
+                "used param0 with mismatched concrete pointee must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_hot_pic_budget_covers_medium_looping_callers_and_caps_huge_ones() {
+        use crate::jir::semantic::BinaryOp;
+
+        let shared = Arc::new(pic_interns());
+        let mk_padded_loop_caller = |local_hash: u64, pad_blocks: usize| -> Func {
+            let mut b = FuncBuilder::new(
+                item(local_hash),
+                Signature {
+                    arguments: vec![REF_DYN_TRAIT, I32],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let f_param = b.param(REF_DYN_TRAIT, O);
+            let n = b.param(I32, O);
+            let zero = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            let one = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            let mut prev = FuncBuilder::ENTRY;
+            let mut seed = zero;
+            for _ in 0..pad_blocks {
+                let next_bb = b.block();
+                b.terminate(prev, RTerm::Goto(BlockTarget::bare(next_bb)));
+                for _ in 0..4 {
+                    seed = b.op(
+                        next_bb,
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            l: seed,
+                            r: zero,
+                            ty: I32,
+                        },
+                        I32,
+                        O,
+                    );
+                }
+                prev = next_bb;
+            }
+            let bb_hdr = b.block();
+            let bb_body = b.block();
+            let bb_exit = b.block();
+            let idx = b.block_param(bb_hdr, I32, O);
+            let acc = b.block_param(bb_hdr, I32, O);
+            b.terminate(prev, RTerm::Goto(BlockTarget::new(bb_hdr, vec![n, seed])));
+            b.terminate(
+                bb_hdr,
+                RTerm::Switch {
+                    scrut: idx,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, bb_exit)],
+                    default: BlockTarget::bare(bb_body),
+                },
+            );
+            let call_r = b.op(
+                bb_body,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
+                    },
+                    args: vec![f_param],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            let next_acc = b.op(
+                bb_body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: call_r,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            let next_idx = b.op(
+                bb_body,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: idx,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            b.terminate(
+                bb_body,
+                RTerm::Goto(BlockTarget::new(bb_hdr, vec![next_idx, next_acc])),
+            );
+            b.terminate(bb_exit, RTerm::Return(Some(acc)));
+            b.finish()
+        };
+
+        let run_padded_hot_pic = |pad_blocks: usize| -> u32 {
+            let mut funcs: PreAbiFuncMap = BTreeMap::new();
+            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+            for i in 0..6u64 {
+                let fn_name = format!("hot_m_{i}");
+                let vt_name = format!("hot_vt_{i}");
+                let fid = 9950 + i * 2;
+                funcs.insert(
+                    JsName::from(fn_name.as_str()),
+                    Ok(make_const_method(fid, REF_I32, i as i32)
+                        .into_verified(&shared.types)
+                        .expect("hot method verifies")),
+                );
+                items.insert(
+                    JsName::from(fn_name.as_str()),
+                    link_item(&fn_name, ItemKind::Fn, Arc::clone(&shared)),
+                );
+                items.insert(
+                    JsName::from(vt_name.as_str()),
+                    make_vtable_item_full(
+                        &vt_name,
+                        fid + 1,
+                        I32,
+                        Some((item(fid), &fn_name)),
+                        None,
+                    ),
+                );
+            }
+            let caller = mk_padded_loop_caller(9970, pad_blocks);
+            funcs.insert(
+                JsName::from("caller"),
+                Ok(caller
+                    .into_verified(&shared.types)
+                    .expect("padded caller verifies")),
+            );
+            items.insert(
+                JsName::from("caller"),
+                link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
+            );
+            let live: BTreeSet<JsName> = items.keys().cloned().collect();
+            let world = WorldClosure::analyze(&items, &funcs, &live);
+            run_with_world_and_config(
+                &mut funcs,
+                &mut items,
+                &VtableIndex::new(),
+                &world,
+                None,
+                DevirtConfig { ssa_pic: true },
+            )
+            .applied
+        };
+        assert_eq!(
+            run_padded_hot_pic(80),
+            1,
+            "80-block / ~320-op hot looping caller must emit 6-target exhaustive PIC"
+        );
+        assert_eq!(
+            run_padded_hot_pic(MAX_HOT_PIC_CALLER_BLOCKS),
+            0,
+            "caller exceeding MAX_HOT_PIC_CALLER_BLOCKS must remain capped"
+        );
     }
 }

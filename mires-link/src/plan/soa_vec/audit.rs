@@ -115,10 +115,13 @@ impl SoaFuncAuditor<'_> {
             return outcome;
         }
 
-        // Pre-index value defs, uses, and terminator uses in dense Vecs indexed by `ValueId.0`.
+        // Pre-index value defs, uses, and terminator uses across CFG-reachable blocks only
+        // (dead blocks pruned by Phase O are never lowered by Phase C).
+        let reachable = crate::analysis::byte_views::reachable_blocks(self.func, self.types);
         let n_vals = self.func.values.len();
         let mut value_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_vals];
         let mut value_defs: Vec<Option<(RBlockId, usize)>> = vec![None; n_vals];
+        let mut reachable_params: Vec<bool> = vec![false; n_vals];
         let mut term_uses: Vec<bool> = vec![false; n_vals];
         let mut const_scalars: Vec<bool> = vec![false; n_vals];
         let mut soa_boxed_roots: BTreeSet<(bool, u32)> = BTreeSet::new();
@@ -126,7 +129,20 @@ impl SoaFuncAuditor<'_> {
             Root::Value(v) => (false, v.0),
             Root::Cell(c) => (true, c.0),
         };
+        for &p in self.func.params() {
+            if let Some(slot) = reachable_params.get_mut(p.0 as usize) {
+                *slot = true;
+            }
+        }
         for (bi, block) in self.func.blocks.iter_enumerated() {
+            if !reachable.contains(&bi) {
+                continue;
+            }
+            for &p in &block.params {
+                if let Some(slot) = reachable_params.get_mut(p.0 as usize) {
+                    *slot = true;
+                }
+            }
             block.term.for_each_use(|v| {
                 if let Some(slot) = term_uses.get_mut(v.0 as usize) {
                     *slot = true;
@@ -170,16 +186,22 @@ impl SoaFuncAuditor<'_> {
         //    `OpKind::Aggregate -> optional Move -> NativeVecFromArray` is permitted (never
         //    reaching unowned `value/zero.rs`, `value/clone.rs`, or `typed_heap.rs`). Also record
         //    `non_from_array_arr_cands` for `ZeroNicheU32` demotion checks.
-        self.audit_fixed_arrays(&value_defs, &value_uses, &term_uses, &mut outcome);
+        self.audit_fixed_arrays(
+            &value_defs,
+            &value_uses,
+            &term_uses,
+            &reachable_params,
+            &mut outcome,
+        );
         if outcome.disqualified.len() == self.candidates.len() {
             return outcome;
         }
 
         // 3a. Discover every local BorrowView/RawView landing on a nested flattened SoA
         //     sub-aggregate (e.g. `&tokens[i].span`), closing over chained projections.
-        let sub_views = self.discover_sub_views(&value_uses, &soa_boxed_roots);
+        let sub_views = self.discover_sub_views(&value_uses, &soa_boxed_roots, &reachable);
 
-        // 3b. Audit every op in every block (fail-closed).
+        // 3b. Audit every op in every CFG-reachable block (fail-closed).
         let mut bool_views: Vec<(TypeId, Option<ValueId>)> = Vec::new();
         let mut zero_niche_views: Vec<ZeroNicheViewRecord> = Vec::new();
         let debug = soa_debug();
@@ -189,7 +211,10 @@ impl SoaFuncAuditor<'_> {
             sub_views: &sub_views,
         };
 
-        for block in &self.func.blocks {
+        for (bi, block) in self.func.blocks.iter_enumerated() {
+            if !reachable.contains(&bi) {
+                continue;
+            }
             for op in block.all_ops() {
                 if outcome.disqualified.len() == self.candidates.len() {
                     return outcome;
@@ -331,6 +356,7 @@ impl SoaFuncAuditor<'_> {
         value_defs: &[Option<(RBlockId, usize)>],
         value_uses: &[Vec<(RBlockId, usize)>],
         term_uses: &[bool],
+        reachable_params: &[bool],
         outcome: &mut SoaFuncAuditOutcome,
     ) {
         let mut mark_arr_cand = |ty: TypeId| {
@@ -352,6 +378,14 @@ impl SoaFuncAuditor<'_> {
         }
         for (vi, vdef) in self.func.values.iter_enumerated() {
             if !self.touching_types.contains(&vdef.ty) {
+                continue;
+            }
+            let is_live_val = value_defs.get(vi.0 as usize).is_some_and(Option::is_some)
+                || reachable_params
+                    .get(vi.0 as usize)
+                    .copied()
+                    .unwrap_or(false);
+            if !is_live_val {
                 continue;
             }
             if let Some((t, _)) = is_soa_array_ptr(self.types, vdef.ty, self.candidates) {
@@ -859,12 +893,14 @@ impl SoaFuncAuditor<'_> {
         }
     }
 
-    /// Computes every `BorrowView` / `RawView` result in `self.func` that lands on a flattened
-    /// nested sub-aggregate of an SoA candidate via exact worklist propagation over `value_uses`.
+    /// Computes every `BorrowView` / `RawView` result in CFG-reachable blocks of `self.func` that
+    /// lands on a flattened nested sub-aggregate of an SoA candidate via exact worklist
+    /// propagation over `value_uses`.
     pub(super) fn discover_sub_views(
         &self,
         value_uses: &[Vec<(RBlockId, usize)>],
         soa_boxed_roots: &BTreeSet<(bool, u32)>,
+        reachable: &BTreeSet<RBlockId>,
     ) -> BTreeMap<ValueId, (TypeId, Vec<u32>)> {
         let mut sub_views: BTreeMap<ValueId, (TypeId, Vec<u32>)> = BTreeMap::new();
         let has_any_nested = self.candidates.values().any(|s| {
@@ -877,7 +913,10 @@ impl SoaFuncAuditor<'_> {
             return sub_views;
         }
         let mut worklist: Vec<ValueId> = Vec::new();
-        for block in &self.func.blocks {
+        for (bi, block) in self.func.blocks.iter_enumerated() {
+            if !reachable.contains(&bi) {
+                continue;
+            }
             for op in block.all_ops() {
                 let (OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) =
                     &op.kind
@@ -1608,7 +1647,29 @@ impl SoaFuncAuditor<'_> {
                     // Intercepted `repr_bodies` operations (e.g. `BTreeMap::get`, `HashMap::get`)
                     // whose emitted `NativeBody` was proven opaque-safe for `t` in
                     // `repr_opaque_ok_fns` likewise leave `t` eligible.
-                    if self.op_policy.is_intercepted_call_site(*std_op) {
+                    // `FormatMachinery` calls are ONLY intercepted at the call site when `fmt_kernel`
+                    // rewrote an operand or result to a non-baseline carrier (`Carrier::FmtKernel`);
+                    // baseline formatting calls (e.g. cold `Debug::fmt` / `Display::fmt` over an
+                    // outer struct containing `Vec<T>`) lower as ordinary direct Rust calls into
+                    // `direct_ok_fns`.
+                    let is_fmt_op = matches!(
+                        *std_op,
+                        StandardOperation::FormatArgsNew
+                            | StandardOperation::FormatArgumentNewDisplay
+                            | StandardOperation::FormatArgumentNewLowerHex
+                            | StandardOperation::FormatArgumentNewUpperHex
+                            | StandardOperation::FormatArgsToString
+                            | StandardOperation::StringFmtWriteFmt
+                    );
+                    let is_intercepted = self.op_policy.is_intercepted_call_site(*std_op)
+                        && (!is_fmt_op
+                            || op
+                                .result
+                                .is_some_and(|r| self.func.values[r].carrier != Carrier::Baseline)
+                            || args
+                                .iter()
+                                .any(|&a| self.func.values[a].carrier != Carrier::Baseline));
+                    if is_intercepted {
                         let mut touched = BTreeSet::new();
                         for &arg in args {
                             if let Some(d) = self.func.values.get(arg) {

@@ -965,7 +965,6 @@ impl<'a> KeyedSitePlanner<'a> {
     }
 
     fn verify_no_move_past(&self) -> Result<(), &'static str> {
-        let doms = &self.cfg.doms;
         let bi = self.site.block;
         let anchor_oi = self.site.op_idx;
         let mut all_sunk = self.slice_set.clone();
@@ -984,7 +983,6 @@ impl<'a> KeyedSitePlanner<'a> {
             }
             if super::super::common::op_sinks_past_move_or_mut(
                 self.func,
-                doms,
                 self.du,
                 &all_sunk,
                 &self.local_cells_in_slice,

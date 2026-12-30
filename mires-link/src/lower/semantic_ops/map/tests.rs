@@ -11268,3 +11268,975 @@ fn std_hashset_string_preserve_key_node_and_fail_closed() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers UnboxedDirect/BoxedSlot reusable $s slot emission, empty-map null init, IterClone isolation, and GC clearing in Node"
+)]
+fn tier2_values_reuse_slot_unboxed_and_boxed_execute_in_node() {
+    let mut interns = Interns::new();
+    let s_hm = interns.intern_str("HostHashMap");
+    let s_vals = interns.intern_str("Values");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let str_ty = TypeId(1);
+    let ref_str = TypeId(2);
+    let u32_ty = TypeId(3);
+    let ref_u32 = TypeId(4);
+    let hm_ty = TypeId(5);
+    let ref_hm = TypeId(6);
+    let vals_ty = TypeId(7);
+    let ref_vals = TypeId(8);
+    let mut_vals = TypeId(9);
+    let opt_ref_u32 = TypeId(10);
+
+    let mut str_d = mk_desc(1, TypeKind::Str, 0, false);
+    str_d.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN);
+    interns.types.insert(str_d);
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 5,
+            },
+            args: vec![ref_str, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_hm,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: hm_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        7,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 7,
+            },
+            args: vec![ref_str, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vals,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Reference {
+            pointee: vals_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Reference {
+            pointee: vals_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    let mut opt_js = JsFacts::plain(opt_ref_u32);
+    opt_js.is_indirect = true;
+    opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: opt_ref_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            args: vec![ref_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: ref_u32,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: opt_js,
+    });
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: u16::try_from(args.len()).unwrap(),
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let fn_js = |name: &str, rw: CollectionRewrite| {
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    fn mk_cx<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            semantic: BodySemantic::Ordinary,
+            table: &interns.types,
+            interns,
+            sig,
+            element_glue: None,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+    let reuse_proofs = MapProofs {
+        tier2_values_reuse_slot: true,
+        ..MapProofs::default()
+    };
+    let unboxed_live = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+    let unboxed_snap = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Snapshot,
+    };
+    let boxed_live = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+
+    let sig_vals = mk_sig(vec![ref_hm], vals_ty);
+    let sig_next = mk_sig(vec![mut_vals], opt_ref_u32);
+    let sig_clone = mk_sig(vec![ref_vals], vals_ty);
+    let sig_def = mk_sig(vec![], vals_ty);
+
+    let u_vals = fn_js(
+        "u_vals",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &sig_vals),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Values,
+            unboxed_live,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("unboxed values"),
+    );
+    let u_next = fn_js(
+        "u_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_next),
+            NativeCollectionKind::HostHashMap,
+            hm_ty,
+            HashAuxOp::IterNext(HashIterFamily::MapValues),
+            unboxed_live,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("unboxed values next"),
+    );
+    let u_def = fn_js(
+        "u_def",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_def),
+            NativeCollectionKind::HostHashMap,
+            hm_ty,
+            HashAuxOp::IterDefault(HashIterFamily::MapValues),
+            unboxed_live,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("unboxed values default"),
+    );
+    let us_vals = fn_js(
+        "us_vals",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &sig_vals),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Values,
+            unboxed_snap,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("snapshot values"),
+    );
+    let us_clone = fn_js(
+        "us_clone",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_clone),
+            NativeCollectionKind::HostHashMap,
+            hm_ty,
+            HashAuxOp::IterClone(HashIterFamily::MapValues),
+            unboxed_snap,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("snapshot values clone"),
+    );
+    let us_next = fn_js(
+        "us_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_next),
+            NativeCollectionKind::HostHashMap,
+            hm_ty,
+            HashAuxOp::IterNext(HashIterFamily::MapValues),
+            unboxed_snap,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("snapshot values next"),
+    );
+    let b_vals = fn_js(
+        "b_vals",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &sig_vals),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Values,
+            boxed_live,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("boxed values"),
+    );
+    let b_next = fn_js(
+        "b_next",
+        rewrite_hash_aux_with_proofs(
+            &mk_cx(&interns, &sig_next),
+            NativeCollectionKind::HostHashMap,
+            hm_ty,
+            HashAuxOp::IterNext(HashIterFamily::MapValues),
+            boxed_live,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &reuse_proofs,
+        )
+        .expect("boxed values next"),
+    );
+
+    assert!(
+        u_next.contains(".$s") && !u_next.contains("[$ne]"),
+        "UnboxedDirect reusable Values::next must reuse $s without [$ne] allocation:\n{u_next}"
+    );
+    assert!(
+        b_next.contains(".$s") && !b_next.contains("{ $b:"),
+        "BoxedSlot reusable Values::next must reuse $s without per-step slot object:\n{b_next}"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         {u_vals}\n{u_next}\n{u_def}\n{us_vals}\n{us_clone}\n{us_next}\n{b_vals}\n{b_next}\n\
+         // 1. Empty map & Default emit $s === null (zero slot allocation) and return None safely.\n\
+         const emptyIt = u_vals(new Map());\n\
+         assert.strictEqual(emptyIt.$s, null);\n\
+         assert.strictEqual(u_next(emptyIt).TAG, 'None');\n\
+         const defIt = u_def();\n\
+         assert.strictEqual(defIt.$s, null);\n\
+         assert.strictEqual(u_next(defIt).TAG, 'None');\n\
+         // 2. UnboxedDirect reuses exact same $s slot across steps and clears $s.$b[0] on None.\n\
+         const um = new Map([['a', 10], ['b', 20]]);\n\
+         const uit = u_vals(um);\n\
+         const r1 = u_next(uit);\n\
+         assert.strictEqual(r1.TAG, 'Some');\n\
+         assert.strictEqual(r1._0.$b[r1._0.$o], 10);\n\
+         const r2 = u_next(uit);\n\
+         assert.strictEqual(r2.TAG, 'Some');\n\
+         assert.strictEqual(r2._0, r1._0);\n\
+         assert.strictEqual(r2._0.$b[r2._0.$o], 20);\n\
+         assert.strictEqual(u_next(uit).TAG, 'None');\n\
+         assert.strictEqual(uit.$s.$b[0], undefined);\n\
+         // 3. Snapshot IterClone creates a distinct non-aliasing $s slot.\n\
+         const sit1 = us_vals(um);\n\
+         const sit2 = us_clone(sit1);\n\
+         assert.notStrictEqual(sit1.$s, sit2.$s);\n\
+         const s1 = us_next(sit1);\n\
+         const s2 = us_next(sit2);\n\
+         assert.notStrictEqual(s1._0, s2._0);\n\
+         assert.strictEqual(s1._0.$b[0], 10);\n\
+         assert.strictEqual(s2._0.$b[0], 10);\n\
+         assert.strictEqual(us_next(sit1)._0.$b[0], 20);\n\
+         assert.strictEqual(s2._0.$b[0], 10);\n\
+         // 4. BoxedSlot reuses exact same $s slot and clears $s.$b = null on None.\n\
+         const bm = new Map([['x', [101]], ['y', [202]]]);\n\
+         const bit = b_vals(bm);\n\
+         const br1 = b_next(bit);\n\
+         assert.strictEqual(br1._0.$b[br1._0.$o], 101);\n\
+         const br2 = b_next(bit);\n\
+         assert.strictEqual(br2._0, br1._0);\n\
+         assert.strictEqual(br2._0.$b[br2._0.$o], 202);\n\
+         assert.strictEqual(b_next(bit).TAG, 'None');\n\
+         assert.strictEqual(bit.$s.$b, null);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "tier2_values_reuse_slot Node test failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers FieldlessEnum Tier-1 + SimpleTaggedEnum type-disjoint & prefixed-string Node execution + fail-closed Clone"
+)]
+fn structural_eq_fieldless_and_simple_tagged_enum_keys_execute_in_node() {
+    let mut interns = Interns::new();
+    let std_crate = 7u64;
+    let s_rs = interns.intern_str("RandomState");
+    let s_hm = interns.intern_str("HashMap");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_undef = interns.intern_str("Undefined");
+    let s_null = interns.intern_str("Null");
+    let s_bool_v = interns.intern_str("Boolean");
+    let s_num_v = interns.intern_str("Number");
+    let s_text_v = interns.intern_str("Text");
+    let s_ident_v = interns.intern_str("Ident");
+    let s_lit_v = interns.intern_str("Lit");
+    let s_empty_v = interns.intern_str("Empty");
+    let s_red = interns.intern_str("Red");
+    let s_green = interns.intern_str("Green");
+    let s_blue = interns.intern_str("Blue");
+
+    let nz1 = std::num::NonZeroU64::new(1).unwrap();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let bool_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let u64_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let ref_str = TypeId(5);
+    let rs_ty = TypeId(6);
+    let color_ty = TypeId(7);
+    let ref_color = TypeId(8);
+    let lit_ty = TypeId(9);
+    let ref_lit = TypeId(10);
+    let tok_ty = TypeId(11);
+    let ref_tok = TypeId(12);
+    let hm_color = TypeId(13);
+    let hm_lit = TypeId(14);
+    let ref_hm_lit = TypeId(15);
+    let mut_hm_lit = TypeId(16);
+    let hm_tok = TypeId(17);
+    let ref_hm_tok = TypeId(18);
+    let mut_hm_tok = TypeId(19);
+    let opt_u32 = TypeId(20);
+    let ref_u32 = TypeId(21);
+    let opt_ref_u32 = TypeId(22);
+
+    interns.types.insert(mk_desc(1, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    let mut str_d = mk_desc(4, TypeKind::Str, 0, false);
+    str_d.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN);
+    interns.types.insert(str_d);
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+
+    // Fieldless `StructuralEqEnum` (`Color`) with `IntTag { fieldless: true }` -> Tier-1 `U32`.
+    let mut color_js = JsFacts::plain(color_ty);
+    color_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
+    interns.types.insert(TypeDescriptor {
+        id: color_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 7,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_red,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_green,
+                        logical_discr: 1,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_blue,
+                        logical_discr: 2,
+                        fields: IndexVec::new(),
+                    },
+                ]),
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::None,
+                    structural_eq: true,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(1, nz1),
+        js: color_js,
+    });
+    interns
+        .types
+        .set_specialized_enum_repr(color_ty, SpecializedEnumRepr::IntTag { fieldless: true });
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Reference {
+            pointee: color_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+
+    // Type-disjoint `SimpleTaggedEnum` (`Literal { Undefined, Null, Boolean(bool), Number(u64), Text(&str) }`).
+    let mut lit_js = JsFacts::plain(lit_ty);
+    lit_js.is_indirect = true;
+    lit_js.needs_clone = true;
+    lit_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: lit_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 9,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_undef,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_null,
+                        logical_discr: 1,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_bool_v,
+                        logical_discr: 2,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: bool_ty,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_num_v,
+                        logical_discr: 3,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: u64_ty,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_text_v,
+                        logical_discr: 4,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: ref_str,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::None,
+                    structural_eq: true,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(16, nz8),
+        js: lit_js,
+    });
+    interns
+        .types
+        .set_specialized_enum_repr(lit_ty, SpecializedEnumRepr::IntTag { fieldless: false });
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Reference {
+            pointee: lit_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+
+    // Non-type-disjoint `SimpleTaggedEnum` (`Tok { Ident(&str), Lit(&str), Empty }`) -> prefixed strings.
+    let mut tok_js = JsFacts::plain(tok_ty);
+    tok_js.is_indirect = true;
+    tok_js.needs_clone = true;
+    tok_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: tok_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 11,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_ident_v,
+                        logical_discr: 0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: ref_str,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_lit_v,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: ref_str,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_empty_v,
+                        logical_discr: 2,
+                        fields: IndexVec::new(),
+                    },
+                ]),
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::None,
+                    structural_eq: true,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(16, nz4),
+        js: tok_js,
+    });
+    interns.types.insert(mk_desc(
+        12,
+        TypeKind::Reference {
+            pointee: tok_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+
+    let mk_hm = |id: u128, k: TypeId, v: TypeId| {
+        mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: id as u64,
+                },
+                args: vec![k, v, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        )
+    };
+    interns.types.insert(mk_hm(13, color_ty, u32_ty));
+    interns.types.insert(mk_hm(14, lit_ty, u32_ty));
+    interns.types.insert(mk_desc(
+        15,
+        TypeKind::Reference {
+            pointee: hm_lit,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Reference {
+            pointee: hm_lit,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_hm(17, tok_ty, u32_ty));
+    interns.types.insert(mk_desc(
+        18,
+        TypeKind::Reference {
+            pointee: hm_tok,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        19,
+        TypeKind::Reference {
+            pointee: hm_tok,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        21,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    let mk_opt = |id: TypeId, payload: TypeId| {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id.0 as u64,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js,
+        }
+    };
+    interns.types.insert(mk_opt(opt_u32, u32_ty));
+    interns.types.insert(mk_opt(opt_ref_u32, ref_u32));
+
+    // 1. Fieldless `StructuralEqEnum` classifies into Tier-1 `U32` int-map.
+    let color_t1 = classify_tier1_layout_with_proofs(
+        &interns.types,
+        &interns,
+        NativeCollectionKind::StdHashMap,
+        hm_color,
+        false,
+        &MapProofs::default(),
+    )
+    .expect("fieldless StructuralEqEnum must classify as Tier-1 U32 map");
+    assert_eq!(color_t1.key, Tier1KeyKind::U32);
+    assert!(!color_t1.key_is_bool);
+    assert_eq!(color_t1.val, Tier1ValKind::Typed(TypedArrayKind::U32));
+    assert!(
+        ty_is_simple_tagged_enum_key(&interns.types, &interns, lit_ty),
+        "Literal-shaped StructuralEqEnum must classify as SimpleTaggedEnum"
+    );
+    assert!(
+        ty_is_simple_tagged_enum_key(&interns.types, &interns, tok_ty),
+        "Tok-shaped StructuralEqEnum must classify as SimpleTaggedEnum"
+    );
+    let _ = ref_color;
+
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: u16::try_from(args.len()).unwrap(),
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+    let fn_js = |name: &str, rw: CollectionRewrite| {
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+    fn mk_cx<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            semantic: BodySemantic::Ordinary,
+            table: &interns.types,
+            interns,
+            sig,
+            element_glue: None,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            utf16_str_enabled: false,
+        }
+    }
+    let js_unboxed = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
+    };
+
+    // Clone must fail closed for user StructuralEqEnum keys (guards against custom `impl Clone`).
+    assert!(
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![ref_hm_lit], hm_lit)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clone,
+            js_unboxed,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .is_err(),
+        "MapOp::Clone on SimpleTaggedEnum key must fail closed"
+    );
+
+    let lit_ins = fn_js(
+        "lit_ins",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![mut_hm_lit, lit_ty, u32_ty], opt_u32)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            js_unboxed,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("Literal insert"),
+    );
+    let lit_get = fn_js(
+        "lit_get",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![ref_hm_lit, ref_lit], opt_ref_u32)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            js_unboxed,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("Literal get"),
+    );
+    assert!(
+        lit_get.contains("$nmc.TAG === 0 ? 0 : $nmc.TAG === 1 ? 1 : $nmc._0"),
+        "type-disjoint Literal key must collapse all 3 payload arms into `$nmc._0`:\n{lit_get}"
+    );
+
+    let tok_ins = fn_js(
+        "tok_ins",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![mut_hm_tok, tok_ty, u32_ty], opt_u32)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            js_unboxed,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("Tok insert"),
+    );
+    let tok_get = fn_js(
+        "tok_get",
+        rewrite_collection_with_proofs(
+            &mk_cx(&interns, &mk_sig(vec![ref_hm_tok, ref_tok], opt_ref_u32)),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            js_unboxed,
+            MapLowerConfig::default(),
+            &BTreeSet::new(),
+            &MapProofs::default(),
+        )
+        .expect("Tok get"),
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         {lit_ins}\n{lit_get}\n{tok_ins}\n{tok_get}\n\
+         const lm = new Map();\n\
+         const kUndef = {{ TAG: 0 }};\n\
+         const kNull = {{ TAG: 1 }};\n\
+         const kFalse = {{ TAG: 2, _0: false }};\n\
+         const kTrue = {{ TAG: 2, _0: true }};\n\
+         const kNum0 = {{ TAG: 3, _0: BigInt(0) }};\n\
+         const kNum1 = {{ TAG: 3, _0: BigInt(1) }};\n\
+         const kTxt0 = {{ TAG: 4, _0: '0' }};\n\
+         const kTxtProto = {{ TAG: 4, _0: '__proto__' }};\n\
+         const all = [kUndef, kNull, kFalse, kTrue, kNum0, kNum1, kTxt0, kTxtProto];\n\
+         all.forEach((k, i) => assert.strictEqual(lit_ins(lm, k, i + 10).TAG, 'None'));\n\
+         assert.strictEqual(lm.size, all.length);\n\
+         all.forEach((k, i) => {{\n\
+           const got = lit_get(lm, k);\n\
+           assert.strictEqual(got.TAG, 'Some');\n\
+           assert.strictEqual(got._0.$b[got._0.$o], i + 10);\n\
+         }});\n\
+         // Non-type-disjoint Tok (two &str variants) keeps Ident('x') !== Lit('x') !== Empty.\n\
+         const tm = new Map();\n\
+         const tIdent = {{ TAG: 'Ident', _0: 'foo' }};\n\
+         const tLit = {{ TAG: 'Lit', _0: 'foo' }};\n\
+         const tEmpty = {{ TAG: 'Empty' }};\n\
+         assert.strictEqual(tok_ins(tm, tIdent, 1).TAG, 'None');\n\
+         assert.strictEqual(tok_ins(tm, tLit, 2).TAG, 'None');\n\
+         assert.strictEqual(tok_ins(tm, tEmpty, 3).TAG, 'None');\n\
+         assert.strictEqual(tm.size, 3);\n\
+         assert.strictEqual(tok_get(tm, tIdent)._0.$b[0], 1);\n\
+         assert.strictEqual(tok_get(tm, tLit)._0.$b[0], 2);\n\
+         assert.strictEqual(tok_get(tm, tEmpty)._0.$b[0], 3);\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "structural_eq_fieldless_and_simple_tagged_enum_keys Node test failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

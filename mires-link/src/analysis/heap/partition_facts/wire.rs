@@ -641,19 +641,19 @@ fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> Wire
     let part3: WireBoxScanAccPart3 = (
         acc.dyn_unsized_by_principal
             .iter()
-            .map(|(p, v)| (pools.intern_def(*p), encode_boxed_set(v, pools)))
+            .map(|(p, v)| (pools.intern_type(*p), encode_boxed_set(v, pools)))
             .collect(),
         acc.dyn_unsized_zsts_by_principal
             .iter()
-            .map(|(p, z)| (pools.intern_def(*p), encode_tracked_zsts(z, pools)))
+            .map(|(p, z)| (pools.intern_type(*p), encode_tracked_zsts(z, pools)))
             .collect(),
         acc.dyn_unref_principals
             .iter()
-            .map(|&p| pools.intern_def(p))
+            .map(|&p| pools.intern_type(p))
             .collect(),
         acc.dyn_upcast_edges
             .iter()
-            .map(|&(a, b)| (pools.intern_def(a), pools.intern_def(b)))
+            .map(|&(a, b)| (pools.intern_type(a), pools.intern_type(b)))
             .collect(),
         acc.has_identity_only_raw_ptrs,
         encode_boxed_set(&acc.identity_map_key_ptrs, pools),
@@ -726,14 +726,14 @@ fn decode_box_acc(
         dyn_unsized: decode_boxed_set(dyn_raw, resolver)?,
         dyn_unsized_zsts: decode_tracked_zsts(dyn_zst_raw, resolver)?,
         dyn_unsized_by_principal: try_map_vec(dyn_by_p_raw, |(p, v)| {
-            Some((resolver.def(p)?, decode_boxed_set(v, resolver)?))
+            Some((resolver.ty(p)?, decode_boxed_set(v, resolver)?))
         })?,
         dyn_unsized_zsts_by_principal: try_map_vec(dyn_zsts_by_p_raw, |(p, z)| {
-            Some((resolver.def(p)?, decode_tracked_zsts(z, resolver)?))
+            Some((resolver.ty(p)?, decode_tracked_zsts(z, resolver)?))
         })?,
-        dyn_unref_principals: try_map_vec(dyn_unref_p_raw, |p| resolver.def(p))?,
+        dyn_unref_principals: try_map_vec(dyn_unref_p_raw, |p| resolver.ty(p))?,
         dyn_upcast_edges: try_map_vec(dyn_upcast_raw, |(a, b)| {
-            Some((resolver.def(a)?, resolver.def(b)?))
+            Some((resolver.ty(a)?, resolver.ty(b)?))
         })?,
         any_opaque_dyn_unref,
         has_identity_only_raw_ptrs,

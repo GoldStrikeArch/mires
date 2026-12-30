@@ -3543,3 +3543,102 @@ dataWithAddr.dealloc(buf, 16, 4);
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+#[test]
+fn bstr_of_without_producers_and_chunk_slice_without_blocks_prune_dead_machinery_in_node() {
+    let min_opts = RuntimeBundleOptions {
+        minify: true,
+        ..RuntimeBundleOptions::default()
+    };
+
+    // 1. `bstr_of` without `bstr_bytes`/`bstr_bytes_const`/`bstr_utf8_bytes` specializes to
+    //    `len === 0 ? "" : _bstr_units(buf, off, len)` and prunes `_bstr_src_tbl` + `new Array(8)`.
+    let bstr_min = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["bstr_of"]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit bstr_of alone");
+    assert!(
+        !bstr_min.names.iter().any(|n| n == "_bstr_src_tbl"),
+        "bstr_of without producers must prune _bstr_src_tbl: {:?}",
+        bstr_min.names
+    );
+    assert!(
+        !bstr_min.source.contains("new Array(8)"),
+        "bstr_of without producers must not emit dead ring-buffer allocation:\n{}",
+        bstr_min.source
+    );
+
+    // 2. Negative control: `bstr_of` WITH `bstr_bytes` keeps `_bstr_src_tbl`.
+    let bstr_with_bytes = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["bstr_of", "bstr_bytes"]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit bstr_of + bstr_bytes");
+    assert!(
+        bstr_with_bytes.names.iter().any(|n| n == "_bstr_src_tbl"),
+        "bstr_of with bstr_bytes must keep _bstr_src_tbl: {:?}",
+        bstr_with_bytes.names
+    );
+
+    // 3. `chunk_slice` + `slice_from_parts` without `_blocks` folds `_blk_get(...)` -> `undefined`,
+    //    drops `_blk_get` from the emitted shim, and removes dead `|| (byte !== undefined && (false))`.
+    let chunk_min = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["chunk_slice", "slice_from_parts"]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit chunk_slice + slice_from_parts");
+    assert!(
+        !chunk_min.names.iter().any(|n| n == "_blk_get"),
+        "chunk_slice without _blocks must fold and prune _blk_get: {:?}",
+        chunk_min.names
+    );
+    assert!(
+        !chunk_min.source.contains("&& (false)") && !chunk_min.source.contains("&&(false)"),
+        "slice_from_parts must not retain dead `&&(false)` conjunct:\n{}",
+        chunk_min.source
+    );
+
+    let dir = temp_dir("bstr-of-and-chunk-slice-elision");
+    fs::write(dir.join("bstr_min.mjs"), &bstr_min.source).expect("write bstr_min.mjs");
+    fs::write(dir.join("chunk_min.mjs"), &chunk_min.source).expect("write chunk_min.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        r#"
+import * as bstrMin from './bstr_min.mjs';
+import * as chunkMin from './chunk_min.mjs';
+
+const bytes = new Uint8Array([104, 101, 108, 108, 111]);
+if (bstrMin.bstr_of(bytes, 0, 5) !== 'hello') throw new Error('bstr_of hello failed');
+if (bstrMin.bstr_of(bytes, 1, 3) !== 'ell') throw new Error('bstr_of slice failed');
+if (bstrMin.bstr_of(null, 0, 0) !== '') throw new Error('bstr_of empty failed');
+
+const u16 = new Uint16Array([10, 20, 30, 40]);
+const sfp = chunkMin.slice_from_parts({ $b: u16, $o: 0 }, 4);
+if (sfp.$b !== u16 || sfp.$l !== 4) throw new Error('slice_from_parts failed');
+const chunks = chunkMin.chunk_slice({ $b: u16, $o: 0 }, 2, 2);
+if (chunks.$l !== 2 || chunks.$b[0][0] !== 10 || chunks.$b[0][1] !== 20 || chunks.$b[1][0] !== 30 || chunks.$b[1][1] !== 40) {
+  throw new Error('chunk_slice failed');
+}
+"#,
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node bstr_of/chunk_slice elision check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

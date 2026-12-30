@@ -315,6 +315,11 @@ impl CopyBufs<'_> {
         } else {
             jsast::binary(BinOp::Add, self.soff.clone(), self.n.clone())
         };
+        let copy_within = jsast::expr_stmt(jsast::method_call(
+            self.db.clone(),
+            "copyWithin",
+            vec![self.doff.clone(), self.soff.clone(), end.clone()],
+        ));
         let sub = jsast::method_call(self.sb.clone(), "subarray", vec![self.soff.clone(), end]);
         let src_view = if is_zero_expr(self.soff) {
             jsast::cond(
@@ -329,11 +334,16 @@ impl CopyBufs<'_> {
         } else {
             sub
         };
-        jsast::expr_stmt(jsast::method_call(
+        let set_stmt = jsast::expr_stmt(jsast::method_call(
             self.db.clone(),
             "set",
             vec![src_view, self.doff.clone()],
-        ))
+        ));
+        jsast::if_else(
+            jsast::binary(BinOp::StrictEq, self.db.clone(), self.sb.clone()),
+            vec![copy_within],
+            vec![set_stmt],
+        )
     }
 }
 
@@ -478,6 +488,11 @@ pub(super) fn emit_typed_array_bulk_set(
     } else {
         jsast::binary(BinOp::Add, soff.clone(), n.clone())
     };
+    let copy_within = jsast::expr_stmt(jsast::method_call(
+        db.clone(),
+        "copyWithin",
+        vec![doff.clone(), soff.clone(), end.clone()],
+    ));
     let sub = jsast::method_call(sb.clone(), "subarray", vec![soff.clone(), end]);
     let full_cond = if is_zero_expr(soff) {
         jsast::binary(
@@ -497,11 +512,16 @@ pub(super) fn emit_typed_array_bulk_set(
         )
     };
     let src_view = jsast::cond(full_cond, sb.clone(), sub);
-    jsast::expr_stmt(jsast::method_call(
+    let set_stmt = jsast::expr_stmt(jsast::method_call(
         db.clone(),
         "set",
         vec![src_view, doff.clone()],
-    ))
+    ));
+    jsast::if_else(
+        jsast::binary(BinOp::StrictEq, db.clone(), sb.clone()),
+        vec![copy_within],
+        vec![set_stmt],
+    )
 }
 
 pub(super) fn add_const_off(base: &Expr, k: u32) -> Expr {

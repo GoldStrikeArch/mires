@@ -38847,3 +38847,587 @@ fn pointee_slots_are_immutable_and_raw_ptr_provenance_handle_evicted_and_summary
         "EvictedFn caller with raw address must fall back to Tier-1: {unsafe_cfg:?}"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs synthetic MIR bodies verifying inlined remove_dense_entry_at + CopyForDeref retain extraction and fail-closed rejection"
+)]
+fn extract_inlined_retain_key_pred_handles_inlined_remove_dense_entry_at_and_copy_for_deref() {
+    use mires_object::jir::semantic::{
+        AssertMessage, BasicBlock, BinaryOp, BlockId, BorrowKind, Call, CallSemantic, Callee,
+        Constant, DirectItemRef, Local, LocalId, LocalRole, Operand, OperandKind, Place,
+        Projection, Rvalue, Statement, StatementKind, Terminator, UnaryOp, Unwind,
+    };
+
+    let mut interns = Interns::new();
+    let std_crate = 7u64;
+    let alloc_crate = 8u64;
+    let user_crate = 9u64;
+
+    let s_hm = interns.intern_str("HashMap");
+    let s_vec = interns.intern_str("Vec");
+    let s_keys = interns.intern_str("keys");
+    let s_vals = interns.intern_str("vals");
+    let p_vec_len = interns.intern_str("alloc::vec::Vec::len");
+    let p_vec_deref =
+        interns.intern_str("<alloc::vec::Vec<u32> as core::ops::deref::Deref>::deref");
+    let p_find_slot = interns.intern_str("mires_std::collections::hash_map::find_slot_for_entry");
+    let p_remove_at = interns.intern_str("mires_std::collections::hash_map::remove_at");
+    let p_drop = interns.intern_str("core::mem::drop");
+    let p_user_bad = interns.intern_str("my_crate::side_effect");
+
+    let unit = TypeId(1);
+    let u32_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let ref_u32 = TypeId(4);
+    let vec_u32 = TypeId(5);
+    let ref_vec_u32 = TypeId(6);
+    let slice_u32 = TypeId(7);
+    let ref_slice_u32 = TypeId(8);
+    let hm_ty = TypeId(9);
+    let mut_hm = TypeId(10);
+    let f_ty = TypeId(11);
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+    let _ = mk_ref(&mut interns, 4, u32_ty, false);
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: alloc_crate,
+                local_hash: 5,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    ));
+    let _ = mk_ref(&mut interns, 6, vec_u32, false);
+    let mut slice_d = mk_desc(7, TypeKind::Slice(u32_ty), 0, false);
+    slice_d.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap());
+    interns.types.insert(slice_d);
+    let _ = mk_ref(&mut interns, 8, slice_u32, false);
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 9,
+            },
+            args: vec![u32_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_hm,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_keys),
+                        ty: vec_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_vals),
+                        ty: vec_u32,
+                        offset: 12,
+                    },
+                ]),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    ));
+    let _ = mk_ref(&mut interns, 10, hm_ty, true);
+    // Closure `{ _0: &u32 }` (models `|&col, _| col < cols` capturing `&cols`).
+    interns.types.insert(mk_desc(
+        11,
+        TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: user_crate,
+                local_hash: 11,
+            },
+            upvars: vec![ref_u32],
+            fn_pointer_shim: None,
+        },
+        4,
+        true,
+    ));
+
+    let mk_direct_ref = |interns: &mut Interns, crate_id: u64, h: u64, name: &str| DirectItemRef {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash: h,
+            },
+            instantiation: u128::from(h),
+        },
+        link_name: interns.intern_str(name),
+    };
+    let r_vlen = mk_direct_ref(&mut interns, alloc_crate, 920, "vec_len");
+    let r_vderef = mk_direct_ref(&mut interns, alloc_crate, 921, "vec_deref");
+    let r_find = mk_direct_ref(&mut interns, std_crate, 922, "find_slot_for_entry");
+    let r_rmat = mk_direct_ref(&mut interns, std_crate, 923, "remove_at");
+    let r_drop = mk_direct_ref(&mut interns, 1, 924, "mem_drop");
+    let r_bad = mk_direct_ref(&mut interns, user_crate, 925, "user_bad");
+
+    let mut table = BTreeMap::new();
+    for spec in [
+        ItemPathSpec {
+            name: "vec_len",
+            crate_id: alloc_crate,
+            id_hash: 920,
+            debug_path: "alloc::vec::Vec::len",
+            path_id: p_vec_len,
+            semantic: BodySemantic::Ordinary,
+            sig: mk_sig(vec![ref_vec_u32], u32_ty),
+            refs: vec![],
+            root: false,
+        },
+        ItemPathSpec {
+            name: "vec_deref",
+            crate_id: alloc_crate,
+            id_hash: 921,
+            debug_path: "<alloc::vec::Vec<u32> as core::ops::deref::Deref>::deref",
+            path_id: p_vec_deref,
+            semantic: BodySemantic::Ordinary,
+            sig: mk_sig(vec![ref_vec_u32], ref_slice_u32),
+            refs: vec![],
+            root: false,
+        },
+        ItemPathSpec {
+            name: "find_slot_for_entry",
+            crate_id: std_crate,
+            id_hash: 922,
+            debug_path: "mires_std::collections::hash_map::find_slot_for_entry",
+            path_id: p_find_slot,
+            semantic: BodySemantic::Ordinary,
+            sig: mk_sig(vec![u32_ty], u32_ty),
+            refs: vec![],
+            root: false,
+        },
+        ItemPathSpec {
+            name: "remove_at",
+            crate_id: std_crate,
+            id_hash: 923,
+            debug_path: "mires_std::collections::hash_map::remove_at",
+            path_id: p_remove_at,
+            semantic: BodySemantic::Ordinary,
+            sig: mk_sig(vec![mut_hm, u32_ty], unit),
+            refs: vec![],
+            root: false,
+        },
+        ItemPathSpec {
+            name: "mem_drop",
+            crate_id: 1,
+            id_hash: 924,
+            debug_path: "core::mem::drop",
+            path_id: p_drop,
+            semantic: BodySemantic::Ordinary,
+            sig: mk_sig(vec![unit], unit),
+            refs: vec![],
+            root: false,
+        },
+        ItemPathSpec {
+            name: "user_bad",
+            crate_id: user_crate,
+            id_hash: 925,
+            debug_path: "my_crate::side_effect",
+            path_id: p_user_bad,
+            semantic: BodySemantic::Ordinary,
+            sig: mk_sig(vec![], unit),
+            refs: vec![],
+            root: false,
+        },
+    ] {
+        let it = mk_item_with_path(&interns, spec);
+        table.insert(it.name.clone(), it);
+    }
+
+    let mk_place = |local: u32, projection: Vec<Projection>, ty: TypeId| Place {
+        local: LocalId(local),
+        projection,
+        ty,
+    };
+    let mk_l = |role: LocalRole, ty: TypeId| Local { role, ty };
+    let locals = IndexVec::from(vec![
+        mk_l(LocalRole::Return, unit),             // _0
+        mk_l(LocalRole::Argument, mut_hm),         // _1 self
+        mk_l(LocalRole::Argument, f_ty),           // _2 f: Closure(&u32)
+        mk_l(LocalRole::Temporary, u32_ty),        // _3 i
+        mk_l(LocalRole::Temporary, ref_u32),       // _4 hoisted CopyForDeref(f.0)
+        mk_l(LocalRole::Temporary, ref_vec_u32),   // _5 &self.keys
+        mk_l(LocalRole::Temporary, u32_ty),        // _6 len
+        mk_l(LocalRole::Temporary, bool_ty),       // _7 i < len
+        mk_l(LocalRole::Temporary, ref_slice_u32), // _8 keys_slice
+        mk_l(LocalRole::Temporary, u32_ty),        // _9 k_len
+        mk_l(LocalRole::Temporary, bool_ty),       // _10 k_ok
+        mk_l(LocalRole::Temporary, u32_ty),        // _11 k_val
+        mk_l(LocalRole::Temporary, u32_ty),        // _12 cols (*_4)
+        mk_l(LocalRole::Temporary, bool_ty),       // _13 pred
+        mk_l(LocalRole::Temporary, u32_ty),        // _14 slot_idx
+    ]);
+
+    let build_body = |remove_callee: DirectItemRef| {
+        let blocks = IndexVec::from(vec![
+            // bb0: i = 0; _4 = CopyForDeref(_2.0); goto bb1
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(3, vec![], u32_ty),
+                            value: Rvalue::Use(Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: 0,
+                                    width: IntWidth::W32,
+                                }),
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(4, vec![], ref_u32),
+                            value: Rvalue::CopyForDeref(mk_place(
+                                2,
+                                vec![Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: ref_u32,
+                                }],
+                                ref_u32,
+                            )),
+                        },
+                    },
+                ],
+                terminator: Terminator::Goto(BlockId(1)),
+            },
+            // bb1 (loop_hdr): Ordinary Vec::len(&self.keys) -> bb2
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: mk_place(5, vec![], ref_vec_u32),
+                        value: Rvalue::Reference {
+                            kind: BorrowKind::Shared,
+                            place: mk_place(
+                                1,
+                                vec![
+                                    Projection::Deref,
+                                    Projection::Field {
+                                        field: FieldIdx(0),
+                                        ty: vec_u32,
+                                    },
+                                ],
+                                vec_u32,
+                            ),
+                        },
+                    },
+                }],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(r_vlen),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: ref_vec_u32,
+                        kind: OperandKind::Copy(mk_place(5, vec![], ref_vec_u32)),
+                    }],
+                    destination: mk_place(6, vec![], u32_ty),
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            // bb2: switch(i < len, 0 => bb9 exit, otherwise => bb3)
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: mk_place(7, vec![], bool_ty),
+                        value: Rvalue::Binary {
+                            op: BinaryOp::Lt,
+                            left: Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Copy(mk_place(3, vec![], u32_ty)),
+                            },
+                            right: Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Copy(mk_place(6, vec![], u32_ty)),
+                            },
+                        },
+                    },
+                }],
+                terminator: Terminator::Switch {
+                    discriminant: Operand {
+                        ty: bool_ty,
+                        kind: OperandKind::Copy(mk_place(7, vec![], bool_ty)),
+                    },
+                    targets: vec![(0, BlockId(9))],
+                    otherwise: BlockId(3),
+                },
+            },
+            // bb3 (body_start): Ordinary Vec::deref(&self.keys) -> bb4
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(r_vderef),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: ref_vec_u32,
+                        kind: OperandKind::Copy(mk_place(5, vec![], ref_vec_u32)),
+                    }],
+                    destination: mk_place(8, vec![], ref_slice_u32),
+                    target: Some(BlockId(4)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            // bb4: bounds check -> bb5
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(9, vec![], u32_ty),
+                            value: Rvalue::Unary {
+                                op: UnaryOp::PtrMetadata,
+                                value: Operand {
+                                    ty: ref_slice_u32,
+                                    kind: OperandKind::Copy(mk_place(8, vec![], ref_slice_u32)),
+                                },
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(10, vec![], bool_ty),
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand {
+                                    ty: u32_ty,
+                                    kind: OperandKind::Copy(mk_place(3, vec![], u32_ty)),
+                                },
+                                right: Operand {
+                                    ty: u32_ty,
+                                    kind: OperandKind::Copy(mk_place(9, vec![], u32_ty)),
+                                },
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Assert {
+                    condition: Operand {
+                        ty: bool_ty,
+                        kind: OperandKind::Copy(mk_place(10, vec![], bool_ty)),
+                    },
+                    expected: true,
+                    message: AssertMessage::BoundsCheck {
+                        length: Operand {
+                            ty: u32_ty,
+                            kind: OperandKind::Copy(mk_place(9, vec![], u32_ty)),
+                        },
+                        index: Operand {
+                            ty: u32_ty,
+                            kind: OperandKind::Copy(mk_place(3, vec![], u32_ty)),
+                        },
+                    },
+                    target: BlockId(5),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                },
+            },
+            // bb5 (pred_bb): _11 = (*_8)[i]; _12 = *_4; _13 = _11 < _12; switch -> bb6(keep) / bb7(remove)
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(11, vec![], u32_ty),
+                            value: Rvalue::Use(Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Copy(mk_place(
+                                    8,
+                                    vec![Projection::Deref, Projection::Index(LocalId(3))],
+                                    u32_ty,
+                                )),
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(12, vec![], u32_ty),
+                            value: Rvalue::Use(Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Copy(mk_place(
+                                    4,
+                                    vec![Projection::Deref],
+                                    u32_ty,
+                                )),
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: mk_place(13, vec![], bool_ty),
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: Operand {
+                                    ty: u32_ty,
+                                    kind: OperandKind::Copy(mk_place(11, vec![], u32_ty)),
+                                },
+                                right: Operand {
+                                    ty: u32_ty,
+                                    kind: OperandKind::Copy(mk_place(12, vec![], u32_ty)),
+                                },
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Switch {
+                    discriminant: Operand {
+                        ty: bool_ty,
+                        kind: OperandKind::Copy(mk_place(13, vec![], bool_ty)),
+                    },
+                    targets: vec![(0, BlockId(7))],
+                    otherwise: BlockId(6),
+                },
+            },
+            // bb6 (keep_bb): i = i + 1; goto bb1
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: mk_place(3, vec![], u32_ty),
+                        value: Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Copy(mk_place(3, vec![], u32_ty)),
+                            },
+                            right: Operand {
+                                ty: u32_ty,
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: 1,
+                                    width: IntWidth::W32,
+                                }),
+                            },
+                        },
+                    },
+                }],
+                terminator: Terminator::Goto(BlockId(1)),
+            },
+            // bb7 (inlined remove_bb): find_slot_for_entry -> bb8
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(r_find),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: u32_ty,
+                        kind: OperandKind::Copy(mk_place(3, vec![], u32_ty)),
+                    }],
+                    destination: mk_place(14, vec![], u32_ty),
+                    target: Some(BlockId(8)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            // bb8: remove_at (or user_bad in negative test) -> bb10
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(remove_callee),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![
+                        Operand {
+                            ty: mut_hm,
+                            kind: OperandKind::Copy(mk_place(1, vec![], mut_hm)),
+                        },
+                        Operand {
+                            ty: u32_ty,
+                            kind: OperandKind::Copy(mk_place(3, vec![], u32_ty)),
+                        },
+                    ],
+                    destination: mk_place(0, vec![], unit),
+                    target: Some(BlockId(10)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            // bb9 (exit_bb): return
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+            // bb10: core::mem::drop -> bb1 (loop_hdr)
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(r_drop),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: mk_place(0, vec![], unit),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+        ]);
+        FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 999,
+                },
+                instantiation: 999,
+            },
+            locals: locals.clone(),
+            blocks,
+            semantic: BodySemantic::Ordinary,
+            signature: mk_sig(vec![mut_hm, f_ty], unit),
+        }
+    };
+
+    let good_body = build_body(r_rmat);
+    let pred = extract_inlined_retain_key_pred(&good_body, &interns, &table, u32_ty, f_ty)
+        .expect("inlined remove_dense_entry_at (find_slot_for_entry + remove_at + drop) with CopyForDeref must extract");
+    assert!(
+        matches!(pred, InlinedRetainExpr::Binary { op: BinOp::Lt, .. }),
+        "extracted predicate must be `k < *f._0`: {pred:?}"
+    );
+
+    let bad_body = build_body(r_bad);
+    assert!(
+        extract_inlined_retain_key_pred(&bad_body, &interns, &table, u32_ty, f_ty).is_none(),
+        "untrusted call inside remove_bb region must fail closed"
+    );
+}

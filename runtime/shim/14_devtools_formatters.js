@@ -930,7 +930,7 @@ globalThis.__rt._install_devtools_formatters = (() => {
           if (hasOwn.call(slot, "$bo")) list.push(bodyItem("byteOffset", slot.$bo, cfg));
           if (hasOwn.call(slot, "$s")) list.push(bodyItem("scale", slot.$s, cfg));
           if (hasOwn.call(slot, "$w")) list.push(bodyItem("window", slot.$w, cfg));
-          if (hasOwn.call(slot, "$es")) list.push(bodyItem("elemSize", slot.$es, cfg));
+          if (hasOwn.call(slot, "$es") && slot.$es !== undefined) list.push(bodyItem("elemSize", slot.$es, cfg));
           if (hasOwn.call(slot, "$sk")) list.push(bodyItem("scalarKind", slot.$sk, cfg));
           if (hasOwn.call(slot, "$f")) list.push(bodyTextItem("ownedField", STYLE_NUM, "true"));
           if (slot.$b !== null && typeof slot.$b === "object") {

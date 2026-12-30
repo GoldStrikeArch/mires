@@ -1449,7 +1449,7 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
             }
         }
 
-        OpKind::Cast { kind, from, to, .. } => {
+        OpKind::Cast { v, kind, from, to } => {
             if !is_cse_result_ty(table, res_def) {
                 return false;
             }
@@ -1462,32 +1462,69 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
                 CastKind::Transmute | CastKind::PtrToPtr
                     if is_pure_str_to_bytes_cast(table, *kind, *from, *to) =>
                 {
-                    true
+                    is_guaranteed_exec
+                        || value_slot_is_non_null_ref(
+                            func,
+                            cfg,
+                            defs,
+                            ctx.entry_params,
+                            dom_anchor,
+                            *v,
+                            &[],
+                            0,
+                        )
                 }
                 CastKind::Transmute if is_pure_int_transmute(table, *kind, *from, *to) => true,
                 _ => false,
             }
         }
 
-        OpKind::SliceView { .. } => {
+        OpKind::SliceView { ptr, .. } => {
             res_def.carrier == Carrier::Baseline
                 && is_cse_result_ty(table, res_def)
                 && !matches!(
                     peeled_desc(table, res_def.ty).map(|d| &d.kind),
                     Some(TypeKind::Reference { mutable: true, .. })
                 )
+                && (is_guaranteed_exec
+                    || value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        ctx.entry_params,
+                        dom_anchor,
+                        *ptr,
+                        &[],
+                        0,
+                    ))
         }
 
         OpKind::Intrinsic { .. }
             if super::slice_forward::slice_view_parts(table, interns, &op.kind, res_def.ty)
                 .is_some() =>
         {
+            let Some((ptr, _)) =
+                super::slice_forward::slice_view_parts(table, interns, &op.kind, res_def.ty)
+            else {
+                return false;
+            };
             res_def.carrier == Carrier::Baseline
                 && is_cse_result_ty(table, res_def)
                 && !matches!(
                     peeled_desc(table, res_def.ty).map(|d| &d.kind),
                     Some(TypeKind::Reference { mutable: true, .. })
                 )
+                && (is_guaranteed_exec
+                    || value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        ctx.entry_params,
+                        dom_anchor,
+                        ptr,
+                        &[],
+                        0,
+                    ))
         }
 
         OpKind::Field {

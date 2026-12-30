@@ -96,15 +96,12 @@ fn keyword_allows_regex(ident: &str) -> bool {
             | "in"
             | "instanceof"
             | "new"
-            | "of"
             | "await"
             | "yield"
             | "else"
             | "do"
             | "export"
             | "default"
-            | "from"
-            | "as"
     )
 }
 
@@ -2774,6 +2771,150 @@ fn collect_cjs_reexported_require_names(
     }
 }
 
+/// Matches a pure transpiler-emitted forwarding getter body `{ return IDENT(.IDENT|[STR])?;? }`
+/// (the safe subset matching Node's `cjs-module-lexer`), rejecting throwing or side-effecting getters.
+fn is_pure_forwarding_return_body(cursor: &mut JsTokenCursor<'_>) -> bool {
+    if !matches!(cursor.next_token(), Some(JsToken::Punct(b'{'))) {
+        return false;
+    }
+    if !matches!(cursor.next_token(), Some(JsToken::Ident("return"))) {
+        return false;
+    }
+    if !matches!(cursor.next_token(), Some(JsToken::Ident(_))) {
+        return false;
+    }
+    let mut next = cursor.next_token();
+    if matches!(next, Some(JsToken::Punct(b'.'))) {
+        if !matches!(cursor.next_token(), Some(JsToken::Ident(_))) {
+            return false;
+        }
+        next = cursor.next_token();
+    } else if matches!(next, Some(JsToken::Punct(b'['))) {
+        if !matches!(cursor.next_token(), Some(JsToken::String { .. })) {
+            return false;
+        }
+        if !matches!(cursor.next_token(), Some(JsToken::Punct(b']'))) {
+            return false;
+        }
+        next = cursor.next_token();
+    }
+    if matches!(next, Some(JsToken::Punct(b';'))) {
+        next = cursor.next_token();
+    }
+    matches!(next, Some(JsToken::Punct(b'}')))
+}
+
+fn is_pure_forwarding_getter_value(cursor: &mut JsTokenCursor<'_>) -> bool {
+    match cursor.next_token() {
+        Some(JsToken::Ident("function")) => {
+            let tok = cursor.next_token();
+            let open_paren = match tok {
+                Some(JsToken::Ident(_)) => cursor.next_token(),
+                other => other,
+            };
+            matches!(open_paren, Some(JsToken::Punct(b'(')))
+                && matches!(cursor.next_token(), Some(JsToken::Punct(b')')))
+                && is_pure_forwarding_return_body(cursor)
+        }
+        Some(JsToken::Punct(b'(')) => {
+            if !matches!(cursor.next_token(), Some(JsToken::Punct(b')')))
+                || !matches!(cursor.next_token(), Some(JsToken::Punct(b'=')))
+                || !matches!(cursor.next_token(), Some(JsToken::Punct(b'>')))
+            {
+                return false;
+            }
+            let mut body_peek = cursor.clone();
+            if matches!(body_peek.next_token(), Some(JsToken::Punct(b'{'))) {
+                return is_pure_forwarding_return_body(cursor);
+            }
+            if !matches!(cursor.next_token(), Some(JsToken::Ident(_))) {
+                return false;
+            }
+            let mut next = cursor.next_token();
+            if matches!(next, Some(JsToken::Punct(b'.'))) {
+                if !matches!(cursor.next_token(), Some(JsToken::Ident(_))) {
+                    return false;
+                }
+                next = cursor.next_token();
+            } else if matches!(next, Some(JsToken::Punct(b'['))) {
+                if !matches!(cursor.next_token(), Some(JsToken::String { .. })) {
+                    return false;
+                }
+                if !matches!(cursor.next_token(), Some(JsToken::Punct(b']'))) {
+                    return false;
+                }
+                next = cursor.next_token();
+            }
+            matches!(next, Some(JsToken::Punct(b',' | b'}')))
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a property descriptor object literal (positioned just after `{`) passed to
+/// `Object.defineProperty` / `Object.defineProperties` is safe to eagerly read in an ESM facade:
+/// either a plain data descriptor (`value:` with no `get`/`set`) or a pure transpiler-emitted
+/// forwarding getter with no `set`.
+fn is_safe_cjs_property_descriptor(src: &str, cursor: &mut JsTokenCursor<'_>) -> bool {
+    let mut depth = 0usize;
+    let mut expect_key = true;
+    let mut has_value = false;
+    let mut has_get = false;
+    let mut has_unsafe_get = false;
+    let mut has_set = false;
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'}') if depth == 0 => break,
+            JsToken::Punct(b'{' | b'(' | b'[') => {
+                depth += 1;
+                expect_key = false;
+            }
+            JsToken::Punct(b'}' | b')' | b']') => {
+                depth = depth.saturating_sub(1);
+            }
+            JsToken::Punct(b',') if depth == 0 => {
+                expect_key = true;
+            }
+            _ if depth == 0 && expect_key => {
+                let key_name = match tok {
+                    JsToken::Ident(id) => Some(id.to_owned()),
+                    JsToken::String { start, end } => decode_js_string_literal(&src[start..end]),
+                    _ => None,
+                };
+                if let Some(key) = key_name {
+                    let mut peek = cursor.clone();
+                    match (key.as_str(), peek.next_token()) {
+                        ("value", Some(JsToken::Punct(b':'))) => has_value = true,
+                        ("set", Some(JsToken::Punct(b':' | b'('))) => has_set = true,
+                        ("get", Some(JsToken::Punct(b'('))) => {
+                            has_get = true;
+                            if !(matches!(peek.next_token(), Some(JsToken::Punct(b')')))
+                                && is_pure_forwarding_return_body(&mut peek))
+                            {
+                                has_unsafe_get = true;
+                            }
+                        }
+                        ("get", Some(JsToken::Punct(b':'))) => {
+                            has_get = true;
+                            if !is_pure_forwarding_getter_value(&mut peek) {
+                                has_unsafe_get = true;
+                            }
+                        }
+                        ("get", _) => {
+                            has_get = true;
+                            has_unsafe_get = true;
+                        }
+                        _ => {}
+                    }
+                }
+                expect_key = false;
+            }
+            _ => {}
+        }
+    }
+    (has_value && !has_get && !has_set) || (has_get && !has_unsafe_get && !has_set)
+}
+
 fn extract_static_cjs_export_names_inner(
     src: &str,
     source_path: Option<&Path>,
@@ -2786,6 +2927,31 @@ fn extract_static_cjs_export_names_inner(
     let mut prev_is_dot = false;
 
     while let Some(tok) = cursor.next_token() {
+        // Handle TypeScript `__exportStar(require("./sub"), exports)` and `tslib_1.__exportStar(...)`.
+        if matches!(tok, JsToken::Ident("__exportStar")) {
+            let mut look = cursor.clone();
+            if matches!(look.next_token(), Some(JsToken::Punct(b'(')))
+                && matches!(look.next_token(), Some(JsToken::Ident("require")))
+            {
+                if let Some(spec) = read_cjs_require_specifier(src, &mut look) {
+                    if matches!(look.next_token(), Some(JsToken::Punct(b',')))
+                        && cursor_matches_exports_target(&mut look)
+                        && matches!(look.next_token(), Some(JsToken::Punct(b')')))
+                    {
+                        collect_cjs_reexported_require_names(
+                            &spec,
+                            source_path,
+                            allowed_roots,
+                            visited,
+                            depth,
+                            names,
+                        );
+                    }
+                }
+            }
+            prev_is_dot = false;
+            continue;
+        }
         match tok {
             JsToken::Ident("exports") if !prev_is_dot => {
                 let mut look = cursor.clone();
@@ -2852,8 +3018,15 @@ fn extract_static_cjs_export_names_inner(
                                 && matches!(look.next_token(), Some(JsToken::Punct(b',')))
                             {
                                 if let Some(JsToken::String { start, end }) = look.next_token() {
-                                    if let Some(key) = decode_js_string_literal(&src[start..end]) {
-                                        push_cjs_export_name(names, key);
+                                    if matches!(look.next_token(), Some(JsToken::Punct(b',')))
+                                        && matches!(look.next_token(), Some(JsToken::Punct(b'{')))
+                                        && is_safe_cjs_property_descriptor(src, &mut look)
+                                    {
+                                        if let Some(key) =
+                                            decode_js_string_literal(&src[start..end])
+                                        {
+                                            push_cjs_export_name(names, key);
+                                        }
                                     }
                                 }
                             }
@@ -2872,6 +3045,7 @@ fn extract_static_cjs_export_names_inner(
                                     visited,
                                     depth,
                                     names,
+                                    true,
                                 );
                             }
                         }
@@ -2920,6 +3094,7 @@ fn collect_cjs_export_rhs_expr(
                 visited,
                 depth,
                 names,
+                false,
             );
         }
         Some(JsToken::Ident("require")) => {
@@ -2988,6 +3163,7 @@ fn collect_cjs_assign_sources(
                     visited,
                     depth,
                     names,
+                    false,
                 );
                 at_arg_start = false;
             }
@@ -3011,6 +3187,10 @@ fn collect_cjs_assign_sources(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CJS object-literal key scanner threads source, cursor, re-export traversal state, and defineProperties mode"
+)]
 fn collect_cjs_object_literal_keys(
     src: &str,
     cursor: &mut JsTokenCursor<'_>,
@@ -3019,6 +3199,7 @@ fn collect_cjs_object_literal_keys(
     visited: &mut BTreeSet<PathBuf>,
     depth: usize,
     names: &mut BTreeSet<String>,
+    is_define_properties: bool,
 ) {
     let mut brace_depth = 0usize;
     let mut expect_key = true;
@@ -3035,7 +3216,7 @@ fn collect_cjs_object_literal_keys(
             JsToken::Punct(b',') if brace_depth == 0 => {
                 expect_key = true;
             }
-            JsToken::Punct(b'.') if brace_depth == 0 && expect_key => {
+            JsToken::Punct(b'.') if !is_define_properties && brace_depth == 0 && expect_key => {
                 // Handle object spread `{ ...require("./sub.cjs") }`.
                 let mut look = cursor.clone();
                 if matches!(look.next_token(), Some(JsToken::Punct(b'.')))
@@ -3057,12 +3238,17 @@ fn collect_cjs_object_literal_keys(
                 expect_key = false;
             }
             _ if brace_depth == 0 && expect_key => {
-                // Skip optional method modifiers (`async`, `get`, `set`, `*`).
+                // Skip `get`/`set` accessors so ESM facades never eagerly evaluate getters;
+                // allow `async` and `*` method modifiers.
                 let mut candidate = tok;
+                let mut is_accessor = false;
                 if matches!(candidate, JsToken::Ident("async" | "get" | "set")) {
                     let mut peek = cursor.clone();
                     if let Some(next) = peek.next_token() {
                         if !matches!(next, JsToken::Punct(b':' | b',' | b'}' | b'(')) {
+                            if matches!(candidate, JsToken::Ident("get" | "set")) {
+                                is_accessor = true;
+                            }
                             *cursor = peek;
                             candidate = next;
                         }
@@ -3073,18 +3259,31 @@ fn collect_cjs_object_literal_keys(
                         candidate = next;
                     }
                 }
-                let maybe_key = match candidate {
-                    JsToken::Ident(id) => Some(id.to_owned()),
-                    JsToken::String { start, end } => decode_js_string_literal(&src[start..end]),
-                    _ => None,
-                };
-                if let Some(key) = maybe_key {
-                    let mut peek = cursor.clone();
-                    if matches!(
-                        peek.next_token(),
-                        Some(JsToken::Punct(b':' | b',' | b'}' | b'('))
-                    ) {
-                        push_cjs_export_name(names, key);
+                if !is_accessor {
+                    let maybe_key = match candidate {
+                        JsToken::Ident(id) => Some(id.to_owned()),
+                        JsToken::String { start, end } => {
+                            decode_js_string_literal(&src[start..end])
+                        }
+                        _ => None,
+                    };
+                    if let Some(key) = maybe_key {
+                        let mut peek = cursor.clone();
+                        match peek.next_token() {
+                            Some(JsToken::Punct(b':')) if is_define_properties => {
+                                if matches!(peek.next_token(), Some(JsToken::Punct(b'{')))
+                                    && is_safe_cjs_property_descriptor(src, &mut peek)
+                                {
+                                    push_cjs_export_name(names, key);
+                                }
+                            }
+                            Some(JsToken::Punct(b':' | b',' | b'}' | b'('))
+                                if !is_define_properties =>
+                            {
+                                push_cjs_export_name(names, key);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 expect_key = false;
@@ -3717,6 +3916,12 @@ struct PlainWalkCtx<'a> {
     known_emitted: &'a BTreeSet<String>,
 }
 
+fn known_emitted_collides(known_emitted: &BTreeSet<String>, rel: &str) -> bool {
+    known_emitted
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(rel))
+}
+
 impl PlainWalkCtx<'_> {
     fn is_relocated(&self, canon_path: &Path) -> bool {
         self.staged_canon_paths
@@ -3732,7 +3937,7 @@ impl PlainWalkCtx<'_> {
             .and_then(|overrides| overrides.get(canon_path))
         {
             if SafeRelPath::parse(override_rel).is_err()
-                || self.known_emitted.contains(override_rel)
+                || known_emitted_collides(self.known_emitted, override_rel)
             {
                 return None;
             }
@@ -3759,7 +3964,9 @@ impl PlainWalkCtx<'_> {
         } else {
             format!("{prefix}{rel}")
         };
-        if SafeRelPath::parse(&out_rel).is_err() || self.known_emitted.contains(&out_rel) {
+        if SafeRelPath::parse(&out_rel).is_err()
+            || known_emitted_collides(self.known_emitted, &out_rel)
+        {
             return None;
         }
         Some(out_rel)
@@ -3767,7 +3974,9 @@ impl PlainWalkCtx<'_> {
 
     fn validate_facade_out_rel(&self, target_out_rel: &str) -> Option<String> {
         let facade_rel = facade_out_rel_for(target_out_rel);
-        if SafeRelPath::parse(&facade_rel).is_err() || self.known_emitted.contains(&facade_rel) {
+        if SafeRelPath::parse(&facade_rel).is_err()
+            || known_emitted_collides(self.known_emitted, &facade_rel)
+        {
             return None;
         }
         Some(facade_rel)
@@ -4982,10 +5191,12 @@ fn discover_npm_local_entries(
 
 fn emit_plain_outputs(
     out_dir: &Path,
+    out_is_manifest_dir: bool,
     plain_files: &BTreeMap<String, PlainOutput>,
     outcome: &mut LocalAssetsOutcome,
     dep_files: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
+    let local_prefix = format!("{LOCAL_BUNDLE_SUBDIR}/");
     for (out_rel, output) in plain_files {
         let dst = join_posix_relative(out_dir, out_rel);
         if let Some(parent) = dst.parent() {
@@ -4995,6 +5206,13 @@ fn emit_plain_outputs(
         match output {
             PlainOutput::CopyFile(src_abs) => {
                 if !same_existing_file(src_abs, &dst) {
+                    if out_is_manifest_dir && !out_rel.starts_with(&local_prefix) && dst.exists() {
+                        return Err(MiresError::Build(format!(
+                            "refusing to overwrite existing project file `{}` with local asset `{}` (choose a separate `--out-dir`)",
+                            dst.display(),
+                            src_abs.display()
+                        )));
+                    }
                     fs::copy(src_abs, &dst).map_err(|err| {
                         io_err(
                             format!(
@@ -5145,6 +5363,77 @@ fn walk_plain_entry_with_prefix(
     )
 }
 
+/// Collects all canonical local source paths reachable via static ESM imports or CJS `require`
+/// calls from `entries` so plain helpers that share state with bundled `.ts`/`.tsx` entries can
+/// be co-bundled into a single shared chunk instead of being duplicated across partitions.
+fn collect_local_transitive_canon_files(
+    entries: &[DiscoveredLocalEntry],
+    env: &NpmProjectEnv,
+) -> BTreeSet<PathBuf> {
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    for entry in entries {
+        let canon = canonicalize_clean(&entry.source_path);
+        if visited.insert(canon.clone()) {
+            queue.push_back(canon);
+        }
+    }
+    while let Some(cur_path) = queue.pop_front() {
+        let Some(cur_dir) = cur_path.parent() else {
+            continue;
+        };
+        let Ok(src) = fs::read_to_string(&cur_path) else {
+            continue;
+        };
+        let mut specs: Vec<String> = Vec::new();
+        for_each_esm_specifier(&src, |span| {
+            specs.push(span.specifier);
+        });
+        let mut cursor = JsTokenCursor::new(&src);
+        let mut prev_is_dot = false;
+        while let Some(tok) = cursor.next_token() {
+            if matches!(tok, JsToken::Ident("require")) && !prev_is_dot {
+                let mut look = cursor.clone();
+                if let Some(spec) = read_cjs_require_specifier(&src, &mut look) {
+                    specs.push(spec);
+                }
+            }
+            prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+        }
+        for spec in specs {
+            if spec.contains('\\') || spec.contains('\0') {
+                continue;
+            }
+            let resolved = if is_relative_specifier(&spec) {
+                resolve_file_with_extensions(&join_posix_relative(cur_dir, &spec))
+            } else if let Some(tc) = env.tsconfig.as_ref() {
+                tc.resolve_alias(
+                    &spec,
+                    &env.allowed_roots,
+                    &env.own_pkg_dirs,
+                    &env.declared_packages,
+                )
+                .and_then(Result::ok)
+            } else {
+                None
+            };
+            let Some(target) = resolved else {
+                continue;
+            };
+            let canon = canonicalize_clean(&target);
+            if !env.allowed_roots.is_empty()
+                && !env.allowed_roots.iter().any(|root| canon.starts_with(root))
+            {
+                continue;
+            }
+            if visited.insert(canon.clone()) {
+                queue.push_back(canon);
+            }
+        }
+    }
+    visited
+}
+
 fn plain_walk_would_overwrite_source(out_dir: &Path, walk_res: &PlainGraphWalk) -> bool {
     matches!(
         walk_res,
@@ -5227,6 +5516,8 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let mut in_place_non_sibling: BTreeSet<PathBuf> = BTreeSet::new();
     let mut staged_canon_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
+    let out_is_manifest_dir =
+        canonicalize_clean(plan.out_dir) == canonicalize_clean(plan.manifest_dir);
     for (_, _, is_sibling_rel, walk_res) in &pass1_walks {
         let PlainGraphWalk::Plain {
             files,
@@ -5245,13 +5536,22 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         }
         for (out_rel, out_val) in files {
             let source_dep = out_val.source_dep().to_path_buf();
-            let same_dest =
-                same_existing_file(&source_dep, &join_posix_relative(plan.out_dir, out_rel));
+            let dst = join_posix_relative(plan.out_dir, out_rel);
+            let same_dest = same_existing_file(&source_dep, &dst);
             if !*is_sibling_rel && same_dest {
                 in_place_non_sibling.insert(source_dep.clone());
                 if out_val.is_generated_overwrite_risk() {
                     staged_canon_paths.insert(source_dep);
                 }
+            } else if out_is_manifest_dir
+                && !*is_sibling_rel
+                && matches!(out_val, PlainOutput::CopyFile(_))
+                && dst.exists()
+            {
+                // Avoid overwriting an unrelated pre-existing root file under `--out-dir .`
+                // (e.g. `js/helper.mjs` colliding with an existing `./helper.mjs`): stage the
+                // copied helper under `_mires_local/plain/` instead.
+                staged_canon_paths.insert(source_dep);
             }
         }
         for (canon, placements) in walk_placements {
@@ -5315,6 +5615,18 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
         }
     }
 
+    // Ensure deduplicated `canon_out_rel_override` targets that also require staging (e.g. a
+    // symlinked helper importing `./data.json` under `--out-dir .`) keep their staged prefix so
+    // Pass 2 does not map them back over their on-disk source file.
+    for (canon, chosen_rel) in &mut canon_out_rel_override {
+        if staged_canon_paths.contains(canon)
+            && !chosen_rel.starts_with(&plain_staged_prefix)
+            && !chosen_rel.starts_with(&sibling_prefix)
+        {
+            *chosen_rel = format!("{plain_staged_prefix}{chosen_rel}");
+        }
+    }
+
     let needs_pass2 = !staged_canon_paths.is_empty() || !canon_out_rel_override.is_empty();
 
     for (entry, label, is_sibling_rel, mut walk_res) in pass1_walks {
@@ -5347,7 +5659,9 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
             } => {
                 let mut mapped_files = Vec::with_capacity(files.len());
                 for (out_rel, out_val) in files {
-                    let slot = out_rel_outputs.entry(out_rel.clone()).or_default();
+                    let slot = out_rel_outputs
+                        .entry(out_rel.to_ascii_lowercase())
+                        .or_default();
                     let merged = slot
                         .iter_mut()
                         .any(|existing| existing.merge_compatible(&out_val));
@@ -5376,16 +5690,54 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let mut spec_to_out_rel: BTreeMap<String, String> = BTreeMap::new();
     let mut extra_externals: BTreeSet<String> = BTreeSet::new();
 
+    let mut remaining_plain: Vec<PlainCandidate> = Vec::with_capacity(plain_candidates.len());
     for candidate in plain_candidates {
         let has_collision = candidate.mapped_files.iter().any(|(out_rel, _)| {
             out_rel_outputs
-                .get(out_rel)
+                .get(&out_rel.to_ascii_lowercase())
                 .is_some_and(|outs| outs.len() > 1)
         });
         if has_collision {
             transpilable.push(candidate.entry);
-            continue;
+        } else {
+            remaining_plain.push(candidate);
         }
+    }
+
+    // If any bundled `.ts`/`.tsx`/`.jsx` entry shares a canonical local module (directly or
+    // transitively) with a plain candidate (e.g. Rust imports `./store.mjs` AND `./helper.ts`,
+    // and `./helper.ts` imports `./store.mjs`), co-bundle the overlapping plain entries together
+    // with `splitting: true` so both consumers share a single module instance at runtime.
+    if !transpilable.is_empty() && !remaining_plain.is_empty() {
+        let mut transpilable_canons = collect_local_transitive_canon_files(&transpilable, &env);
+        loop {
+            let mut moved_any = false;
+            let mut next_plain = Vec::with_capacity(remaining_plain.len());
+            for candidate in remaining_plain {
+                let cand_canons: BTreeSet<PathBuf> = candidate
+                    .mapped_files
+                    .iter()
+                    .map(|(_, out)| canonicalize_clean(out.source_dep()))
+                    .chain(std::iter::once(canonicalize_clean(
+                        &candidate.entry.source_path,
+                    )))
+                    .collect();
+                if cand_canons.iter().any(|p| transpilable_canons.contains(p)) {
+                    transpilable_canons.extend(cand_canons);
+                    transpilable.push(candidate.entry);
+                    moved_any = true;
+                } else {
+                    next_plain.push(candidate);
+                }
+            }
+            remaining_plain = next_plain;
+            if !moved_any {
+                break;
+            }
+        }
+    }
+
+    for candidate in remaining_plain {
         plain_css_files.extend(candidate.css_files);
         if let Some(rewrite_rel) = candidate.entry_rewrite_out_rel {
             spec_to_out_rel.insert(candidate.entry.raw_specifier, rewrite_rel);
@@ -5426,7 +5778,13 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let local_bundle_dir = plan.out_dir.join(LOCAL_BUNDLE_SUBDIR);
     clean_stale_local_bundle_dir(&local_bundle_dir)?;
 
-    emit_plain_outputs(plan.out_dir, &plain_files, &mut outcome, &mut dep_files)?;
+    emit_plain_outputs(
+        plan.out_dir,
+        out_is_manifest_dir,
+        &plain_files,
+        &mut outcome,
+        &mut dep_files,
+    )?;
 
     if !transpilable.is_empty() {
         let abs_local_bundle_dir = if local_bundle_dir.is_absolute() {

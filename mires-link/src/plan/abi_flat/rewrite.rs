@@ -1198,13 +1198,16 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
         let orig_term = std::mem::replace(&mut func.blocks[block].term, RTerm::Unreachable);
         let mut cur_block = block;
         for mut op in ops {
-            let sig = match &op.kind {
+            let (sig, stripped_loc) = match &op.kind {
                 OpKind::Call {
                     callee: RCallee::Direct { item, .. },
                     semantic,
                     ..
-                } if !semantic.is_host() => plan.call_signature(*item).cloned(),
-                _ => None,
+                } if !semantic.is_host() => (
+                    plan.call_signature(*item).cloned(),
+                    plan.is_stripped_caller_loc(*item),
+                ),
+                _ => (None, false),
             };
             let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) else {
                 func.blocks[cur_block].plain_ops.push(op);
@@ -1237,8 +1240,14 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                     by_value_ref_rewrites.push((orig_ref, *pointee));
                 }
             }
-            if let OpKind::Call { args, .. } = &mut op.kind {
+            if let OpKind::Call {
+                args, track_caller, ..
+            } = &mut op.kind
+            {
                 *args = flat_args;
+                if stripped_loc {
+                    *track_caller = mires_object::jir::origin::CallerLocation::NotTracked;
+                }
             }
             func.blocks[cur_block].plain_ops.push(op);
 
@@ -1267,13 +1276,16 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                 normal,
                 unwind,
             } => {
-                let sig = match &op.kind {
+                let (sig, stripped_loc) = match &op.kind {
                     OpKind::Call {
                         callee: RCallee::Direct { item, .. },
                         semantic,
                         ..
-                    } if !semantic.is_host() => plan.call_signature(*item).cloned(),
-                    _ => None,
+                    } if !semantic.is_host() => (
+                        plan.call_signature(*item).cloned(),
+                        plan.is_stripped_caller_loc(*item),
+                    ),
+                    _ => (None, false),
                 };
                 if let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) {
                     let origin = op.origin;
@@ -1306,8 +1318,14 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                             by_value_ref_rewrites.push((orig_ref, *pointee));
                         }
                     }
-                    if let ThrowingOpMut::Call { args, .. } = op.as_throwing_mut() {
+                    if let ThrowingOpMut::Call {
+                        args, track_caller, ..
+                    } = op.as_throwing_mut()
+                    {
                         *args = flat_args;
+                        if stripped_loc {
+                            *track_caller = mires_object::jir::origin::CallerLocation::NotTracked;
+                        }
                     }
                     let needs_rebuild = matches!(
                         (&sig.result, aggregate_result, flat_primary),

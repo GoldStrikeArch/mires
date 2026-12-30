@@ -761,8 +761,9 @@ cat >"$pkg_cjs_dir/helper.mjs" <<'EOF'
 import * as data from "./data.cjs";
 export function value() { return data.known + (data.other ?? 0); }
 EOF
-for variant in dot bracket define reexport; do
+for variant in dot bracket define reexport exportstar getter_throw getter_side_effect obj_getter; do
 	echo 'exports.known = 10;' >"$pkg_cjs_dir/data.cjs"
+	want="11"
 	case "$variant" in
 		dot) echo 'exports.other = 1;' >>"$pkg_cjs_dir/data.cjs" ;;
 		bracket) echo 'exports["other"] = 1;' >>"$pkg_cjs_dir/data.cjs" ;;
@@ -770,6 +771,34 @@ for variant in dot bracket define reexport; do
 		reexport)
 			echo 'module.exports = require("./sub.cjs");' >"$pkg_cjs_dir/data.cjs"
 			echo 'exports.known = 10; exports.other = 1;' >"$pkg_cjs_dir/sub.cjs"
+			;;
+		exportstar)
+			echo 'function __exportStar(m, o) { for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(o, p)) o[p] = m[p]; }' >"$pkg_cjs_dir/data.cjs"
+			echo '__exportStar(require("./sub.cjs"), exports);' >>"$pkg_cjs_dir/data.cjs"
+			echo 'exports.known = 10; exports.other = 1;' >"$pkg_cjs_dir/sub.cjs"
+			;;
+		getter_throw)
+			echo 'Object.defineProperty(exports, "lazy", { enumerable: true, get() { throw new Error("must not run at import"); } });' >>"$pkg_cjs_dir/data.cjs"
+			want="10"
+			;;
+		getter_side_effect)
+			cat >"$pkg_cjs_dir/data.cjs" <<'EOF'
+let calls = 0;
+Object.defineProperty(exports, "known", { value: 10, enumerable: true });
+Object.defineProperty(exports, "lazy", { enumerable: true, get() { calls += 1; return 99; } });
+exports.other = 0;
+Object.defineProperty(exports, "readCalls", { value: () => calls, enumerable: true });
+EOF
+			want="10"
+			;;
+		obj_getter)
+			cat >"$pkg_cjs_dir/data.cjs" <<'EOF'
+module.exports = {
+  known: 10,
+  get lazy() { throw new Error("object getter must not run at import"); },
+};
+EOF
+			want="10"
 			;;
 	esac
 	(
@@ -783,12 +812,129 @@ for variant in dot bracket define reexport; do
 			--target-dir "$target_dir" \
 			--mires-root "$root" >/dev/null
 		got=$(node --input-type=module -e "import { answer } from '$out_rel/alpha_cjs.mjs'; console.log(answer());")
-		if [ "$got" != "11" ]; then
-			echo "npm-consumer-e2e.sh: npm-cjs-namespace ($variant) expected 11, got $got" >&2
+		if [ "$got" != "$want" ]; then
+			echo "npm-consumer-e2e.sh: npm-cjs-namespace ($variant) expected $want, got $got" >&2
 			exit 1
+		fi
+		if [ "$variant" = "getter_side_effect" ]; then
+			calls=$(node --input-type=module -e "import * as d from '$out_rel/_mires_local/data.cjs.mjs'; console.log(d.readCalls());")
+			if [ "$calls" != "0" ]; then
+				echo "npm-consumer-e2e.sh: getter_side_effect fired lazy getter ($calls times)" >&2
+				exit 1
+			fi
 		fi
 	)
 done
 echo "NPM_CJS_NAMESPACE_EXPORTS_OK"
+
+# 5d. Plain JS lexer handles division after `from`/`of`/`as`, and `--out-dir .` restores prior
+# package.json when `--verify` fails.
+pkg_lex_dir="$tmp/npm_lex_and_guard"
+mkdir -p "$pkg_lex_dir/src"
+cat >"$pkg_lex_dir/Cargo.toml" <<EOF
+[package]
+name = "alpha_lex"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+cp "$root/Cargo.lock" "$pkg_lex_dir/Cargo.lock"
+cat >"$pkg_lex_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires::prelude::*;
+js_bindings! {
+    module = "./helper.mjs";
+    #[js(call = "calc")]
+    fn calc() -> u32;
+}
+#[js_export]
+pub fn answer() -> u32 {
+    calc()
+}
+EOF
+cat >"$pkg_lex_dir/helper.mjs" <<'EOF'
+import { base } from "./leaf.mjs";
+export function calc() {
+  const from = 20, of = 12, as = 8;
+  return base + from / 2 + of / 3 + as / 4;
+}
+EOF
+cat >"$pkg_lex_dir/leaf.mjs" <<'EOF'
+export const base = 1;
+EOF
+(
+	cd "$pkg_lex_dir"
+	"$cargo_mires" build \
+		--manifest-path "$pkg_lex_dir/Cargo.toml" \
+		--npm \
+		--verify \
+		--out-dir ./dist \
+		--target-dir "$target_dir" \
+		--mires-root "$root" >/dev/null
+	got=$(node --input-type=module -e "import { answer } from './dist/alpha_lex.mjs'; console.log(answer());")
+	if [ "$got" != "17" ]; then
+		echo "npm-consumer-e2e.sh: from/of/as division expected 17, got $got" >&2
+		exit 1
+	fi
+)
+
+# Verify `--out-dir .` preserves an existing user package.json if verification fails.
+pkg_guard_dir="$tmp/npm_pkgjson_guard"
+mkdir -p "$pkg_guard_dir/src"
+cat >"$pkg_guard_dir/Cargo.toml" <<EOF
+[package]
+name = "alpha_guard"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires.npm]
+files = ["does-not-exist.mjs"]
+EOF
+cp "$root/Cargo.lock" "$pkg_guard_dir/Cargo.lock"
+cat >"$pkg_guard_dir/package.json" <<'EOF'
+{"name":"user-original-pkg","private":true}
+EOF
+cat >"$pkg_guard_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires::prelude::*;
+js_bindings! {
+    module = "unlisted-phantom-pkg-xyz";
+    #[js(call = "nope")]
+    fn nope() -> u32;
+}
+#[js_export]
+pub fn answer() -> u32 {
+    nope()
+}
+EOF
+(
+	cd "$pkg_guard_dir"
+	if "$cargo_mires" build \
+		--manifest-path "$pkg_guard_dir/Cargo.toml" \
+		--npm \
+		--verify \
+		--out-dir . \
+		--target-dir "$target_dir" \
+		--mires-root "$root" >/dev/null 2>&1; then
+		echo "npm-consumer-e2e.sh: expected unlisted package --verify failure" >&2
+		exit 1
+	fi
+	if ! grep -q '"user-original-pkg"' "$pkg_guard_dir/package.json"; then
+		echo "npm-consumer-e2e.sh: existing package.json was lost or corrupted on --verify failure" >&2
+		exit 1
+	fi
+)
+echo "NPM_LEX_AND_PKGJSON_GUARD_OK"
 
 echo "=== CLEAN CONSUMER NPM TARBALL E2E PASSED ==="

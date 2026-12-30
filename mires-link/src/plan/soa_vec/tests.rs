@@ -15150,3 +15150,423 @@ fn plan_with_pod_flat_cached_drains_disqualifications_identically_to_uncached() 
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 2-scalar newtype tuples, cold baseline FormatArgumentNewDisplay calls, CFG-unreachable borrows, and component-scoped raw-alloc isolation"
+)]
+fn soa_two_scalar_newtype_tuple_cold_format_unreachable_borrow_and_component_raw_alloc() {
+    use crate::analysis::byte_views::ByteViewMode;
+    use crate::analysis::heap::{RawAllocReach, World2Mode};
+    use crate::analysis::ptr_world::{
+        ComponentByteView, ComponentSummary, PtrComponentId, PtrWorldKind, PtrWorldPlan,
+        PtrWorldSolveConfig,
+    };
+
+    let mut interns = Interns::default();
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_usize = TypeId(3);
+    let t_node_id = TypeId(4);
+    let t_match_id = TypeId(5);
+    let t_pair_newtype = TypeId(6);
+    let t_vec_pair_newtype = TypeId(7);
+    let t_ref_vec_pair = TypeId(8);
+    let t_fmt_arg = TypeId(9);
+
+    let node_id_def = DefinitionId {
+        crate_id: 3,
+        local_hash: 101,
+    };
+    let match_id_def = DefinitionId {
+        crate_id: 3,
+        local_hash: 102,
+    };
+    let unrelated_raw_def = DefinitionId {
+        crate_id: 3,
+        local_hash: 999,
+    };
+
+    let s_node_id = interns.intern_str("NodeTypeId");
+    let s_match_id = interns.intern_str("MatchId");
+    let s_vec = interns.intern_str("Vec");
+    let s_fmt_arg = interns.intern_str("Argument");
+    let s_vec_new = interns.intern_str("mires_vec_new");
+    let s_fmt_disp = interns.intern_str("fmt_arg_new_display");
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, NonZeroU64::new(1).expect("non-zero")),
+        js: base_facts(t_unit),
+    });
+    for ty in [t_u32, t_usize] {
+        let mut js = base_facts(ty);
+        js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js,
+        });
+    }
+    for (ty, def, name) in [
+        (t_node_id, node_id_def, s_node_id),
+        (t_match_id, match_id_def, s_match_id),
+    ] {
+        let mut js = base_facts(ty);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: ty,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_usize,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js,
+        });
+    }
+    // 2-scalar newtype tuple `(NodeTypeId, MatchId)` (mirrors `State.next: Vec<(NodeTypeId, MatchId)>`).
+    {
+        let mut js = base_facts(t_pair_newtype);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: t_node_id,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: t_match_id,
+                offset: 4,
+            },
+        ]));
+        interns.types.insert(TypeDescriptor {
+            id: t_pair_newtype,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_node_id, t_match_id]),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+            js,
+        });
+    }
+    {
+        let mut js = base_facts(t_vec_pair_newtype);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_vec_pair_newtype,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: vec![t_pair_newtype],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).expect("non-zero")),
+            js,
+        });
+    }
+    {
+        let mut js = base_facts(t_ref_vec_pair);
+        js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_vec_pair,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_vec_pair_newtype,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js,
+        });
+    }
+    interns.types.insert(TypeDescriptor {
+        id: t_fmt_arg,
+        name: Some(s_fmt_arg),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 77,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_fmt_arg,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+        js: base_facts(t_fmt_arg),
+    });
+
+    let fmt_callee_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 78,
+        },
+        instantiation: 0,
+    };
+    let fmt_fn = {
+        let mut b = FuncBuilder::new(
+            fmt_callee_id,
+            Signature {
+                arguments: vec![t_ref_vec_pair],
+                result: t_fmt_arg,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _ = b.param(t_ref_vec_pair, OriginId(0));
+        let arg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_fmt_arg,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_fmt_arg,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(arg)));
+        b.finish()
+    };
+
+    #[derive(Clone, Copy)]
+    enum BadOpMode {
+        None,
+        UnreachableBlock,
+        ReachableBlock,
+    }
+
+    let build_main = |fmt_carrier: Carrier, bad_mode: BadOpMode| -> Func {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 801,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let v = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 10,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_vec_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec_pair_newtype,
+            OriginId(0),
+        );
+        let v_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_vec_pair,
+            OriginId(0),
+        );
+        let fmt_res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fmt_callee_id,
+                    link_name: s_fmt_disp,
+                },
+                args: vec![v_ref],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::FormatArgumentNewDisplay),
+            },
+            t_fmt_arg,
+            OriginId(0),
+        );
+        match bad_mode {
+            BadOpMode::None => {}
+            BadOpMode::UnreachableBlock => {
+                // Disqualifying `Transmute(&Vec<T> -> usize)` in a dead CFG-unreachable block
+                // must NOT taint `(NodeTypeId, MatchId)`.
+                let dead = b.block();
+                let _bad = b.op(
+                    dead,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: v_ref,
+                        from: t_ref_vec_pair,
+                        to: t_usize,
+                    },
+                    t_usize,
+                    OriginId(0),
+                );
+                b.terminate(dead, RTerm::Return(None));
+            }
+            BadOpMode::ReachableBlock => {
+                let _bad = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: v_ref,
+                        from: t_ref_vec_pair,
+                        to: t_usize,
+                    },
+                    t_usize,
+                    OriginId(0),
+                );
+            }
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let mut func = b.finish();
+        func.values[fmt_res].carrier = fmt_carrier;
+        func
+    };
+
+    let run_with = |main_fn: Func, escaped_defs: BTreeSet<DefinitionId>| -> SoaPlan {
+        let mut heap = enabled_heap(None).with_raw_alloc_reach(RawAllocReach::General);
+        heap.set_ptr_world(PtrWorldPlan {
+            components: IndexVec::from(vec![ComponentSummary {
+                world: PtrWorldKind::MixedStraddling {
+                    needs_w2_guard: false,
+                    needs_blk_check: true,
+                },
+                byte_view: ComponentByteView::ProxyFreeElideScalar,
+                may_be_raw_alloc: true,
+                has_int_to_ptr: false,
+                touches_raw_bytes: true,
+                scalar_only_raw_alloc: false,
+            }]),
+            node_to_component: BTreeMap::new(),
+            item_summaries: BTreeMap::new(),
+            escaped_raw_byte_structs: escaped_defs,
+            u16_pure_world1: true,
+            any_world2_linear: false,
+            opaque_component: PtrComponentId(0),
+            config: PtrWorldSolveConfig::from_modes(
+                true,
+                true,
+                World2Mode::Off,
+                ByteViewMode::ProxyFreeElideScalar,
+                true,
+                false,
+            ),
+        });
+        let n_main = JsName::new("main".to_owned());
+        let n_fmt = JsName::new("fmt_arg_new_display".to_owned());
+        let table = BTreeMap::from([
+            (
+                n_main.clone(),
+                make_link_item("main", interns.clone(), true),
+            ),
+            (
+                n_fmt.clone(),
+                make_link_item("fmt_arg_new_display", interns.clone(), false),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (n_main.clone(), Ok(main_fn)),
+            (n_fmt.clone(), Ok(fmt_fn.clone())),
+        ]);
+        let live = BTreeSet::from([n_main, n_fmt]);
+        let repr_bodies: BTreeMap<JsName, ()> = BTreeMap::new();
+        plan(&table, &funcs, &repr_bodies, &live, &speed_opts(), &heap)
+    };
+
+    // 1. Positive: 2-scalar `(NodeTypeId, MatchId)` tuple with cold baseline
+    //    `FormatArgumentNewDisplay`, CFG-unreachable dead transmute, and unrelated raw-alloc
+    //    component MUST commit as a 2-column SoA layout!
+    let ok = run_with(
+        build_main(Carrier::Baseline, BadOpMode::UnreachableBlock),
+        BTreeSet::from([unrelated_raw_def]),
+    );
+    let layout = ok.layouts.get(&t_pair_newtype).expect(
+        "isolated 2-scalar newtype tuple with baseline fmt & dead block must commit to SoaPlan",
+    );
+    assert_eq!(layout.fields.len(), 2);
+    assert!(layout.fields.iter().all(|f| f.scalar == SoaScalar::U32));
+
+    // 2. Fail-closed: same `Transmute` in a CFG-reachable block MUST disqualify.
+    let bad_reach = run_with(
+        build_main(Carrier::Baseline, BadOpMode::ReachableBlock),
+        BTreeSet::from([unrelated_raw_def]),
+    );
+    assert!(
+        bad_reach.is_empty(),
+        "reachable Transmute(&Vec<T> -> usize) must fail closed"
+    );
+
+    // 3. Fail-closed: `Carrier::FmtKernel`-intercepted `FormatArgumentNewDisplay` touching
+    //    `&Vec<T>` MUST still disqualify.
+    let bad_fmt = run_with(
+        build_main(Carrier::FmtKernel, BadOpMode::None),
+        BTreeSet::from([unrelated_raw_def]),
+    );
+    assert!(
+        bad_fmt.is_empty(),
+        "FmtKernel-intercepted FormatArgumentNewDisplay on &Vec<T> must still fail closed"
+    );
+
+    // 4. Fail-closed: connected raw alloc tainting `NodeTypeId` MUST disqualify `(NodeTypeId, MatchId)`.
+    let bad_raw = run_with(
+        build_main(Carrier::Baseline, BadOpMode::None),
+        BTreeSet::from([node_id_def]),
+    );
+    assert!(
+        bad_raw.is_empty(),
+        "raw-alloc-connected NodeTypeId must fail closed on SoA candidate (NodeTypeId, MatchId)"
+    );
+}

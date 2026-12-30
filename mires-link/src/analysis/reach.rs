@@ -500,6 +500,21 @@ impl InterceptedOpPolicy {
         matches!(Self::classify(op), OpInterception::HostDelegatedFloatParse)
     }
 
+    /// Whether calls to `op` are unconditionally intercepted at call sites (excluding `SliceSort`,
+    /// whose closure capture parameter `abi_flat` intentionally flattens). Used by `abi_flat`'s
+    /// call-site scan so ops tagged only on `CallSemantic` (such as backend `str_op` /
+    /// `SliceStartsWithU8`) are never flattened away from call-site lowering.
+    pub(crate) const fn is_unconditionally_intercepted_call_site(op: StandardOperation) -> bool {
+        matches!(
+            Self::classify(op),
+            OpInterception::HostDelegatedFloatParse
+                | OpInterception::StrCallSite
+                | OpInterception::BTreeMapOp
+                | OpInterception::FormatMachinery
+                | OpInterception::BoxDrop
+        )
+    }
+
     /// Whether calls to `op` are intercepted at call sites or replaced by a special lowering
     /// under this policy (used by flat-ABI planning to keep sentinel returns off intercepted ops).
     pub(crate) const fn is_intercepted_call_site(&self, op: StandardOperation) -> bool {

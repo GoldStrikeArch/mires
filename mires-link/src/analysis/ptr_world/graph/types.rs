@@ -45,7 +45,7 @@ fn finish_u128(h: &Hasher128) -> u128 {
 }
 
 /// Deterministic iterative structural hash of a peeled [`TypeId`] (cross-crate canonical).
-pub(super) fn type_structural_hash(table: &TypeTable, ty: TypeId) -> u128 {
+pub(in crate::analysis::ptr_world) fn type_structural_hash(table: &TypeTable, ty: TypeId) -> u128 {
     let mut h = Hasher128::new();
     let mut stack: Vec<(TypeId, u8)> = vec![(ty, 0)];
     let mut seen: BTreeMap<TypeId, u32> = BTreeMap::new();
@@ -949,7 +949,24 @@ pub(in crate::analysis::ptr_world) fn const_tree_is_pure_scalar(tree: &ConstTree
     true
 }
 
-/// Collects all struct `DefinitionId`s embedded by value inside `ty` (including `ty` itself).
+/// Synthetic `DefinitionId::crate_id` reserved for non-empty `TypeKind::Tuple` pointees in
+/// [`super::super::PtrWorldPlan::escaped_raw_byte_structs`] (zero wire-format changes; distinct
+/// from real crate IDs and from `unboxed_box::TUPLE_BOX_DEF_CRATE_ID == u64::MAX`).
+pub(crate) const PTR_WORLD_TUPLE_DEF_CRATE_ID: u64 = u64::MAX - 1;
+
+/// Canonical cross-crate synthetic [`DefinitionId`] identifying a non-empty `TypeKind::Tuple`
+/// type inside [`super::super::PtrWorldPlan::escaped_raw_byte_structs`].
+pub(crate) fn ptr_world_tuple_def(table: &TypeTable, ty: TypeId) -> DefinitionId {
+    let h = type_structural_hash(table, ty);
+    let folded = (h as u64) ^ ((h >> 64) as u64);
+    DefinitionId {
+        crate_id: PTR_WORLD_TUPLE_DEF_CRATE_ID,
+        local_hash: if folded == 0 { 1 } else { folded },
+    }
+}
+
+/// Collects all struct, union, enum, and non-empty tuple [`DefinitionId`]s embedded by value
+/// inside `ty` (including `ty` itself).
 pub(super) fn collect_struct_defs_in_ty(
     table: &TypeTable,
     ty: TypeId,
@@ -971,6 +988,7 @@ pub(super) fn collect_struct_defs_in_ty(
                     }
                 }
                 AdtKind::Enum { variants, .. } => {
+                    out.insert(*def);
                     for v in variants {
                         for f in &v.fields {
                             stack.push(f.ty);
@@ -979,7 +997,12 @@ pub(super) fn collect_struct_defs_in_ty(
                 }
                 AdtKind::Opaque => {}
             },
-            Some(TypeKind::Tuple(elems)) => stack.extend(elems.iter().copied()),
+            Some(TypeKind::Tuple(elems)) => {
+                if !elems.is_empty() {
+                    out.insert(ptr_world_tuple_def(table, p));
+                }
+                stack.extend(elems.iter().copied());
+            }
             Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
                 stack.push(*element);
             }

@@ -14,8 +14,8 @@ use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, EnumRepr, FieldIdx, FieldKey, PinnedBoundary, PointerForm,
-    RepresentationCandidate, SpecializedEnumRepr, TypeKind, VariantIdx,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldIdx, FieldKey, PinnedBoundary,
+    PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeKind, VariantIdx,
 };
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
@@ -228,14 +228,23 @@ enum ContainerFieldNode<'a> {
 }
 
 fn is_owned_global_container(desc: &mires_object::jir::types::TypeDescriptor) -> bool {
-    matches!(
+    (matches!(
         desc.candidate(),
         RepresentationCandidate::Vec
             | RepresentationCandidate::String
             | RepresentationCandidate::Box
             | RepresentationCandidate::Rc
             | RepresentationCandidate::Arc
-    ) && desc.allocator() == AllocatorIdentity::Global
+            | RepresentationCandidate::BTreeMap
+    ) && desc.allocator() == AllocatorIdentity::Global)
+        || (desc.boundary() == PinnedBoundary::None
+            && matches!(
+                desc.boundary_kind(),
+                BoundaryKind::StdHashMap
+                    | BoundaryKind::StdHashSet
+                    | BoundaryKind::BTreeMap
+                    | BoundaryKind::BTreeSet
+            ))
 }
 
 fn classify_container_field_node(table: &TypeTable, ty: TypeId) -> ContainerFieldNode<'_> {
@@ -259,7 +268,11 @@ fn classify_container_field_node(table: &TypeTable, ty: TypeId) -> ContainerFiel
         return ContainerFieldNode::Immediate(true);
     }
     if let Some(inner) = desc.js.transparent {
-        if desc.js.needs_clone {
+        // Reject interior-mutability wrappers (`UnsafeCell<Aggregate>`, etc., which have
+        // `needs_clone == true` and `is_freeze == false`), while allowing scalar transparent
+        // wrappers (`!needs_clone`) and `Freeze` link-time erased single-field structs (e.g.
+        // `struct Block(Vec<Node>)`, `Ident(String)`, `ParseError(String)`).
+        if desc.js.needs_clone && !desc.js.is_freeze {
             return ContainerFieldNode::Immediate(false);
         }
         return ContainerFieldNode::Children(FreshChildCursor::Single(Some(inner.ty)));
@@ -385,9 +398,11 @@ fn classify_fresh_node(table: &TypeTable, ty: TypeId) -> FreshNode<'_> {
         return FreshNode::Immediate(FreshHeight::Fresh { max_subdepth: 0 });
     }
     if let Some(inner) = desc.js.transparent {
-        // Reject transparent wrappers over cloning aggregates (`UnsafeCell<Aggregate>`, etc.);
-        // allow transparent scalar wrappers (`NonZeroU32`, `Wrapping<u32>`).
-        if desc.js.needs_clone {
+        // Reject interior-mutability wrappers (`UnsafeCell<Aggregate>`, etc., which have
+        // `needs_clone == true` and `is_freeze == false`), while allowing scalar transparent
+        // wrappers (`NonZeroU32`, `Wrapping<u32>`) and `Freeze` link-time erased single-field
+        // structs to recurse into their inner field type.
+        if desc.js.needs_clone && !desc.js.is_freeze {
             return FreshNode::Immediate(FreshHeight::NotFresh);
         }
         return FreshNode::Children(FreshChildCursor::Single(Some(inner.ty)));
@@ -1794,7 +1809,7 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
             if n_blk.0 != 0
                 && n_blk != b_id
                 && n_blk != u_blk
-                && cfg_ref.doms.preds.get(n_blk).map(Vec::as_slice) == Some(&[b_id])
+                && cfg_ref.reachable_preds(n_blk).eq(std::iter::once(b_id))
             {
                 if let Some(res) = op.result {
                     let ri = res.0 as usize;
@@ -2021,6 +2036,29 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache_and_interns(
                 kind @ OpKind::Call { .. }
                     if fresh_types
                         .is_fresh_owned_call_kind_with_containers(kind, res_def.ty, table) =>
+                {
+                    owned_origin[res.0 as usize] = Some(bb);
+                    if real_uses.get(res.0 as usize).copied() == Some(1)
+                        || disjoint_field_ok
+                            .get(res.0 as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        fresh_owned[res.0 as usize] = true;
+                        origin_block[res.0 as usize] = Some(bb);
+                    }
+                }
+                OpKind::Intrinsic { name, .. }
+                    if !is_ptr_or_ref(table, res_def.ty)
+                        && matches!(
+                            interns.and_then(|i| i.str(*name)),
+                            Some(
+                                "read"
+                                    | "read_via_copy"
+                                    | "volatile_load"
+                                    | "unaligned_volatile_load"
+                            )
+                        ) =>
                 {
                     owned_origin[res.0 as usize] = Some(bb);
                     if real_uses.get(res.0 as usize).copied() == Some(1)
@@ -2631,14 +2669,47 @@ impl PathSensitiveWindow<'_> {
         false
     }
 
+    /// Checks that every non-edge terminator / `Invoke` use of `cur` in relevant blocks is a
+    /// pre-copy `needs_drop`-safe `Invoke` call whose return value contains no Rust references.
+    fn non_edge_uses_die_before_copy(
+        &self,
+        cur: ValueId,
+        allow_needs_drop_calls: bool,
+        ref_cache: &mut RefTypeCache,
+    ) -> bool {
+        for &t_bb in &self.use_idx.non_edge_term_or_invoke_uses[cur.0 as usize] {
+            if !self.relevant(t_bb) {
+                continue;
+            }
+            if t_bb == self.copy_bb || self.reachable_after[t_bb.0 as usize] {
+                return false;
+            }
+            let invoke_ok = allow_needs_drop_calls
+                && matches!(
+                    &self.func.blocks[t_bb].term,
+                    RTerm::Invoke { op, normal, unwind }
+                        if !normal.args.contains(&cur)
+                            && !unwind.args.contains(&cur)
+                            && matches!(op.kind, OpKind::Call { .. })
+                            && call_result_has_no_ref(self.func, self.table, ref_cache, op.result)
+                );
+            if !invoke_ok {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Audits that a local borrow `root_borrow` derived from `owned_chain` never escapes
-    /// (no opaque `Call`, no `Return`/`Throw`/`Invoke`, no heap store of the ref, no escaping
-    /// pointer `copy` of cloning elements, no escaping ref return) and is completely dead at and
-    /// after `(copy_bb, copy_idx)`.
+    /// (no opaque `Call` unless `allow_needs_drop_calls`, no `Return`/`Throw`, no heap store of
+    /// the ref, no escaping pointer `copy` of cloning elements, no escaping ref return) and is
+    /// completely dead at and after `(copy_bb, copy_idx)`.
     fn is_dead_local_borrow_before(
         &self,
         root_borrow: ValueId,
         owned_chain: &BTreeSet<ValueId>,
+        allow_needs_drop_calls: bool,
+        ref_cache: &mut RefTypeCache,
     ) -> bool {
         const MAX_BORROW_DEPTH: u8 = 5;
         const MAX_BORROW_NODES: usize = 24;
@@ -2651,10 +2722,7 @@ impl PathSensitiveWindow<'_> {
 
         while let Some((cur, depth)) = queue.pop_front() {
             let ci = cur.0 as usize;
-            if self.use_idx.non_edge_term_or_invoke_uses[ci]
-                .iter()
-                .any(|&bb| self.relevant(bb))
-            {
+            if !self.non_edge_uses_die_before_copy(cur, allow_needs_drop_calls, ref_cache) {
                 return false;
             }
             for &edge in &self.use_idx.edge_uses[ci] {
@@ -2846,7 +2914,21 @@ impl PathSensitiveWindow<'_> {
                                     queue.push_back((res, depth + 1));
                                 }
                             }
+                        } else if allow_needs_drop_calls {
+                            if !call_result_has_no_ref(
+                                self.func,
+                                self.table,
+                                ref_cache,
+                                u_op.result,
+                            ) {
+                                return false;
+                            }
                         } else {
+                            return false;
+                        }
+                    }
+                    OpKind::Call { .. } if allow_needs_drop_calls => {
+                        if !call_result_has_no_ref(self.func, self.table, ref_cache, u_op.result) {
                             return false;
                         }
                     }
@@ -3010,6 +3092,9 @@ fn can_elide_path_sensitive_dead_source_move(
 
     // 1. Audit every member of `src_chain` (`g`, and its `Move` ancestors `f`, ...).
     let allow_in_place_mut = field_proj.is_none();
+    let src_needs_drop = table
+        .get(func.values[src].ty)
+        .is_some_and(|d| d.layout.needs_drop());
     for &member in &src_chain {
         let mi = member.0 as usize;
         if use_idx.non_edge_term_or_invoke_uses[mi]
@@ -3071,15 +3156,20 @@ fn can_elide_path_sensitive_dead_source_move(
                     mutable: false,
                 } if *r == member && !path_uses_val(path, member) => op.result.is_some_and(|br| {
                     is_immutable_ref_ty(table, func.values[br].ty)
-                        && win.is_pure_scalar_obs_tree(br, true)
+                        && (win.is_pure_scalar_obs_tree(br, true)
+                            || (src_needs_drop
+                                && win
+                                    .is_dead_local_borrow_before(br, &src_chain, true, ref_cache)))
                 }),
                 OpKind::BorrowView {
                     root: Root::Value(r),
                     path,
                     mutable: true,
-                } if allow_in_place_mut && *r == member && !path_uses_val(path, member) => op
-                    .result
-                    .is_some_and(|br| win.is_dead_local_borrow_before(br, &src_chain)),
+                } if allow_in_place_mut && *r == member && !path_uses_val(path, member) => {
+                    op.result.is_some_and(|br| {
+                        win.is_dead_local_borrow_before(br, &src_chain, false, ref_cache)
+                    })
+                }
                 _ => false,
             };
             if !allowed {
@@ -3204,6 +3294,20 @@ fn can_elide_path_sensitive_dead_source_move(
     }
 
     Some((ownership_root, ownership_field))
+}
+
+/// Returns `true` iff a call's optional result contains no Rust references or pointers.
+#[inline]
+fn call_result_has_no_ref(
+    func: &Func,
+    table: &TypeTable,
+    ref_cache: &mut RefTypeCache,
+    result: Option<ValueId>,
+) -> bool {
+    result.is_none_or(|r| {
+        let r_ty = func.values[r].ty;
+        !is_ptr_or_ref(table, r_ty) && !ref_cache.contains_reference(table, r_ty)
+    })
 }
 
 /// Checks whether `val` is used ONLY at `(allowed_bb, allowed_oi)` plus optional `DropGlue::None`
@@ -9271,6 +9375,484 @@ mod tests {
                     .any(|op| op.result == Some(cp)
                         && matches!(op.kind, OpKind::Copy(v) if v == old)),
                 "SOUNDNESS: intervening Call before StoreThrough MUST fail closed and keep Copy"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SSA fixture exercising Freeze erased newtype fresh-owned classification and needs_drop pre-move call elision"
+    )]
+    fn elides_needs_drop_ast_copy_with_erased_freeze_newtype_and_pre_move_method_call() {
+        use crate::jir::origin::{CallerLocation, OriginId};
+        use crate::jir::repr::FuncBuilder;
+        use crate::jir::semantic::{AbiSignature, ItemId, Signature};
+        use mires_object::jir::types::{DropKind, HeapAllocator, StructCandidate, WireEnumRepr};
+
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const STR_TY: TypeId = TypeId(3);
+        const REF_STR: TypeId = TypeId(4);
+        const VEC_U32: TypeId = TypeId(5);
+        const BLOCK_WRAP: TypeId = TypeId(6);
+        const UNSAFE_CELL_WRAP: TypeId = TypeId(7);
+        const AST_ENUM: TypeId = TypeId(8);
+        const BAD_ENUM: TypeId = TypeId(9);
+        const REF_AST: TypeId = TypeId(10);
+        const PARSER_TY: TypeId = TypeId(11);
+        const MUT_PARSER: TypeId = TypeId(12);
+        const COPY_STRUCT: TypeId = TypeId(13);
+        const REF_COPY: TypeId = TypeId(14);
+
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        let mut u32_js = JsFacts::plain(U32);
+        u32_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        table.insert(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: JsFacts::plain(STR_TY),
+        });
+        let mut ref_str_js = JsFacts::plain(REF_STR);
+        ref_str_js.shape = JsShape::Pointer(PointerForm::Str);
+        ref_str_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: ref_str_js,
+        });
+        let mut vec_js = JsFacts::plain(VEC_U32);
+        vec_js.is_indirect = true;
+        vec_js.needs_clone = true;
+        vec_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: VEC_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 201,
+                },
+                args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(1),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, align4).with_drop(DropKind::Own),
+            js: vec_js,
+        });
+
+        // Link-time erased 1-field Freeze struct `struct Block(Vec<u32>)` (`transparent = Some`,
+        // `needs_clone = true`, `is_freeze = true`).
+        let mut block_js = JsFacts::plain(BLOCK_WRAP);
+        block_js.peeled = VEC_U32;
+        block_js.is_indirect = true;
+        block_js.needs_clone = true;
+        block_js.is_freeze = true;
+        block_js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: FieldIdx(0),
+            ty: VEC_U32,
+        });
+        table.insert(TypeDescriptor {
+            id: BLOCK_WRAP,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(2),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: VEC_U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4).with_drop(DropKind::Structural),
+            js: block_js,
+        });
+
+        // Non-Freeze transparent wrapper `UnsafeCell<Vec<u32>>` (`is_freeze = false`).
+        let mut uc_js = JsFacts::plain(UNSAFE_CELL_WRAP);
+        uc_js.peeled = VEC_U32;
+        uc_js.is_indirect = true;
+        uc_js.needs_clone = true;
+        uc_js.is_freeze = false;
+        uc_js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: FieldIdx(0),
+            ty: VEC_U32,
+        });
+        table.insert(TypeDescriptor {
+            id: UNSAFE_CELL_WRAP,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 203,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(3),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: VEC_U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4).with_drop(DropKind::Structural),
+            js: uc_js,
+        });
+
+        let mk_enum = |id: TypeId, hash: u64, payload_ty: TypeId, is_freeze: bool| {
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.is_freeze = is_freeze;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: StrId(10),
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: StrId(11),
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Name(StrId(12)),
+                                    ty: payload_ty,
+                                    offset: 4,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, align4).with_drop(DropKind::Structural),
+                js,
+            }
+        };
+        table.insert(mk_enum(AST_ENUM, 204, BLOCK_WRAP, true));
+        table.insert(mk_enum(BAD_ENUM, 205, UNSAFE_CELL_WRAP, false));
+
+        let mut ref_ast_js = JsFacts::plain(REF_AST);
+        ref_ast_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: REF_AST,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: AST_ENUM,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_ast_js,
+        });
+
+        // `Parser<'a>` holding `&'a str` (contains a Rust reference!).
+        let mut parser_js = JsFacts::plain(PARSER_TY);
+        parser_js.is_indirect = true;
+        parser_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: PARSER_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 206,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(13),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(StrId(14)),
+                        ty: REF_STR,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: parser_js,
+        });
+        let mut mut_parser_js = JsFacts::plain(MUT_PARSER);
+        mut_parser_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: MUT_PARSER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: PARSER_TY,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: mut_parser_js,
+        });
+
+        // `!needs_drop` (`Copy`) struct for fail-closed negative control.
+        let mut copy_js = JsFacts::plain(COPY_STRUCT);
+        copy_js.is_indirect = true;
+        copy_js.needs_clone = true;
+        copy_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: COPY_STRUCT,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 207,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(15),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(StrId(16)),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: copy_js,
+        });
+        let mut ref_copy_js = JsFacts::plain(REF_COPY);
+        ref_copy_js.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: REF_COPY,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: COPY_STRUCT,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_copy_js,
+        });
+
+        // 1. FreshOwnedTypeCache accepts `AST_ENUM` (with erased Freeze `Block(Vec<u32>)`)
+        //    and fails closed on `BAD_ENUM` (with non-Freeze `UnsafeCell<Vec<u32>>`).
+        let mut cache = FreshOwnedTypeCache::default();
+        assert!(
+            cache.is_fresh_owned_or_container_ty(&table, AST_ENUM),
+            "Freeze erased transparent newtype inside AST enum must be fresh-owned"
+        );
+        assert!(
+            !cache.is_fresh_owned_or_container_ty(&table, BAD_ENUM),
+            "SOUNDNESS: non-Freeze UnsafeCell transparent wrapper must fail closed"
+        );
+
+        let item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        const O: OriginId = OriginId(0);
+
+        // 2. Positive: `node = parse(&mut parser); check_lval(&mut parser, &node); return Copy(node)`
+        //    (`node` is `needs_drop`, `check_lval` returns `u32` — no ref): `Copy(node)` -> `Move(node)`!
+        {
+            let mut b = FuncBuilder::new(
+                item(2001),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_PARSER],
+                    result: AST_ENUM,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_PARSER, O);
+            let node = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(2002),
+                        link_name: StrId(20),
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                AST_ENUM,
+                O,
+            );
+            let r_node = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(node),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_AST,
+                O,
+            );
+            let _ = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(2003),
+                        link_name: StrId(21),
+                    },
+                    args: vec![p, r_node],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            let cp = b.op(e, OpKind::Copy(node), AST_ENUM, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify ast pos");
+            let mut cfg = CfgCache::new();
+            let changed = run_elide_same_block(&mut func, &table, &mut cfg, &mut cache);
+            func.verify(&table).expect("post verify ast pos");
+            assert!(changed, "expected dead-source Copy(node) -> Move(node)");
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Move(v) if v == node)),
+                "expected Copy(node) rewritten to Move(node) after non-escaping check_lval(&node)"
+            );
+        }
+
+        // 3. Negative (fail-closed): `!needs_drop` (`Copy`) value with opaque `Call(&mut parser, &val)`
+        //    before `Copy(val)` MUST fail closed and keep `Copy`.
+        {
+            let mut b = FuncBuilder::new(
+                item(2004),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![MUT_PARSER],
+                    result: COPY_STRUCT,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(MUT_PARSER, O);
+            let val = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(2005),
+                        link_name: StrId(22),
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                COPY_STRUCT,
+                O,
+            );
+            let r_val = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(val),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_COPY,
+                O,
+            );
+            let _ = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(2006),
+                        link_name: StrId(23),
+                    },
+                    args: vec![p, r_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            let cp = b.op(e, OpKind::Copy(val), COPY_STRUCT, O);
+            b.terminate(e, RTerm::Return(Some(cp)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify copy neg");
+            let mut cfg = CfgCache::new();
+            let changed = run_elide_same_block(&mut func, &table, &mut cfg, &mut cache);
+            assert!(
+                !changed,
+                "SOUNDNESS: !needs_drop value passed by ref to Call MUST fail closed without mutating IR"
+            );
+            func.verify(&table).expect("post verify copy neg");
+            assert!(
+                func.blocks[e]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(cp)
+                        && matches!(op.kind, OpKind::Copy(v) if v == val)),
+                "SOUNDNESS: !needs_drop value passed by ref to Call MUST fail closed and keep Copy"
             );
         }
     }

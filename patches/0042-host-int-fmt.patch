@@ -1,0 +1,313 @@
+mires: host-delegated integer Formatter (Display, Binary, Octal, LowerHex, UpperHex).
+
+1. `core/src/fmt/num.rs`: declare sysroot `extern "C"` formatting hooks
+   `mires_fmt_int_{u32,i32,u64,i64,u128,i128}` returning `&'static str` and route
+   `Display`, `Binary`, `Octal`, `LowerHex`, and `UpperHex` for all 8/16/32/64/128-bit
+   signed/unsigned integers (`i8..i128`, `u8..u128`, `isize`, `usize`) through
+   `#[inline(never)]` `mires_fmt_dec_*` / `mires_fmt_radix_*` helpers.
+2. Fast-path unpadded formatting (`f.options.width == 0 && !f.sign_plus() && !f.alternate()`)
+   directly to `f.write_str(...)`, and delegate any flag/width/alignment/prefix case to
+   `f.pad_integral(...)` — preserving 100% of `Formatter` flags, padding, `i*::MIN`,
+   two's-complement radix formatting, `LowerExp`/`UpperExp`, and `NumBuffer::format_into`.
+
+--- a/library/core/src/fmt/num.rs
++++ b/library/core/src/fmt/num.rs
+@@ -4,49 +4,156 @@
+ use crate::mem::MaybeUninit;
+ use crate::num::imp::fmt as numfmt;
+ use crate::{fmt, str};
++
++unsafe extern "C" {
++    #[allow(improper_ctypes)]
++    fn mires_fmt_int_u32(val: u32, radix: u8, upper: u8) -> &'static str;
++    #[allow(improper_ctypes)]
++    fn mires_fmt_int_i32(val: i32) -> &'static str;
++    #[allow(improper_ctypes)]
++    fn mires_fmt_int_u64(val: u64, radix: u8, upper: u8) -> &'static str;
++    #[allow(improper_ctypes)]
++    fn mires_fmt_int_i64(val: i64) -> &'static str;
++    #[allow(improper_ctypes)]
++    fn mires_fmt_int_u128(val: u128, radix: u8, upper: u8) -> &'static str;
++    #[allow(improper_ctypes)]
++    fn mires_fmt_int_i128(val: i128) -> &'static str;
++}
++
++#[inline(never)]
++fn mires_fmt_radix_u32(
++    f: &mut fmt::Formatter<'_>,
++    val: u32,
++    radix: u8,
++    upper: u8,
++    prefix: &str,
++) -> fmt::Result {
++    // SAFETY: `mires_fmt_int_u32` returns an immutable ASCII digit string for `val`.
++    let digits = unsafe { mires_fmt_int_u32(val, radix, upper) };
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        f.write_str(digits)
++    } else {
++        f.pad_integral(true, prefix, digits)
++    }
++}
++
++#[inline(never)]
++fn mires_fmt_radix_u64(
++    f: &mut fmt::Formatter<'_>,
++    val: u64,
++    radix: u8,
++    upper: u8,
++    prefix: &str,
++) -> fmt::Result {
++    // SAFETY: `mires_fmt_int_u64` returns an immutable ASCII digit string for `val`.
++    let digits = unsafe { mires_fmt_int_u64(val, radix, upper) };
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        f.write_str(digits)
++    } else {
++        f.pad_integral(true, prefix, digits)
++    }
++}
++
++#[inline(never)]
++fn mires_fmt_radix_u128(
++    f: &mut fmt::Formatter<'_>,
++    val: u128,
++    radix: u8,
++    upper: u8,
++    prefix: &str,
++) -> fmt::Result {
++    // SAFETY: `mires_fmt_int_u128` returns an immutable ASCII digit string for `val`.
++    let digits = unsafe { mires_fmt_int_u128(val, radix, upper) };
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        f.write_str(digits)
++    } else {
++        f.pad_integral(true, prefix, digits)
++    }
++}
++
++#[inline(never)]
++fn mires_fmt_dec_u32(f: &mut fmt::Formatter<'_>, val: u32) -> fmt::Result {
++    // SAFETY: `mires_fmt_int_u32` returns an immutable ASCII decimal string for `val`.
++    let digits = unsafe { mires_fmt_int_u32(val, 10, 0) };
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        f.write_str(digits)
++    } else {
++        f.pad_integral(true, "", digits)
++    }
++}
++
++#[inline(never)]
++fn mires_fmt_dec_i32(f: &mut fmt::Formatter<'_>, val: i32) -> fmt::Result {
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        // SAFETY: `mires_fmt_int_i32` returns an immutable ASCII signed decimal string for `val`.
++        return f.write_str(unsafe { mires_fmt_int_i32(val) });
++    }
++    // SAFETY: `mires_fmt_int_u32` returns an immutable ASCII decimal string for `val.unsigned_abs()`.
++    let digits = unsafe { mires_fmt_int_u32(val.unsigned_abs(), 10, 0) };
++    f.pad_integral(val >= 0, "", digits)
++}
++
++#[inline(never)]
++fn mires_fmt_dec_u64(f: &mut fmt::Formatter<'_>, val: u64) -> fmt::Result {
++    // SAFETY: `mires_fmt_int_u64` returns an immutable ASCII decimal string for `val`.
++    let digits = unsafe { mires_fmt_int_u64(val, 10, 0) };
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        f.write_str(digits)
++    } else {
++        f.pad_integral(true, "", digits)
++    }
++}
++
++#[inline(never)]
++fn mires_fmt_dec_i64(f: &mut fmt::Formatter<'_>, val: i64) -> fmt::Result {
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        // SAFETY: `mires_fmt_int_i64` returns an immutable ASCII signed decimal string for `val`.
++        return f.write_str(unsafe { mires_fmt_int_i64(val) });
++    }
++    // SAFETY: `mires_fmt_int_u64` returns an immutable ASCII decimal string for `val.unsigned_abs()`.
++    let digits = unsafe { mires_fmt_int_u64(val.unsigned_abs(), 10, 0) };
++    f.pad_integral(val >= 0, "", digits)
++}
++
++#[inline(never)]
++fn mires_fmt_dec_u128(f: &mut fmt::Formatter<'_>, val: u128) -> fmt::Result {
++    // SAFETY: `mires_fmt_int_u128` returns an immutable ASCII decimal string for `val`.
++    let digits = unsafe { mires_fmt_int_u128(val, 10, 0) };
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        f.write_str(digits)
++    } else {
++        f.pad_integral(true, "", digits)
++    }
++}
++
++#[inline(never)]
++fn mires_fmt_dec_i128(f: &mut fmt::Formatter<'_>, val: i128) -> fmt::Result {
++    if f.options.width == 0 && !f.sign_plus() && !f.alternate() {
++        // SAFETY: `mires_fmt_int_i128` returns an immutable ASCII signed decimal string for `val`.
++        return f.write_str(unsafe { mires_fmt_int_i128(val) });
++    }
++    // SAFETY: `mires_fmt_int_u128` returns an immutable ASCII decimal string for `val.unsigned_abs()`.
++    let digits = unsafe { mires_fmt_int_u128(val.unsigned_abs(), 10, 0) };
++    f.pad_integral(val >= 0, "", digits)
++}
+ 
+ /// Formatting of integers with a non-decimal radix.
+ macro_rules! radix_integer {
+-    (fmt::$Trait:ident for $Signed:ident and $Unsigned:ident, $prefix:literal, $dig_tab:literal) => {
++    (fmt::$Trait:ident for $Signed:ident and $Unsigned:ident, $prefix:literal, $radix:literal, $upper:literal) => {
+         #[stable(feature = "rust1", since = "1.0.0")]
+         impl fmt::$Trait for $Unsigned {
+             /// Format unsigned integers in the radix.
+             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-                // Check macro arguments at compile time.
+                 const {
+                     assert!($Unsigned::MIN == 0, "need unsigned");
+-                    assert!($dig_tab.is_ascii(), "need single-byte entries");
+                 }
+-
+-                // ASCII digits in ascending order are used as a lookup table.
+-                const DIG_TAB: &[u8] = $dig_tab;
+-                const BASE: $Unsigned = DIG_TAB.len() as $Unsigned;
+-                const MAX_DIG_N: usize = $Unsigned::MAX.ilog(BASE) as usize + 1;
+-
+-                // Buffer digits of self with right alignment.
+-                let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DIG_N];
+-                // Count the number of bytes in buf that are not initialized.
+-                let mut offset = buf.len();
+-
+-                // Accumulate each digit of the number from the least
+-                // significant to the most significant figure.
+-                let mut remain = *self;
+-                loop {
+-                    let digit = remain % BASE;
+-                    remain /= BASE;
+-
+-                    offset -= 1;
+-                    // SAFETY: `remain` will reach 0 and we will break before `offset` wraps
+-                    unsafe { core::hint::assert_unchecked(offset < buf.len()) }
+-                    buf[offset].write(DIG_TAB[digit as usize]);
+-                    if remain == 0 {
+-                        break;
+-                    }
++                if const { $Unsigned::BITS <= 32 } {
++                    mires_fmt_radix_u32(f, *self as u32, $radix, $upper, $prefix)
++                } else if const { $Unsigned::BITS <= 64 } {
++                    mires_fmt_radix_u64(f, *self as u64, $radix, $upper, $prefix)
++                } else {
++                    mires_fmt_radix_u128(f, *self as u128, $radix, $upper, $prefix)
+                 }
+-
+-                // SAFETY: Starting from `offset`, all elements of the slice have been set.
+-                let digits = unsafe { slice_buffer_to_str(&buf, offset) };
+-                f.pad_integral(true, $prefix, digits)
+             }
+         }
+ 
+@@ -63,10 +170,10 @@
+ /// Formatting of integers with a non-decimal radix.
+ macro_rules! radix_integers {
+     ($Signed:ident, $Unsigned:ident) => {
+-        radix_integer! { fmt::Binary   for $Signed and $Unsigned, "0b", b"01" }
+-        radix_integer! { fmt::Octal    for $Signed and $Unsigned, "0o", b"01234567" }
+-        radix_integer! { fmt::LowerHex for $Signed and $Unsigned, "0x", b"0123456789abcdef" }
+-        radix_integer! { fmt::UpperHex for $Signed and $Unsigned, "0x", b"0123456789ABCDEF" }
++        radix_integer! { fmt::Binary   for $Signed and $Unsigned, "0b", 2,  0 }
++        radix_integer! { fmt::Octal    for $Signed and $Unsigned, "0o", 8,  0 }
++        radix_integer! { fmt::LowerHex for $Signed and $Unsigned, "0x", 16, 0 }
++        radix_integer! { fmt::UpperHex for $Signed and $Unsigned, "0x", 16, 1 }
+     };
+ }
+ radix_integers! { isize, usize }
+@@ -133,41 +240,21 @@
+         #[stable(feature = "rust1", since = "1.0.0")]
+         impl fmt::Display for $Unsigned {
+             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-                #[cfg(not(feature = "optimize_for_size"))]
+-                {
+-                    const MAX_DEC_N: usize = $Unsigned::MAX.ilog10() as usize + 1;
+-                    // Buffer decimals for self with right alignment.
+-                    let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
+-
+-                    // SAFETY: `buf` is always big enough to contain all the digits.
+-                    unsafe { f.pad_integral(true, "", self._fmt(&mut buf)) }
++                if const { $Unsigned::BITS <= 32 } {
++                    mires_fmt_dec_u32(f, *self as u32)
++                } else {
++                    mires_fmt_dec_u64(f, *self as u64)
+                 }
+-                #[cfg(feature = "optimize_for_size")]
+-                {
+-                    // Lossless conversion (with as) is asserted at the top of
+-                    // this macro.
+-                    ${concat($fmt_fn, _small)}(*self as $T, true, f)
+-                }
+             }
+         }
+ 
+         #[stable(feature = "rust1", since = "1.0.0")]
+         impl fmt::Display for $Signed {
+             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-                #[cfg(not(feature = "optimize_for_size"))]
+-                {
+-                    const MAX_DEC_N: usize = $Unsigned::MAX.ilog10() as usize + 1;
+-                    // Buffer decimals for self with right alignment.
+-                    let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
+-
+-                    // SAFETY: `buf` is always big enough to contain all the digits.
+-                    unsafe { f.pad_integral(*self >= 0, "", self.unsigned_abs()._fmt(&mut buf)) }
+-                }
+-                #[cfg(feature = "optimize_for_size")]
+-                {
+-                    // Lossless conversion (with as) is asserted at the top of
+-                    // this macro.
+-                    return ${concat($fmt_fn, _small)}(self.unsigned_abs() as $T, *self >= 0, f);
++                if const { $Signed::BITS <= 32 } {
++                    mires_fmt_dec_i32(f, *self as i32)
++                } else {
++                    mires_fmt_dec_i64(f, *self as i64)
+                 }
+             }
+         }
+@@ -380,18 +467,6 @@
+                 }
+             }
+             curr
+-        }
+-
+-        #[cfg(feature = "optimize_for_size")]
+-        fn ${concat($fmt_fn, _small)}(n: $T, is_nonnegative: bool, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-            const MAX_DEC_N: usize = $T::MAX.ilog10() as usize + 1;
+-            let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
+-
+-            // SAFETY: `T::MAX` is the largest possible decimal length, so the buffer is large enough.
+-            let offset = unsafe { ${concat($fmt_fn, _in_buf_small)}(n, &mut buf) };
+-            // SAFETY: Starting from `offset`, all elements of the slice have been set.
+-            let buf_slice = unsafe { slice_buffer_to_str(&buf, offset) };
+-            f.pad_integral(is_nonnegative, "", buf_slice)
+         }
+     };
+ }
+@@ -640,23 +715,14 @@
+ #[stable(feature = "rust1", since = "1.0.0")]
+ impl fmt::Display for u128 {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N];
+-
+-        // SAFETY: `buf` is always big enough to contain all the digits.
+-        unsafe { f.pad_integral(true, "", self._fmt(&mut buf)) }
++        mires_fmt_dec_u128(f, *self)
+     }
+ }
+ 
+ #[stable(feature = "rust1", since = "1.0.0")]
+ impl fmt::Display for i128 {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        // This is not a typo, we use the maximum number of digits of `u128`, hence why we use
+-        // `U128_MAX_DEC_N`.
+-        let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N];
+-
+-        let is_nonnegative = *self >= 0;
+-        // SAFETY: `buf` is always big enough to contain all the digits.
+-        unsafe { f.pad_integral(is_nonnegative, "", self.unsigned_abs()._fmt(&mut buf)) }
++        mires_fmt_dec_i128(f, *self)
+     }
+ }
+ 

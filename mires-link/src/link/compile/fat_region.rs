@@ -351,6 +351,11 @@ impl LaneStrategy {
                 | B1Step::PostAbiErasedCast
                 | B1Step::SoaPlan => B1Disposition::WholeProgram,
             },
+            // Incremental partition-only mode splices already-lowered cached hit partitions whose
+            // representation/layout/calling-convention contracts cannot be retroactively changed by
+            // whole-program B1 analyses. Only partition-local passes (including partition-local
+            // `abi_flat`) may run on miss partitions; full cross-partition `abi_flat` and
+            // whole-program B1 run under `ThinLtoWholeProgramB1` (and monolithic links).
             Self::ThinLtoIncremental => match step {
                 B1Step::PodFlat
                 | B1Step::PreReprOGroup

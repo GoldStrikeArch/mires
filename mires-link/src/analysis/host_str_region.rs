@@ -1053,8 +1053,9 @@ pub(crate) fn classify_str_slice_join_call(
 }
 
 /// Collects `ItemId`s of authenticated `alloc::slice::Join::join`, `alloc::slice::Concat::concat`,
-/// and `alloc::str::join_generic_copy` string-slice join items so `abi_flat` never rewrites their
-/// signatures away from the unflattened form expected by call-site lowering.
+/// `alloc::str::join_generic_copy` string-slice join items, and functions carrying `Chars<'_>`
+/// across their signature so `abi_flat` never rewrites their signatures away from the unflattened
+/// form expected by call-site lowering and `HostUtf16` `Chars` lowering.
 pub(crate) fn collect_str_join_abi_excluded_ids<'a>(
     items: impl IntoIterator<Item = &'a LinkItem>,
     out: &mut BTreeSet<ItemId>,
@@ -1063,12 +1064,6 @@ pub(crate) fn collect_str_join_abi_excluded_ids<'a>(
         let Some(sig) = item.jir.fn_signature() else {
             continue;
         };
-        if sig.abi.spread.is_some()
-            || sig.abi.caller_location
-            || !matches!(sig.arguments.len(), 1 | 2)
-        {
-            continue;
-        }
         let Some(interns) = item.jir.interns() else {
             continue;
         };
@@ -1080,6 +1075,22 @@ pub(crate) fn collect_str_join_abi_excluded_ids<'a>(
         else {
             continue;
         };
+        let mut memo = HostStrTypeMemo::default();
+        if memo.contains_str_chars_outside_encode_utf16(&interns.types, interns, sig.result)
+            || sig
+                .arguments
+                .iter()
+                .any(|&a| memo.contains_str_chars_outside_encode_utf16(&interns.types, interns, a))
+        {
+            out.insert(item_id);
+            continue;
+        }
+        if sig.abi.spread.is_some()
+            || sig.abi.caller_location
+            || !matches!(sig.arguments.len(), 1 | 2)
+        {
+            continue;
+        }
         let matched = match sig.arguments.as_slice() {
             [slice_ty, sep_ty] => classify_str_join_parts(
                 item.name.as_str(),
@@ -1897,6 +1908,64 @@ fn encode_utf16_sig_ty_is_abi_safe(
     )
 }
 
+/// Whether `ty` can safely carry `core::str::iter::Chars<'_>` across a direct non-exported Rust
+/// call boundary under `HostUtf16` (with `collect_str_join_abi_excluded_ids` keeping `Chars`
+/// signatures out of `abi_flat`). Every reachable `Chars` must be indirect (opaque `{ s, i, e }`
+/// JS object), never behind a raw pointer or inside a union, and `CharIndices` always fails closed.
+fn chars_sig_ty_is_abi_safe(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    fn walk(table: &TypeTable, interns: &Interns, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+        let peeled = table.peeled(ty);
+        if !seen.insert(peeled) {
+            return true;
+        }
+        if is_str_char_indices_ty(table, interns, peeled) {
+            return false;
+        }
+        if is_str_chars_ty(table, interns, peeled) {
+            return str_chars_pointee_is_indirect(table, interns, peeled);
+        }
+        let Some(desc) = table.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } => walk(table, interns, *pointee, seen),
+            TypeKind::RawPointer { pointee, .. } => {
+                !ty_contains_str_chars_outside_encode_utf16(table, interns, *pointee)
+            }
+            TypeKind::Tuple(elems) => elems.iter().all(|e| walk(table, interns, *e, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(table, interns, *element, seen)
+            }
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } => {
+                    fields.iter().all(|f| walk(table, interns, f.ty, seen))
+                }
+                AdtKind::Union { fields, .. } => !fields
+                    .iter()
+                    .any(|f| ty_contains_str_chars_outside_encode_utf16(table, interns, f.ty)),
+                AdtKind::Enum { variants, .. } => variants
+                    .iter()
+                    .all(|v| v.fields.iter().all(|f| walk(table, interns, f.ty, seen))),
+                AdtKind::Opaque => true,
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                upvars.iter().all(|u| walk(table, interns, *u, seen))
+            }
+            TypeKind::Coroutine(coro) => coro
+                .upvars
+                .iter()
+                .copied()
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
+                .all(|u| walk(table, interns, u, seen)),
+            TypeKind::Dynamic { .. } | TypeKind::FnPtr { .. } => {
+                !ty_contains_str_chars_outside_encode_utf16(table, interns, peeled)
+            }
+            _ => true,
+        }
+    }
+    walk(table, interns, ty, &mut BTreeSet::new())
+}
+
 /// Whether `ty` is `core::str::iter::Chars<'_>` (or a reference/raw pointer to it), recognizing
 /// both upstream 1-field `Chars { iter }` and patched 3-field `Chars { s, start, end }`.
 fn is_str_chars_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
@@ -2269,6 +2338,7 @@ fn is_safe_str_chars_borrow(
     root_ty: TypeId,
     path: &[Proj],
     res: ValueId,
+    allow_direct_ordinary: bool,
 ) -> bool {
     let res_ty = func.values[res].ty;
     let Some(TypeKind::Reference { pointee, .. }) =
@@ -2355,6 +2425,11 @@ fn is_safe_str_chars_borrow(
                             ),
                         ..
                     } if args.as_slice() == [cur] => {}
+                    OpKind::Call {
+                        callee: RCallee::Direct { .. },
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } if allow_direct_ordinary => {}
                     _ => return false,
                 }
             }
@@ -5901,6 +5976,23 @@ fn is_dyn_addr_eq_unit_cast(
     true
 }
 
+fn is_readonly_byte_slice_len_or_scan_op(op: &OpKind, v: ValueId, _interns: &Interns) -> bool {
+    matches!(
+        op,
+        OpKind::Call {
+            args,
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::SliceIsAscii
+                    | StandardOperation::SliceContainsU8
+                    | StandardOperation::SliceStartsWithU8
+                    | StandardOperation::SliceEndsWithU8,
+                ),
+            ..
+        } if args.first() == Some(&v)
+    )
+}
+
 /// Cold, non-loop, strictly read-only `&str -> &[u8]` (`str::as_bytes`) used exclusively for
 /// slice length checks and immutable byte reads (`slice::get(i)` / `&bytes[i]` -> `u8`) outside
 /// loops, never escaping, mutating, subslicing, or comparing pointer addresses. Under `HostUtf16`,
@@ -5926,7 +6018,7 @@ fn is_cold_readonly_str_as_bytes_index(
     }
     let mut worklist = vec![(cast_res, Kind::Slice)];
     let mut seen = BTreeSet::from([(cast_res, Kind::Slice)]);
-    let mut saw_byte_read = false;
+    let mut saw_read_or_len = false;
     while let Some((v, kind)) = worklist.pop() {
         if seen.len() > 32 {
             return false;
@@ -6025,6 +6117,11 @@ fn is_cold_readonly_str_as_bytes_index(
                     (OpKind::Intrinsic { name, args, .. }, Kind::Slice)
                         if matches!(interns.str(*name), Some("ptr_metadata"))
                             && args.as_slice() == [v] => {}
+                    (op_kind, Kind::Slice)
+                        if is_readonly_byte_slice_len_or_scan_op(op_kind, v, interns) =>
+                    {
+                        saw_read_or_len = true;
+                    }
                     (
                         OpKind::Cast {
                             kind:
@@ -6110,7 +6207,7 @@ fn is_cold_readonly_str_as_bytes_index(
                         }
                     }
                     (OpKind::Deref(src), Kind::ElemPtr) if *src == v => {
-                        saw_byte_read = true;
+                        saw_read_or_len = true;
                     }
                     (
                         OpKind::Aggregate {
@@ -6150,7 +6247,7 @@ fn is_cold_readonly_str_as_bytes_index(
             }
         }
     }
-    saw_byte_read
+    saw_read_or_len
 }
 
 /// Non-loop `*mut [u8] -> *mut str` cast (such as `char::encode_utf8` inlined into
@@ -8698,7 +8795,9 @@ pub(crate) fn func_locally_requires_bytes_with_memo(
                     let base_ty = func.values[*base].ty;
                     if op.result.is_some_and(|r| {
                         is_str_chars_ty(types, interns, func.values[r].ty)
-                            && !is_safe_str_chars_borrow(func, types, interns, base_ty, path, r)
+                            && !is_safe_str_chars_borrow(
+                                func, types, interns, base_ty, path, r, false,
+                            )
                     }) {
                         return true;
                     }
@@ -8710,7 +8809,7 @@ pub(crate) fn func_locally_requires_bytes_with_memo(
                             && !op.result.is_some_and(|r| {
                                 is_str_chars_ty(types, interns, func.values[r].ty)
                                     && is_safe_str_chars_borrow(
-                                        func, types, interns, base_ty, path, r,
+                                        func, types, interns, base_ty, path, r, false,
                                     )
                             }))
                     {
@@ -8738,7 +8837,9 @@ pub(crate) fn func_locally_requires_bytes_with_memo(
                     let cell_ty = func.cells[*cell].ty;
                     if op.result.is_some_and(|r| {
                         is_str_chars_ty(types, interns, func.values[r].ty)
-                            && !is_safe_str_chars_borrow(func, types, interns, cell_ty, path, r)
+                            && !is_safe_str_chars_borrow(
+                                func, types, interns, cell_ty, path, r, false,
+                            )
                     }) {
                         return true;
                     }
@@ -8750,7 +8851,7 @@ pub(crate) fn func_locally_requires_bytes_with_memo(
                             && !op.result.is_some_and(|r| {
                                 is_str_chars_ty(types, interns, func.values[r].ty)
                                     && is_safe_str_chars_borrow(
-                                        func, types, interns, cell_ty, path, r,
+                                        func, types, interns, cell_ty, path, r, false,
                                     )
                             }))
                     {
@@ -8921,12 +9022,12 @@ fn sig_carries_js_str(item: &LinkItem) -> bool {
         .zip(item.jir.interns())
         .is_some_and(|(sig, ci)| {
             let mut memo = HostStrTypeMemo::default();
-            memo.carries_js_str(&ci.types, sig.result)
-                || memo.contains_encode_utf16(&ci.types, ci, sig.result)
-                || sig.arguments.iter().any(|&a| {
-                    memo.carries_js_str(&ci.types, a)
-                        || memo.contains_encode_utf16(&ci.types, ci, a)
-                })
+            let carries = |memo: &mut HostStrTypeMemo, t: TypeId| {
+                memo.carries_js_str(&ci.types, t)
+                    || memo.contains_encode_utf16(&ci.types, ci, t)
+                    || memo.contains_str_chars_outside_encode_utf16(&ci.types, ci, t)
+            };
+            carries(&mut memo, sig.result) || sig.arguments.iter().any(|&a| carries(&mut memo, a))
         })
 }
 
@@ -8939,12 +9040,12 @@ fn sig_carries_js_str_cached(
         .zip(item.jir.interns())
         .is_some_and(|(sig, ci)| {
             if let Some(cache) = str_caches.get(&TypeTableKey::of(&ci.types)) {
-                cache.carries(sig.result)
-                    || cache.contains_encode_utf16(sig.result)
-                    || sig
-                        .arguments
-                        .iter()
-                        .any(|&a| cache.carries(a) || cache.contains_encode_utf16(a))
+                let carries = |t: TypeId| {
+                    cache.carries(t)
+                        || cache.contains_encode_utf16(t)
+                        || cache.contains_str_chars_outside_encode_utf16(t)
+                };
+                carries(sig.result) || sig.arguments.iter().any(|&a| carries(a))
             } else {
                 sig_carries_js_str(item)
             }
@@ -9160,7 +9261,6 @@ impl StrTypeTableCache {
         self.has_bit(ty, TY_CONTAINS_DYN)
     }
 
-    #[cfg(test)]
     #[inline]
     fn contains_str_char_indices(&self, ty: TypeId) -> bool {
         self.has_bit(ty, TY_CONTAINS_CHAR_INDICES)
@@ -9318,6 +9418,60 @@ impl FuncScanCx<'_> {
             || result.is_some_and(|r| self.str_cache.carries(self.func.values[r].ty))
     }
 
+    /// Recognizes the `mires.host.opaquefromjs(mires.host.propget(cell, "$v"))` pair emitted by
+    /// Phase O2 `HostBox::with_ref` / `HostBox::with_mut` SSA inlining so the unboxed `&T`/`&mut T`
+    /// or `T` read stays coupled in `box_transfer_types` with the corresponding `mires.host.boxnew`
+    /// producer (preventing `Bytes` vs `HostUtf16` mojibake across inlined `HostBox` borrows).
+    fn is_inlined_host_box_v_read(&self, args: &[ValueId]) -> bool {
+        let [raw_arg] = args else {
+            return false;
+        };
+        let find_def = |target: ValueId| -> Option<&Op> {
+            self.func
+                .blocks
+                .iter()
+                .find_map(|b| b.all_ops().find(|o| o.result == Some(target)))
+        };
+        let peel_copy_move = |mut v: ValueId| -> Option<&Op> {
+            for _ in 0..8 {
+                let def = find_def(v)?;
+                match &def.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                    _ => return Some(def),
+                }
+            }
+            None
+        };
+        let Some(Op {
+            kind:
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Host(HostPayload::Marker {
+                            section, helpers, ..
+                        }),
+                    args: prop_args,
+                    ..
+                },
+            ..
+        }) = peel_copy_move(*raw_arg)
+        else {
+            return false;
+        };
+        if !helpers.is_empty()
+            || self.interns.str(*section) != Some("mires.host.propget")
+            || prop_args.len() != 2
+        {
+            return false;
+        }
+        matches!(
+            peel_copy_move(prop_args[1]),
+            Some(Op {
+                kind: OpKind::Const(ConstTree::Str(key_sym)),
+                ..
+            }) if self.interns.str(*key_sym) == Some("$v")
+        )
+    }
+
     fn scan_host_payload(
         &self,
         op: &Op,
@@ -9338,10 +9492,11 @@ impl FuncScanCx<'_> {
             scan.mark_requires_bytes(|| "host_payload_encode_or_chars".to_owned());
         }
         // Couple `OpaqueToJs`/`OpaqueFromJs`/`RawToJs`/`RawFromJs` AND `HostBox` markers
-        // (`boxnew`/`boxval`/`boxref`/`boxmut`/`boxtake`) transferring string-carrying types
-        // across functions so producer and consumer always agree on `StrWireRepr` (preventing
-        // UTF-8 vs UTF-16 mojibake when one side requires bytes and the other uses host strings).
-        let is_opaque_marker = matches!(
+        // (`boxnew`/`boxval`/`boxref`/`boxmut`/`boxtake`, plus Phase O2 inlined
+        // `opaquefromjs(propget(cell, "$v"))`) transferring string-carrying types across functions
+        // so producer and consumer always agree on `StrWireRepr` (preventing UTF-8 vs UTF-16
+        // mojibake when one side requires bytes and the other uses host strings).
+        let raw_is_opaque_marker = matches!(
             payload,
             HostPayload::Marker { section, .. }
                 if matches!(
@@ -9354,20 +9509,31 @@ impl FuncScanCx<'_> {
                     )
                 )
         );
-        let is_box_marker = matches!(
+        let is_inlined_box_v_read = matches!(
             payload,
             HostPayload::Marker { section, .. }
-                if matches!(
-                    self.interns.str(*section),
-                    Some(
-                        "mires.host.boxnew"
-                            | "mires.host.boxval"
-                            | "mires.host.boxref"
-                            | "mires.host.boxmut"
-                            | "mires.host.boxtake"
+                if self.interns.str(*section) == Some("mires.host.opaquefromjs")
+        ) && self.is_inlined_host_box_v_read(args);
+        let is_unbox_box_marker = raw_is_opaque_marker
+            && crate::lower::js::host_box::UnboxBoxMarker::from_op(op).is_some();
+        let is_opaque_marker =
+            raw_is_opaque_marker && !is_inlined_box_v_read && !is_unbox_box_marker;
+        let is_box_marker = is_inlined_box_v_read
+            || is_unbox_box_marker
+            || matches!(
+                payload,
+                HostPayload::Marker { section, .. }
+                    if matches!(
+                        self.interns.str(*section),
+                        Some(
+                            "mires.host.boxnew"
+                                | "mires.host.boxval"
+                                | "mires.host.boxref"
+                                | "mires.host.boxmut"
+                                | "mires.host.boxtake"
+                        )
                     )
-                )
-        );
+            );
         if is_opaque_marker {
             for ty in args
                 .iter()
@@ -9381,32 +9547,87 @@ impl FuncScanCx<'_> {
             }
         }
         if is_box_marker {
-            let mut record_box_ty = |ty: TypeId| {
-                if self.str_cache.carries(ty) {
+            let mut record_box_ty = |ty: TypeId, types: &TypeTable, cache: &StrTypeTableCache| {
+                if cache.carries(ty) {
                     scan.box_transfer_types.insert(ty);
-                    scan.box_transfer_types.insert(self.types.peeled(ty));
+                    scan.box_transfer_types.insert(types.peeled(ty));
                 }
             };
+            let mut record_box_ty_and_pointee =
+                |ty: TypeId, types: &TypeTable, cache: &StrTypeTableCache| {
+                    record_box_ty(ty, types, cache);
+                    if let Some(
+                        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                    ) = value::kind(types, types.peeled(ty))
+                    {
+                        record_box_ty(*pointee, types, cache);
+                    }
+                };
             for ty in args
                 .iter()
                 .map(|&a| self.func.values[a].ty)
                 .chain(result.map(|r| self.func.values[r].ty))
             {
-                record_box_ty(ty);
-                // `boxref`/`boxmut` return `&T`/`&mut T` while `boxnew`/`boxval`/`boxtake`
-                // carry `T` by value; record the pointee `T` too so both sides couple on `T`.
-                if let Some(
-                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
-                ) = value::kind(self.types, self.types.peeled(ty))
+                record_box_ty_and_pointee(ty, self.types, self.str_cache);
+                // `HostBox<T>` holds `PhantomData<T>` + opaque `JsValue` (so `carries(HostBox<T>)`
+                // is false), and `boxtake` returns `Option<T>`. Extract unpeeled ADT type
+                // arguments (`HostBox<T>`, `&HostBox<T>`, `Option<T>`) so `boxnew`/`boxval`/
+                // `boxref`/`boxmut`/`boxtake` all couple on the boxed payload `T`.
+                let unwrapped = match self.types.get(ty).map(|d| &d.kind) {
+                    Some(TypeKind::Reference { pointee, .. }) => *pointee,
+                    _ => ty,
+                };
+                if let Some(TypeKind::Adt { args: adt_args, .. }) =
+                    self.types.get(unwrapped).map(|d| &d.kind)
                 {
-                    record_box_ty(*pointee);
+                    for &adt_arg in adt_args {
+                        record_box_ty_and_pointee(adt_arg, self.types, self.str_cache);
+                    }
+                }
+                // For `boxref`/`boxmut` when `cell` was erased to `JsValue`, also inspect the
+                // closure/`FnDef` argument's `(&T,)` / `&T` / `&mut T` parameter type (matching
+                // `host_box::inner_ty_from_closure`).
+                let peeled = self.types.peeled(ty);
+                let closure_item = match value::kind(self.types, peeled) {
+                    Some(TypeKind::Closure { def, .. } | TypeKind::FnDef { def, .. }) => {
+                        Some(ItemId {
+                            definition: *def,
+                            instantiation: peeled.0,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(cid) = closure_item {
+                    if let Some(entry) = self.item_index.get(&cid) {
+                        let callee_interns = self
+                            .table_map
+                            .get(&JsName::new(entry.name.clone()))
+                            .and_then(|it| it.jir.interns());
+                        let (c_types, c_cache) = callee_interns
+                            .and_then(|ci| {
+                                self.str_caches
+                                    .get(&TypeTableKey::of(&ci.types))
+                                    .map(|cc| (&ci.types, cc))
+                            })
+                            .unwrap_or((self.types, self.str_cache));
+                        for &c_arg in &entry.arguments {
+                            record_box_ty_and_pointee(c_arg, c_types, c_cache);
+                            if let Some(TypeKind::Tuple(elems)) =
+                                value::kind(c_types, c_types.peeled(c_arg))
+                            {
+                                for &elem in elems {
+                                    record_box_ty_and_pointee(elem, c_types, c_cache);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         // Plain `opaquetojs`/`opaquefromjs`/`rawtojs`/`rawfromjs` (without `UnboxBoxMarker`
         // fallback to `boxnew`) never emit a `drop_glue` call; their producer/consumer coupling
-        // is already captured by `opaque_transfer_types` above.
-        let emits_drop_glue = !(is_opaque_marker
+        // is already captured by `opaque_transfer_types` / `box_transfer_types` above.
+        let emits_drop_glue = !(raw_is_opaque_marker
             && crate::lower::js::host_box::UnboxBoxMarker::from_op(op).is_none());
         for (_, helper) in payload.helpers() {
             if let Some(hname) = self.interns.str(helper.link_name) {
@@ -9512,7 +9733,38 @@ impl FuncScanCx<'_> {
                         !self.str_cache.contains_str_chars_outside_encode_utf16(ty)
                             || str_chars_pointee_is_indirect(self.types, self.interns, ty)
                     });
-            if !chars_op_intercepted {
+            let direct_known_callee = match callee {
+                RCallee::Direct {
+                    item: cid,
+                    link_name,
+                } => self
+                    .item_index
+                    .get(cid)
+                    .map(|e| JsName::new(e.name.clone()))
+                    .or_else(|| {
+                        self.interns
+                            .str(*link_name)
+                            .map(|s| JsName::new(s.to_owned()))
+                    })
+                    .is_some_and(|cname| {
+                        self.table_map.contains_key(&cname)
+                            && !self.repr_bodies.contains_key(&cname)
+                    }),
+                _ => false,
+            };
+            let direct_chars_abi_safe = !chars_op_intercepted
+                && direct_known_callee
+                && !matches!(semantic, CallSemantic::Host(_))
+                && args
+                    .iter()
+                    .map(|&a| self.func.values[a].ty)
+                    .chain(op.result.map(|r| self.func.values[r].ty))
+                    .all(|ty| {
+                        !self.str_cache.contains_str_char_indices(ty)
+                            && (!self.str_cache.contains_str_chars_outside_encode_utf16(ty)
+                                || chars_sig_ty_is_abi_safe(self.types, self.interns, ty))
+                    });
+            if !chars_op_intercepted && !direct_chars_abi_safe {
                 scan.mark_requires_bytes(|| format!("call_chars({semantic:?})"));
             } else {
                 scan.str_presence.mark_real();
@@ -9752,7 +10004,11 @@ impl FuncScanCx<'_> {
                     scan.str_presence.mark_erased();
                 }
             }
-            RCallee::Nop => {}
+            RCallee::Nop => {
+                if let CallSemantic::Host(payload) = semantic {
+                    self.scan_host_payload(op, payload, args, op.result, scan);
+                }
+            }
         }
     }
 
@@ -10457,6 +10713,7 @@ impl FuncScanCx<'_> {
                             root_ty,
                             path,
                             r,
+                            true,
                         )
                 });
                 if proj_path_enters_owned_string_internals(self.types, root_ty, path)
@@ -10580,7 +10837,11 @@ impl FuncScanCx<'_> {
                 }
                 let harmless =
                     is_host_safe_intrinsic(self.func, self.interns, iname, args, op.result);
-                if !harmless && (self.call_carries_js_str(args, op.result) || intr_touches_encode) {
+                if !harmless
+                    && (self.call_carries_js_str(args, op.result)
+                        || intr_touches_encode
+                        || intr_touches_chars)
+                {
                     scan.mark_requires_bytes(|| format!("intrinsic({iname})"));
                 }
             }
@@ -10667,8 +10928,8 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
     };
 
     // Exported JS functions with string params/returns directly benefit from HostUtf16, while
-    // exported signatures exposing `EncodeUtf16` must stay in `Bytes` (host cannot see our custom
-    // iterator layout).
+    // exported signatures exposing `EncodeUtf16` or `Chars` must stay in `Bytes` (host cannot see
+    // our custom iterator layouts).
     if item.linkage.is_exported() {
         let sig_has_str = str_cache.carries(func.sig.result)
             || func.sig.arguments.iter().any(|&t| str_cache.carries(t));
@@ -10682,29 +10943,35 @@ fn scan_func(item: &LinkItem, func: &Func, env: &ScanEnv<'_>) -> FuncScan {
                 .arguments
                 .iter()
                 .any(|&t| str_cache.contains_encode_utf16(t))
+            || str_cache.contains_str_chars_outside_encode_utf16(func.sig.result)
+            || func
+                .sig
+                .arguments
+                .iter()
+                .any(|&t| str_cache.contains_str_chars_outside_encode_utf16(t))
         {
             scan.requires_bytes = true;
         }
     }
-    // Functions taking or returning `Chars` (or structs containing `Chars` outside `EncodeUtf16`)
-    // stay in `Bytes`; `EncodeUtf16` is allowed across direct Rust calls within `HostUtf16` as
-    // long as its signature is ABI-safe (cannot be flattened into Rust fields by `abi_flat`) and
-    // all callers/callees agree on `StrWireRepr`.
-    if str_cache.contains_str_chars_outside_encode_utf16(func.sig.result)
-        || func
-            .sig
-            .arguments
-            .iter()
-            .any(|&t| str_cache.contains_str_chars_outside_encode_utf16(t))
-    {
-        scan.requires_bytes = true;
-    }
+    // `Chars` (outside `EncodeUtf16`) and `EncodeUtf16` are allowed across non-exported direct
+    // Rust calls within `HostUtf16` as long as their signatures are ABI-safe (kept out of
+    // `abi_flat` via `collect_str_join_abi_excluded_ids` / `abi_opaque_types`) and all callers /
+    // callees agree on `StrWireRepr`. `CharIndices` always requires `Bytes`.
     for &sig_ty in func
         .sig
         .arguments
         .iter()
         .chain(std::iter::once(&func.sig.result))
     {
+        if str_cache.contains_str_char_indices(sig_ty) {
+            scan.requires_bytes = true;
+        } else if str_cache.contains_str_chars_outside_encode_utf16(sig_ty) {
+            if !chars_sig_ty_is_abi_safe(types, interns, sig_ty) {
+                scan.requires_bytes = true;
+            } else {
+                scan.str_presence.mark_real();
+            }
+        }
         if str_cache.contains_encode_utf16(sig_ty) {
             if !encode_utf16_sig_ty_is_abi_safe(types, interns, sig_ty, encode_utf16_opaque) {
                 scan.requires_bytes = true;
@@ -10802,7 +11069,7 @@ struct FixpointOutcome {
     host_items: BTreeSet<JsName>,
     has_any_win: bool,
     has_real_str_in_host: bool,
-    any_bytes_marshal: bool,
+    bytes_marshal_count: usize,
     host_wins_preserved: usize,
 }
 
@@ -10895,12 +11162,18 @@ impl LoopTaintPolicy<'_> {
 fn is_stdlib_str_hash_link_name(name: &str) -> bool {
     let stem = strip_mires_hash_suffix(name);
     stem == "core$hash$Hasher$write_str"
-        || (stem.starts_with("core$hash$") && stem.ends_with("$write_str"))
+        || (stem.starts_with("core$hash$")
+            && (stem.ends_with("$write_str") || stem.ends_with("_write_str")))
         || (stem.starts_with("core$hash$impl_") && stem.ends_with("_hash"))
         || (stem.starts_with("core$str$traits$") && stem.ends_with("_hash"))
         || ((stem.starts_with("std$collections$hash_map$")
-            || stem.starts_with("mires_std$collections$hash_map$"))
-            && (stem.ends_with("$make_hash") || stem.ends_with("$write_str")))
+            || stem.starts_with("mires_std$collections$hash_map$")
+            || stem.starts_with("std$hash$")
+            || stem.starts_with("mires_std$hash$"))
+            && (stem.ends_with("$make_hash")
+                || stem.ends_with("_make_hash")
+                || stem.ends_with("$write_str")
+                || stem.ends_with("_write_str")))
 }
 
 /// Computes the set of functions that directly carry an achievable host-string win
@@ -10936,12 +11209,149 @@ fn compute_transitively_has_host_win(scans: &BTreeMap<JsName, FuncScan>) -> BTre
     has_win
 }
 
+/// Collects string-carrying `TypeId`s reachable from an exported `#[js_export]` parameter or
+/// return type that [`crate::lower::js::export_boundary::MarshalRecorder`] can hoist into a
+/// module-shared `$m_in_N` / `$m_out_N` converter helper (`PoolKey = (TypeId, ConvertMode)`).
+///
+/// Mirrors `MarshalPlan::is_worth_hoisting` under `native_string_enabled == true`:
+/// - `&str` (`MarshalPlan::StrRef`) is never hoisted.
+/// - `String` (`MarshalPlan::String`) is hoisted only on `Dir::JsToRust` (`!is_output`), never on
+///   `Dir::RustToJs` (`is_output`).
+/// - Non-exported marshal/codec items (`JsExportOut`, `JsMarshal*`, `JsCodec*`) each use a
+///   function-local `MarshalRecorder` and never share hoisted helpers across items.
+fn collect_hoistable_export_str_types(
+    types: &TypeTable,
+    cache: &StrTypeTableCache,
+    ty: TypeId,
+    is_output: bool,
+    out: &mut BTreeSet<TypeId>,
+) {
+    fn walk(
+        types: &TypeTable,
+        cache: &StrTypeTableCache,
+        ty: TypeId,
+        is_output: bool,
+        seen: &mut BTreeSet<TypeId>,
+        out: &mut BTreeSet<TypeId>,
+    ) {
+        let peeled = types.peeled(ty);
+        if !seen.insert(peeled) || !cache.carries(peeled) {
+            return;
+        }
+        let Some(desc) = types.get(peeled) else {
+            out.insert(peeled);
+            return;
+        };
+        if matches!(
+            &desc.kind,
+            TypeKind::Reference { pointee, .. }
+                if matches!(types.get(types.peeled(*pointee)).map(|d| &d.kind), Some(TypeKind::Str))
+        ) {
+            return;
+        }
+        if desc.candidate() == RepresentationCandidate::String {
+            if !is_output {
+                out.insert(peeled);
+            }
+            return;
+        }
+        out.insert(peeled);
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                walk(types, cache, *pointee, is_output, seen, out);
+            }
+            TypeKind::Tuple(elems) => {
+                for &elem in elems {
+                    walk(types, cache, elem, is_output, seen, out);
+                }
+            }
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(types, cache, *element, is_output, seen, out);
+            }
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        walk(types, cache, f.ty, is_output, seen, out);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            walk(types, cache, f.ty, is_output, seen, out);
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &u in upvars {
+                    walk(types, cache, u, is_output, seen, out);
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                for &u in &coro.upvars {
+                    walk(types, cache, u, is_output, seen, out);
+                }
+                for s in &coro.saved_locals {
+                    walk(types, cache, s.ty, is_output, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(types, cache, ty, is_output, &mut BTreeSet::new(), out);
+}
+
+fn collect_export_marshal_types(
+    table: &BTreeMap<JsName, LinkItem>,
+    str_caches: &BTreeMap<TypeTableKey<'_>, StrTypeTableCache>,
+    scans: &BTreeMap<JsName, FuncScan>,
+) -> BTreeMap<JsName, (BTreeSet<TypeId>, BTreeSet<TypeId>)> {
+    let mut map = BTreeMap::new();
+    for name in scans.keys() {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if !item.linkage.is_exported()
+            || !item.jir.semantic().is_some_and(BodySemantic::is_js_export)
+        {
+            continue;
+        }
+        let Some((sig, interns)) = item.jir.fn_signature().zip(item.jir.interns()) else {
+            continue;
+        };
+        if sig.abi.spread.is_some() {
+            continue;
+        }
+        let fallback_cache;
+        let cache = match str_caches.get(&TypeTableKey::of(&interns.types)) {
+            Some(c) => c,
+            None => {
+                fallback_cache = StrTypeTableCache::build(interns);
+                &fallback_cache
+            }
+        };
+        let mut in_types = BTreeSet::new();
+        for &arg_ty in &sig.arguments {
+            collect_hoistable_export_str_types(&interns.types, cache, arg_ty, false, &mut in_types);
+        }
+        let mut out_types = BTreeSet::new();
+        collect_hoistable_export_str_types(&interns.types, cache, sig.result, true, &mut out_types);
+        if !in_types.is_empty() || !out_types.is_empty() {
+            map.insert(name.clone(), (in_types, out_types));
+        }
+    }
+    map
+}
+
 struct RegionFixpointCx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     str_caches: &'a BTreeMap<TypeTableKey<'a>, StrTypeTableCache>,
     scans: &'a BTreeMap<JsName, FuncScan>,
     coupling: &'a GlobalStrCoupling,
     transitively_has_host_win: BTreeSet<JsName>,
+    export_marshal_types: BTreeMap<JsName, (BTreeSet<TypeId>, BTreeSet<TypeId>)>,
+    string_capacity_observed: bool,
 }
 
 impl RegionFixpointCx<'_> {
@@ -10956,22 +11366,43 @@ impl RegionFixpointCx<'_> {
         let cache = self.str_caches.get(&TypeTableKey::of(types));
         let mut params = Vec::with_capacity(sig.arguments.len());
         for &arg_ty in &sig.arguments {
-            let has_enc = cache.map_or_else(
-                || ty_contains_encode_utf16(types, interns, arg_ty),
-                |c| c.contains_encode_utf16(arg_ty),
+            let has_iter = cache.map_or_else(
+                || {
+                    ty_contains_encode_utf16(types, interns, arg_ty)
+                        || ty_contains_str_chars_outside_encode_utf16(types, interns, arg_ty)
+                },
+                |c| {
+                    c.contains_encode_utf16(arg_ty)
+                        || c.contains_str_chars_outside_encode_utf16(arg_ty)
+                },
             );
-            if has_enc {
+            if has_iter {
                 return None;
             }
             let carries =
                 cache.map_or_else(|| ty_carries_js_str(types, arg_ty), |c| c.carries(arg_ty));
-            params.push(bridge_kind_for_ty_with_carries(types, arg_ty, carries)?);
+            let kind = bridge_kind_for_ty_with_carries(types, arg_ty, carries)?;
+            if self.string_capacity_observed
+                && matches!(
+                    kind,
+                    HostBridgeKind::OwnedString | HostBridgeKind::SharedStringRef
+                )
+            {
+                return None;
+            }
+            params.push(kind);
         }
-        let res_enc = cache.map_or_else(
-            || ty_contains_encode_utf16(types, interns, sig.result),
-            |c| c.contains_encode_utf16(sig.result),
+        let res_iter = cache.map_or_else(
+            || {
+                ty_contains_encode_utf16(types, interns, sig.result)
+                    || ty_contains_str_chars_outside_encode_utf16(types, interns, sig.result)
+            },
+            |c| {
+                c.contains_encode_utf16(sig.result)
+                    || c.contains_str_chars_outside_encode_utf16(sig.result)
+            },
         );
-        if res_enc {
+        if res_iter {
             return None;
         }
         let res_carries = cache.map_or_else(
@@ -10979,6 +11410,14 @@ impl RegionFixpointCx<'_> {
             |c| c.carries(sig.result),
         );
         let result = bridge_kind_for_ty_with_carries(types, sig.result, res_carries)?;
+        if self.string_capacity_observed
+            && matches!(
+                result,
+                HostBridgeKind::OwnedString | HostBridgeKind::SharedStringRef
+            )
+        {
+            return None;
+        }
         Some(HostToBytesAdapter {
             params,
             result,
@@ -10996,19 +11435,19 @@ impl RegionFixpointCx<'_> {
                     return true;
                 }
                 if let Some(cache) = self.str_caches.get(&TypeTableKey::of(&ci.types)) {
-                    cache.carries(sig.result)
-                        || cache.contains_encode_utf16(sig.result)
-                        || sig
-                            .arguments
-                            .iter()
-                            .any(|&a| cache.carries(a) || cache.contains_encode_utf16(a))
+                    let carries = |t: TypeId| {
+                        cache.carries(t)
+                            || cache.contains_encode_utf16(t)
+                            || cache.contains_str_chars_outside_encode_utf16(t)
+                    };
+                    carries(sig.result) || sig.arguments.iter().any(|&a| carries(a))
                 } else {
-                    ty_carries_js_str(&ci.types, sig.result)
-                        || ty_contains_encode_utf16(&ci.types, ci, sig.result)
-                        || sig.arguments.iter().any(|&a| {
-                            ty_carries_js_str(&ci.types, a)
-                                || ty_contains_encode_utf16(&ci.types, ci, a)
-                        })
+                    let carries = |t: TypeId| {
+                        ty_carries_js_str(&ci.types, t)
+                            || ty_contains_encode_utf16(&ci.types, ci, t)
+                            || ty_contains_str_chars_outside_encode_utf16(&ci.types, ci, t)
+                    };
+                    carries(sig.result) || sig.arguments.iter().any(|&a| carries(a))
                 }
             })
     }
@@ -11834,12 +12273,28 @@ impl RegionFixpointCx<'_> {
                 changed = true;
             }
 
-            let any_bytes_marshal = cur_bytes.iter().any(|n| self.is_marshal_or_export(n));
-            if any_bytes_marshal {
-                for name in self.scans.keys() {
-                    if !cur_bytes.contains(name) && self.is_marshal_or_export(name) {
-                        cur_bytes.insert(name.clone());
-                        changed = true;
+            // Couple only `#[js_export]` functions that share a hoistable string-carrying
+            // converter `TypeId` in the same direction (`JsToRust` or `RustToJs`) inside
+            // `facades.rs`'s shared `MarshalRecorder`, instead of cascading every unrelated
+            // export/marshal item horizontally into `Bytes`.
+            if !self.export_marshal_types.is_empty() {
+                let mut bytes_in_types: BTreeSet<TypeId> = BTreeSet::new();
+                let mut bytes_out_types: BTreeSet<TypeId> = BTreeSet::new();
+                for (name, (in_tys, out_tys)) in &self.export_marshal_types {
+                    if cur_bytes.contains(name) {
+                        bytes_in_types.extend(in_tys.iter().copied());
+                        bytes_out_types.extend(out_tys.iter().copied());
+                    }
+                }
+                if !bytes_in_types.is_empty() || !bytes_out_types.is_empty() {
+                    for (name, (in_tys, out_tys)) in &self.export_marshal_types {
+                        if !cur_bytes.contains(name)
+                            && (!in_tys.is_disjoint(&bytes_in_types)
+                                || !out_tys.is_disjoint(&bytes_out_types))
+                        {
+                            cur_bytes.insert(name.clone());
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -11887,13 +12342,16 @@ impl RegionFixpointCx<'_> {
         }
         cur_bytes.extend(bytes_statics);
 
-        let any_bytes_marshal = cur_bytes.iter().any(|n| self.is_marshal_or_export(n));
+        let bytes_marshal_count = cur_bytes
+            .iter()
+            .filter(|n| self.is_marshal_or_export(n))
+            .count();
         FixpointOutcome {
             bytes_items: cur_bytes,
             host_items,
             has_any_win,
             has_real_str_in_host,
-            any_bytes_marshal,
+            bytes_marshal_count,
             host_wins_preserved,
         }
     }
@@ -12249,7 +12707,7 @@ fn compute_host_str_fn_env_digest(
     non_fn_digest: mires_object::jir::hash::Hash128,
 ) -> mires_object::jir::hash::Hash128 {
     let mut h = mires_object::jir::hash::Hasher128::new();
-    h.write(b"mires.host_str.fn_env.v3\0");
+    h.write(b"mires.host_str.fn_env.v4\0");
     h.write(&[
         u8::from(native_vec_enabled),
         u8::from(host_str_debug_verbose()),
@@ -12328,7 +12786,7 @@ pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
         native_vec_enabled,
         string_capacity_observed,
     } = input;
-    if !native_string_enabled || string_capacity_observed || !env_enabled() {
+    if !native_string_enabled || !env_enabled() {
         return HostStrRegion::Disabled;
     }
 
@@ -12388,7 +12846,7 @@ pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
             .iter()
             .map(|&(name, _, _)| {
                 d.exact_of(name)
-                    .map(|fh| combine_hash(b"mires.host_str.fn.v2\0", fh, env_hash))
+                    .map(|fh| combine_hash(b"mires.host_str.fn.v3\0", fh, env_hash))
             })
             .collect();
         let probe_keys: Vec<mires_object::jir::hash::Hash128> =
@@ -12533,12 +12991,15 @@ pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
 
     let coupling = collect_global_str_coupling(table, &str_caches, repr_bodies, &scans);
     let transitively_has_host_win = compute_transitively_has_host_win(&scans);
+    let export_marshal_types = collect_export_marshal_types(table, &str_caches, &scans);
     let fp = RegionFixpointCx {
         table,
         str_caches: &str_caches,
         scans: &scans,
         coupling: &coupling,
         transitively_has_host_win,
+        export_marshal_types,
+        string_capacity_observed,
     };
 
     // Pass 1: strict non-hot `$h2b` bridging (taints both unconditional and conditional loop
@@ -12546,7 +13007,7 @@ pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
     // Pass 2/3 only run when strict taint poisoned a `JsExport`/host-win item so parser loops
     // without host wins never pay per-iteration `$h2b` conversions.
     let outcome_poisoned_win = |out: &FixpointOutcome| -> bool {
-        out.any_bytes_marshal
+        out.bytes_marshal_count > 0
             || scans
                 .iter()
                 .any(|(n, s)| s.has_host_win && !s.requires_bytes && out.bytes_items.contains(n))
@@ -12556,7 +13017,7 @@ pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
             && cand.has_real_str_in_host
             && !cand.host_items.is_empty()
             && ((!prev.has_any_win || !prev.has_real_str_in_host || prev.host_items.is_empty())
-                || (prev.any_bytes_marshal && !cand.any_bytes_marshal)
+                || cand.bytes_marshal_count < prev.bytes_marshal_count
                 || cand.host_wins_preserved > prev.host_wins_preserved)
     };
     let mut outcome = fp.run_fixpoint(&bytes_items, LoopTaintPolicy::Strict);
@@ -12641,6 +13102,7 @@ pub(crate) fn compute_host_str_region_cached<F: Borrow<Func>>(
     if !any_bytes_str_item
         && h2b_adapters.is_empty()
         && !scans.is_empty()
+        && !(string_capacity_observed && funcs.values().any(Result::is_err))
         && scans.keys().all(|k| host_items.contains(k))
     {
         if host_str_debug_enabled() {
@@ -31279,5 +31741,1073 @@ mod tests {
             &interns,
             &mut shared_memo
         ));
+    }
+
+    #[test]
+    fn independent_bytes_export_does_not_cascade_into_unrelated_host_export() {
+        let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let sym_cap = interns.intern_str("str_capacity");
+        let shared = Arc::new(interns);
+        let mk_id = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        // Export A takes `&str`, returns `String`, and observes `String::capacity()` -> Bytes.
+        let mut b_a = FuncBuilder::new(
+            mk_id(1),
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_string,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let s_a = b_a.param(t_ref_str, OriginId(0));
+        let _cap = b_a.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(90),
+                    link_name: sym_cap,
+                },
+                args: vec![s_a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringCapacity),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let ret_a = b_a.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            t_string,
+            OriginId(0),
+        );
+        b_a.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ret_a)));
+        let f_a = b_a.finish();
+
+        // Export B takes `&str` (never hoisted) and returns `String` (never hoisted on RustToJs
+        // under native_string_enabled) -> independent, MUST stay in HostUtf16 even with
+        // `string_capacity_observed: true`!
+        let mut b_b = FuncBuilder::new(
+            mk_id(2),
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_string,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _s_b = b_b.param(t_ref_str, OriginId(0));
+        let ret_b = b_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            t_string,
+            OriginId(0),
+        );
+        b_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ret_b)));
+        let f_b = b_b.finish();
+
+        // Export C takes `String` by value (hoisted on JsToRust) and observes `.capacity()`.
+        let mut b_c = FuncBuilder::new(
+            mk_id(3),
+            Signature {
+                arguments: vec![t_string],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let s_c = b_c.param(t_string, OriginId(0));
+        let cap_c = b_c.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(91),
+                    link_name: sym_cap,
+                },
+                args: vec![s_c],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringCapacity),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_c.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cap_c)));
+        let f_c = b_c.finish();
+
+        // Export D also takes `String` by value (shares hoistable `String` JsToRust converter
+        // with Export C!) -> MUST couple into Bytes alongside Export C.
+        let mut b_d = FuncBuilder::new(
+            mk_id(4),
+            Signature {
+                arguments: vec![t_string],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _s_d = b_d.param(t_string, OriginId(0));
+        let z_d = b_d.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        b_d.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z_d)));
+        let f_d = b_d.finish();
+
+        let n_a = JsName::new("exp_bytes_strref".to_owned());
+        let n_b = JsName::new("exp_host_strref".to_owned());
+        let n_c = JsName::new("exp_bytes_owned".to_owned());
+        let n_d = JsName::new("exp_coupled_owned".to_owned());
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        for (name, func) in [(&n_a, &f_a), (&n_b, &f_b), (&n_c, &f_c), (&n_d, &f_d)] {
+            table.insert(
+                name.clone(),
+                mk_test_str_link_item(name.as_str(), func.item, func.sig.clone(), &shared, true),
+            );
+            funcs.insert(name.clone(), Ok(func));
+        }
+
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: true,
+        });
+        assert!(
+            matches!(&region, HostStrRegion::Partitioned(a)
+                if a.host_items.contains(&n_b)
+                    && !a.host_items.contains(&n_a)
+                    && !a.host_items.contains(&n_c)
+                    && !a.host_items.contains(&n_d)),
+            "independent &str->String export must stay HostUtf16 even with string_capacity_observed=true, while String-input exports couple on shared hoisted converter, got {region:?}"
+        );
+    }
+
+    #[test]
+    fn string_capacity_observed_forbids_owned_string_h2b_bridge_but_allows_str_ref_bridge() {
+        let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let sym_cap = interns.intern_str("str_capacity");
+        let sym_owned_callee = interns.intern_str("owned_cap_callee");
+        let sym_ref_callee = interns.intern_str("ref_cap_callee");
+        let shared = Arc::new(interns);
+        let mk_id = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        // Callee taking `String` and calling `.capacity()` (requires Bytes).
+        let mut b_owned_callee = FuncBuilder::new(
+            mk_id(10),
+            Signature {
+                arguments: vec![t_string],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_oc = b_owned_callee.param(t_string, OriginId(0));
+        let cap_oc = b_owned_callee.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(92),
+                    link_name: sym_cap,
+                },
+                args: vec![p_oc],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringCapacity),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_owned_callee.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cap_oc)));
+        let f_owned_callee = b_owned_callee.finish();
+
+        // Cold caller passing `String` to `owned_cap_callee`: with `string_capacity_observed=true`,
+        // `OwnedString` bridging is forbidden so caller MUST be tainted to Bytes too.
+        let mut b_owned_caller = FuncBuilder::new(
+            mk_id(11),
+            Signature {
+                arguments: vec![t_string],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_call = b_owned_caller.param(t_string, OriginId(0));
+        let res_call = b_owned_caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(10),
+                    link_name: sym_owned_callee,
+                },
+                args: vec![p_call],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_owned_caller.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res_call)));
+        let f_owned_caller = b_owned_caller.finish();
+
+        let mut table_owned = BTreeMap::new();
+        let mut funcs_owned = BTreeMap::new();
+        let n_oc = JsName::new("owned_cap_callee".to_owned());
+        let n_caller = JsName::new("owned_caller".to_owned());
+        table_owned.insert(
+            n_oc.clone(),
+            mk_test_str_link_item(
+                n_oc.as_str(),
+                f_owned_callee.item,
+                f_owned_callee.sig.clone(),
+                &shared,
+                false,
+            ),
+        );
+        table_owned.insert(
+            n_caller.clone(),
+            mk_test_str_link_item(
+                n_caller.as_str(),
+                f_owned_caller.item,
+                f_owned_caller.sig.clone(),
+                &shared,
+                true,
+            ),
+        );
+        funcs_owned.insert(n_oc, Ok(&f_owned_callee));
+        funcs_owned.insert(n_caller, Ok(&f_owned_caller));
+        let r_owned = compute_host_str_region(HostStrRegionInput {
+            table: &table_owned,
+            funcs: &funcs_owned,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: true,
+        });
+        assert!(
+            matches!(r_owned, HostStrRegion::Disabled),
+            "string_capacity_observed=true must forbid OwnedString $h2b bridging, got {r_owned:?}"
+        );
+
+        // Callee taking `&str` (no capacity!) and calling `.capacity()` on an internal String:
+        // `&str` bridging IS still sound with `string_capacity_observed=true`.
+        let mut b_ref_callee = FuncBuilder::new(
+            mk_id(12),
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_rc = b_ref_callee.param(t_ref_str, OriginId(0));
+        let cap_rc = b_ref_callee.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(93),
+                    link_name: sym_cap,
+                },
+                args: vec![p_rc],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringCapacity),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_ref_callee.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cap_rc)));
+        let f_ref_callee = b_ref_callee.finish();
+
+        let mut b_ref_caller = FuncBuilder::new(
+            mk_id(13),
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_rcall = b_ref_caller.param(t_ref_str, OriginId(0));
+        let res_rcall = b_ref_caller.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(12),
+                    link_name: sym_ref_callee,
+                },
+                args: vec![p_rcall],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_ref_caller.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res_rcall)));
+        let f_ref_caller = b_ref_caller.finish();
+
+        let mut table_ref = BTreeMap::new();
+        let mut funcs_ref = BTreeMap::new();
+        let n_rc = JsName::new("ref_cap_callee".to_owned());
+        let n_rcaller = JsName::new("ref_caller".to_owned());
+        table_ref.insert(
+            n_rc.clone(),
+            mk_test_str_link_item(
+                n_rc.as_str(),
+                f_ref_callee.item,
+                f_ref_callee.sig.clone(),
+                &shared,
+                false,
+            ),
+        );
+        table_ref.insert(
+            n_rcaller.clone(),
+            mk_test_str_link_item(
+                n_rcaller.as_str(),
+                f_ref_caller.item,
+                f_ref_caller.sig.clone(),
+                &shared,
+                true,
+            ),
+        );
+        funcs_ref.insert(n_rc.clone(), Ok(&f_ref_callee));
+        funcs_ref.insert(n_rcaller.clone(), Ok(&f_ref_caller));
+        let r_ref = compute_host_str_region(HostStrRegionInput {
+            table: &table_ref,
+            funcs: &funcs_ref,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: true,
+        });
+        assert!(
+            matches!(&r_ref, HostStrRegion::Partitioned(a)
+                if a.host_items.contains(&n_rcaller)
+                    && !a.host_items.contains(&n_rc)
+                    && a.h2b_adapters.contains_key(&n_rc)),
+            "string_capacity_observed=true must allow &str $h2b bridging to Bytes callee, got {r_ref:?}"
+        );
+    }
+
+    #[test]
+    fn non_exported_direct_chars_callee_stays_host_utf16_and_abi_excluded() {
+        let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, _t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let s_chars = interns.intern_str("Chars");
+        let s_s = interns.intern_str("s");
+        let s_start = interns.intern_str("start");
+        let s_end = interns.intern_str("end");
+        let s_str_chars = interns.intern_str("str_chars");
+        let s_chars_count = interns.intern_str("chars_count");
+        let s_helper = interns.intern_str("count_chars_helper");
+
+        let t_chars = TypeId(40);
+        let t_ref_chars = TypeId(41);
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        interns.types.insert(TypeDescriptor {
+            id: t_chars,
+            name: Some(s_chars),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 40,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_chars,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_s),
+                            ty: t_ref_str,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_start),
+                            ty: t_u32,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_end),
+                            ty: t_u32,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_chars)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_chars,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_chars,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ref_chars),
+        });
+        let shared = Arc::new(interns);
+        let mk_id = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        // Non-exported helper taking indirect `Chars` and calling `CharsCount`.
+        let mut b_helper = FuncBuilder::new(
+            mk_id(20),
+            Signature {
+                arguments: vec![t_chars],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_ch = b_helper.param(t_chars, OriginId(0));
+        let cnt = b_helper.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(94),
+                    link_name: s_chars_count,
+                },
+                args: vec![p_ch],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::CharsCount),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_helper.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cnt)));
+        let f_helper = b_helper.finish();
+
+        // Exported caller taking `&str`, constructing `s.chars()`, passing to `count_chars_helper`.
+        let mut b_exp = FuncBuilder::new(
+            mk_id(21),
+            Signature {
+                arguments: vec![t_ref_str],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_s = b_exp.param(t_ref_str, OriginId(0));
+        let ch = b_exp.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(95),
+                    link_name: s_str_chars,
+                },
+                args: vec![p_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StrChars),
+            },
+            t_chars,
+            OriginId(0),
+        );
+        let out = b_exp.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(20),
+                    link_name: s_helper,
+                },
+                args: vec![ch],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b_exp.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        let f_exp = b_exp.finish();
+
+        let n_helper = JsName::new("count_chars_helper".to_owned());
+        let n_exp = JsName::new("exp_chars_caller".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_helper.clone(),
+            mk_test_str_link_item(
+                n_helper.as_str(),
+                f_helper.item,
+                f_helper.sig.clone(),
+                &shared,
+                false,
+            ),
+        );
+        table.insert(
+            n_exp.clone(),
+            mk_test_str_link_item(n_exp.as_str(), f_exp.item, f_exp.sig.clone(), &shared, true),
+        );
+
+        let mut excluded = BTreeSet::new();
+        collect_str_join_abi_excluded_ids(table.values(), &mut excluded);
+        assert!(
+            excluded.contains(&f_helper.item),
+            "Chars-signature helper must be excluded from abi_flat"
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_helper, Ok(&f_helper));
+        funcs.insert(n_exp, Ok(&f_exp));
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(region, HostStrRegion::WholeProgram),
+            "non-exported direct indirect Chars callee must stay WholeProgram HostUtf16, got {region:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs producer/consumer/callee/independent-host synthetic JIR fixtures to test inlined HostBox $v region coupling"
+    )]
+    fn inlined_host_box_v_read_couples_with_bytes_boxnew_producer() {
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{CallSemantic, ConstTree, DefinitionId, HostPayload};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, IntWidth, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::default();
+        let def = |crate_id, local_hash| DefinitionId {
+            crate_id,
+            local_hash,
+        };
+        let mk_id = |h: u64| ItemId {
+            definition: def(1, h),
+            instantiation: 0,
+        };
+        let mk_plain = |id: TypeId, kind: TypeKind, size: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size.clamp(1, 4)).unwrap()),
+            js: JsFacts::plain(id),
+        };
+
+        let t_u8 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_str = TypeId(3);
+        let t_ref_str = TypeId(4);
+        let t_mut_u8 = TypeId(5);
+        let t_string = TypeId(6);
+        let t_store = TypeId(7);
+        let t_ref_store = TypeId(8);
+        let t_jsval = TypeId(9);
+        let t_host_box_store = TypeId(10);
+        let t_closure_boxref = TypeId(11);
+
+        let s_string = interns.intern_str("String");
+        let s_store = interns.intern_str("Store");
+        let s_jsval = interns.intern_str("JsValue");
+        let s_host_box = interns.intern_str("HostBox");
+        let s_boxnew = interns.intern_str("mires.host.boxnew");
+        let s_boxref = interns.intern_str("mires.host.boxref");
+        let s_propget = interns.intern_str("mires.host.propget");
+        let s_opaquefromjs = interns.intern_str("mires.host.opaquefromjs");
+        let s_key_v = interns.intern_str("$v");
+        let s_read_store = interns.intern_str("read_store_search");
+
+        interns.types.insert(mk_plain(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_plain(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(mk_plain(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            8,
+        ));
+        interns.types.insert(mk_plain(
+            t_mut_u8,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            4,
+        ));
+        interns.types.insert(mk_plain(
+            t_string,
+            TypeKind::Adt {
+                def: def(1, 10),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+        ));
+        let mut store_js = JsFacts::plain(t_store);
+        store_js.is_indirect = true;
+        interns.types.insert(TypeDescriptor {
+            id: t_store,
+            name: Some(s_store),
+            kind: TypeKind::Adt {
+                def: def(1, 11),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_store,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_string,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: store_js,
+        });
+        interns.types.insert(mk_plain(
+            t_ref_store,
+            TypeKind::Reference {
+                pointee: t_store,
+                mutable: false,
+            },
+            4,
+        ));
+        interns.types.insert(mk_plain(
+            t_jsval,
+            TypeKind::Adt {
+                def: def(1, 12),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_jsval,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+        ));
+        interns.types.insert(mk_plain(
+            t_host_box_store,
+            TypeKind::Adt {
+                def: def(1, 13),
+                args: vec![t_store],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_host_box,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_jsval,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+        ));
+        interns.types.insert(mk_plain(
+            t_closure_boxref,
+            TypeKind::Closure {
+                def: def(1, 2),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            0,
+        ));
+
+        let mk_marker = |sec, args: Vec<ValueId>| OpKind::Call {
+            callee: RCallee::Nop,
+            args,
+            track_caller: CallerLocation::NotTracked,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: sec,
+                def: def(0, 0),
+                helpers: Vec::new(),
+            }),
+        };
+
+        // 1. Producer in `Bytes` (uses raw byte ptr on `&str`) creates `HostBox<Store>` via `boxnew`.
+        let mut b_prod = FuncBuilder::new(
+            mk_id(1),
+            Signature {
+                arguments: vec![t_store, t_ref_str],
+                result: t_jsval,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_store = b_prod.param(t_store, OriginId(0));
+        let p_s = b_prod.param(t_ref_str, OriginId(0));
+        let _raw = b_prod.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_s,
+                from: t_ref_str,
+                to: t_mut_u8,
+            },
+            t_mut_u8,
+            OriginId(0),
+        );
+        let boxed = b_prod.op(
+            FuncBuilder::ENTRY,
+            mk_marker(s_boxnew, vec![p_store]),
+            t_jsval,
+            OriginId(0),
+        );
+        b_prod.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(boxed)));
+        let f_prod = b_prod.finish();
+
+        // 2. Callee reading `Store.search` from `&Store` (no local Bytes ops of its own).
+        let mut b_callee = FuncBuilder::new(
+            mk_id(2),
+            Signature {
+                arguments: vec![t_ref_store],
+                result: t_string,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let c_store = b_callee.param(t_ref_store, OriginId(0));
+        let c_str = b_callee.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: c_store,
+                variant: None,
+                field: 0,
+            },
+            t_string,
+            OriginId(0),
+        );
+        b_callee.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c_str)));
+        let f_callee = b_callee.finish();
+
+        // 3. Consumer whose `mires.host.boxref` was SSA-inlined to `opaquefromjs(propget(cell, "$v"))`.
+        let mut b_cons = FuncBuilder::new(
+            mk_id(3),
+            Signature {
+                arguments: vec![t_jsval],
+                result: t_string,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let cell = b_cons.param(t_jsval, OriginId(0));
+        let k_v = b_cons.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(s_key_v)),
+            t_ref_str,
+            OriginId(0),
+        );
+        let raw_v = b_cons.op(
+            FuncBuilder::ENTRY,
+            mk_marker(s_propget, vec![cell, k_v]),
+            t_jsval,
+            OriginId(0),
+        );
+        let ref_store = b_cons.op(
+            FuncBuilder::ENTRY,
+            mk_marker(s_opaquefromjs, vec![raw_v]),
+            t_ref_store,
+            OriginId(0),
+        );
+        let got = b_cons.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(2),
+                    link_name: s_read_store,
+                },
+                args: vec![ref_store],
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_string,
+            OriginId(0),
+        );
+        b_cons.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(got)));
+        let f_cons = b_cons.finish();
+
+        // 4. Uninlined `mires.host.boxref(HostBox<Store>, closure) -> String` reader (exact shape
+        //    where `HostBox<Store>` only carries `Store` in ADT type args / closure param, not fields).
+        let mut b_boxref_cons = FuncBuilder::new(
+            mk_id(5),
+            Signature {
+                arguments: vec![t_host_box_store, t_closure_boxref],
+                result: t_string,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let br_cell = b_boxref_cons.param(t_host_box_store, OriginId(0));
+        let br_cl = b_boxref_cons.param(t_closure_boxref, OriginId(0));
+        let br_out = b_boxref_cons.op(
+            FuncBuilder::ENTRY,
+            mk_marker(s_boxref, vec![br_cell, br_cl]),
+            t_string,
+            OriginId(0),
+        );
+        b_boxref_cons.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(br_out)));
+        let f_boxref_cons = b_boxref_cons.finish();
+
+        // 5. Independent exported `HostUtf16` function (keeps Partitioned active).
+        let mut b_host = FuncBuilder::new(
+            mk_id(4),
+            Signature {
+                arguments: vec![t_string],
+                result: t_string,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let h_in = b_host.param(t_string, OriginId(0));
+        b_host.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(h_in)));
+        let f_host = b_host.finish();
+
+        let shared = Arc::new(interns);
+        let n_prod = JsName::new("make_store_box".to_owned());
+        let n_callee = JsName::new("read_store_search".to_owned());
+        let n_cons = JsName::new("snapshot_inlined_box_ref".to_owned());
+        let n_boxref_cons = JsName::new("snapshot_uninlined_box_ref".to_owned());
+        let n_host = JsName::new("unrelated_host_echo".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_prod.clone(),
+            mk_test_str_link_item(
+                n_prod.as_str(),
+                f_prod.item,
+                f_prod.sig.clone(),
+                &shared,
+                true,
+            ),
+        );
+        table.insert(
+            n_callee.clone(),
+            mk_test_str_link_item(
+                n_callee.as_str(),
+                f_callee.item,
+                f_callee.sig.clone(),
+                &shared,
+                false,
+            ),
+        );
+        table.insert(
+            n_cons.clone(),
+            mk_test_str_link_item(
+                n_cons.as_str(),
+                f_cons.item,
+                f_cons.sig.clone(),
+                &shared,
+                true,
+            ),
+        );
+        table.insert(
+            n_boxref_cons.clone(),
+            mk_test_str_link_item(
+                n_boxref_cons.as_str(),
+                f_boxref_cons.item,
+                f_boxref_cons.sig.clone(),
+                &shared,
+                true,
+            ),
+        );
+        table.insert(
+            n_host.clone(),
+            mk_test_str_link_item(
+                n_host.as_str(),
+                f_host.item,
+                f_host.sig.clone(),
+                &shared,
+                true,
+            ),
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_prod.clone(), Ok(&f_prod));
+        funcs.insert(n_callee.clone(), Ok(&f_callee));
+        funcs.insert(n_cons.clone(), Ok(&f_cons));
+        funcs.insert(n_boxref_cons.clone(), Ok(&f_boxref_cons));
+        funcs.insert(n_host.clone(), Ok(&f_host));
+
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        match region {
+            HostStrRegion::Partitioned(active) => {
+                assert!(
+                    !active.host_items.contains(&n_prod),
+                    "Bytes producer must stay in Bytes"
+                );
+                assert!(
+                    !active.host_items.contains(&n_cons),
+                    "inlined HostBox `$v` reader must couple with Bytes boxnew producer into Bytes"
+                );
+                assert!(
+                    !active.host_items.contains(&n_boxref_cons),
+                    "uninlined mires.host.boxref(HostBox<Store>, closure) reader must couple with Bytes boxnew producer into Bytes"
+                );
+                assert!(
+                    !active.host_items.contains(&n_callee),
+                    "callee receiving `&Store` from inlined HostBox `$v` reader must stay in Bytes"
+                );
+                assert!(
+                    active.host_items.contains(&n_host),
+                    "unrelated HostUtf16 export must remain in HostUtf16"
+                );
+            }
+            HostStrRegion::Disabled => {
+                // Also safe (all items stay in Bytes).
+            }
+            HostStrRegion::WholeProgram => {
+                panic!("Bytes boxnew producer cannot produce WholeProgram HostUtf16");
+            }
+        }
+    }
+
+    #[test]
+    fn stdlib_str_hash_link_name_matches_impl_write_str_and_rejects_user_spoofs() {
+        for matched in [
+            "core$hash$Hasher$write_str$h0123456789abcdef",
+            "core$hash$impl_0_write_str$h0123456789abcdef",
+            "std$collections$hash_map$impl_1_write_str$h0123456789abcdef",
+            "mires_std$collections$hash_map$impl_1_write_str$h0123456789abcdef",
+            "std$collections$hash_map$make_hash$h0123456789abcdef",
+            "std$collections$hash_map$impl_0_make_hash$h0123456789abcdef",
+            "std$hash$random$impl_1_write_str$h0123456789abcdef",
+            "mires_std$hash$impl_1_make_hash$h0123456789abcdef",
+        ] {
+            assert!(
+                is_stdlib_str_hash_link_name(matched),
+                "expected stdlib str hash link name to match: {matched}"
+            );
+        }
+        for rejected in [
+            "user$collections$hash_map$impl_1_write_str$h0123456789abcdef",
+            "my_std$collections$hash_map$impl_1_write_str$h0123456789abcdef",
+            "my_std$hash$impl_1_write_str$h0123456789abcdef",
+            "std$io$impl_1_write_str$h0123456789abcdef",
+            "alloc$string$write_str$h0123456789abcdef",
+            "std$collections$hash_map$impl_1_write$h0123456789abcdef",
+        ] {
+            assert!(
+                !is_stdlib_str_hash_link_name(rejected),
+                "user or non-hash link name must NOT match: {rejected}"
+            );
+        }
     }
 }

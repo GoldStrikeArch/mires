@@ -1642,7 +1642,12 @@ test("Track 1E: Symbol-backed _blocks/_blk_get, _put fast path, bstr_bytes short
     assert.equal(r._blocks.has(a.$b), true);
     assert.equal(r._blocks.get(a.$b), a.$b[r._blk]);
     assert.equal(r._blk_get(a.$b), a.$b[r._blk]);
-    assert.equal(Object.keys(a.$b).length, 0);
+    // Packed backing array: only numeric indices 0..15, zero non-index enumerable keys.
+    assert.deepEqual(
+      Object.keys(a.$b).filter((k) => !/^\d+$/.test(k)),
+      [],
+    );
+    assert.equal(Object.keys(a.$b).length, 16);
 
     const ua = r.unscale(a, 4);
     const ub = r.unscale_scalar(b, 4, () => 0, "u32");

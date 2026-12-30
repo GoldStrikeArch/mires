@@ -130,6 +130,20 @@ globalThis.__rt._set_prop = (obj, k, v) => {
 // truncates instead, since `delete` cannot remove its `length`.
 globalThis.__rt.overwrite = (target, value) => {
   if (target === value) return target;
+  if (target instanceof Map) {
+    target.clear();
+    if (value instanceof Map) {
+      for (const [k, v] of value) target.set(k, v);
+    }
+    return target;
+  }
+  if (target instanceof Set) {
+    target.clear();
+    if (value instanceof Set) {
+      for (const v of value) target.add(v);
+    }
+    return target;
+  }
   if (ArrayBuffer.isView(target)) {
     target.set(value);
     return target;
@@ -147,8 +161,11 @@ globalThis.__rt.overwrite = (target, value) => {
       }
     }
     const n = value.length;
-    target.length = n;
-    for (let i = 0; i < n; i++) target[i] = value[i];
+    const old = target.length;
+    if (old > n) target.length = n;
+    const common = old < n ? old : n;
+    for (let i = 0; i < common; i++) target[i] = value[i];
+    for (let i = common; i < n; i++) target.push(value[i]);
     return target;
   }
   const hasOwn = Object.prototype.hasOwnProperty;

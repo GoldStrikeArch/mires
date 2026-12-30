@@ -11841,3 +11841,1180 @@ fn shared_scalar_ref_flattens_with_read_only_std_ops_and_cross_partition_read_ca
         );
     }
 }
+
+#[test]
+fn dead_caller_loc_stripped_and_flattened_in_whole_program_and_partition_local() {
+    use crate::analysis::reach::InterceptedOpPolicy;
+    use crate::item::LinkJir;
+    use crate::jir::repr::{CarrierPolicy, PreAbi, VerifiedFunc};
+    use crate::jir::semantic::{BasicBlock, BinaryOp, Body, CallSemantic, FnBody, Terminator};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use std::sync::Arc;
+
+    let mut ins = interns();
+    let s_dead = ins.intern_str("dead_tracked");
+    let s_live = ins.intern_str("live_tracked");
+    let s_fwd = ins.intern_str("fwd_tracked");
+    let s_caller_loc = ins.intern_str("caller_location");
+
+    let id_dead = item(910);
+    let id_live = item(911);
+    let id_fwd = item(912);
+    let id_caller = item(913);
+
+    let tracked_sig = Signature {
+        arguments: vec![PAIR],
+        result: U32,
+        abi: AbiSignature {
+            parameters: 2,
+            caller_location: true,
+            ..AbiSignature::default()
+        },
+    };
+
+    // 1. `dead_tracked(p: (u32, u32), $loc) -> u32`: trailing `$loc` is completely unused.
+    let f_dead = {
+        let mut b = FuncBuilder::new(id_dead, tracked_sig.clone());
+        let p = b.param(PAIR, NO_ORIGIN);
+        let _loc = b.param(U32, NO_ORIGIN);
+        let f0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let f1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p,
+                variant: None,
+                field: 1,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let sum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: f0,
+                r: f1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+        b.finish()
+    };
+
+    // 2. `live_tracked(p: (u32, u32), $loc) -> u32`: invokes `caller_location` intrinsic.
+    let f_live = {
+        let mut b = FuncBuilder::new(id_live, tracked_sig.clone());
+        let p = b.param(PAIR, NO_ORIGIN);
+        let _loc = b.param(U32, NO_ORIGIN);
+        let _cl = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: s_caller_loc,
+                types: Vec::new(),
+                fallback: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::Forward,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let f0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(f0)));
+        b.finish()
+    };
+
+    // 3. `fwd_tracked(p: (u32, u32), $loc) -> u32`: forwards `$loc` to `live_tracked`.
+    let f_fwd = {
+        let mut b = FuncBuilder::new(id_fwd, tracked_sig);
+        let p = b.param(PAIR, NO_ORIGIN);
+        let _loc = b.param(U32, NO_ORIGIN);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_live,
+                    link_name: s_live,
+                },
+                args: vec![p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::Forward,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    // 4. Exported `caller(p: (u32, u32)) -> u32` calling all three.
+    let f_caller = {
+        let mut b = FuncBuilder::new(id_caller, signature(vec![PAIR], U32));
+        let p = b.param(PAIR, NO_ORIGIN);
+        let c1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_dead,
+                    link_name: s_dead,
+                },
+                args: vec![p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_live,
+                    link_name: s_live,
+                },
+                args: vec![p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c3 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_fwd,
+                    link_name: s_fwd,
+                },
+                args: vec![p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let s1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: c1,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let s2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s1,
+                r: c3,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s2)));
+        b.finish()
+    };
+
+    for f in [&f_dead, &f_live, &f_fwd, &f_caller] {
+        f.verify(&ins.types).unwrap();
+    }
+
+    let shared = Arc::new(ins);
+    let mk_item = |name: &str, id: ItemId, fn_sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: fn_sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::from("dead_tracked"),
+            mk_item("dead_tracked", id_dead, f_dead.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::from("live_tracked"),
+            mk_item("live_tracked", id_live, f_live.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::from("fwd_tracked"),
+            mk_item(
+                "fwd_tracked",
+                id_fwd,
+                f_fwd.sig.clone(),
+                false,
+                &["live_tracked"],
+            ),
+        ),
+        (
+            JsName::from("caller"),
+            mk_item(
+                "caller",
+                id_caller,
+                f_caller.sig.clone(),
+                true,
+                &["dead_tracked", "live_tracked", "fwd_tracked"],
+            ),
+        ),
+    ]);
+    let funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+        (JsName::from("dead_tracked"), Ok(f_dead)),
+        (JsName::from("live_tracked"), Ok(f_live)),
+        (JsName::from("fwd_tracked"), Ok(f_fwd)),
+        (JsName::from("caller"), Ok(f_caller)),
+    ]);
+
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let excluded = BTreeSet::new();
+
+    // Whole-program plan:
+    let whole_plan = AbiPlan::plan_with_effects(AbiPlan::input(
+        &table,
+        &funcs,
+        &speed_opts,
+        &excluded,
+        InterceptedOpPolicy::baseline(),
+    ));
+    // Partition-local (ThinLTO) plan:
+    let part_owned: BTreeSet<JsName> = funcs.keys().cloned().collect();
+    let local_only: BTreeSet<JsName> = ["dead_tracked", "live_tracked", "fwd_tracked"]
+        .into_iter()
+        .map(JsName::from)
+        .collect();
+    let sentinel = JsName::from("$se");
+    let part_plan = AbiPlan::plan_partition_local(
+        AbiPlan::input(
+            &table,
+            &funcs,
+            &speed_opts,
+            &excluded,
+            InterceptedOpPolicy::baseline(),
+        ),
+        AbiPlan::partition_scope(&part_owned, &local_only, "$r", &sentinel),
+    );
+
+    for (label, plan) in [
+        ("whole-program", &whole_plan),
+        ("partition-local", &part_plan),
+    ] {
+        assert!(
+            plan.is_stripped_caller_loc(id_dead),
+            "{label}: dead_tracked must be marked in stripped_caller_loc"
+        );
+        let sig = plan.call_signature(id_dead).unwrap_or_else(|| {
+            panic!("{label}: dead_tracked must flatten once dead $loc is stripped")
+        });
+        assert_eq!(sig.params.len(), 1);
+        assert!(sig.params[0].is_some());
+        assert!(
+            !plan.is_stripped_caller_loc(id_live) && plan.call_signature(id_live).is_none(),
+            "{label}: live_tracked using caller_location intrinsic must fail closed"
+        );
+        assert!(
+            !plan.is_stripped_caller_loc(id_fwd) && plan.call_signature(id_fwd).is_none(),
+            "{label}: fwd_tracked forwarding $loc to live_tracked must fail closed"
+        );
+    }
+
+    // Verified SSA rewrite strips `$loc` from `dead_tracked` and marks caller site `NotTracked`.
+    let pre_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = funcs
+        .into_iter()
+        .map(|(n, r)| {
+            (
+                n,
+                r.map(|f| {
+                    f.into_verified_carriers(&shared.types, CarrierPolicy::BASELINE)
+                        .expect("valid PreAbi")
+                }),
+            )
+        })
+        .collect();
+    let rewritten = part_plan.rewrite_verified(pre_funcs, &table);
+    let rw_dead = rewritten[&JsName::from("dead_tracked")]
+        .as_ref()
+        .expect("rewritten dead_tracked must verify");
+    assert!(!rw_dead.sig.abi.caller_location);
+    assert_eq!(rw_dead.sig.abi.parameters, 2);
+    assert_eq!(rw_dead.params().len(), 2);
+
+    let rw_caller = rewritten[&JsName::from("caller")]
+        .as_ref()
+        .expect("rewritten caller must verify");
+    let mut saw_not_tracked = false;
+    for op in rw_caller.blocks[FuncBuilder::ENTRY].all_ops() {
+        if let OpKind::Call {
+            callee: RCallee::Direct { item, .. },
+            track_caller,
+            ..
+        } = &op.kind
+        {
+            if *item == id_dead {
+                assert_eq!(*track_caller, CallerLocation::NotTracked);
+                saw_not_tracked = true;
+            }
+        }
+    }
+    assert!(
+        saw_not_tracked,
+        "caller call site to dead_tracked must be rewritten to NotTracked"
+    );
+}
+
+#[test]
+fn six_variant_tagged_enum_tolerates_escaping_caller_and_immutable_field_borrow() {
+    use crate::analysis::reach::InterceptedOpPolicy;
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{BasicBlock, Body, CallSemantic, FnBody, Terminator};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use mires_object::jir::types::VariantDescriptor;
+    use std::sync::Arc;
+
+    let mut ins = interns();
+    let ref_u32 = TypeId(601);
+    let mut ref_u32_desc = descriptor(
+        ref_u32,
+        TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+    );
+    ref_u32_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+    ins.types.insert(ref_u32_desc);
+
+    let tok_ty = TypeId(602);
+    let s_f0 = ins.intern_str("_0");
+    let s_f1 = ins.intern_str("_1");
+    let mk_var = |ins: &mut Interns, name: &str, discr: i128, fields: &[(StrId, TypeId)]| {
+        VariantDescriptor {
+            name: ins.intern_str(name),
+            fields: IndexVec::from(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(k, ty))| FieldDescriptor {
+                        key: FieldKey::Name(k),
+                        ty,
+                        offset: (i * 4) as u64,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            logical_discr: discr,
+        }
+    };
+    let variants = vec![
+        mk_var(&mut ins, "Eof", 0, &[]),
+        mk_var(&mut ins, "Ident", 1, &[(s_f0, U32)]),
+        mk_var(&mut ins, "Num", 2, &[(s_f0, U32)]),
+        mk_var(&mut ins, "Punct", 3, &[(s_f0, U32)]),
+        mk_var(&mut ins, "Span", 4, &[(s_f0, U32), (s_f1, U32)]),
+        mk_var(&mut ins, "Kw", 5, &[(s_f0, U32)]),
+    ];
+    ins.types.insert(TypeDescriptor {
+        id: tok_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 602,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(variants),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(tok_ty)
+        },
+    });
+    ins.types
+        .set_specialized_enum_repr(tok_ty, SpecializedEnumRepr::IntTag { fieldless: false });
+
+    let s_next = ins.intern_str("next_tok");
+    let s_all_esc = ins.intern_str("all_esc_tok");
+    let id_next = item(920);
+    let id_all_esc = item(921);
+    let id_reader = item(922);
+    let id_esc = item(923);
+
+    let mk_tok_fn = |id: ItemId| -> Func {
+        let mut b = FuncBuilder::new(id, signature(vec![U32], tok_ty));
+        let x = b.param(U32, NO_ORIGIN);
+        let b0 = b.block();
+        let b1 = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b0)],
+                default: BlockTarget::bare(b1),
+            },
+        );
+        let eof = b.op(
+            b0,
+            OpKind::Aggregate {
+                ty: tok_ty,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            tok_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(b0, RTerm::Return(Some(eof)));
+        let ident = b.op(
+            b1,
+            OpKind::Aggregate {
+                ty: tok_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![x],
+            },
+            tok_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(ident)));
+        b.finish()
+    };
+
+    let f_next = mk_tok_fn(id_next);
+    let f_all_esc = mk_tok_fn(id_all_esc);
+
+    // Unboxed caller using `if let Token6::Ident(ref x) = next_tok(n)` (immutable BorrowView + Deref).
+    let f_reader = {
+        let mut b = FuncBuilder::new(id_reader, signature(vec![U32], U32));
+        let x = b.param(U32, NO_ORIGIN);
+        let tok = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_next,
+                    link_name: s_next,
+                },
+                args: vec![x],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            tok_ty,
+            NO_ORIGIN,
+        );
+        let d = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Discriminant(tok),
+            U32,
+            NO_ORIGIN,
+        );
+        let b_ident = b.block();
+        let b_other = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(1, b_ident)],
+                default: BlockTarget::bare(b_other),
+            },
+        );
+        let field_ref = b.op(
+            b_ident,
+            OpKind::BorrowView {
+                root: Root::Value(tok),
+                path: vec![
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: false,
+            },
+            ref_u32,
+            NO_ORIGIN,
+        );
+        let val = b.op(b_ident, OpKind::Deref(field_ref), U32, NO_ORIGIN);
+        b.terminate(b_ident, RTerm::Return(Some(val)));
+        b.terminate(b_other, RTerm::Return(Some(x)));
+        b.finish()
+    };
+
+    // Exported escaping caller returning `next_tok(x)` and `all_esc_tok(x)` directly.
+    let f_esc = {
+        let mut b = FuncBuilder::new(id_esc, signature(vec![U32], tok_ty));
+        let x = b.param(U32, NO_ORIGIN);
+        let b0 = b.block();
+        let b1 = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b0)],
+                default: BlockTarget::bare(b1),
+            },
+        );
+        let r0 = b.op(
+            b0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_next,
+                    link_name: s_next,
+                },
+                args: vec![x],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            tok_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(b0, RTerm::Return(Some(r0)));
+        let r1 = b.op(
+            b1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_all_esc,
+                    link_name: s_all_esc,
+                },
+                args: vec![x],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            tok_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(r1)));
+        b.finish()
+    };
+
+    for f in [&f_next, &f_all_esc, &f_reader, &f_esc] {
+        f.verify(&ins.types).unwrap();
+    }
+
+    let shared = Arc::new(ins);
+    let mk_item = |name: &str, id: ItemId, fn_sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: fn_sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::from("next_tok"),
+            mk_item("next_tok", id_next, f_next.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::from("all_esc_tok"),
+            mk_item("all_esc_tok", id_all_esc, f_all_esc.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::from("reader"),
+            mk_item(
+                "reader",
+                id_reader,
+                f_reader.sig.clone(),
+                true,
+                &["next_tok"],
+            ),
+        ),
+        (
+            JsName::from("esc"),
+            mk_item(
+                "esc",
+                id_esc,
+                f_esc.sig.clone(),
+                true,
+                &["next_tok", "all_esc_tok"],
+            ),
+        ),
+    ]);
+    let funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+        (JsName::from("next_tok"), Ok(f_next)),
+        (JsName::from("all_esc_tok"), Ok(f_all_esc)),
+        (JsName::from("reader"), Ok(f_reader)),
+        (JsName::from("esc"), Ok(f_esc)),
+    ]);
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let plan = AbiPlan::plan_with_effects(AbiPlan::input(
+        &table,
+        &funcs,
+        &speed_opts,
+        &BTreeSet::new(),
+        InterceptedOpPolicy::baseline(),
+    ));
+
+    let sig = plan.call_signature(id_next).expect(
+        "6-variant Token6 with 1 unboxed BorrowView caller + 1 escaping caller must flatten",
+    );
+    let tagged = sig
+        .result
+        .as_ref()
+        .and_then(|r| r.tagged())
+        .expect("6-variant Token6 must select FlatResultKind::Tagged");
+    assert!(
+        tagged.is_small_virtual_enum(&shared.types),
+        "6-variant IntTag enum must qualify for VirtualTagged"
+    );
+    assert!(
+        plan.call_signature(id_all_esc).is_none(),
+        "6-variant enum whose only caller escapes must fail closed"
+    );
+}
+
+#[test]
+fn by_value_opt_ref_allows_internal_phi_join_with_local_none() {
+    use crate::analysis::reach::InterceptedOpPolicy;
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{BasicBlock, Body, CallSemantic, FnBody, Terminator};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use mires_object::jir::types::VariantDescriptor;
+    use std::sync::Arc;
+
+    let mut ins = interns();
+    let ref_u32 = TypeId(701);
+    let mut ref_u32_desc = descriptor(
+        ref_u32,
+        TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+    );
+    ref_u32_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+    ins.types.insert(ref_u32_desc);
+
+    let none_name = ins.intern_str("None");
+    let some_name = ins.intern_str("Some");
+    let f0_name = ins.intern_str("0");
+    let opt_ref_u32 = TypeId(702);
+    ins.types.insert(TypeDescriptor {
+        id: opt_ref_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 702,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: ref_u32,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(opt_ref_u32)
+        },
+    });
+    ins.types.set_specialized_enum_repr(
+        opt_ref_u32,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    let s_lookup = ins.intern_str("lookup_opt");
+    let id_lookup = item(930);
+    let id_caller = item(931);
+
+    let f_lookup = {
+        let mut b = FuncBuilder::new(id_lookup, signature(vec![ref_u32], opt_ref_u32));
+        let p = b.param(ref_u32, NO_ORIGIN);
+        let some = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: opt_ref_u32,
+                variant: 1,
+                active_field: None,
+                fields: vec![p],
+            },
+            opt_ref_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(some)));
+        b.finish()
+    };
+
+    // Caller joins `lookup_opt(p)` with a local `None` across a block param `Phi` and derefs.
+    let f_caller = {
+        let mut b = FuncBuilder::new(id_caller, signature(vec![U32, ref_u32], U32));
+        let cond = b.param(U32, NO_ORIGIN);
+        let p = b.param(ref_u32, NO_ORIGIN);
+        let b_call = b.block();
+        let b_none = b.block();
+        let b_join = b.block();
+        let b_some = b.block();
+        let b_done = b.block();
+        let phi = b.block_param(b_join, opt_ref_u32, NO_ORIGIN);
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_none)],
+                default: BlockTarget::bare(b_call),
+            },
+        );
+        let call_res = b.op(
+            b_call,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_lookup,
+                    link_name: s_lookup,
+                },
+                args: vec![p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            opt_ref_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            b_call,
+            RTerm::Goto(BlockTarget::new(b_join, vec![call_res])),
+        );
+        let none_val = b.op(
+            b_none,
+            OpKind::Aggregate {
+                ty: opt_ref_u32,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            opt_ref_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            b_none,
+            RTerm::Goto(BlockTarget::new(b_join, vec![none_val])),
+        );
+        let disc = b.op(b_join, OpKind::Discriminant(phi), U32, NO_ORIGIN);
+        b.terminate(
+            b_join,
+            RTerm::Switch {
+                scrut: disc,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(1, b_some)],
+                default: BlockTarget::bare(b_done),
+            },
+        );
+        let r = b.op(
+            b_some,
+            OpKind::Field {
+                base: phi,
+                variant: Some(1),
+                field: 0,
+            },
+            ref_u32,
+            NO_ORIGIN,
+        );
+        let v = b.op(b_some, OpKind::Deref(r), U32, NO_ORIGIN);
+        b.terminate(b_some, RTerm::Return(Some(v)));
+        b.terminate(b_done, RTerm::Return(Some(cond)));
+        b.finish()
+    };
+
+    f_lookup.verify(&ins.types).unwrap();
+    f_caller.verify(&ins.types).unwrap();
+
+    let shared = Arc::new(ins);
+    let mk_item = |name: &str, id: ItemId, fn_sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: fn_sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::from("lookup_opt"),
+            mk_item("lookup_opt", id_lookup, f_lookup.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::from("phi_caller"),
+            mk_item(
+                "phi_caller",
+                id_caller,
+                f_caller.sig.clone(),
+                true,
+                &["lookup_opt"],
+            ),
+        ),
+    ]);
+    let funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+        (JsName::from("lookup_opt"), Ok(f_lookup)),
+        (JsName::from("phi_caller"), Ok(f_caller)),
+    ]);
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let plan = AbiPlan::plan_with_effects(AbiPlan::input(
+        &table,
+        &funcs,
+        &speed_opts,
+        &BTreeSet::new(),
+        InterceptedOpPolicy::baseline(),
+    ));
+
+    let sig = plan
+        .call_signature(id_lookup)
+        .expect("Option<&u32> joined via internal Phi with local None must flatten");
+    assert!(
+        sig.result
+            .as_ref()
+            .is_some_and(FlatResult::is_by_value_opt_ref),
+        "expected zero-spill ByValueOptRef for Phi-joined Option<&u32>, got {:?}",
+        sig.result
+    );
+    assert_eq!(sig.spill, 0);
+}
+
+#[test]
+fn excludes_str_call_site_callee_with_ordinary_body_semantic_from_abi_flat() {
+    use crate::analysis::reach::InterceptedOpPolicy;
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{BasicBlock, Body, CallSemantic, FnBody, Terminator};
+    use crate::jir::summary::{ItemSummary, PhysicalSummary};
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::StandardOperation;
+    use mires_object::jir::types::IntWidth;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    let mut ins = interns();
+    let u8_ty = TypeId(701);
+    let bool_ty = TypeId(702);
+    let slice_u8_ty = TypeId(703);
+    let ref_slice_u8_ty = TypeId(704);
+    ins.types.insert(descriptor(
+        u8_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+    ));
+    ins.types.insert(descriptor(bool_ty, TypeKind::Bool));
+    ins.types.insert(TypeDescriptor {
+        id: slice_u8_ty,
+        name: None,
+        kind: TypeKind::Slice(u8_ty),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(slice_u8_ty),
+    });
+    let mut ref_slice_desc = descriptor(
+        ref_slice_u8_ty,
+        TypeKind::Reference {
+            pointee: slice_u8_ty,
+            mutable: false,
+        },
+    );
+    ref_slice_desc.layout = LayoutFacts::sized(8, NonZeroU64::new(4).unwrap());
+    ref_slice_desc.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+    ins.types.insert(ref_slice_desc);
+
+    let s_starts_with = ins.intern_str("core$slice$impl_0_starts_with$h0123456789abcdef");
+    let id_starts_with = item(980);
+    let id_caller = item(981);
+
+    // Callee with `BodySemantic::Ordinary` taking `(&[u8], &[u8]) -> bool` (like `core::slice::starts_with`
+    // after safe slice comparison, which backend tags only at call sites via `str_op`).
+    let f_starts_with = {
+        let mut b = FuncBuilder::new(
+            id_starts_with,
+            Signature {
+                arguments: vec![ref_slice_u8_ty, ref_slice_u8_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p0 = b.param(ref_slice_u8_ty, OriginId(0));
+        let p1 = b.param(ref_slice_u8_ty, OriginId(0));
+        let l0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: ins.intern_str("ptr_metadata"),
+                types: vec![ref_slice_u8_ty],
+                fallback: None,
+                args: vec![p0],
+                track_caller: CallerLocation::NotTracked,
+            },
+            U32,
+            OriginId(0),
+        );
+        let l1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: ins.intern_str("ptr_metadata"),
+                types: vec![ref_slice_u8_ty],
+                fallback: None,
+                args: vec![p1],
+                track_caller: CallerLocation::NotTracked,
+            },
+            U32,
+            OriginId(0),
+        );
+        let eq = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: mires_object::jir::semantic::BinaryOp::Eq,
+                l: l0,
+                r: l1,
+                ty: U32,
+            },
+            bool_ty,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(eq)));
+        b.finish()
+    };
+
+    let f_caller = {
+        let mut b = FuncBuilder::new(
+            id_caller,
+            Signature {
+                arguments: vec![ref_slice_u8_ty, ref_slice_u8_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let h = b.param(ref_slice_u8_ty, OriginId(0));
+        let n = b.param(ref_slice_u8_ty, OriginId(0));
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_starts_with,
+                    link_name: s_starts_with,
+                },
+                args: vec![h, n],
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Standard(StandardOperation::SliceStartsWithU8),
+            },
+            bool_ty,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    f_starts_with.verify(&ins.types).unwrap();
+    f_caller.verify(&ins.types).unwrap();
+
+    let shared = Arc::new(ins);
+    let mk_item = |name: &str, id: ItemId, fn_sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: fn_sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            Arc::clone(&shared),
+        );
+        it
+    };
+
+    let sw_name = "core$slice$impl_0_starts_with$h0123456789abcdef";
+    let table = BTreeMap::from([
+        (
+            JsName::from(sw_name),
+            mk_item(
+                sw_name,
+                id_starts_with,
+                f_starts_with.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::from("check_prefix"),
+            mk_item(
+                "check_prefix",
+                id_caller,
+                f_caller.sig.clone(),
+                true,
+                &[sw_name],
+            ),
+        ),
+    ]);
+    let funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::from([
+        (JsName::from(sw_name), Ok(f_starts_with)),
+        (JsName::from("check_prefix"), Ok(f_caller)),
+    ]);
+    let speed_opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_flat_abi(true);
+    let plan = AbiPlan::plan_with_effects(AbiPlan::input(
+        &table,
+        &funcs,
+        &speed_opts,
+        &BTreeSet::new(),
+        InterceptedOpPolicy::baseline(),
+    ));
+
+    assert!(
+        plan.call_signature(id_starts_with).is_none(),
+        "StrCallSite callee (SliceStartsWithU8) with Ordinary BodySemantic must not be flattened by abi_flat"
+    );
+}

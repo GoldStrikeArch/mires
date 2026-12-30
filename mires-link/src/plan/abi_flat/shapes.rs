@@ -823,9 +823,10 @@ impl TaggedShape {
             })
     }
 
-    /// Whether this tagged shape is a small 2..=4-variant `Tag`/`IntTag` enum eligible for
-    /// virtualized Phase-C multi-return (`TAG` returned directly + packed payloads in spill
-    /// registers, zero sentinel `$se`, zero allocation across `Phi`/recursive/escaping boundaries).
+    /// Whether this tagged shape is a 2..=8-variant `Tag`/`IntTag` enum eligible for virtualized
+    /// Phase-C multi-return (`TAG` returned directly + packed payloads in spill registers, zero
+    /// sentinel `$se`, zero allocation across `Phi`/recursive/escaping boundaries with canonical
+    /// per-variant materialization at escaping call sites).
     pub(crate) fn is_small_virtual_enum(&self, table: &TypeTable) -> bool {
         let peeled = table.peeled(self.ty);
         matches!(
@@ -834,7 +835,7 @@ impl TaggedShape {
                 EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
                     | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
             )
-        ) && (2..=4).contains(&table.variants(peeled).len())
+        ) && (2..=8).contains(&table.variants(peeled).len())
     }
 
     /// Resolves the physical [`TaggedLane`] carrying `(variant, field)`, matching both variant

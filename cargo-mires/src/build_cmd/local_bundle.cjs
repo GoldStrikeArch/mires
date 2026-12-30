@@ -75,15 +75,12 @@ const REGEX_PREFIX_KEYWORDS = new Set([
   "in",
   "instanceof",
   "new",
-  "of",
   "await",
   "yield",
   "else",
   "do",
   "export",
   "default",
-  "from",
-  "as",
 ]);
 
 function isJsIdentStartChar(code) {
@@ -521,7 +518,143 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
     }
   };
 
-  const scanObjectLiteral = (startIdx) => {
+  // Accepts a pure transpiler-emitted forwarding getter body:
+  // `() => IDENT(.IDENT|[STR])?` or `{ return IDENT(.IDENT|[STR])?;? }`
+  // (matching Node's cjs-module-lexer safe getter subset so side-effecting or throwing getters
+  // are never eagerly evaluated by an ESM facade).
+  const isPureForwardingReturnBody = (openBraceIdx) => {
+    if (tokens[openBraceIdx]?.kind !== "p" || tokens[openBraceIdx].value !== "{") return false;
+    let k = openBraceIdx + 1;
+    if (tokens[k]?.kind !== "id" || tokens[k].value !== "return") return false;
+    k += 1;
+    if (tokens[k]?.kind !== "id") return false;
+    k += 1;
+    if (tokens[k]?.kind === "p" && tokens[k].value === "." && tokens[k + 1]?.kind === "id") {
+      k += 2;
+    } else if (
+      tokens[k]?.kind === "p" &&
+      tokens[k].value === "[" &&
+      tokens[k + 1]?.kind === "str" &&
+      tokens[k + 2]?.kind === "p" &&
+      tokens[k + 2].value === "]"
+    ) {
+      k += 3;
+    }
+    if (tokens[k]?.kind === "p" && tokens[k].value === ";") k += 1;
+    return tokens[k]?.kind === "p" && tokens[k].value === "}";
+  };
+
+  const isPureForwardingGetterValue = (valIdx) => {
+    let k = valIdx;
+    if (tokens[k]?.kind === "id" && tokens[k].value === "function") {
+      k += 1;
+      if (tokens[k]?.kind === "id") k += 1;
+      if (
+        tokens[k]?.kind === "p" &&
+        tokens[k].value === "(" &&
+        tokens[k + 1]?.kind === "p" &&
+        tokens[k + 1].value === ")"
+      ) {
+        return isPureForwardingReturnBody(k + 2);
+      }
+      return false;
+    }
+    if (
+      tokens[k]?.kind === "p" &&
+      tokens[k].value === "(" &&
+      tokens[k + 1]?.kind === "p" &&
+      tokens[k + 1].value === ")" &&
+      tokens[k + 2]?.kind === "p" &&
+      tokens[k + 2].value === "=" &&
+      tokens[k + 3]?.kind === "p" &&
+      tokens[k + 3].value === ">"
+    ) {
+      const body = k + 4;
+      if (tokens[body]?.kind === "p" && tokens[body].value === "{") {
+        return isPureForwardingReturnBody(body);
+      }
+      if (tokens[body]?.kind === "id") {
+        let m = body + 1;
+        if (tokens[m]?.kind === "p" && tokens[m].value === "." && tokens[m + 1]?.kind === "id") {
+          m += 2;
+        } else if (
+          tokens[m]?.kind === "p" &&
+          tokens[m].value === "[" &&
+          tokens[m + 1]?.kind === "str" &&
+          tokens[m + 2]?.kind === "p" &&
+          tokens[m + 2].value === "]"
+        ) {
+          m += 3;
+        }
+        return tokens[m]?.kind === "p" && (tokens[m].value === "," || tokens[m].value === "}");
+      }
+    }
+    return false;
+  };
+
+  const isSafeCjsPropertyDescriptor = (openBraceIdx) => {
+    if (tokens[openBraceIdx]?.kind !== "p" || tokens[openBraceIdx].value !== "{") return false;
+    let idx = openBraceIdx + 1;
+    let depth = 0;
+    let expectKey = true;
+    let hasValue = false;
+    let hasGet = false;
+    let hasUnsafeGet = false;
+    let hasSet = false;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (tok.kind === "p" && tok.value === "}" && depth === 0) break;
+      if (tok.kind === "p" && (tok.value === "{" || tok.value === "(" || tok.value === "[")) {
+        depth += 1;
+        expectKey = false;
+        idx += 1;
+        continue;
+      }
+      if (tok.kind === "p" && (tok.value === "}" || tok.value === ")" || tok.value === "]")) {
+        depth = Math.max(0, depth - 1);
+        idx += 1;
+        continue;
+      }
+      if (tok.kind === "p" && tok.value === "," && depth === 0) {
+        expectKey = true;
+        idx += 1;
+        continue;
+      }
+      if (depth === 0 && expectKey) {
+        const keyName = tok.kind === "id" || tok.kind === "str" ? tok.value : null;
+        const next = tokens[idx + 1];
+        if (keyName === "value" && next?.kind === "p" && next.value === ":") {
+          hasValue = true;
+        } else if (keyName === "set" && next?.kind === "p" && (next.value === ":" || next.value === "(")) {
+          hasSet = true;
+        } else if (keyName === "get") {
+          hasGet = true;
+          if (next?.kind === "p" && next.value === "(") {
+            if (
+              !(
+                tokens[idx + 2]?.kind === "p" &&
+                tokens[idx + 2].value === ")" &&
+                isPureForwardingReturnBody(idx + 3)
+              )
+            ) {
+              hasUnsafeGet = true;
+            }
+          } else if (next?.kind === "p" && next.value === ":") {
+            if (!isPureForwardingGetterValue(idx + 2)) {
+              hasUnsafeGet = true;
+            }
+          } else {
+            hasUnsafeGet = true;
+          }
+        }
+        expectKey = false;
+      }
+      idx += 1;
+    }
+    return (hasValue && !hasGet && !hasSet) || (hasGet && !hasUnsafeGet && !hasSet);
+  };
+
+  const scanObjectLiteral = (startIdx, isDefineProperties = false) => {
     let idx = startIdx;
     let braceDepth = 0;
     let expectKey = true;
@@ -548,6 +681,7 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
       }
       if (braceDepth === 0 && expectKey) {
         if (
+          !isDefineProperties &&
           tok.kind === "p" &&
           tok.value === "." &&
           tokens[idx + 1]?.kind === "p" &&
@@ -564,6 +698,7 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
           }
         }
         let keyIdx = idx;
+        let isAccessor = false;
         if (
           tokens[keyIdx]?.kind === "id" &&
           (tokens[keyIdx].value === "async" ||
@@ -578,6 +713,9 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
               tokens[keyIdx + 1].value === "(")
           )
         ) {
+          if (tokens[keyIdx].value === "get" || tokens[keyIdx].value === "set") {
+            isAccessor = true;
+          }
           keyIdx += 1;
         }
         if (tokens[keyIdx]?.kind === "p" && tokens[keyIdx].value === "*") {
@@ -586,6 +724,7 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
         const keyTok = tokens[keyIdx];
         const nextTok = tokens[keyIdx + 1];
         if (
+          !isAccessor &&
           keyTok &&
           (keyTok.kind === "id" || keyTok.kind === "str") &&
           nextTok?.kind === "p" &&
@@ -594,7 +733,9 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
             nextTok.value === "}" ||
             nextTok.value === "(")
         ) {
-          addCjsExportName(names, keyTok.value);
+          if (!isDefineProperties || (nextTok.value === ":" && isSafeCjsPropertyDescriptor(keyIdx + 2))) {
+            addCjsExportName(names, keyTok.value);
+          }
           idx = keyIdx + 1;
           expectKey = false;
           continue;
@@ -646,10 +787,27 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
   };
 
   for (let i = 0; i < tokens.length; i += 1) {
-    const prevIsDot = i > 0 && tokens[i - 1].kind === "p" && tokens[i - 1].value === ".";
-    if (prevIsDot) continue;
     const tok = tokens[i];
     if (tok.kind !== "id") continue;
+
+    // Handle TypeScript `__exportStar(require("./sub"), exports)` and `tslib_1.__exportStar(...)`.
+    if (tok.value === "__exportStar" && tokens[i + 1]?.kind === "p" && tokens[i + 1].value === "(") {
+      const req = matchRequireCall(tokens, i + 2);
+      if (
+        req &&
+        tokens[req.next]?.kind === "p" &&
+        tokens[req.next].value === ","
+      ) {
+        const afterTarget = matchExportsTarget(tokens, req.next + 1);
+        if (afterTarget !== -1 && tokens[afterTarget]?.kind === "p" && tokens[afterTarget].value === ")") {
+          followRequire(req.spec);
+          continue;
+        }
+      }
+    }
+
+    const prevIsDot = i > 0 && tokens[i - 1].kind === "p" && tokens[i - 1].value === ".";
+    if (prevIsDot) continue;
 
     if (tok.value === "exports" || tok.value === "module") {
       const afterTarget = matchExportsTarget(tokens, i);
@@ -709,14 +867,20 @@ function collectCjsExportsFromFile(filePath, names, visited, depth) {
         continue;
       }
       const argIdx = afterTarget + 1;
-      if (method === "defineProperty" && tokens[argIdx]?.kind === "str") {
+      if (
+        method === "defineProperty" &&
+        tokens[argIdx]?.kind === "str" &&
+        tokens[argIdx + 1]?.kind === "p" &&
+        tokens[argIdx + 1].value === "," &&
+        isSafeCjsPropertyDescriptor(argIdx + 2)
+      ) {
         addCjsExportName(names, tokens[argIdx].value);
       } else if (
         method === "defineProperties" &&
         tokens[argIdx]?.kind === "p" &&
         tokens[argIdx].value === "{"
       ) {
-        scanObjectLiteral(argIdx + 1);
+        scanObjectLiteral(argIdx + 1, true);
       } else if (method === "assign") {
         scanAssignSources(argIdx);
       }

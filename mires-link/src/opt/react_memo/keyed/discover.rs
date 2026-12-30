@@ -3736,58 +3736,64 @@ fn inline_loop_accum_post_loop_readonly(
             let Some(op) = func.blocks[ub].op(uo) else {
                 continue;
             };
-            // Track any pre-loop cell into which `cur` is stored so post-loop mutations through
-            // that cell (`lis.reverse()` via `BorrowView(Cell(c), mutable: true)`) are caught.
+            // Track any cell into which `cur` is stored (pre-loop, in-loop, or a single post-loop
+            // binding/return store) so post-loop mutations through that cell (`lis.reverse()` via
+            // `BorrowView(Cell(c), mutable: true)`) are caught while clean post-loop returns/bindings
+            // through a cell stay allowed.
             if let OpKind::CellStore { cell, v } = op.kind {
                 if v == cur {
-                    if is_post_loop(ub) {
-                        return false;
+                    let allowed_post_store = is_post_loop(ub).then_some((ub, uo));
+                    if !visited_cells.insert(cell) {
+                        if allowed_post_store.is_some() {
+                            return false;
+                        }
+                        continue;
                     }
-                    if visited_cells.insert(cell) {
-                        for (cbi, blk) in func.blocks.iter_enumerated() {
-                            if !is_post_loop(cbi) {
-                                continue;
-                            }
-                            for cop in blk.all_ops() {
-                                match &cop.kind {
-                                    OpKind::CellLoad(c) if *c == cell => {
-                                        if let Some(r) = cop.result {
-                                            if visited_vals.insert(r) {
-                                                val_work.push(r);
-                                            }
+                    for (cbi, blk) in func.blocks.iter_enumerated() {
+                        if !is_post_loop(cbi) {
+                            continue;
+                        }
+                        for (coi, cop) in blk.all_ops().enumerate() {
+                            match &cop.kind {
+                                OpKind::CellLoad(c) if *c == cell => {
+                                    if let Some(r) = cop.result {
+                                        if visited_vals.insert(r) {
+                                            val_work.push(r);
                                         }
                                     }
-                                    OpKind::BorrowView {
-                                        root: crate::jir::repr::Root::Cell(c),
-                                        mutable: false,
-                                        ..
-                                    } if *c == cell => {
-                                        if let Some(r) = cop.result {
-                                            if visited_vals.insert(r) {
-                                                val_work.push(r);
-                                            }
+                                }
+                                OpKind::BorrowView {
+                                    root: crate::jir::repr::Root::Cell(c),
+                                    mutable: false,
+                                    ..
+                                } if *c == cell => {
+                                    if let Some(r) = cop.result {
+                                        if visited_vals.insert(r) {
+                                            val_work.push(r);
                                         }
                                     }
-                                    OpKind::BorrowView {
-                                        root: crate::jir::repr::Root::Cell(c),
-                                        mutable: true,
-                                        ..
-                                    }
-                                    | OpKind::RawView {
-                                        root: crate::jir::repr::Root::Cell(c),
-                                        ..
-                                    }
-                                    | OpKind::CellStore { cell: c, .. }
-                                        if *c == cell =>
-                                    {
+                                }
+                                OpKind::CellStore { cell: c, .. } if *c == cell => {
+                                    if allowed_post_store != Some((cbi, coi)) {
                                         return false;
                                     }
-                                    OpKind::Drop {
-                                        root: crate::jir::repr::Root::Cell(c),
-                                        ..
-                                    } if *c == cell => {}
-                                    _ => {}
                                 }
+                                OpKind::BorrowView {
+                                    root: crate::jir::repr::Root::Cell(c),
+                                    mutable: true,
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: crate::jir::repr::Root::Cell(c),
+                                    ..
+                                } if *c == cell => {
+                                    return false;
+                                }
+                                OpKind::Drop {
+                                    root: crate::jir::repr::Root::Cell(c),
+                                    ..
+                                } if *c == cell => {}
+                                _ => {}
                             }
                         }
                     }
@@ -3798,7 +3804,15 @@ fn inline_loop_accum_post_loop_readonly(
                 continue;
             }
             match &op.kind {
-                OpKind::Copy(_) | OpKind::Move(_) | OpKind::BorrowView { mutable: false, .. } => {
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Field { .. }
+                | OpKind::Cast {
+                    kind: crate::jir::semantic::CastKind::Subtype,
+                    ..
+                }
+                | OpKind::BorrowView { mutable: false, .. } => {
                     if let Some(r) = op.result {
                         if visited_vals.insert(r) {
                             val_work.push(r);
@@ -3812,7 +3826,8 @@ fn inline_loop_accum_post_loop_readonly(
                             HostIntrinsic::VecArr
                             | HostIntrinsic::Erase
                             | HostIntrinsic::OpaqueToJs
-                            | HostIntrinsic::RawToJs => {
+                            | HostIntrinsic::RawToJs
+                            | HostIntrinsic::Read => {
                                 if let Some(r) = op.result {
                                     if visited_vals.insert(r) {
                                         val_work.push(r);

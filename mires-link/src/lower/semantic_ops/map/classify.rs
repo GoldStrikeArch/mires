@@ -564,9 +564,47 @@ pub(super) struct CowStrLayout {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SimpleTaggedEnumPayload {
+    Unit,
+    Bool,
+    Char,
+    UnsignedInt32,
+    SignedInt32,
+    BigInt64,
+    StrRef,
+    JsString,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SimpleTaggedEnumVariant {
+    pub(super) idx: u32,
+    pub(super) name: String,
+    pub(super) field: Option<String>,
+    pub(super) payload: SimpleTaggedEnumPayload,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SimpleTaggedEnumLayout {
+    pub(super) tag_key: String,
+    pub(super) tag_is_int: bool,
+    pub(super) variants: Vec<SimpleTaggedEnumVariant>,
+    /// True when every variant maps bijectively into disjoint JS primitive domains
+    /// (`number` for unit/int, `boolean`, `bigint`, `string`) with zero string allocation.
+    pub(super) type_disjoint: bool,
+    /// True when any variant carries a borrowed `&str` (requires non-fat `&str` wire repr).
+    pub(super) has_str_ref: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum KeyKind {
     /// Primitive key (`bool`, `char`, integer <= 64 bits).
     Primitive,
+    /// Fieldless `#[derive(PartialEq, Eq, Hash)]` enum (`StructuralEqEnum`), represented as a
+    /// direct JS integer (`IntTag` / `WireEnumRepr::Number`) or variant-name string (`Tag`).
+    FieldlessEnum,
+    /// Drop-free `#[derive(PartialEq, Eq, Hash)]` tagged enum (`StructuralEqEnum`) with 2..=16
+    /// variants each carrying 0 or 1 immutable scalar/`BigInt`/`&str`/`JsString` payload.
+    SimpleTaggedEnum,
     /// Packed 2-tuple of integers/`char`/`bool` with total width <= 52 bits (e.g. `(usize, u16)`).
     PackedIntTuple(PackedTupleSpec),
     /// 2-tuple of <=32-bit integers/`char`/`bool` with total width in 53..=64 bits (e.g.
@@ -652,6 +690,9 @@ pub(super) enum KeyLowering {
     },
     /// Argument is a `Cow<'_, str>` (or `&Cow<'_, str>`) under `NativeString` + non-fat `&str`.
     CowStr(CowStrLayout),
+    /// Argument is a drop-free `StructuralEqEnum` tagged enum (or `&Enum`) lowered to a bijective
+    /// JS primitive/string key.
+    SimpleTaggedEnum(SimpleTaggedEnumLayout),
     /// Argument is an owned thin `*const T` / `*mut T` keyed by `__rt.addr(p, pointee_size, 0)`.
     ThinRawPtr { pointee_size: u64 },
     /// Argument is a `{ $b, $o }` slot holding a thin `*const T` / `*mut T` (`&*const T`).
@@ -914,6 +955,241 @@ fn classify_str_pair_elem(table: &TypeTable, ty: TypeId) -> Option<StrPairElem> 
     }
 }
 
+/// Classifies a fieldless `StructuralEqEnum` (`#[derive(PartialEq, Eq, Hash)]`, non-indirect,
+/// drop-free) for `StdHashMap`/`StdHashSet` native lowering.
+///
+/// Returns `Some(Some(Tier1KeyKind))` when the enum is represented as a <=32-bit JS integer
+/// (`IntTag { fieldless: true }` or `WireEnumRepr::Number { width <= 32 }`), `Some(None)` when
+/// represented as a 64-bit integer or variant-name string (`Tag { fieldless: true }`), or `None`
+/// if ineligible.
+pub(super) fn classify_fieldless_enum_key(
+    table: &TypeTable,
+    desc: &TypeDescriptor,
+) -> Option<Option<Tier1KeyKind>> {
+    if desc.candidate() != RepresentationCandidate::StructuralEqEnum
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || desc.js.is_indirect
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+    {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() < 2 {
+        return None;
+    }
+    match table.enum_repr(desc.id)? {
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }) => {
+            if variants.len() <= u32::MAX as usize {
+                Some(Some(Tier1KeyKind::U32))
+            } else {
+                None
+            }
+        }
+        EnumRepr::Wire(WireEnumRepr::Number { width, signed }) => match width {
+            IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => Some(Some(if signed {
+                Tier1KeyKind::I32
+            } else {
+                Tier1KeyKind::U32
+            })),
+            IntWidth::W64 => Some(None),
+            IntWidth::W128 => None,
+        },
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true }) => Some(None),
+        _ => None,
+    }
+}
+
+/// True when `desc` is a fieldless `StructuralEqEnum` eligible as a direct native hash key.
+pub(crate) fn is_fieldless_structural_eq_enum(table: &TypeTable, desc: &TypeDescriptor) -> bool {
+    classify_fieldless_enum_key(table, desc).is_some()
+}
+
+/// Classifies a drop-free `StructuralEqEnum` with 2..=16 variants each holding 0 or 1 immutable
+/// scalar/`BigInt`/`&str`/`JsString` payload into a bijective JS `Map`/`Set` key layout.
+pub(super) fn simple_tagged_enum_layout(
+    table: &TypeTable,
+    interns: &Interns,
+    desc: &TypeDescriptor,
+) -> Option<SimpleTaggedEnumLayout> {
+    if desc.candidate() != RepresentationCandidate::StructuralEqEnum
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || !desc.js.is_indirect
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+        || desc.tag_key().is_some()
+    {
+        return None;
+    }
+    let tag_is_int = match table.enum_repr(desc.id)? {
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => false,
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => true,
+        _ => return None,
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() < 2 || variants.len() > 16 {
+        return None;
+    }
+    let tag_key = crate::lower::js::value::TAG.to_owned();
+    let mut out_variants = Vec::with_capacity(variants.len());
+    let mut unit_count = 0usize;
+    let mut bool_count = 0usize;
+    let mut char_count = 0usize;
+    let mut u32_count = 0usize;
+    let mut i32_count = 0usize;
+    let mut bigint_count = 0usize;
+    let mut str_count = 0usize;
+    let mut has_str_ref = false;
+    let mut any_payload = false;
+
+    for (idx, variant) in variants.iter().enumerate() {
+        let vname = interns.str(variant.name)?.to_owned();
+        let mut non_zst = variant.fields.iter().filter(|f| !table.is_zst(f.ty));
+        let Some(field) = non_zst.next() else {
+            unit_count += 1;
+            out_variants.push(SimpleTaggedEnumVariant {
+                idx: idx as u32,
+                name: vname,
+                field: None,
+                payload: SimpleTaggedEnumPayload::Unit,
+            });
+            continue;
+        };
+        if non_zst.next().is_some() {
+            return None;
+        }
+        any_payload = true;
+        let fname = match field.key {
+            FieldKey::Name(id) => interns.str(id)?.to_owned(),
+            FieldKey::Index(i) => format!("_{i}"),
+            FieldKey::Transparent => return None,
+        };
+        if fname.is_empty() || fname == "__proto__" || fname == tag_key {
+            return None;
+        }
+        let fty = table.peeled(field.ty);
+        let fdesc = table.get(fty)?;
+        if !fdesc.layout.is_sized()
+            || fdesc.layout.is_zst()
+            || fdesc.layout.needs_drop()
+            || fdesc.layout.has_own_drop()
+            || fdesc.js.is_indirect
+            || fdesc.js.crosses_transparent_union
+        {
+            return None;
+        }
+        let payload = if fdesc.boundary_kind() == BoundaryKind::JsString {
+            str_count += 1;
+            SimpleTaggedEnumPayload::JsString
+        } else {
+            match fdesc.kind {
+                TypeKind::Bool => {
+                    bool_count += 1;
+                    SimpleTaggedEnumPayload::Bool
+                }
+                TypeKind::Char => {
+                    char_count += 1;
+                    SimpleTaggedEnumPayload::Char
+                }
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                } if matches!(
+                    table.int_repr(fty),
+                    mires_object::jir::types::IntRepr::Number
+                ) =>
+                {
+                    u32_count += 1;
+                    SimpleTaggedEnumPayload::UnsignedInt32
+                }
+                TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                } if matches!(
+                    table.int_repr(fty),
+                    mires_object::jir::types::IntRepr::Number
+                ) =>
+                {
+                    i32_count += 1;
+                    SimpleTaggedEnumPayload::SignedInt32
+                }
+                TypeKind::Integer {
+                    width: IntWidth::W64,
+                    ..
+                } if matches!(
+                    table.int_repr(fty),
+                    mires_object::jir::types::IntRepr::BigInt
+                ) =>
+                {
+                    bigint_count += 1;
+                    SimpleTaggedEnumPayload::BigInt64
+                }
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } if table
+                    .get(table.peeled(pointee))
+                    .is_some_and(|p| p.kind == TypeKind::Str) =>
+                {
+                    str_count += 1;
+                    has_str_ref = true;
+                    SimpleTaggedEnumPayload::StrRef
+                }
+                _ => return None,
+            }
+        };
+        out_variants.push(SimpleTaggedEnumVariant {
+            idx: idx as u32,
+            name: vname,
+            field: Some(fname),
+            payload,
+        });
+    }
+    if !any_payload {
+        return None;
+    }
+    let num_payload_count = char_count + u32_count + i32_count;
+    let num_domain_ok =
+        num_payload_count == 0 || (num_payload_count == 1 && (unit_count == 0 || i32_count == 0));
+    let type_disjoint = bool_count <= 1 && bigint_count <= 1 && str_count <= 1 && num_domain_ok;
+    Some(SimpleTaggedEnumLayout {
+        tag_key,
+        tag_is_int,
+        variants: out_variants,
+        type_disjoint,
+        has_str_ref,
+    })
+}
+
+/// True when `ty` is a drop-free `SimpleTaggedEnum` eligible as an extended Tier-2 hash key.
+pub(crate) fn ty_is_simple_tagged_enum_key(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> bool {
+    table
+        .get(ty)
+        .is_some_and(|desc| simple_tagged_enum_layout(table, interns, desc).is_some())
+}
+
 pub(super) fn cow_str_layout(
     table: &TypeTable,
     interns: &Interns,
@@ -1051,8 +1327,14 @@ pub(super) fn classify_key_for(
             }
         }
     }
+    if classify_fieldless_enum_key(table, desc).is_some() {
+        return Some(KeyKind::FieldlessEnum);
+    }
     if cow_str_layout(table, interns, desc).is_some() {
         return Some(KeyKind::CowStr);
+    }
+    if simple_tagged_enum_layout(table, interns, desc).is_some() {
+        return Some(KeyKind::SimpleTaggedEnum);
     }
     match &desc.kind {
         TypeKind::RawPointer { pointee, .. } => {
@@ -1314,6 +1596,10 @@ pub(crate) fn classify_tier1_layout_with_proofs(
             } => (Tier1KeyKind::I32, false),
             _ => return None,
         },
+        KeyKind::FieldlessEnum => {
+            let t1_key = classify_fieldless_enum_key(table, k_desc)??;
+            (t1_key, false)
+        }
         KeyKind::PackedIntTuple(spec) => {
             if spec.fits_u32() {
                 (Tier1KeyKind::U32, false)
@@ -1688,7 +1974,9 @@ fn classify_entry_key_encoding(
         KeyKind::Primitive => Some(EntryKeyEncoding::Direct {
             is_bool: k_desc.kind == TypeKind::Bool,
         }),
-        KeyKind::JsString => Some(EntryKeyEncoding::Direct { is_bool: false }),
+        KeyKind::FieldlessEnum | KeyKind::JsString => {
+            Some(EntryKeyEncoding::Direct { is_bool: false })
+        }
         KeyKind::PackedIntTuple(spec) => Some(EntryKeyEncoding::PackedTuple(spec)),
         KeyKind::StrRef if !env.cfg.str_repr.is_fat() => {
             Some(EntryKeyEncoding::Direct { is_bool: false })
@@ -1876,6 +2164,7 @@ pub(crate) fn get_mut_unboxed_ssa_supported(
         KeyKind::StrPair { .. }
             | KeyKind::IntPair64(_)
             | KeyKind::CowStr
+            | KeyKind::SimpleTaggedEnum
             | KeyKind::ThinRawPtr { .. }
             | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj)
     )

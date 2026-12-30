@@ -3997,9 +3997,15 @@ fn prepare_bstr_ascii_thin_lto<'a>(
         .map(|r| JsName::new(r.clone()))
         .collect();
     let mut excluded_for_ascii: BTreeSet<JsName> = BTreeSet::new();
+    let all_cross_partition_clones = !clones_plans.is_empty()
+        && miss_groups
+            .iter()
+            .filter(|g| g.abi.plan().is_some_and(|abi| !abi.clones().is_empty()))
+            .all(|g| g.abi.is_cross_partition());
     let ascii_abi: &AbiPlan = match clones_plans.as_slice() {
         [] => lcx.plan,
         [single] => single,
+        [first, ..] if all_cross_partition_clones => first,
         _ => {
             for group in miss_groups {
                 if let Some(plan) = group.abi.plan() {
@@ -6183,7 +6189,36 @@ impl<'a> ThinLtoBatchCx<'a> {
         crate::profile::time("thin_lto.phase_c.lower", || {
             let opts = self.env.opts;
             let whole_program_b1 = self.miss_mode.is_whole_program();
-            let ctx = self.base_ctx();
+            let abi_stripped_loc_items: Option<ItemIndex> = {
+                let mut stripped_ids: BTreeSet<crate::jir::semantic::ItemId> = BTreeSet::new();
+                for group in &self.miss_groups {
+                    if let Some(plan) = group.abi.plan() {
+                        stripped_ids.extend(plan.stripped_caller_loc_items().iter().copied());
+                    }
+                }
+                if stripped_ids.is_empty() {
+                    None
+                } else {
+                    let mut updated = self.env.items.clone();
+                    for id in stripped_ids {
+                        if let Some(entry) = updated.get_mut(&id) {
+                            if entry.caller_location {
+                                entry.caller_location = false;
+                                entry.caller_location_def = None;
+                                if let Some(p) = &mut entry.params {
+                                    *p = p.saturating_sub(1);
+                                }
+                            }
+                        }
+                    }
+                    Some(updated)
+                }
+            };
+            let base_ctx = self.base_ctx();
+            let ctx = match &abi_stripped_loc_items {
+                Some(items) => Ctx { items, ..base_ctx },
+                None => base_ctx,
+            };
 
             let run_opt_analyses = whole_program_b1 && opts.is_optimized();
             let run_vtable_pics = whole_program_b1
@@ -7286,6 +7321,20 @@ impl<'a> ThinLtoBatchCx<'a> {
             }
             ordered[idx] = Some(phase_row);
         }
+        // Cross-partition speculative ABI plans share rewrite/clone state across all participating
+        // partitions: if any cross-partition group failed Phase C, expand `failed_groups` before
+        // committing speculative entries to `cache_cx` so sibling partitions are never cached from
+        // a rolled-back ABI plan.
+        if failed_groups
+            .iter()
+            .any(|&g| self.miss_groups[g].abi.is_cross_partition())
+        {
+            for (g_idx, group) in self.miss_groups.iter_enumerated() {
+                if group.abi.is_cross_partition() {
+                    failed_groups.insert(g_idx);
+                }
+            }
+        }
         if let Some(cache_cx) = cache_cx {
             for (g_idx, (k, entry)) in pending_opt_inserts {
                 if !g_idx.is_some_and(|g| failed_groups.contains(&g)) {
@@ -7488,6 +7537,20 @@ impl<'a> ThinLtoBatchCx<'a> {
             }
             ordered[idx] = Some(phase_row);
         }
+        // Cross-partition speculative ABI plans share rewrite/clone state across all participating
+        // partitions: if any cross-partition group failed Phase C, expand `failed_groups` before
+        // committing speculative entries to `cache_cx` so sibling partitions are never cached from
+        // a rolled-back ABI plan.
+        if failed_groups
+            .iter()
+            .any(|&g| self.miss_groups[g].abi.is_cross_partition())
+        {
+            for (g_idx, group) in self.miss_groups.iter_enumerated() {
+                if group.abi.is_cross_partition() {
+                    failed_groups.insert(g_idx);
+                }
+            }
+        }
         if let Some(cache_cx) = cache_cx {
             for (g_idx, (k, entry)) in pending_opt_inserts {
                 if !g_idx.is_some_and(|g| failed_groups.contains(&g)) {
@@ -7543,10 +7606,28 @@ impl<'a> ThinLtoBatchCx<'a> {
             allow_parallel,
         } = opts;
 
+        let expanded_failed: BTreeSet<GroupIdx>;
+        let failed_groups = if failed_groups
+            .iter()
+            .any(|&g| self.miss_groups[g].abi.is_cross_partition())
+        {
+            expanded_failed = self
+                .miss_groups
+                .iter_enumerated()
+                .filter_map(|(g, group)| {
+                    (failed_groups.contains(&g) || group.abi.is_cross_partition()).then_some(g)
+                })
+                .collect();
+            &expanded_failed
+        } else {
+            failed_groups
+        };
+
         let noop = AbiPlan::default()
             .noop_witness()
             .expect("invariant: default AbiPlan is a no-op");
         let mut removed_clones: BTreeSet<JsName> = BTreeSet::new();
+        let mut rolled_back_loc_ids: BTreeSet<crate::jir::semantic::ItemId> = BTreeSet::new();
         let mut retry_map: BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> =
             BTreeMap::new();
         for &g_idx in failed_groups {
@@ -7556,12 +7637,14 @@ impl<'a> ThinLtoBatchCx<'a> {
                 continue;
             };
             let crate::link::thin_lto::stage2::SpeculativeGroupAbi {
+                plan: failed_plan,
                 clones,
                 pre_abi_touched,
                 pre_abi_windowed_chunk_slice_params,
                 windowed_fallback_touched,
-                ..
+                cross_partition: _,
             } = *spec;
+            rolled_back_loc_ids.extend(failed_plan.stripped_caller_loc_items().iter().copied());
             for clone in clones {
                 self.table.remove(&clone);
                 self.defined.remove(&clone);
@@ -7610,8 +7693,45 @@ impl<'a> ThinLtoBatchCx<'a> {
                 apply_post_dce_to_retry_map(self.table, &mut retry_map, post);
             }
             let base_ctx = self.base_ctx();
-            let retry_ctx = post_dce_out
-                .and_then(|o| o.updated_items.as_ref())
+            let mut surviving_loc_ids: BTreeSet<crate::jir::semantic::ItemId> = BTreeSet::new();
+            for group in &self.miss_groups {
+                if let Some(plan) = group.abi.plan() {
+                    surviving_loc_ids.extend(plan.stripped_caller_loc_items().iter().copied());
+                }
+            }
+            let adjusted_retry_items: Option<ItemIndex> = if !rolled_back_loc_ids.is_empty()
+                || !surviving_loc_ids.is_empty()
+            {
+                let mut updated = post_dce_out
+                    .and_then(|o| o.updated_items.as_ref())
+                    .unwrap_or(self.env.items)
+                    .clone();
+                for id in &rolled_back_loc_ids {
+                    if let (Some(orig), Some(entry)) = (self.env.items.get(id), updated.get_mut(id))
+                    {
+                        entry.caller_location = orig.caller_location;
+                        entry.caller_location_def = orig.caller_location_def;
+                        entry.params = orig.params;
+                    }
+                }
+                for id in &surviving_loc_ids {
+                    if let Some(entry) = updated.get_mut(id) {
+                        if entry.caller_location {
+                            entry.caller_location = false;
+                            entry.caller_location_def = None;
+                            if let Some(p) = &mut entry.params {
+                                *p = p.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                Some(updated)
+            } else {
+                None
+            };
+            let retry_ctx = adjusted_retry_items
+                .as_ref()
+                .or_else(|| post_dce_out.and_then(|o| o.updated_items.as_ref()))
                 .map(|items| Ctx { items, ..base_ctx });
             let retry_names: Vec<JsName> = retry_map.keys().cloned().collect();
             let lcx = LowerAllCx {

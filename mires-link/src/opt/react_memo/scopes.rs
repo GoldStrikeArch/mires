@@ -3980,7 +3980,6 @@ impl<'a> ScopePlanner<'a> {
             for &(sb, so) in child.slice_ops.iter().chain(bridge.bridge_ops.iter()) {
                 if super::common::op_sinks_past_move_or_mut(
                     func,
-                    &ctx.an.doms,
                     &ctx.an.du,
                     &combined_ops,
                     &empty_local_cells,
@@ -6462,7 +6461,6 @@ impl<'a> ScopeSliceBuilder<'a> {
             }
             if super::common::op_sinks_past_move_or_mut(
                 ctx.func,
-                &ctx.an.doms,
                 &ctx.an.du,
                 &self.slice_set,
                 &self.local_cells_in_slice,

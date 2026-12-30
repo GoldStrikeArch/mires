@@ -41,6 +41,40 @@ const fn mix32(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
+#[inline(always)]
+const fn mix_pair(h0: u32, h1: u32, word: u32) -> (u32, u32) {
+    let x = (h0 ^ word).wrapping_mul(0x9e37_79b1);
+    let next_h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+    let y = (h1.rotate_left(11) ^ word).wrapping_mul(0xc2b2_ae35);
+    let next_h1 = y ^ (y >> 15);
+    (next_h0, next_h1)
+}
+
+#[inline(always)]
+fn hash_bytes_state(mut h0: u32, mut h1: u32, bytes: &[u8]) -> (u32, u32) {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let word = read_le_u32(bytes, i);
+        (h0, h1) = mix_pair(h0, h1, word);
+        i += 4;
+    }
+    let rem = len - i;
+    if rem > 0 {
+        let mut tail = u32::from(bytes[i]);
+        if rem > 1 {
+            tail |= u32::from(bytes[i + 1]) << 8;
+        }
+        if rem > 2 {
+            tail |= u32::from(bytes[i + 2]) << 16;
+        }
+        tail |= (rem as u32) << 24;
+        (h0, h1) = mix_pair(h0, h1, tail);
+    }
+    let len_word = (len as u32).wrapping_add(0x27d4_eb2d);
+    mix_pair(h0, h1, len_word)
+}
+
 /// Fast 32-bit Smi-native keyed hasher backed by two `u32` accumulators so
 /// `mires` scalarizes it into two JS locals with zero `BigInt` or heap allocations.
 #[derive(Clone, Debug)]
@@ -76,10 +110,9 @@ impl DefaultHasher {
 
     #[inline(always)]
     fn mix_word(&mut self, word: u32) {
-        let x = (self.h0 ^ word).wrapping_mul(0x9e37_79b1);
-        self.h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
-        let y = (self.h1.rotate_left(11) ^ word).wrapping_mul(0xc2b2_ae35);
-        self.h1 = y ^ (y >> 15);
+        let (h0, h1) = mix_pair(self.h0, self.h1, word);
+        self.h0 = h0;
+        self.h1 = h1;
     }
 
     #[inline(always)]
@@ -100,38 +133,19 @@ impl Default for DefaultHasher {
 impl Hasher for DefaultHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let len = bytes.len();
-        let mut h0 = self.h0;
-        let mut h1 = self.h1;
-        let mut i = 0usize;
-        while i + 4 <= len {
-            let word = read_le_u32(bytes, i);
-            let x = (h0 ^ word).wrapping_mul(0x9e37_79b1);
-            h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
-            let y = (h1.rotate_left(11) ^ word).wrapping_mul(0xc2b2_ae35);
-            h1 = y ^ (y >> 15);
-            i += 4;
-        }
-        let rem = len - i;
-        if rem > 0 {
-            let mut tail = u32::from(bytes[i]);
-            if rem > 1 {
-                tail |= u32::from(bytes[i + 1]) << 8;
-            }
-            if rem > 2 {
-                tail |= u32::from(bytes[i + 2]) << 16;
-            }
-            tail |= (rem as u32) << 24;
-            let x = (h0 ^ tail).wrapping_mul(0x9e37_79b1);
-            h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
-            let y = (h1.rotate_left(11) ^ tail).wrapping_mul(0xc2b2_ae35);
-            h1 = y ^ (y >> 15);
-        }
-        let len_word = (len as u32).wrapping_add(0x27d4_eb2d);
-        let x = (h0 ^ len_word).wrapping_mul(0x9e37_79b1);
-        self.h0 = x.rotate_left(13).wrapping_mul(0x85eb_ca6b);
-        let y = (h1.rotate_left(11) ^ len_word).wrapping_mul(0xc2b2_ae35);
-        self.h1 = y ^ (y >> 15);
+        let (h0, h1) = hash_bytes_state(self.h0, self.h1, bytes);
+        self.h0 = h0;
+        self.h1 = h1;
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        // Matches `self.write(s.as_bytes()); self.write_u8(0xff);` bit-for-bit in a single
+        // fused accumulator pass without extra `self.h0`/`self.h1` reloads.
+        let (h0, h1) = hash_bytes_state(self.h0, self.h1, s.as_bytes());
+        let (h0, h1) = mix_pair(h0, h1, u32::from(0xffu8).wrapping_add(0x100));
+        self.h0 = h0;
+        self.h1 = h1;
     }
 
     #[inline(always)]
@@ -307,13 +321,15 @@ fn try_rehash_table(
     new_slots.resize(new_cap, 0u32);
 
     let mask = new_cap - 1;
+    let ctrl_slice = &mut new_ctrl[..new_cap];
+    let slots_slice = &mut new_slots[..new_cap];
     for (entry_idx, &h) in hashes.iter().enumerate() {
         let mut idx = (h as usize) & mask;
-        while new_ctrl[idx] != CTRL_EMPTY {
+        while ctrl_slice[idx] != CTRL_EMPTY {
             idx = (idx + 1) & mask;
         }
-        new_ctrl[idx] = ctrl_tag(h);
-        new_slots[idx] = entry_idx as u32;
+        ctrl_slice[idx] = ctrl_tag(h);
+        slots_slice[idx] = entry_idx as u32;
     }
     *ctrl = new_ctrl;
     *slots = new_slots;
@@ -339,13 +355,15 @@ fn rehash_table(
     let mut new_ctrl = alloc_crate::vec![CTRL_EMPTY; new_cap];
     let mut new_slots = alloc_crate::vec![0u32; new_cap];
     let mask = new_cap - 1;
+    let ctrl_slice = &mut new_ctrl[..new_cap];
+    let slots_slice = &mut new_slots[..new_cap];
     for (entry_idx, &h) in hashes.iter().enumerate() {
         let mut idx = (h as usize) & mask;
-        while new_ctrl[idx] != CTRL_EMPTY {
+        while ctrl_slice[idx] != CTRL_EMPTY {
             idx = (idx + 1) & mask;
         }
-        new_ctrl[idx] = ctrl_tag(h);
-        new_slots[idx] = entry_idx as u32;
+        ctrl_slice[idx] = ctrl_tag(h);
+        slots_slice[idx] = entry_idx as u32;
     }
     *ctrl = new_ctrl;
     *slots = new_slots;
@@ -383,6 +401,9 @@ fn ensure_capacity_for_one_parts(
 #[inline]
 fn find_vacant_slot(ctrl: &[u8], hash: u32) -> usize {
     let cap = ctrl.len();
+    if cap == 0 {
+        unreachable!("rehash guarantees a non-empty table");
+    }
     let mask = cap - 1;
     let mut idx = (hash as usize) & mask;
     for _ in 0..cap {
@@ -397,6 +418,10 @@ fn find_vacant_slot(ctrl: &[u8], hash: u32) -> usize {
 #[inline]
 fn find_slot_for_entry(ctrl: &[u8], slots: &[u32], hash: u32, entry_idx: usize) -> usize {
     let cap = ctrl.len();
+    if cap == 0 {
+        unreachable!("every dense entry lives in a non-empty table");
+    }
+    let slots = &slots[..cap];
     let mask = cap - 1;
     let tag = ctrl_tag(hash);
     let target = entry_idx as u32;
@@ -532,18 +557,22 @@ impl<K, V, S> HashMap<K, V, S> {
     /// An iterator visiting all key-value pairs in arbitrary order.
     #[inline]
     pub fn iter(&self) -> Iter<'_, K, V> {
+        let len = self.keys.len().min(self.vals.len());
         Iter {
-            keys: self.keys.iter(),
-            vals: self.vals.iter(),
+            keys: &self.keys[..len],
+            vals: &self.vals[..len],
+            index: 0,
         }
     }
 
     /// An iterator visiting all key-value pairs in arbitrary order, with mutable references to values.
     #[inline]
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        let len = self.keys.len().min(self.vals.len());
         IterMut {
-            keys: self.keys.iter(),
-            vals: self.vals.iter_mut(),
+            keys: &self.keys[..len],
+            vals: self.vals[..len].iter_mut(),
+            index: 0,
         }
     }
 
@@ -777,22 +806,26 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let cap = self.ctrl.len();
+        let ctrl = self.ctrl.as_slice();
+        let cap = ctrl.len();
         if cap == 0 {
             return None;
         }
+        let slots = &self.slots[..cap];
+        let hashes = self.hashes.as_slice();
+        let keys = &self.keys[..hashes.len()];
         let hash = self.hash_key(key);
         let tag = ctrl_tag(hash);
         let mask = cap - 1;
         let mut idx = (hash as usize) & mask;
         for _ in 0..cap {
-            let c = self.ctrl[idx];
+            let c = ctrl[idx];
             if c == CTRL_EMPTY {
                 return None;
             }
             if c == tag {
-                let entry_idx = self.slots[idx] as usize;
-                if self.hashes[entry_idx] == hash && self.keys[entry_idx].borrow() == key {
+                let entry_idx = slots[idx] as usize;
+                if hashes[entry_idx] == hash && keys[entry_idx].borrow() == key {
                     return Some((idx, entry_idx));
                 }
             }
@@ -803,13 +836,20 @@ where
 
     #[inline]
     fn find_or_insert_slot(&self, hash: u32, key: &K) -> Result<(usize, usize), usize> {
-        let cap = self.ctrl.len();
+        let ctrl = self.ctrl.as_slice();
+        let cap = ctrl.len();
+        if cap == 0 {
+            unreachable!("find_or_insert_slot requires a non-empty table");
+        }
+        let slots = &self.slots[..cap];
+        let hashes = self.hashes.as_slice();
+        let keys = &self.keys[..hashes.len()];
         let tag = ctrl_tag(hash);
         let mask = cap - 1;
         let mut idx = (hash as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
         for _ in 0..cap {
-            let c = self.ctrl[idx];
+            let c = ctrl[idx];
             if c == CTRL_EMPTY {
                 return Err(first_tombstone.unwrap_or(idx));
             }
@@ -818,8 +858,8 @@ where
                     first_tombstone = Some(idx);
                 }
             } else if c == tag {
-                let entry_idx = self.slots[idx] as usize;
-                if self.hashes[entry_idx] == hash && &self.keys[entry_idx] == key {
+                let entry_idx = slots[idx] as usize;
+                if hashes[entry_idx] == hash && &keys[entry_idx] == key {
                     return Ok((idx, entry_idx));
                 }
             }
@@ -1209,16 +1249,18 @@ impl<K: fmt::Debug, V> fmt::Debug for VacantEntry<'_, K, V> {
 
 /// An iterator over the entries of a [`HashMap`].
 pub struct Iter<'a, K: 'a, V: 'a> {
-    keys: crate::slice::Iter<'a, K>,
-    vals: crate::slice::Iter<'a, V>,
+    keys: &'a [K],
+    vals: &'a [V],
+    index: usize,
 }
 
 impl<K, V> Clone for Iter<'_, K, V> {
     #[inline]
     fn clone(&self) -> Self {
         Iter {
-            keys: self.keys.clone(),
-            vals: self.vals.clone(),
+            keys: self.keys,
+            vals: self.vals,
+            index: self.index,
         }
     }
 }
@@ -1228,21 +1270,26 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        let k = self.keys.next()?;
-        let v = self.vals.next()?;
-        Some((k, v))
+        let i = self.index;
+        if i < self.keys.len() && i < self.vals.len() {
+            self.index = i + 1;
+            Some((&self.keys[i], &self.vals[i]))
+        } else {
+            None
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.keys.size_hint()
+        let len = self.keys.len().saturating_sub(self.index);
+        (len, Some(len))
     }
 }
 
 impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.keys.len()
+        self.keys.len().saturating_sub(self.index)
     }
 }
 
@@ -1252,8 +1299,9 @@ impl<K, V> Default for Iter<'_, K, V> {
     #[inline]
     fn default() -> Self {
         Iter {
-            keys: [].iter(),
-            vals: [].iter(),
+            keys: &[],
+            vals: &[],
+            index: 0,
         }
     }
 }
@@ -1266,8 +1314,9 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'_, K, V> {
 
 /// A mutable iterator over the entries of a [`HashMap`].
 pub struct IterMut<'a, K: 'a, V: 'a> {
-    keys: crate::slice::Iter<'a, K>,
+    keys: &'a [K],
     vals: crate::slice::IterMut<'a, V>,
+    index: usize,
 }
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
@@ -1275,21 +1324,22 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
-        let k = self.keys.next()?;
         let v = self.vals.next()?;
-        Some((k, v))
+        let i = self.index;
+        self.index = i + 1;
+        Some((&self.keys[i], v))
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.keys.size_hint()
+        self.vals.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.keys.len()
+        self.vals.len()
     }
 }
 
@@ -1299,8 +1349,9 @@ impl<K, V> Default for IterMut<'_, K, V> {
     #[inline]
     fn default() -> Self {
         IterMut {
-            keys: [].iter(),
+            keys: &[],
             vals: [].iter_mut(),
+            index: 0,
         }
     }
 }
@@ -1308,7 +1359,11 @@ impl<K, V> Default for IterMut<'_, K, V> {
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.keys.as_slice().iter().zip(self.vals.as_slice().iter()))
+            .entries(
+                self.keys[self.index..]
+                    .iter()
+                    .zip(self.vals.as_slice().iter()),
+            )
             .finish()
     }
 }
@@ -1381,7 +1436,13 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a K> {
-        self.inner.next().map(|(k, _)| k)
+        let i = self.inner.index;
+        if i < self.inner.keys.len() {
+            self.inner.index = i + 1;
+            Some(&self.inner.keys[i])
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1424,19 +1485,23 @@ impl<K, V> Iterator for IntoKeys<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<K> {
-        self.inner.next().map(|(k, _)| k)
+        if mem::needs_drop::<V>() {
+            self.inner.next().map(|(k, _)| k)
+        } else {
+            self.inner.keys.next()
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.inner.keys.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for IntoKeys<K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.keys.len()
     }
 }
 
@@ -1476,7 +1541,13 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a V> {
-        self.inner.next().map(|(_, v)| v)
+        let i = self.inner.index;
+        if i < self.inner.vals.len() {
+            self.inner.index = i + 1;
+            Some(&self.inner.vals[i])
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1519,19 +1590,19 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a mut V> {
-        self.inner.next().map(|(_, v)| v)
+        self.inner.vals.next()
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.inner.vals.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.vals.len()
     }
 }
 
@@ -1562,19 +1633,23 @@ impl<K, V> Iterator for IntoValues<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<V> {
-        self.inner.next().map(|(_, v)| v)
+        if mem::needs_drop::<K>() {
+            self.inner.next().map(|(_, v)| v)
+        } else {
+            self.inner.vals.next()
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.inner.vals.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for IntoValues<K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.vals.len()
     }
 }
 
@@ -1609,6 +1684,13 @@ pub struct Drain<'a, K: 'a, V: 'a> {
 impl<K, V> Drain<'_, K, V> {
     pub(crate) fn keys_iter(&self) -> impl Iterator<Item = &K> {
         self.keys.as_slice().iter()
+    }
+}
+
+impl<K> Drain<'_, K, ()> {
+    #[inline]
+    pub(crate) fn next_key(&mut self) -> Option<K> {
+        self.keys.next()
     }
 }
 

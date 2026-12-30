@@ -1134,7 +1134,7 @@ impl JsCx<'_> {
         let so_name = self.alloc_temp();
         let i_name = self.alloc_temp();
         let (mut copy_stmts, target) = build_rc_slice_copy_stmts(
-            s_ref, *elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name,
+            s_ref, *elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name, false,
         );
         prelude.append(&mut copy_stmts);
         Ok(Some(Lowered::Value(
@@ -1948,6 +1948,9 @@ impl JsCx<'_> {
                 }
             }
         }
+        if let Some(lowered) = self.try_lower_host_int_fmt_call(&name, op, args, &arguments)? {
+            return Ok(lowered);
+        }
         // Host text and UTF-8 byte strings coincide for ASCII arguments.
         let mode = self.str_repr;
         for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
@@ -1971,6 +1974,164 @@ impl JsCx<'_> {
             )?)),
             None => Ok(Lowered::value(call)),
         }
+    }
+
+    /// Lowers sysroot `core::fmt::num` host integer formatting hooks
+    /// (`mires_fmt_int_{i32,i64,i128,u32,u64,u128}`) directly to inline JS formatting
+    /// expressions without emitting any `__rt.*` runtime helper call.
+    fn try_lower_host_int_fmt_call(
+        &mut self,
+        name: &str,
+        op: &Op,
+        args: &[ValueId],
+        arguments: &[Expr],
+    ) -> Res<Option<Lowered>> {
+        enum IntFmtKind {
+            Signed32,
+            Signed64,
+            Signed128,
+            Unsigned32,
+            Unsigned64,
+            Unsigned128,
+        }
+        let kind = match name {
+            "mires_fmt_int_i32" => IntFmtKind::Signed32,
+            "mires_fmt_int_i64" => IntFmtKind::Signed64,
+            "mires_fmt_int_i128" => IntFmtKind::Signed128,
+            "mires_fmt_int_u32" => IntFmtKind::Unsigned32,
+            "mires_fmt_int_u64" => IntFmtKind::Unsigned64,
+            "mires_fmt_int_u128" => IntFmtKind::Unsigned128,
+            _ => return Ok(None),
+        };
+        let expected_arity = match kind {
+            IntFmtKind::Signed32 | IntFmtKind::Signed64 | IntFmtKind::Signed128 => 1,
+            IntFmtKind::Unsigned32 | IntFmtKind::Unsigned64 | IntFmtKind::Unsigned128 => 3,
+        };
+        if args.len() != expected_arity || arguments.len() != expected_arity {
+            return Ok(None);
+        }
+        let Some(res) = op.result else {
+            let stmts: Vec<Stmt> = arguments
+                .iter()
+                .filter(|expr| !jsast::is_droppable(expr))
+                .cloned()
+                .map(jsast::expr_stmt)
+                .collect();
+            return Ok(Some(Lowered::Done(stmts)));
+        };
+
+        let mut setup = Vec::new();
+        let text = match kind {
+            IntFmtKind::Signed32 => jsast::binary(
+                jsast::BinOp::Add,
+                jsast::string(""),
+                value::simplify_i32_wrap(arguments[0].clone()),
+            ),
+            IntFmtKind::Signed64 => jsast::binary(
+                jsast::BinOp::Add,
+                jsast::string(""),
+                jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![jsast::num(64), arguments[0].clone()],
+                ),
+            ),
+            IntFmtKind::Signed128 => jsast::binary(
+                jsast::BinOp::Add,
+                jsast::string(""),
+                jsast::call(
+                    jsast::member(jsast::id("BigInt"), "asIntN"),
+                    vec![jsast::num(128), arguments[0].clone()],
+                ),
+            ),
+            IntFmtKind::Unsigned32 | IntFmtKind::Unsigned64 | IntFmtKind::Unsigned128 => {
+                let normalized = match kind {
+                    IntFmtKind::Unsigned32 => value::simplify_u32_wrap(arguments[0].clone()),
+                    IntFmtKind::Unsigned64 => jsast::call(
+                        jsast::member(jsast::id("BigInt"), "asUintN"),
+                        vec![jsast::num(64), arguments[0].clone()],
+                    ),
+                    IntFmtKind::Unsigned128 => jsast::call(
+                        jsast::member(jsast::id("BigInt"), "asUintN"),
+                        vec![jsast::num(128), arguments[0].clone()],
+                    ),
+                    IntFmtKind::Signed32 | IntFmtKind::Signed64 | IntFmtKind::Signed128 => {
+                        unreachable!()
+                    }
+                };
+                let const_radix = self.const_scalar_u128(args[1]).and_then(|r| {
+                    (matches!(r, 2 | 8 | 10 | 16) && jsast::is_droppable(&arguments[1]))
+                        .then_some(r as u8)
+                });
+                let const_upper = self
+                    .const_scalar_u128(args[2])
+                    .and_then(|u| (u <= 1 && jsast::is_droppable(&arguments[2])).then_some(u != 0));
+                match (const_radix, const_upper) {
+                    (Some(10), Some(_)) => {
+                        jsast::binary(jsast::BinOp::Add, jsast::string(""), normalized)
+                    }
+                    (Some(radix), Some(upper)) => {
+                        let base = jsast::call(
+                            jsast::member(normalized, "toString"),
+                            vec![jsast::num(f64::from(radix))],
+                        );
+                        if upper && radix > 10 {
+                            jsast::call(jsast::member(base, "toUpperCase"), Vec::new())
+                        } else {
+                            base
+                        }
+                    }
+                    _ => {
+                        // Preserve exact left-to-right argument evaluation order.
+                        let u_atom = self.bind_atom(&mut setup, normalized).into_expr();
+                        let r_atom = match const_radix {
+                            Some(radix) => jsast::num(f64::from(radix)),
+                            None => self.bind_atom(&mut setup, arguments[1].clone()).into_expr(),
+                        };
+                        let up_opt = match const_upper {
+                            Some(_) => None,
+                            None => {
+                                Some(self.bind_atom(&mut setup, arguments[2].clone()).into_expr())
+                            }
+                        };
+                        let formatted =
+                            jsast::call(jsast::member(u_atom, "toString"), vec![r_atom]);
+                        match (const_upper, up_opt) {
+                            (Some(false), None) => formatted,
+                            (Some(true), None) => {
+                                jsast::call(jsast::member(formatted, "toUpperCase"), Vec::new())
+                            }
+                            (_, Some(up_atom)) => {
+                                let (bind_s, s_id) = self.temp(formatted);
+                                setup.push(bind_s);
+                                jsast::cond(
+                                    jsast::binary(jsast::BinOp::StrictNe, up_atom, jsast::num(0)),
+                                    jsast::call(
+                                        jsast::member(s_id.clone(), "toUpperCase"),
+                                        Vec::new(),
+                                    ),
+                                    s_id,
+                                )
+                            }
+                            (None, None) => unreachable!(),
+                        }
+                    }
+                }
+            }
+        };
+
+        // Formatted integer digits (`-`, `0-9`, `a-f`, `A-F`) are strictly ASCII, so `Bytes` and
+        // `HostUtf16` `&str` representations coincide directly without `__rt.bstr_in` / `hstr_in`.
+        let lowered = if self.str_repr.is_fat() {
+            host::crossing(
+                self,
+                self.ty_of(res)?,
+                text,
+                crate::lower::bstr::Crossing::In,
+            )?
+        } else {
+            text
+        };
+        Ok(Some(Lowered::Value(setup, lowered)))
     }
 
     /// `slot` is absolute: `first_method_vtable_slot` counts the three header entries, so it
@@ -7297,5 +7458,264 @@ assert.deepEqual(dropped, [10, 20]);
             jsast::id("other"),
         );
         assert!(!super::can_prepend_intrusive_rc_to_expr(&mixed_cond));
+    }
+
+    #[test]
+    fn host_int_fmt_runtime_calls_lower_inline_and_execute_in_node() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::semantic::ConstTree;
+        use mires_object::jir::types::{JsShape, TypeDescriptor};
+
+        const O: OriginId = OriginId(0);
+        let mut fx = FmtFloatFixture::new();
+
+        let mk_int = |id: TypeId, signed: bool, width: IntWidth| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(
+                u64::from(width.bytes()),
+                std::num::NonZeroU64::new(u64::from(width.bytes().min(8))).unwrap(),
+            ),
+            js: JsFacts {
+                byte_element: width == IntWidth::W8,
+                shape: JsShape::Int(IntFacts { signed, width }),
+                ..JsFacts::plain(id)
+            },
+        };
+
+        let t_str = TypeId(60);
+        let t_ref_str = TypeId(61);
+        let t_i32 = TypeId(62);
+        let t_i64 = TypeId(63);
+        let t_u64 = TypeId(64);
+        let t_i128 = TypeId(65);
+        let t_u128 = TypeId(66);
+
+        fx.interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(t_str),
+        });
+        fx.interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        fx.interns.types.insert(mk_int(t_i32, true, IntWidth::W32));
+        fx.interns.types.insert(mk_int(t_i64, true, IntWidth::W64));
+        fx.interns.types.insert(mk_int(t_u64, false, IntWidth::W64));
+        fx.interns
+            .types
+            .insert(mk_int(t_i128, true, IntWidth::W128));
+        fx.interns
+            .types
+            .insert(mk_int(t_u128, false, IntWidth::W128));
+
+        let sym_i32 = fx.interns.intern_str("mires_fmt_int_i32");
+        let sym_i64 = fx.interns.intern_str("mires_fmt_int_i64");
+        let sym_i128 = fx.interns.intern_str("mires_fmt_int_i128");
+        let sym_u32 = fx.interns.intern_str("mires_fmt_int_u32");
+        let sym_u64 = fx.interns.intern_str("mires_fmt_int_u64");
+        let sym_u128 = fx.interns.intern_str("mires_fmt_int_u128");
+
+        let build_signed = |sym, val_ty: TypeId, hash: u64| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![val_ty],
+                    result: t_ref_str,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(val_ty, O);
+            let r = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: sym,
+                        sysroot: true,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![x],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_ref_str,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(r)));
+            b.finish()
+        };
+
+        let build_unsigned = |sym, val_ty: TypeId, const_ru: Option<(u8, u8)>, hash: u64| {
+            let (param_tys, param_count) = if const_ru.is_some() {
+                (vec![val_ty], 1)
+            } else {
+                (vec![val_ty, fx.u8_ty, fx.u8_ty], 3)
+            };
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: param_count,
+                        ..AbiSignature::default()
+                    },
+                    arguments: param_tys,
+                    result: t_ref_str,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(val_ty, O);
+            let (rv, uv) = match const_ru {
+                Some((r, u)) => (
+                    b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(r),
+                            width: IntWidth::W8,
+                        }),
+                        fx.u8_ty,
+                        O,
+                    ),
+                    b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(u),
+                            width: IntWidth::W8,
+                        }),
+                        fx.u8_ty,
+                        O,
+                    ),
+                ),
+                None => (b.param(fx.u8_ty, O), b.param(fx.u8_ty, O)),
+            };
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: sym,
+                        sysroot: true,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![x, rv, uv],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                t_ref_str,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let js_i32 = fx.lower_js("fmt_i32", &build_signed(sym_i32, t_i32, 901));
+        let js_i64 = fx.lower_js("fmt_i64", &build_signed(sym_i64, t_i64, 902));
+        let js_i128 = fx.lower_js("fmt_i128", &build_signed(sym_i128, t_i128, 903));
+        let js_u32_dec = fx.lower_js(
+            "fmt_u32_dec",
+            &build_unsigned(sym_u32, fx.u32_ty, Some((10, 0)), 904),
+        );
+        let js_u32_hex_up = fx.lower_js(
+            "fmt_u32_hex_up",
+            &build_unsigned(sym_u32, fx.u32_ty, Some((16, 1)), 905),
+        );
+        let js_u32_dyn = fx.lower_js(
+            "fmt_u32_dyn",
+            &build_unsigned(sym_u32, fx.u32_ty, None, 906),
+        );
+        let js_u64_dyn = fx.lower_js("fmt_u64_dyn", &build_unsigned(sym_u64, t_u64, None, 907));
+        let js_u128_dyn = fx.lower_js("fmt_u128_dyn", &build_unsigned(sym_u128, t_u128, None, 908));
+        let js_u32_fat = fx.lower_js_with(
+            "fmt_u32_fat",
+            &build_unsigned(sym_u32, fx.u32_ty, Some((10, 0)), 909),
+            &fx.heap,
+            crate::lower::StrWireRepr::FatSlice,
+        );
+        let js_u32_utf16 = fx.lower_js_with(
+            "fmt_u32_utf16",
+            &build_unsigned(sym_u32, fx.u32_ty, Some((10, 0)), 910),
+            &fx.heap,
+            crate::lower::StrWireRepr::HostUtf16,
+        );
+
+        for (label, js) in [
+            ("i32", &js_i32),
+            ("i64", &js_i64),
+            ("i128", &js_i128),
+            ("u32_dec", &js_u32_dec),
+            ("u32_hex_up", &js_u32_hex_up),
+            ("u32_dyn", &js_u32_dyn),
+            ("u64_dyn", &js_u64_dyn),
+            ("u128_dyn", &js_u128_dyn),
+            ("u32_utf16", &js_u32_utf16),
+        ] {
+            assert!(
+                !js.contains("__rt.") && !js.contains("mires_fmt_int"),
+                "{label} must emit inline JS with zero __rt calls:\n{js}"
+            );
+        }
+        assert!(
+            !js_u32_dec.contains("toString") && !js_u32_dec.contains("toUpperCase"),
+            "const radix=10 u32 must use string concat without toString:\n{js_u32_dec}"
+        );
+        assert!(
+            js_u32_hex_up.contains(".toString(16).toUpperCase()"),
+            "const radix=16 upper=1 must emit .toString(16).toUpperCase():\n{js_u32_hex_up}"
+        );
+        assert!(
+            js_u32_fat.contains("__rt.bstr_utf8_bytes("),
+            "FatSlice mode must cross through __rt.bstr_utf8_bytes:\n{js_u32_fat}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_i32}\n{js_i64}\n{js_i128}\n{js_u32_dec}\n{js_u32_hex_up}\n\
+             {js_u32_dyn}\n{js_u64_dyn}\n{js_u128_dyn}\n\
+             assert.equal(fmt_i32(-2147483648), '-2147483648');\n\
+             assert.equal(fmt_i32(42), '42');\n\
+             assert.equal(fmt_i64(-9223372036854775808n), '-9223372036854775808');\n\
+             assert.equal(fmt_i128(-(1n << 127n)), '-170141183460469231731687303715884105728');\n\
+             assert.equal(fmt_u32_dec(-1), '4294967295');\n\
+             assert.equal(fmt_u32_hex_up(255), 'FF');\n\
+             assert.equal(fmt_u32_dyn(-1, 16, 0), 'ffffffff');\n\
+             assert.equal(fmt_u32_dyn(-1, 16, 1), 'FFFFFFFF');\n\
+             assert.equal(fmt_u32_dyn(10, 2, 0), '1010');\n\
+             assert.equal(fmt_u32_dyn(63, 8, 0), '77');\n\
+             assert.equal(fmt_u64_dyn(-1n, 16, 1), 'FFFFFFFFFFFFFFFF');\n\
+             assert.equal(fmt_u128_dyn((1n << 128n) - 1n, 16, 0), 'ffffffffffffffffffffffffffffffff');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "host int fmt Node execution failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
     }
 }

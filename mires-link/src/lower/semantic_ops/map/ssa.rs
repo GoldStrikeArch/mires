@@ -140,6 +140,7 @@ fn emit_ssa_lookup_key(
         KeyKind::StrPair { .. }
         | KeyKind::IntPair64(_)
         | KeyKind::CowStr
+        | KeyKind::SimpleTaggedEnum
         | KeyKind::ThinRawPtr { .. }
         | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => None,
         KeyKind::RcStr => {
@@ -162,7 +163,9 @@ fn emit_ssa_lookup_key(
                 None
             }
         }
-        KeyKind::JsString | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
+        KeyKind::FieldlessEnum
+        | KeyKind::JsString
+        | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
             if q_ty != k_desc.id {
                 return None;
             }
@@ -333,6 +336,7 @@ fn emit_ssa_owned_key(
         KeyKind::StrPair { .. }
         | KeyKind::IntPair64(_)
         | KeyKind::CowStr
+        | KeyKind::SimpleTaggedEnum
         | KeyKind::ThinRawPtr { .. }
         | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::UnwrapSlotToObj) => None,
         KeyKind::RcStr => {
@@ -350,12 +354,12 @@ fn emit_ssa_owned_key(
                 None
             }
         }
-        KeyKind::JsString | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => {
-            Some(NativeMapKey::Direct {
-                val: arg.val,
-                is_bool: false,
-            })
-        }
+        KeyKind::FieldlessEnum
+        | KeyKind::JsString
+        | KeyKind::ObjIdRawPtr(ObjIdRawPtrMode::DirectObj) => Some(NativeMapKey::Direct {
+            val: arg.val,
+            is_bool: false,
+        }),
         KeyKind::Primitive => Some(NativeMapKey::Direct {
             val: arg.val,
             is_bool: k_desc.kind == TypeKind::Bool,

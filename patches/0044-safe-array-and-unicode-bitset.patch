@@ -1,0 +1,434 @@
+mires: safe array::each_ref/each_mut/from_fn/map and 32-bit Unicode bitset_search.
+
+1. `core/src/array/mod.rs`:
+   - Replace raw `null`/`null_mut` + `transmute_unchecked` in `each_ref` and `each_mut`
+     with `[const { MaybeUninit::uninit() }; N]` + `MaybeUninit::array_assume_init`
+     (using safe slice pattern destructuring in `each_mut`), preserving `const fn`.
+   - Replace raw pointer arithmetic in `SpecArrayClone` with `from_fn` + `get_unchecked`.
+   - Add `const { !mem::needs_drop::<T>() }` fast paths in `from_fn`, `map`, `try_map`,
+     and `try_from_fn_erased` while preserving exact `Drain`/`Guard` drop-on-panic order
+     for droppable element types.
+2. `core/src/unicode/unicode_data.rs`: convert `bitset_search` and both
+   `lowercase::BITSET_CANONICAL` and `uppercase::BITSET_CANONICAL` from `u64` words to
+   `u32` words to avoid emulated 64-bit shifts while staying 100% bit-identical across all
+   1,114,112 Unicode scalar values (`0..=0x10FFFF`).
+
+--- a/library/core/src/array/mod.rs
++++ b/library/core/src/array/mod.rs
+@@ -9,14 +9,12 @@
+ use crate::cmp::Ordering;
+ use crate::error::Error;
+ use crate::hash::{self, Hash};
+-use crate::intrinsics::transmute_unchecked;
+ use crate::iter::{TrustedLen, repeat_n};
+ use crate::marker::Destruct;
+ use crate::mem::{self, ManuallyDrop, MaybeUninit};
+ use crate::ops::{
+     ChangeOutputType, ControlFlow, FromResidual, Index, IndexMut, NeverShortCircuit, Residual, Try,
+ };
+-use crate::ptr::{null, null_mut};
+ use crate::slice::{Iter, IterMut};
+ use crate::{fmt, ptr};
+ 
+@@ -106,10 +104,20 @@
+ #[inline]
+ #[stable(feature = "array_from_fn", since = "1.63.0")]
+ #[rustc_const_unstable(feature = "const_array", issue = "147606")]
+-pub const fn from_fn<T: [const] Destruct, const N: usize, F>(f: F) -> [T; N]
++pub const fn from_fn<T: [const] Destruct, const N: usize, F>(mut f: F) -> [T; N]
+ where
+     F: [const] FnMut(usize) -> T + [const] Destruct,
+ {
++    if const { !mem::needs_drop::<T>() } {
++        let mut array = [const { MaybeUninit::<T>::uninit() }; N];
++        let mut i = 0;
++        while i < N {
++            array[i].write(f(i));
++            i += 1;
++        }
++        // SAFETY: All `N` elements of `array` were initialized.
++        return unsafe { MaybeUninit::array_assume_init(array) };
++    }
+     try_from_fn(NeverShortCircuit::wrap_mut_1(f)).0
+ }
+ 
+@@ -476,15 +484,8 @@
+ impl<T: Clone> SpecArrayClone for T {
+     #[inline]
+     default fn clone<const N: usize>(array: &[T; N]) -> [T; N] {
+-        let mut ptr: *const T = array.as_ptr();
+-        // SAFETY: Unless a panic occurs, from_fn will call the closure N times,
+-        // so our pointer arithmetic will be in bounds for the N-element array.
+-        // This works even for ZSTs, since in that case, add() is a no-op.
+-        from_fn(move |_| unsafe {
+-            let old = ptr;
+-            ptr = ptr.add(1);
+-            (&*old).clone()
+-        })
++        // SAFETY: Unless a panic occurs, `from_fn` calls the closure with `i < N`.
++        from_fn(|i| unsafe { array.get_unchecked(i) }.clone())
+     }
+ }
+ 
+@@ -598,12 +599,25 @@
+     #[must_use]
+     #[stable(feature = "array_map", since = "1.55.0")]
+     #[rustc_const_unstable(feature = "const_array", issue = "147606")]
+-    pub const fn map<F, U>(self, f: F) -> [U; N]
++    pub const fn map<F, U>(self, mut f: F) -> [U; N]
+     where
+         F: [const] FnMut(T) -> U + [const] Destruct,
+         U: [const] Destruct,
+         T: [const] Destruct,
+     {
++        if const { !mem::needs_drop::<T>() && !mem::needs_drop::<U>() } {
++            let me = ManuallyDrop::new(self);
++            let mut out = [const { MaybeUninit::<U>::uninit() }; N];
++            let mut i = 0;
++            while i < N {
++                // SAFETY: `i < N`, each slot is read once, and `T` does not need drop.
++                let elem = unsafe { ptr::read(&me[i]) };
++                out[i].write(f(elem));
++                i += 1;
++            }
++            // SAFETY: All `N` elements of `out` were initialized.
++            return unsafe { MaybeUninit::array_assume_init(out) };
++        }
+         self.try_map(NeverShortCircuit::wrap_mut_1(f)).0
+     }
+ 
+@@ -647,6 +661,41 @@
+         R: [const] Try<Residual: [const] Residual<[R::Output; N]>, Output: [const] Destruct>,
+         T: [const] Destruct,
+     {
++        if const { !mem::needs_drop::<T>() } {
++            let me = ManuallyDrop::new(self);
++            let mut out = [const { MaybeUninit::<R::Output>::uninit() }; N];
++            if const { !mem::needs_drop::<R::Output>() } {
++                let mut i = 0;
++                while i < N {
++                    // SAFETY: `i < N`, each slot is read once, and `T` does not need drop.
++                    let elem = unsafe { ptr::read(&me[i]) };
++                    match f(elem).branch() {
++                        ControlFlow::Continue(val) => {
++                            out[i].write(val);
++                            i += 1;
++                        }
++                        ControlFlow::Break(r) => return FromResidual::from_residual(r),
++                    }
++                }
++                // SAFETY: All `N` elements of `out` were initialized.
++                return try { unsafe { MaybeUninit::array_assume_init(out) } };
++            }
++            let mut guard = Guard { array_mut: &mut out, initialized: 0 };
++            while guard.initialized < N {
++                // SAFETY: `guard.initialized < N`, each slot is read once, and `T` does not need drop.
++                let elem = unsafe { ptr::read(&me[guard.initialized]) };
++                match f(elem).branch() {
++                    ControlFlow::Continue(val) => {
++                        // SAFETY: `guard.initialized < N`.
++                        unsafe { guard.push_unchecked(val) };
++                    }
++                    ControlFlow::Break(r) => return FromResidual::from_residual(r),
++                }
++            }
++            mem::forget(guard);
++            // SAFETY: All `N` elements of `out` were initialized.
++            return try { unsafe { MaybeUninit::array_assume_init(out) } };
++        }
+         let mut me = ManuallyDrop::new(self);
+         // SAFETY: try_from_fn calls `f` N times.
+         let mut f = unsafe { drain::Drain::new(&mut me, &mut f) };
+@@ -694,19 +743,18 @@
+     /// ```
+     #[stable(feature = "array_methods", since = "1.77.0")]
+     #[rustc_const_stable(feature = "const_array_each_ref", since = "1.91.0")]
++    #[rustc_allow_const_fn_unstable(maybe_uninit_array_assume_init)]
+     pub const fn each_ref(&self) -> [&T; N] {
+-        let mut buf = [null::<T>(); N];
++        let mut buf = [const { MaybeUninit::<&T>::uninit() }; N];
+ 
+-        // FIXME(const_trait_impl): We would like to simply use iterators for this (as in the original implementation), but this is not allowed in constant expressions.
+         let mut i = 0;
+         while i < N {
+-            buf[i] = &raw const self[i];
+-
++            buf[i].write(&self[i]);
+             i += 1;
+         }
+ 
+-        // SAFETY: `*const T` has the same layout as `&T`, and we've also initialised each pointer as a valid reference.
+-        unsafe { transmute_unchecked(buf) }
++        // SAFETY: Every element `0..N` of `buf` was initialized with a valid `&T`.
++        unsafe { MaybeUninit::array_assume_init(buf) }
+     }
+ 
+     /// Borrows each element mutably and returns an array of mutable references
+@@ -725,19 +773,21 @@
+     /// ```
+     #[stable(feature = "array_methods", since = "1.77.0")]
+     #[rustc_const_stable(feature = "const_array_each_ref", since = "1.91.0")]
+-    pub const fn each_mut(&mut self) -> [&mut T; N] {
+-        let mut buf = [null_mut::<T>(); N];
++    #[rustc_allow_const_fn_unstable(maybe_uninit_array_assume_init)]
++    pub const fn each_mut(&mut self) -> [&mut T; N] {
++        let mut buf = [const { MaybeUninit::<&mut T>::uninit() }; N];
+ 
+-        // FIXME(const_trait_impl): We would like to simply use iterators for this (as in the original implementation), but this is not allowed in constant expressions.
++        let mut rest = self.as_mut_slice();
+         let mut i = 0;
+-        while i < N {
+-            buf[i] = &raw mut self[i];
+-
++        while let [first, tail @ ..] = rest {
++            buf[i].write(first);
++            rest = tail;
+             i += 1;
+         }
+ 
+-        // SAFETY: `*mut T` has the same layout as `&mut T`, and we've also initialised each pointer as a valid reference.
+-        unsafe { transmute_unchecked(buf) }
++        // SAFETY: `self` has length `N`, so every element `0..N` of `buf` was initialized with
++        // a disjoint `&mut T`.
++        unsafe { MaybeUninit::array_assume_init(buf) }
+     }
+ 
+     /// Divides one array reference into two at an index.
+@@ -916,6 +966,17 @@
+     buffer: &mut [MaybeUninit<R::Output>],
+     mut generator: impl [const] FnMut(usize) -> R + [const] Destruct,
+ ) -> ControlFlow<R::Residual> {
++    if const { !mem::needs_drop::<R::Output>() } {
++        let mut i = 0;
++        while i < buffer.len() {
++            let item = generator(i).branch()?;
++            // SAFETY: `i < buffer.len()`.
++            unsafe { buffer.get_unchecked_mut(i).write(item) };
++            i += 1;
++        }
++        return ControlFlow::Continue(());
++    }
++
+     let mut guard = Guard { array_mut: buffer, initialized: 0 };
+ 
+     while guard.initialized < guard.array_mut.len() {
+--- a/library/core/src/unicode/unicode_data.rs
++++ b/library/core/src/unicode/unicode_data.rs
+@@ -23,16 +23,16 @@
+     const N: usize,
+     const CHUNK_SIZE: usize,
+     const N1: usize,
+-    const CANONICAL: usize,
++    const CANONICAL_U32: usize,
+     const CANONICALIZED: usize,
+ >(
+     needle: u32,
+     chunk_idx_map: &[u8; N],
+     bitset_chunk_idx: &[[u8; CHUNK_SIZE]; N1],
+-    bitset_canonical: &[u64; CANONICAL],
++    bitset_canonical: &[u32; CANONICAL_U32],
+     bitset_canonicalized: &[(u8, u8); CANONICALIZED],
+ ) -> bool {
+-    let bucket_idx = (needle / 64) as usize;
++    let bucket_idx = (needle >> 6) as usize;
+     let chunk_map_idx = bucket_idx / CHUNK_SIZE;
+     let chunk_piece = bucket_idx % CHUNK_SIZE;
+     // FIXME(const-hack): Revert to `slice::get` when slice indexing becomes possible in const.
+@@ -42,27 +42,26 @@
+         return false;
+     };
+     let idx = bitset_chunk_idx[chunk_idx as usize][chunk_piece] as usize;
+-    // FIXME(const-hack): Revert to `slice::get` when slice indexing becomes possible in const.
+-    let word = if idx < bitset_canonical.len() {
+-        bitset_canonical[idx]
++    let canonical_len = CANONICAL_U32 >> 1;
++    let bit = needle & 63;
++    let (real_idx, src_bit, invert) = if idx < canonical_len {
++        (idx, bit, false)
+     } else {
+-        let (real_idx, mapping) = bitset_canonicalized[idx - bitset_canonical.len()];
+-        let mut word = bitset_canonical[real_idx as usize];
+-        let should_invert = mapping & (1 << 6) != 0;
+-        if should_invert {
+-            word = !word;
+-        }
+-        // Lower 6 bits
+-        let quantity = mapping & ((1 << 6) - 1);
+-        if mapping & (1 << 7) != 0 {
+-            // shift
+-            word >>= quantity as u64;
++        let (real_idx, mapping) = bitset_canonicalized[idx - canonical_len];
++        let invert = mapping & (1 << 6) != 0;
++        let quantity = (mapping & ((1 << 6) - 1)) as u32;
++        if mapping & (1 << 7) != 0 {
++            let src_bit = bit + quantity;
++            if src_bit >= 64 {
++                return false;
++            }
++            (real_idx as usize, src_bit, invert)
+         } else {
+-            word = word.rotate_left(quantity as u32);
++            (real_idx as usize, bit.wrapping_sub(quantity) & 63, invert)
+         }
+-        word
+     };
+-    (word & (1 << (needle % 64) as u64)) != 0
++    let half = bitset_canonical[(real_idx << 1) | ((src_bit >> 5) as usize)];
++    (((half >> (src_bit & 31)) & 1) != 0) ^ invert
+ }
+ 
+ #[repr(transparent)]
+@@ -641,69 +640,23 @@
+         [16, 75, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+         [71, 43, 61, 11, 72, 69, 19, 13, 1, 70, 44, 22, 78, 3, 79, 50],
+     ];
+-    static BITSET_CANONICAL: [u64; 62] = [
+-        0b0000000000000000000000000000000000000000000000000000000000000000,
+-        0b0000111111111111111111111111110000000000000000000000000011111111,
+-        0b1111111111111111111111111111111111111111111111111111101111111111,
+-        0b1111111111111111000000000000000000000000001111110111111111111111,
+-        0b1010101010101010101010101010101010101010101010101010100000000010,
+-        0b1111111111111111111111111111111111111111111111111110000000000000,
+-        0b1111111111111111111111111111111111111111111111111010101010000101,
+-        0b1111111111111111111111111111111100000001000000000000000000000000,
+-        0b1111111111111111111111111111111100000000000000000000000000000000,
+-        0b1111111111111111111111111111110000000000000000000000000000000000,
+-        0b1111111111111111111111110000000000000000000000000000000000000000,
+-        0b1111111111111111111111000000000000000000000000001111111111101111,
+-        0b1111111111111111111100000000000000000000000000010000000000000000,
+-        0b1111111111111111110000000000000000000000000011111111111111111111,
+-        0b1111111111111111000000111111111111110111111111111111111111111111,
+-        0b1111111111111111000000000000000000000000000000000100001111000000,
+-        0b1111111111111111000000000000000000000000000000000000000000000000,
+-        0b1111111111111101111111111111111111111111111111111111111110111001,
+-        0b1111111101111111111111111111111110000000000000000000000000000000,
+-        0b1111110000000000000000000000000011111111111111111111111111000000,
+-        0b1111100000000000000000000000000000000000000000000000000000000000,
+-        0b1111011111111111111111111111111111111111111111110000000000000000,
+-        0b1111000000000000000000000000001111110111111111111111111111111100,
+-        0b1010101010101010101010101010101010101010101010101101010101010100,
+-        0b1010101010101010101010101010101010101010101010101010101010101010,
+-        0b1000000000000010000000000000000000000000000000000000000000000000,
+-        0b0101010110101010101010101010101010101010101010101010101010101010,
+-        0b0100000011011111000000001111111100000000111111110000000011111111,
+-        0b0011111111111111000000001111111100000000111111110000000000111111,
+-        0b0011111111011010000101010110001011111111111111111111111111111111,
+-        0b0011111100000000000000000000000000000000000000000000000000000000,
+-        0b0011110010001010000000000000000000000000000000000000000000100000,
+-        0b0011001000010000100000000000000000000000000010001100010000000000,
+-        0b0001101111111011111111111111101111111111100000000000000000000000,
+-        0b0001100100101111101010101010101010101010111000110111111111111111,
+-        0b0000111111111111111111111111111111111111000000000000000000000000,
+-        0b0000011101011110000000000000000000001010101010101010010100001010,
+-        0b0000010000100000000001000000000000000000000000000000000000000000,
+-        0b0000000111111111111111111111111111111111110011111111111111111111,
+-        0b0000000011111111000000001111111100000000001111110000000011111111,
+-        0b0000000011011100000000001111111100000000110011110000000011011100,
+-        0b0000000000001000010100000001101010101010101010101010101010101010,
+-        0b0000000000000000001000001011111111111111111111111111111111111111,
+-        0b0000000000000000000000001111111111111111110111111100000000000000,
+-        0b0000000000000000000000000111111111111111111111111111110000000000,
+-        0b0000000000000000000000000001111100000000000000000000000000000011,
+-        0b0000000000000000000000000000000000111010101010101010101010101010,
+-        0b0000000000000000000000000000000000000000111110000000000001111111,
+-        0b0000000000000000000000000000000000000000011111110000000000000000,
+-        0b0000000000000000000000000000000000000000000000000001100111111111,
+-        0b0000000000000000000000000000000000000000000000000000101111110111,
+-        0b0000000000000000000000000000000000000000000000000000010111111111,
+-        0b1001001111111010101010101010101010101010101010101010101010101010,
+-        0b1001010111111111101010101010101010101010101010101010101010101010,
+-        0b1010101000101001101010101010101010110101010101010101001001000000,
+-        0b1010101010100000100000101010101010101010101110100101000010101010,
+-        0b1010101010101010101010101010101011111111111111111111111111111111,
+-        0b1010101010101011101010101010100000000000000000000000000000000000,
+-        0b1010101010101011101010101111111111111111111111011101101011111110,
+-        0b1101010010101010101010101010101010101010101010101010101101010101,
+-        0b1110011001010001001011010010101001001110001001000011000100101001,
+-        0b1110101111000000000000000000000000001111111111111111111111111100,
++    static BITSET_CANONICAL: [u32; 124] = [
++        0x00000000, 0x00000000, 0x000000ff, 0x0ffffffc, 0xfffffbff, 0xffffffff, 0x003f7fff, 0xffff0000,
++        0xaaaaa802, 0xaaaaaaaa, 0xffffe000, 0xffffffff, 0xffffaa85, 0xffffffff, 0x01000000, 0xffffffff,
++        0x00000000, 0xffffffff, 0x00000000, 0xfffffffc, 0x00000000, 0xffffff00, 0x0000ffef, 0xfffffc00,
++        0x00010000, 0xfffff000, 0x000fffff, 0xffffc000, 0xf7ffffff, 0xffff03ff, 0x000043c0, 0xffff0000,
++        0x00000000, 0xffff0000, 0xffffffb9, 0xfffdffff, 0x80000000, 0xff7fffff, 0xffffffc0, 0xfc000000,
++        0x00000000, 0xf8000000, 0xffff0000, 0xf7ffffff, 0xf7fffffc, 0xf0000003, 0xaaaad554, 0xaaaaaaaa,
++        0xaaaaaaaa, 0xaaaaaaaa, 0x00000000, 0x80020000, 0xaaaaaaaa, 0x55aaaaaa, 0x00ff00ff, 0x40df00ff,
++        0x00ff003f, 0x3fff00ff, 0xffffffff, 0x3fda1562, 0x00000000, 0x3f000000, 0x00000020, 0x3c8a0000,
++        0x0008c400, 0x32108000, 0xff800000, 0x1bfbfffb, 0xaae37fff, 0x192faaaa, 0xff000000, 0x0fffffff,
++        0x0aaaa50a, 0x075e0000, 0x00000000, 0x04200400, 0xffcfffff, 0x01ffffff, 0x003f00ff, 0x00ff00ff,
++        0x00cf00dc, 0x00dc00ff, 0xaaaaaaaa, 0x0008501a, 0xffffffff, 0x000020bf, 0xffdfc000, 0x000000ff,
++        0xfffffc00, 0x0000007f, 0x00000003, 0x0000001f, 0x3aaaaaaa, 0x00000000, 0x00f8007f, 0x00000000,
++        0x007f0000, 0x00000000, 0x000019ff, 0x00000000, 0x00000bf7, 0x00000000, 0x000005ff, 0x00000000,
++        0xaaaaaaaa, 0x93faaaaa, 0xaaaaaaaa, 0x95ffaaaa, 0xb5555240, 0xaa29aaaa, 0xaaba50aa, 0xaaa082aa,
++        0xffffffff, 0xaaaaaaaa, 0x00000000, 0xaaabaaa8, 0xfffddafe, 0xaaabaaff, 0xaaaaab55, 0xd4aaaaaa,
++        0x4e243129, 0xe6512d2a, 0x0ffffffc, 0xebc00000,
+     ];
+     static BITSET_MAPPING: [(u8, u8); 21] = [
+         (0, 64), (1, 184), (1, 182), (1, 172), (1, 168), (1, 161), (1, 146), (1, 144), (1, 140),
+@@ -852,53 +805,19 @@
+         [54, 40, 17, 28, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46],
+         [60, 1, 27, 57, 12, 7, 26, 58, 43, 61, 6, 2, 64, 63, 62, 70],
+     ];
+-    static BITSET_CANONICAL: [u64; 46] = [
+-        0b0000000000111111111111111111111111111111111111111111111111111111,
+-        0b1111111111111111111111110000000000000000000000000011111111111111,
+-        0b0000011111111111111111111111110000000000000000000000000000000001,
+-        0b0101010101010101010101010101010101010101010101010101010000000001,
+-        0b0000000000100000000000000000010000110101010101010101101011110101,
+-        0b1111111111111111111111111111111100000000000000000000000000000000,
+-        0b1111111111111111111111110000000000000000000000000000001111111111,
+-        0b1111111111111111111100000000000000000000000000011111110001011111,
+-        0b1111111111111111000000111111111111111111111111110000001111111111,
+-        0b1111111111111111000000000000000000000000000000000000000000000000,
+-        0b1111111111111110010101010101010101010101010101010101010101010101,
+-        0b1000000001000101000000000000000000000000000000000000000000000000,
+-        0b0111101100000000000000000000000000011111110111111110011110110000,
+-        0b0110110000000101010101010101010101010101010101010101010101010101,
+-        0b0110101000000000010101010101010101010101010101010101010101010101,
+-        0b0101010111010010010101010101010101001010101010101010010010010000,
+-        0b0101010101011111011111010101010101010101010001010010100001010101,
+-        0b0101010101010101010101010101010101010101010101010101010101010101,
+-        0b0101010101010101010101010101010101010101010101010010101010101011,
+-        0b0101010101010101010101010101010100000000000000000000000000000000,
+-        0b0101010101010100010101010101010000000000000000000000000000000000,
+-        0b0101010101010100010101010000000000000000000000100010010100000001,
+-        0b0010101101010101010101010101010101010101010101010101010010101010,
+-        0b0001000110101110110100101101010110110001110110111100111011010110,
+-        0b0000111100000000000111110000000000001111000000000000111100000000,
+-        0b0000111100000000000000000000000000000000000000000000000000000000,
+-        0b0000001111111111111111111111111100000000000000000000000000111111,
+-        0b0000000000111111110111100110010011010000000000000000000000000011,
+-        0b0000000000000100001010000000010101010101010101010101010101010101,
+-        0b0000000000000000111111111111111100000000000000000000000000100000,
+-        0b0000000000000000111111110000000010101010000000000011111100000000,
+-        0b0000000000000000001100000000000000000000000000000000000000000000,
+-        0b0000000000000000000011111111101111111111111111101101011101000000,
+-        0b0000000000000000000000000011111111111111111111110000000000000000,
+-        0b0000000000000000000000000000000001111111011111111111111111111111,
+-        0b0000000000000000000000000000000000000000001101111111011111111111,
+-        0b0000000000000000000000000000000000000000000000000101010101111010,
+-        0b0000000000000000000000000000000000000000000000000010000010111111,
+-        0b1010101001010101010101010101010101010101010101010101010101010101,
+-        0b1100000000001111001111010101000000111110001001110011100010000100,
+-        0b1100000000100101111010101001110100000000000000000000000000000000,
+-        0b1110011010010000010101010101010101010101000111001000000000000000,
+-        0b1110011111111111111111111111111111111111111111110000001000000000,
+-        0b1111000000000000000000000000001111111111111111111111111100000000,
+-        0b1111011111111111000000000000000000000000000000000000000000000000,
+-        0b1111111100000000111111110000000000111111000000001111111100000000,
++    static BITSET_CANONICAL: [u32; 92] = [
++        0xffffffff, 0x003fffff, 0x00003fff, 0xffffff00, 0x00000001, 0x07fffffc, 0x55555401, 0x55555555,
++        0x35555af5, 0x00200004, 0x00000000, 0xffffffff, 0x000003ff, 0xffffff00, 0x0001fc5f, 0xfffff000,
++        0xffff03ff, 0xffff03ff, 0x00000000, 0xffff0000, 0x55555555, 0xfffe5555, 0x00000000, 0x80450000,
++        0x1fdfe7b0, 0x7b000000, 0x55555555, 0x6c055555, 0x55555555, 0x6a005555, 0x4aaaa490, 0x55d25555,
++        0x55452855, 0x555f7d55, 0x55555555, 0x55555555, 0x55552aab, 0x55555555, 0x00000000, 0x55555555,
++        0x00000000, 0x55545554, 0x00022501, 0x55545500, 0x555554aa, 0x2b555555, 0xb1dbced6, 0x11aed2d5,
++        0x0f000f00, 0x0f001f00, 0x00000000, 0x0f000000, 0x0000003f, 0x03ffffff, 0xd0000003, 0x003fde64,
++        0x55555555, 0x00042805, 0x00000020, 0x0000ffff, 0xaa003f00, 0x0000ff00, 0x00000000, 0x00003000,
++        0xfffed740, 0x00000ffb, 0xffff0000, 0x0000003f, 0x7f7fffff, 0x00000000, 0x0037f7ff, 0x00000000,
++        0x0000557a, 0x00000000, 0x000020bf, 0x00000000, 0x55555555, 0xaa555555, 0x3e273884, 0xc00f3d50,
++        0x00000000, 0xc025ea9d, 0x551c8000, 0xe6905555, 0xffff0200, 0xe7ffffff, 0xffffff00, 0xf0000003,
++        0x00000000, 0xf7ff0000, 0x3f00ff00, 0xff00ff00,
+     ];
+     static BITSET_MAPPING: [(u8, u8); 25] = [
+         (0, 182), (0, 74), (0, 166), (0, 162), (0, 159), (0, 150), (0, 148), (0, 142), (0, 134),

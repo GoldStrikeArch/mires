@@ -1,6 +1,6 @@
 //! Single-threaded `RwLock`, `RwLockReadGuard`, and `RwLockWriteGuard`.
 
-use crate::cell::{Cell, UnsafeCell};
+use crate::cell::UnsafeCell;
 use crate::fmt;
 use crate::ops::{Deref, DerefMut};
 #[cfg(not(panic = "abort"))]
@@ -10,12 +10,43 @@ use crate::sync::{LockResult, TryLockError, TryLockResult};
 const UNLOCKED: isize = 0;
 const WRITING: isize = -1;
 
+// Non-transparent single-field wrapper so `&self.state` / `&self.poisoned` stay thin
+// indirect JS object references instead of allocating `{ $b, $o }` field slots.
+struct FlagCell<T> {
+    value: UnsafeCell<T>,
+}
+
+impl<T: Copy> FlagCell<T> {
+    #[inline(always)]
+    const fn new(value: T) -> Self {
+        Self {
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self) -> T {
+        // SAFETY: `mires` targets single-threaded JS (`singlethread = true`), so no
+        // cross-thread data race can occur; `T: Copy` ensures reading does not move out.
+        unsafe { *UnsafeCell::raw_get(&raw const self.value) }
+    }
+
+    #[inline(always)]
+    fn set(&self, val: T) {
+        // SAFETY: `mires` targets single-threaded JS (`singlethread = true`), and no
+        // references into `self.value` are ever handed out.
+        unsafe {
+            *UnsafeCell::raw_get(&raw const self.value) = val;
+        }
+    }
+}
+
 /// A reader-writer lock allowing multiple readers or a single writer.
 pub struct RwLock<T: ?Sized> {
     /// `0` = unlocked, `> 0` = active reader count, `-1` = write-locked.
-    state: Cell<isize>,
+    state: FlagCell<isize>,
     #[cfg(not(panic = "abort"))]
-    poisoned: Cell<bool>,
+    poisoned: FlagCell<bool>,
     data: UnsafeCell<T>,
 }
 
@@ -51,9 +82,9 @@ impl<T> RwLock<T> {
     #[inline]
     pub const fn new(t: T) -> RwLock<T> {
         RwLock {
-            state: Cell::new(UNLOCKED),
+            state: FlagCell::new(UNLOCKED),
             #[cfg(not(panic = "abort"))]
-            poisoned: Cell::new(false),
+            poisoned: FlagCell::new(false),
             data: UnsafeCell::new(t),
         }
     }
@@ -267,10 +298,10 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLock<T> {
 impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
-    #[inline]
+    #[inline(always)]
     fn deref(&self) -> &T {
         // SAFETY: Active read guard ensures no writer holds `self.lock.data`.
-        unsafe { &*self.lock.data.get() }
+        unsafe { &*UnsafeCell::raw_get(&raw const self.lock.data) }
     }
 }
 
@@ -300,18 +331,18 @@ impl<T: ?Sized + fmt::Display> fmt::Display for RwLockReadGuard<'_, T> {
 impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
-    #[inline]
+    #[inline(always)]
     fn deref(&self) -> &T {
         // SAFETY: Active write guard guarantees exclusive access to `self.lock.data`.
-        unsafe { &*self.lock.data.get() }
+        unsafe { &*UnsafeCell::raw_get(&raw const self.lock.data) }
     }
 }
 
 impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
-    #[inline]
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: Active write guard guarantees exclusive mutable access to `self.lock.data`.
-        unsafe { &mut *self.lock.data.get() }
+        unsafe { &mut *UnsafeCell::raw_get(&raw const self.lock.data) }
     }
 }
 

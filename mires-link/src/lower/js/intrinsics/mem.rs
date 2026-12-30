@@ -102,6 +102,7 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 desc.boundary_kind(),
                 mires_object::jir::types::BoundaryKind::StdHashMap
                     | mires_object::jir::types::BoundaryKind::StdHashSet
+                    | mires_object::jir::types::BoundaryKind::HostHashMap
                     if cx.nested_clone.map || !cx.all_baseline_carriers()
             ) && match desc.candidate() {
                 RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => true,

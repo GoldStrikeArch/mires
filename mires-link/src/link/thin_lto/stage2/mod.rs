@@ -232,6 +232,9 @@ pub(crate) struct SpeculativeGroupAbi {
     /// windowed chunk-slice mask that differs from `pre_abi_windowed_chunk_slice_params`.
     pub(crate) windowed_fallback_touched:
         BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    /// True when `plan` was planned across all partitions under `WholeProgramB1` (so any
+    /// Phase C / Stage 7 rollback must atomically revert all cross-partition speculative groups).
+    pub(crate) cross_partition: bool,
 }
 
 /// Flat-ABI state for one [`ThinLtoMissGroup`].
@@ -247,6 +250,11 @@ impl GroupAbi {
     #[inline]
     pub(crate) const fn is_speculative(&self) -> bool {
         matches!(self, Self::Speculative(_))
+    }
+
+    #[inline]
+    pub(crate) fn is_cross_partition(&self) -> bool {
+        matches!(self, Self::Speculative(spec) if spec.cross_partition)
     }
 
     #[inline]
@@ -660,6 +668,7 @@ pub(crate) fn run_thin_lto_with_cgu(
                 opts,
                 had_misses,
                 enum_repr: &plan.enum_repr,
+                specialized_items: &mut plan.specialized_items,
                 spill_prefix: &plan.spill_prefix,
                 sentinel_err: &plan.sentinel_err,
                 max_spills: spliced.max_spills,
@@ -839,6 +848,7 @@ struct Stage3SpliceInput<'a> {
     opts: &'a Opts,
     had_misses: bool,
     enum_repr: &'a EnumReprPlan,
+    specialized_items: &'a mut BTreeSet<JsName>,
     spill_prefix: &'a str,
     sentinel_err: &'a JsName,
     max_spills: u32,
@@ -893,6 +903,32 @@ fn splice_stage3(
 
     if !input.had_misses {
         ensure_core_and_location_decoded(input.dcx, table, input.reachable, input.opts);
+    }
+
+    // Export facades inspect `item.jir.interns().types` for every `#[js_export]` item. On both
+    // full-hit and partial-hit ThinLTO runs, cache-hit exported items decoded here (or in
+    // `ensure_core_and_location_decoded_preserving_evicted`) still carry raw unspecialized
+    // `.mires` interns; apply `enum_repr` once so generated facades match the cached bodies'
+    // `NullNiche`/`IntTag`/newtype layouts.
+    let exported_to_specialize: Vec<JsName> = input
+        .reachable
+        .iter()
+        .filter(|name| {
+            table.get(*name).is_some_and(|it| {
+                it.linkage.is_exported()
+                    && it.jir.has_body_or_header()
+                    && it.jir.interns().is_some()
+            })
+        })
+        .cloned()
+        .collect();
+    if !exported_to_specialize.is_empty() {
+        super::stage1::specialize_enum_subset_once(
+            table,
+            input.enum_repr,
+            &exported_to_specialize,
+            input.specialized_items,
+        );
     }
 }
 

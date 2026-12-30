@@ -1434,7 +1434,6 @@ impl<'a> Form1ScopePlanner<'a> {
             }
             if super::super::common::op_sinks_past_move_or_mut(
                 func,
-                doms,
                 sctx.du,
                 &self.slice_set,
                 &self.local_cells,

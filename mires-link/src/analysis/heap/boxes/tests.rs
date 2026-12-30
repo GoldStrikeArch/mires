@@ -4053,13 +4053,13 @@ fn per_principal_dyn_unref_and_safe_immut_downcast_ref() {
             acc,
             plan,
             (def_impl_a, def_impl_b, def_impl_sub, def_impl_any),
-            (def_trait_a, def_trait_any),
+            (dyn_a_ty, dyn_any_ty),
         )
     };
 
     // 1. Per-principal isolation + supertrait upcast closure:
-    let (acc_a, plan_a, (def_a, def_b, def_sub, def_any), (tr_a, _)) = run(Mode::UnrefTraitA);
-    assert!(acc_a.dyn_unref_principals.contains(&tr_a));
+    let (acc_a, plan_a, (def_a, def_b, def_sub, def_any), (dyn_a, _)) = run(Mode::UnrefTraitA);
+    assert!(acc_a.dyn_unref_principals.contains(&dyn_a));
     assert!(!acc_a.any_opaque_dyn_unref);
     assert!(
         plan_a.boxed_defs.contains(&def_a),
@@ -4098,9 +4098,9 @@ fn per_principal_dyn_unref_and_safe_immut_downcast_ref() {
         ("mutable downcast", Mode::FailMutDowncastAny),
         ("offset on downcast", Mode::FailOffsetDowncastAny),
     ] {
-        let (acc_fail, plan_fail, (_, def_b, _, def_any), (_, tr_any)) = run(mode);
+        let (acc_fail, plan_fail, (_, def_b, _, def_any), (_, dyn_any)) = run(mode);
         assert!(
-            acc_fail.dyn_unref_principals.contains(&tr_any),
+            acc_fail.dyn_unref_principals.contains(&dyn_any),
             "{label} MUST fail closed and record dyn Any principal"
         );
         assert!(
@@ -4961,10 +4961,7 @@ fn identity_only_raw_parts_native_map_and_narrowed_sole_adt_only() {
         crate_id: 7,
         local_hash: 4,
     };
-    let dyn_def = DefinitionId {
-        crate_id: 7,
-        local_hash: 5,
-    };
+    let dyn_ty = TypeId(99);
 
     let s_schema = interns.intern_str("Schema");
     let s_map = interns.intern_str("HashMap");
@@ -5230,7 +5227,7 @@ fn identity_only_raw_parts_native_map_and_narrowed_sole_adt_only() {
     // 3. Narrowed `sole_adt_only`: unrelated `dyn_unref_principals` + unrelated non-embedding
     //    boxed `Other` must NOT force `Schema` into `boxed_defs` (still keeps `plain_box_only=false`).
     let mut acc_unrelated = scan_mode(Mode::RawPartsEntry);
-    acc_unrelated.dyn_unref_principals.insert(dyn_def);
+    acc_unrelated.dyn_unref_principals.insert(dyn_ty);
     acc_unrelated.needs_weakmap_box.insert(other_def);
     acc_unrelated.boxed.record(
         &interns.types,
@@ -5952,7 +5949,7 @@ fn raw_view_immut_dyn_downcast_field_proj_direct_and_zst_vs_fail_closed() {
             byte_views: ByteViewPlan::proxy_free_elide_scalar(),
             has_fallback_fn: false,
         });
-        (acc, plan, def_any, tr_any)
+        (acc, plan, def_any, dyn_any_ty)
     };
 
     for (label, mode) in [
@@ -5966,9 +5963,9 @@ fn raw_view_immut_dyn_downcast_field_proj_direct_and_zst_vs_fail_closed() {
         ),
         ("RawView immut downcast to ZST ()", Mode::ZstTarget),
     ] {
-        let (acc, plan, def_any, tr_any) = run(mode);
+        let (acc, plan, def_any, dyn_any) = run(mode);
         assert!(
-            !acc.dyn_unref_principals.contains(&tr_any),
+            !acc.dyn_unref_principals.contains(&dyn_any),
             "{label} must NOT poison dyn_unref_principals"
         );
         assert!(
@@ -5984,9 +5981,9 @@ fn raw_view_immut_dyn_downcast_field_proj_direct_and_zst_vs_fail_closed() {
             Mode::FailMutFieldProj,
         ),
     ] {
-        let (acc, plan, def_any, tr_any) = run(mode);
+        let (acc, plan, def_any, dyn_any) = run(mode);
         assert!(
-            acc.dyn_unref_principals.contains(&tr_any),
+            acc.dyn_unref_principals.contains(&dyn_any),
             "SOUNDNESS: {label} MUST fail closed and record dyn_unref_principals"
         );
         assert!(
@@ -6394,16 +6391,16 @@ fn immut_dyn_any_downcast_to_native_rc_from_raw_avoids_dyn_unref_and_fails_close
             byte_views: ByteViewPlan::proxy_free_elide_scalar(),
             has_fallback_fn: false,
         });
-        (acc, plan, def_memo, tr_any)
+        (acc, plan, def_memo, dyn_any_ty)
     };
 
     for (label, mode) in [
         ("global Rc::from_raw on immut downcast", Mode::RcFromRaw),
         ("global Arc::from_raw on immut downcast", Mode::ArcFromRaw),
     ] {
-        let (acc, plan, def_memo, tr_any) = run(mode);
+        let (acc, plan, def_memo, dyn_any) = run(mode);
         assert!(
-            !acc.dyn_unref_principals.contains(&tr_any),
+            !acc.dyn_unref_principals.contains(&dyn_any),
             "{label} must NOT poison dyn_unref_principals"
         );
         assert!(
@@ -6422,9 +6419,9 @@ fn immut_dyn_any_downcast_to_native_rc_from_raw_avoids_dyn_unref_and_fails_close
         ("mismatched Rc<Other> return", Mode::FailMismatchedPayload),
         ("custom allocator Rc<Memo, Custom>", Mode::FailCustomAlloc),
     ] {
-        let (acc, plan, def_memo, tr_any) = run(mode);
+        let (acc, plan, def_memo, dyn_any) = run(mode);
         assert!(
-            acc.dyn_unref_principals.contains(&tr_any),
+            acc.dyn_unref_principals.contains(&dyn_any),
             "SOUNDNESS: {label} MUST fail closed and record dyn_unref_principals"
         );
         assert!(
@@ -6567,5 +6564,534 @@ fn native_rc_as_ptr_on_fixed_array_marks_boxed_array_elems_and_disables_plain_bo
     assert!(
         !plan.plain_box_only,
         "boxed_array_elems must disable plain_box_only so __rt.rc_bind tracks the array in _boxes"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies per-instantiation dyn_unref_principals isolation (dyn Fn(Event) vs dyn Fn()) and PtrToPtr dyn propagation"
+)]
+fn dyn_unref_principals_isolates_per_instantiation_trait_objects_and_propagates_dyn_casts() {
+    let mut interns = Interns::new();
+    let nz1 = std::num::NonZeroU64::new(1).unwrap();
+    let o0 = OriginId(0);
+
+    // Same trait `DefinitionId` (e.g. `core::ops::Fn`) instantiated with two distinct signatures
+    // (`dyn Fn(Event)` vs `dyn Fn()`) plus an auto-trait refinement (`dyn Fn(Event) + Send`).
+    let def_fn_trait = DefinitionId {
+        crate_id: 2,
+        local_hash: 0xF001,
+    };
+    let def_zst_ev = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x101,
+    };
+    let def_zst_unit = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x102,
+    };
+    let def_zst_send = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x103,
+    };
+    let def_non_zst_ev = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x201,
+    };
+    let def_non_zst_unit = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x202,
+    };
+    let def_non_zst_send = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x203,
+    };
+
+    let s_zst_ev = interns.intern_str("ZstEv");
+    let s_zst_unit = interns.intern_str("ZstUnit");
+    let s_zst_send = interns.intern_str("ZstSend");
+    let s_nz_ev = interns.intern_str("NonZstEv");
+    let s_nz_unit = interns.intern_str("NonZstUnit");
+    let s_nz_send = interns.intern_str("NonZstSend");
+    let s_f = interns.intern_str("x");
+
+    let unit_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+    let raw_u8_ty = TypeId(4);
+
+    let dyn_fn_ev_ty = TypeId(10);
+    let dyn_fn_unit_ty = TypeId(11);
+    let dyn_fn_ev_send_ty = TypeId(12);
+    let ref_dyn_ev_ty = TypeId(13);
+    let ref_dyn_unit_ty = TypeId(14);
+    let ref_dyn_ev_send_ty = TypeId(15);
+    let raw_dyn_ev_ty = TypeId(16);
+    let raw_dyn_ev_send_ty = TypeId(17);
+
+    let zst_ev_ty = TypeId(20);
+    let zst_unit_ty = TypeId(21);
+    let zst_send_ty = TypeId(22);
+    let ref_zst_ev_ty = TypeId(23);
+    let ref_zst_unit_ty = TypeId(24);
+    let ref_zst_send_ty = TypeId(25);
+
+    let nz_ev_ty = TypeId(30);
+    let nz_unit_ty = TypeId(31);
+    let nz_send_ty = TypeId(32);
+    let ref_nz_ev_ty = TypeId(33);
+    let ref_nz_unit_ty = TypeId(34);
+    let ref_nz_send_ty = TypeId(35);
+
+    interns
+        .types
+        .insert(mk_desc(unit_ty, TypeKind::Tuple(vec![]), 0, false, None));
+    interns.types.insert(mk_desc(
+        u8_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        raw_u8_ty,
+        TypeKind::RawPointer {
+            pointee: u8_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+
+    for dty in [dyn_fn_ev_ty, dyn_fn_unit_ty, dyn_fn_ev_send_ty] {
+        interns.types.insert(TypeDescriptor {
+            id: dty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(def_fn_trait),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz1),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(dty)
+            },
+        });
+    }
+    for (rty, pt, raw) in [
+        (ref_dyn_ev_ty, dyn_fn_ev_ty, false),
+        (ref_dyn_unit_ty, dyn_fn_unit_ty, false),
+        (ref_dyn_ev_send_ty, dyn_fn_ev_send_ty, false),
+        (raw_dyn_ev_ty, dyn_fn_ev_ty, true),
+        (raw_dyn_ev_send_ty, dyn_fn_ev_send_ty, true),
+    ] {
+        let kind = if raw {
+            TypeKind::RawPointer {
+                pointee: pt,
+                mutable: false,
+            }
+        } else {
+            TypeKind::Reference {
+                pointee: pt,
+                mutable: false,
+            }
+        };
+        interns
+            .types
+            .insert(mk_desc(rty, kind, 8, false, Some(PointerForm::FatDyn)));
+    }
+
+    for (tid, def, name, rty) in [
+        (zst_ev_ty, def_zst_ev, s_zst_ev, ref_zst_ev_ty),
+        (zst_unit_ty, def_zst_unit, s_zst_unit, ref_zst_unit_ty),
+        (zst_send_ty, def_zst_send, s_zst_send, ref_zst_send_ty),
+    ] {
+        interns.types.insert(mk_desc(
+            tid,
+            TypeKind::Adt {
+                def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            0,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            rty,
+            TypeKind::Reference {
+                pointee: tid,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+    }
+    for (tid, def, name, rty) in [
+        (nz_ev_ty, def_non_zst_ev, s_nz_ev, ref_nz_ev_ty),
+        (nz_unit_ty, def_non_zst_unit, s_nz_unit, ref_nz_unit_ty),
+        (nz_send_ty, def_non_zst_send, s_nz_send, ref_nz_send_ty),
+    ] {
+        let mut fields = IndexVec::new();
+        fields.push(FieldDescriptor {
+            key: FieldKey::Name(s_f),
+            ty: u32_ty,
+            offset: 0,
+        });
+        interns.types.insert(mk_desc(
+            tid,
+            TypeKind::Adt {
+                def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            rty,
+            TypeKind::Reference {
+                pointee: tid,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+    }
+
+    let mut fb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 0x9999,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![
+                ref_zst_ev_ty,
+                ref_zst_unit_ty,
+                ref_zst_send_ty,
+                ref_nz_ev_ty,
+                ref_nz_unit_ty,
+                ref_nz_send_ty,
+                raw_dyn_ev_send_ty,
+            ],
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: 7,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let p_zev = fb.param(ref_zst_ev_ty, o0);
+    let p_zunit = fb.param(ref_zst_unit_ty, o0);
+    let p_zsend = fb.param(ref_zst_send_ty, o0);
+    let p_nev = fb.param(ref_nz_ev_ty, o0);
+    let p_nunit = fb.param(ref_nz_unit_ty, o0);
+    let p_nsend = fb.param(ref_nz_send_ty, o0);
+    let p_raw_send = fb.param(raw_dyn_ev_send_ty, o0);
+
+    // Unsize into the three distinct instantiations of `def_fn_trait`.
+    let d_zev = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: p_zev,
+            from: ref_zst_ev_ty,
+            to: ref_dyn_ev_ty,
+        },
+        ref_dyn_ev_ty,
+        o0,
+    );
+    let _d_zunit = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: p_zunit,
+            from: ref_zst_unit_ty,
+            to: ref_dyn_unit_ty,
+        },
+        ref_dyn_unit_ty,
+        o0,
+    );
+    let _d_zsend = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: p_zsend,
+            from: ref_zst_send_ty,
+            to: ref_dyn_ev_send_ty,
+        },
+        ref_dyn_ev_send_ty,
+        o0,
+    );
+    let _d_nev = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: p_nev,
+            from: ref_nz_ev_ty,
+            to: ref_dyn_ev_ty,
+        },
+        ref_dyn_ev_ty,
+        o0,
+    );
+    let _d_nunit = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: p_nunit,
+            from: ref_nz_unit_ty,
+            to: ref_dyn_unit_ty,
+        },
+        ref_dyn_unit_ty,
+        o0,
+    );
+    let _d_nsend = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: p_nsend,
+            from: ref_nz_send_ty,
+            to: ref_dyn_ev_send_ty,
+        },
+        ref_dyn_ev_send_ty,
+        o0,
+    );
+    // Raw `PtrToPtr` from `*const (dyn Fn(Event) + Send)` -> `*const dyn Fn(Event)` must connect
+    // `dyn_fn_ev_send_ty -> dyn_fn_ev_ty` in `dyn_upcast_edges`.
+    let _raw_cast = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: p_raw_send,
+            from: raw_dyn_ev_send_ty,
+            to: raw_dyn_ev_ty,
+        },
+        raw_dyn_ev_ty,
+        o0,
+    );
+    // Trigger `dyn_unref` ONLY on `dyn Fn(Event)` (`dyn_fn_ev_ty`).
+    let raw_ev = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: d_zev,
+            from: ref_dyn_ev_ty,
+            to: raw_dyn_ev_ty,
+        },
+        raw_dyn_ev_ty,
+        o0,
+    );
+    let _erased = fb.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: raw_ev,
+            from: raw_dyn_ev_ty,
+            to: raw_u8_ty,
+        },
+        raw_u8_ty,
+        o0,
+    );
+    fb.terminate(e, RTerm::Return(None));
+    let func = fb.finish();
+
+    let mut acc = BoxScanAcc::default();
+    scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+    assert!(acc.dyn_unref_principals.contains(&dyn_fn_ev_ty));
+    assert!(!acc.dyn_unref_principals.contains(&dyn_fn_unit_ty));
+    assert!(acc
+        .dyn_upcast_edges
+        .contains(&(dyn_fn_ev_send_ty, dyn_fn_ev_ty)));
+
+    let plan = acc.finalize(BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    });
+    assert!(
+        plan.boxed_defs.contains(&def_non_zst_ev),
+        "NonZstEv unsized to unref'd dyn Fn(Event) must be boxed"
+    );
+    assert!(
+        plan.boxed_defs.contains(&def_non_zst_send),
+        "NonZstSend unsized to dyn Fn(Event) + Send cast via PtrToPtr to dyn Fn(Event) must be boxed"
+    );
+    assert!(
+        !plan.boxed_defs.contains(&def_non_zst_unit),
+        "NonZstUnit unsized to distinct dyn Fn() instantiation of same Fn trait MUST stay unboxed"
+    );
+    assert!(
+        plan.observed_zst_fields.contains(&ZstKey::Adt(def_zst_ev)),
+        "ZstEv unsized to unref'd dyn Fn(Event) must have observed ZST identity"
+    );
+    assert!(
+        plan.observed_zst_fields.contains(&ZstKey::Adt(def_zst_send)),
+        "ZstSend unsized to dyn Fn(Event) + Send cast via PtrToPtr to dyn Fn(Event) must have observed ZST identity"
+    );
+    assert!(
+        !plan
+            .observed_zst_fields
+            .contains(&ZstKey::Adt(def_zst_unit)),
+        "ZstUnit unsized to distinct dyn Fn() instantiation of same Fn trait MUST remain hoistable"
+    );
+}
+
+#[test]
+fn slot_mutated_vec_records_adt_inline_embeds_without_tainting_unrelated_identity_adts() {
+    let mut interns = Interns::new();
+    let s_vec = interns.intern_str("Vec");
+    let vec_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 0x1010,
+    };
+    let schema_def = DefinitionId {
+        crate_id: 1,
+        local_hash: 0x2020,
+    };
+    let u32_ty = TypeId(1);
+    let vec_ty = TypeId(2);
+    let ref_mut_vec_ty = TypeId(3);
+    let unit_ty = TypeId(4);
+
+    interns.types.insert(mk_desc(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        vec_ty,
+        TypeKind::Adt {
+            def: vec_def,
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        ref_mut_vec_ty,
+        TypeKind::Reference {
+            pointee: vec_ty,
+            mutable: true,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        unit_ty,
+        TypeKind::Tuple(Vec::new()),
+        0,
+        false,
+        None,
+    ));
+
+    let mut fb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 0x3030,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![ref_mut_vec_ty, vec_ty],
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let o0 = OriginId(0);
+    let p_dst = fb.param(ref_mut_vec_ty, o0);
+    let p_val = fb.param(vec_ty, o0);
+    fb.effect(
+        FuncBuilder::ENTRY,
+        OpKind::StoreThrough {
+            ptr: p_dst,
+            v: p_val,
+        },
+        o0,
+    );
+    fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    let func = fb.finish();
+
+    let mut acc = BoxScanAcc::default();
+    scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+    assert!(
+        acc.slot_mutated.boxed_defs.contains(&vec_def),
+        "StoreThrough on &mut Vec must record Vec in slot_mutated"
+    );
+    assert!(
+        !acc.adt_inline_embeds.may_embed(vec_def, schema_def),
+        "record_slot_mutated_inline on Vec must populate adt_inline_embeds so unrelated ADTs are not treated as embedded in Vec"
+    );
+
+    acc.identity_map_key_ptrs.boxed_defs.insert(schema_def);
+    acc.identity_eq_ptrs.insert(schema_def);
+    acc.adt_inline_embeds
+        .known
+        .insert(schema_def, BTreeSet::new());
+    let fin = acc.finalize(BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    });
+    assert!(
+        !fin.boxed_defs.contains(&schema_def),
+        "unrelated slot_mutated Vec must NOT force identity-only SchemaDef into boxed_defs"
     );
 }

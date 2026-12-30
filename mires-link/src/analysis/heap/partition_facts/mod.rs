@@ -228,7 +228,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 25;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 26;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -397,10 +397,10 @@ struct CompactBoxScanAcc {
     tail_adts: CompactBoxedSet,
     dyn_unsized: CompactBoxedSet,
     dyn_unsized_zsts: CompactTrackedZsts,
-    dyn_unsized_by_principal: Vec<(DefinitionId, CompactBoxedSet)>,
-    dyn_unsized_zsts_by_principal: Vec<(DefinitionId, CompactTrackedZsts)>,
-    dyn_unref_principals: Vec<DefinitionId>,
-    dyn_upcast_edges: Vec<(DefinitionId, DefinitionId)>,
+    dyn_unsized_by_principal: Vec<(TypeId, CompactBoxedSet)>,
+    dyn_unsized_zsts_by_principal: Vec<(TypeId, CompactTrackedZsts)>,
+    dyn_unref_principals: Vec<TypeId>,
+    dyn_upcast_edges: Vec<(TypeId, TypeId)>,
     any_opaque_dyn_unref: bool,
     has_identity_only_raw_ptrs: bool,
     identity_map_key_ptrs: CompactBoxedSet,

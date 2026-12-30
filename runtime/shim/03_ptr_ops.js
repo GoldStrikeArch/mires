@@ -573,6 +573,15 @@ function _ptr_eq_slow(a, b) {
     if (op.$s === undefined && op.$w === undefined && op.$b !== null && typeof op.$b === "object" && (op.$f !== undefined || (op.$o === "$v" && Object.prototype.hasOwnProperty.call(op.$b, "$rc"))) && Object.prototype.hasOwnProperty.call(op.$b, op.$o) && op.$b[op.$o] === bare) {
       return true;
     }
+    if (
+      op.$w === undefined &&
+      op.$f === undefined &&
+      op.$b === bare &&
+      op.$o === 0 &&
+      (Array.isArray(bare) || ArrayBuffer.isView(bare))
+    ) {
+      return true;
+    }
     const ev = globalThis.__rt._element_view_of !== null ? globalThis.__rt._element_view_of.get(bare) : undefined;
     if (ev !== undefined) {
       return ev.es !== undefined && ev.es > 1
@@ -1431,7 +1440,11 @@ globalThis.__rt._put = (buf, off, value, heap) => {
   if (typeof off === "number" && heap === false) {
     const old = buf[off];
     if (old !== null && typeof old === "object") {
-      if (old !== value) globalThis.__rt.overwrite(old, value);
+      if (old instanceof Map || old instanceof Set || value instanceof Map || value instanceof Set) {
+        buf[off] = value;
+      } else if (old !== value) {
+        globalThis.__rt.overwrite(old, value);
+      }
     } else {
       buf[off] = value;
     }
@@ -1442,8 +1455,12 @@ globalThis.__rt._put = (buf, off, value, heap) => {
   } else {
     const old = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
     if (old !== null && typeof old === "object" && value !== null && typeof value === "object") {
-      if (old !== value) globalThis.__rt.overwrite(old, value);
-      value = old;
+      if (old instanceof Map || old instanceof Set || value instanceof Map || value instanceof Set) {
+        buf[off] = value;
+      } else {
+        if (old !== value) globalThis.__rt.overwrite(old, value);
+        value = old;
+      }
     } else {
       buf[off] = value;
     }
@@ -1495,8 +1512,21 @@ globalThis.__rt._put_tracked = (buf, off, value) => {
   const isProto = off === "__proto__";
   const old = typeof off === "string" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
   if (old !== null && typeof old === "object" && value !== null && typeof value === "object") {
-    if (old !== value) globalThis.__rt.overwrite(old, value);
-    value = old;
+    if (old instanceof Map || old instanceof Set || value instanceof Map || value instanceof Set) {
+      if (isProto) {
+        Object.defineProperty(buf, off, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        buf[off] = value;
+      }
+    } else {
+      if (old !== value) globalThis.__rt.overwrite(old, value);
+      value = old;
+    }
   } else if (isProto) {
     Object.defineProperty(buf, off, {
       value,

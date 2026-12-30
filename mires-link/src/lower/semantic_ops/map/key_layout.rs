@@ -19,8 +19,9 @@ use crate::ptr;
 
 use super::classify::{
     classify_key, cow_str_layout, is_u16_ty, is_u8_ty, native_vec_string_field, rc_str_ptr_field,
-    validate_kv, BaselineStringLayout, CloneValKind, IterFamily, IterReceiver, KeyKind,
-    KeyLowering, PackedTupleSpec, StrPairElem, ValidatedCollection,
+    simple_tagged_enum_layout, validate_kv, BaselineStringLayout, CloneValKind, IterFamily,
+    IterReceiver, KeyKind, KeyLowering, PackedTupleSpec, SimpleTaggedEnumLayout,
+    SimpleTaggedEnumPayload, StrPairElem, ValidatedCollection,
 };
 use super::{
     emit_rt_call, MapLowerConfig, MapProofs, ObjIdRawPtrMode, ShallowCopyPlan, ShallowFieldKey,
@@ -174,7 +175,9 @@ pub(super) fn check_ordered_config(
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
         }
-        KeyKind::PackedIntTuple(_)
+        KeyKind::FieldlessEnum
+        | KeyKind::SimpleTaggedEnum
+        | KeyKind::PackedIntTuple(_)
         | KeyKind::IntPair64(_)
         | KeyKind::StrPair { .. }
         | KeyKind::JsString
@@ -533,7 +536,15 @@ fn inner_key_lowering_from_value(
     k_kind: KeyKind,
 ) -> Result<KeyLowering, SemanticDecline> {
     match k_kind {
-        KeyKind::Primitive | KeyKind::JsString => Ok(KeyLowering::Direct),
+        KeyKind::Primitive | KeyKind::FieldlessEnum | KeyKind::JsString => Ok(KeyLowering::Direct),
+        KeyKind::SimpleTaggedEnum => {
+            let layout = simple_tagged_enum_layout(cx.table, cx.interns, k_desc)
+                .ok_or(SemanticDecline::UnknownLayout)?;
+            if layout.has_str_ref && cx.str_repr.is_fat() {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::SimpleTaggedEnum(layout))
+        }
         KeyKind::PackedIntTuple(spec) => Ok(KeyLowering::PackedTuple(spec)),
         KeyKind::IntPair64(_) => Ok(KeyLowering::IntPair64),
         KeyKind::StrPair { .. } => Err(SemanticDecline::WrongArgumentType(1)),
@@ -684,11 +695,22 @@ pub(super) fn lookup_key_lowering_for(
     let q_desc = type_get(cx.table, q_ty)?;
     match k_kind {
         KeyKind::StrPair { .. } => Err(SemanticDecline::WrongArgumentType(1)),
-        KeyKind::Primitive => {
+        KeyKind::Primitive | KeyKind::FieldlessEnum => {
             if q_ty != k_desc.id {
                 return Err(SemanticDecline::WrongArgumentType(1));
             }
             Ok(KeyLowering::SlotDeref)
+        }
+        KeyKind::SimpleTaggedEnum => {
+            if q_ty != k_desc.id {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            let layout = simple_tagged_enum_layout(cx.table, cx.interns, k_desc)
+                .ok_or(SemanticDecline::UnknownLayout)?;
+            if layout.has_str_ref && cx.str_repr.is_fat() {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::SimpleTaggedEnum(layout))
         }
         KeyKind::PackedIntTuple(spec) => {
             if q_ty != k_desc.id {
@@ -942,6 +964,7 @@ pub(super) fn emit_key_for_expr(
             );
             (Some(setup), expr)
         }
+        KeyLowering::SimpleTaggedEnum(layout) => emit_simple_tagged_enum_key(arg, layout),
         KeyLowering::ThinRawPtr { pointee_size } => (
             None,
             emit_rt_call(
@@ -1126,6 +1149,141 @@ pub(super) fn emit_key_for_expr(
             ),
         ),
     }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum SimpleKeyOut {
+    Num(i32),
+    FieldDirect(String),
+    ConstStr(String),
+    BoolStr { prefix: char, field: String },
+    PrefixAdd { prefix: char, field: String },
+}
+
+fn emit_simple_key_out(base: &Expr, out: &SimpleKeyOut) -> Expr {
+    match out {
+        SimpleKeyOut::Num(n) => jsast::num(f64::from(*n)),
+        SimpleKeyOut::FieldDirect(field) => jsast::member(base.clone(), field.clone()),
+        SimpleKeyOut::ConstStr(s) => jsast::string(s.clone()),
+        SimpleKeyOut::BoolStr { prefix, field } => jsast::cond(
+            jsast::member(base.clone(), field.clone()),
+            jsast::string(format!("{prefix}1")),
+            jsast::string(format!("{prefix}0")),
+        ),
+        SimpleKeyOut::PrefixAdd { prefix, field } => jsast::binary(
+            BinOp::Add,
+            jsast::string(prefix.to_string()),
+            jsast::member(base.clone(), field.clone()),
+        ),
+    }
+}
+
+fn emit_simple_tagged_enum_key(arg: Expr, layout: &SimpleTaggedEnumLayout) -> (Option<Stmt>, Expr) {
+    let mut outs: Vec<SimpleKeyOut> = Vec::with_capacity(layout.variants.len());
+    if layout.type_disjoint {
+        let has_unsigned_num = layout.variants.iter().any(|v| {
+            matches!(
+                v.payload,
+                SimpleTaggedEnumPayload::Char | SimpleTaggedEnumPayload::UnsignedInt32
+            )
+        });
+        let mut unit_rank = 0i32;
+        for v in &layout.variants {
+            if let Some(field) = &v.field {
+                outs.push(SimpleKeyOut::FieldDirect(field.clone()));
+            } else {
+                let code = if has_unsigned_num {
+                    -(unit_rank + 1)
+                } else {
+                    unit_rank
+                };
+                unit_rank += 1;
+                outs.push(SimpleKeyOut::Num(code));
+            }
+        }
+    } else {
+        for (vi, v) in layout.variants.iter().enumerate() {
+            let prefix = char::from(b'0' + vi as u8);
+            match (v.payload, &v.field) {
+                (SimpleTaggedEnumPayload::Unit, None) => {
+                    outs.push(SimpleKeyOut::ConstStr(prefix.to_string()));
+                }
+                (SimpleTaggedEnumPayload::Bool, Some(field)) => {
+                    outs.push(SimpleKeyOut::BoolStr {
+                        prefix,
+                        field: field.clone(),
+                    });
+                }
+                (
+                    SimpleTaggedEnumPayload::Char
+                    | SimpleTaggedEnumPayload::UnsignedInt32
+                    | SimpleTaggedEnumPayload::SignedInt32
+                    | SimpleTaggedEnumPayload::BigInt64
+                    | SimpleTaggedEnumPayload::StrRef
+                    | SimpleTaggedEnumPayload::JsString,
+                    Some(field),
+                ) => {
+                    outs.push(SimpleKeyOut::PrefixAdd {
+                        prefix,
+                        field: field.clone(),
+                    });
+                }
+                (
+                    SimpleTaggedEnumPayload::Bool
+                    | SimpleTaggedEnumPayload::Char
+                    | SimpleTaggedEnumPayload::UnsignedInt32
+                    | SimpleTaggedEnumPayload::SignedInt32
+                    | SimpleTaggedEnumPayload::BigInt64
+                    | SimpleTaggedEnumPayload::StrRef
+                    | SimpleTaggedEnumPayload::JsString,
+                    None,
+                )
+                | (SimpleTaggedEnumPayload::Unit, Some(_)) => {
+                    outs.push(SimpleKeyOut::ConstStr(prefix.to_string()));
+                }
+            }
+        }
+    }
+
+    // Choose the output shared by the most variants as the default ternary fallback so identical
+    // direct payload reads (e.g. `$nmc._0` across `Bool`/`Number`/`Text`) collapse to one arm.
+    let mut default_idx = outs.len() - 1;
+    let mut best_count = 0usize;
+    for (i, candidate) in outs.iter().enumerate() {
+        let count = outs.iter().filter(|o| *o == candidate).count();
+        if count >= best_count {
+            best_count = count;
+            default_idx = i;
+        }
+    }
+    let default_out = &outs[default_idx];
+    if best_count == outs.len() {
+        return (None, emit_simple_key_out(&arg, default_out));
+    }
+
+    let setup = jsast::const_("$nmc", arg);
+    let c = jsast::id("$nmc");
+    let mut acc = emit_simple_key_out(&c, default_out);
+    for (v, out) in layout.variants.iter().zip(outs.iter()).rev() {
+        if out == default_out {
+            continue;
+        }
+        let tag_val = if layout.tag_is_int {
+            jsast::num(f64::from(v.idx))
+        } else {
+            jsast::string(v.name.clone())
+        };
+        acc = jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(c.clone(), layout.tag_key.clone()),
+                tag_val,
+            ),
+            emit_simple_key_out(&c, out),
+            acc,
+        );
+    }
+    (Some(setup), acc)
 }
 
 pub(super) enum ExpectedOptionPayload {
@@ -1343,6 +1501,7 @@ pub(super) fn emit_decode_owned_key(
                 Some(key_expr)
             }
         }
+        KeyKind::FieldlessEnum => Some(key_expr),
         KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
         KeyKind::JsString => Some(key_expr),
         KeyKind::StrRef if !cx.str_repr.is_fat() => Some(key_expr),

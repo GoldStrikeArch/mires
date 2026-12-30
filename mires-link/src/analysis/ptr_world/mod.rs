@@ -17,6 +17,7 @@ use mires_jir_ssa::repr::{CellId, Func, ValueId};
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{DefinitionId, ItemId};
+use mires_object::jir::types::{AdtKind, IntWidth, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::byte_views::ByteViewMode;
 use crate::analysis::heap::{HeapPlan, World2Mode};
@@ -1043,6 +1044,226 @@ impl PtrWorldPlan {
     #[inline]
     pub fn u16_component_is_pure_world1(&self) -> bool {
         self.u16_pure_world1
+    }
+
+    /// Whether connected component `cid` may carry raw-allocated, World-2 linear, or
+    /// non-World-1 pointers (fails closed on out-of-range IDs).
+    #[inline]
+    pub fn component_has_raw_alloc(&self, cid: PtrComponentId) -> bool {
+        self.components
+            .get(cid)
+            .is_none_or(|cs| cs.may_be_raw_alloc || !cs.world.is_world1_managed())
+    }
+
+    /// Whether canonical [`PtrNode`] `node` is proven free of raw allocations, World-2 linear
+    /// components, and mixed-straddling components.
+    ///
+    /// A node absent from `node_to_component` never carried a pointer in any reachable function.
+    #[inline]
+    pub fn node_is_free_of_raw_alloc(&self, node: &PtrNode) -> bool {
+        self.node_to_component
+            .get(node)
+            .is_none_or(|&cid| !self.component_has_raw_alloc(cid))
+    }
+
+    /// Whether ADT (struct/enum/union) or synthetic tuple `def` is proven not to escape into
+    /// any raw-alloc, raw-byte, World-2, or opaque component.
+    #[inline]
+    pub fn adt_def_is_free_of_raw_alloc(&self, def: DefinitionId) -> bool {
+        !self.escaped_raw_byte_structs.contains(&def)
+    }
+
+    /// Fast path: `true` iff no component in the solved pointer graph has raw allocations or
+    /// non-World-1 pointers.
+    #[inline]
+    pub fn all_components_free_of_raw_alloc(&self) -> bool {
+        !self.config.global_raw_alloc_reachable()
+            && !self.any_world2_linear
+            && self
+                .components
+                .iter()
+                .all(|cs| !cs.may_be_raw_alloc && cs.world.is_world1_managed())
+    }
+
+    /// Component-scoped raw-allocation isolation check for `ty`: returns `true` iff `ty` (and
+    /// every aggregate, `Vec<E, Global>`, `Box<P, Global>`, slice, array, or reference reachable
+    /// inside `ty`) has zero pointer-graph overlap with any raw-alloc, World-2, raw-byte, or
+    /// opaque component.
+    ///
+    /// Fails closed (`false`) on raw pointers, unions, opaques, closures, `dyn Trait`, `str`,
+    /// bare non-`u16` primitives, or exceeded traversal depth whenever any raw-alloc/non-World-1
+    /// component exists in the program.
+    pub fn type_is_free_of_raw_alloc(&self, table: &TypeTable, ty: TypeId) -> bool {
+        if self.all_components_free_of_raw_alloc() {
+            return true;
+        }
+        let mut stack: Vec<(TypeId, bool)> = vec![(ty, false)];
+        let mut visited: BTreeSet<(TypeId, bool)> = BTreeSet::new();
+        let mut steps: usize = 0;
+        while let Some((cur, inside_agg)) = stack.pop() {
+            if !visited.insert((cur, inside_agg)) {
+                continue;
+            }
+            steps += 1;
+            if steps > 256 {
+                return false;
+            }
+            // Handle `Vec<E, Global>` and `Box<P, Global>` BEFORE peeling so we do not conflate
+            // distinct monomorphizations through shared `alloc::vec::Vec` / `alloc::boxed::Box`
+            // `DefinitionId`s or transparent raw-pointer peels.
+            if crate::analysis::heap::is_direct_global_vec_ty(table, cur) {
+                let Some(desc) = table.get(cur) else {
+                    return false;
+                };
+                if let TypeKind::Adt {
+                    def,
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } = &desc.kind
+                {
+                    let th = graph::type_structural_hash(table, cur);
+                    for fi in 0..fields.len() {
+                        let node = PtrNode::AdtField {
+                            def: *def,
+                            type_hash: th,
+                            variant: None,
+                            field: fi as u32,
+                        };
+                        if !self.node_is_free_of_raw_alloc(&node) {
+                            return false;
+                        }
+                    }
+                }
+                let Some(elem) = crate::analysis::heap::global_vec_elem_ty(table, cur) else {
+                    return false;
+                };
+                stack.push((elem, false));
+                continue;
+            }
+            if crate::analysis::heap::is_global_box_ty(table, cur) {
+                let Some(TypeKind::Adt { args, .. }) = table.get(cur).map(|d| &d.kind) else {
+                    return false;
+                };
+                let Some(&pointee) = args.first() else {
+                    return false;
+                };
+                stack.push((pointee, false));
+                continue;
+            }
+
+            let p = table.peeled(cur);
+            if table.is_zst(p) {
+                continue;
+            }
+            let Some(desc) = table.get(p) else {
+                return false;
+            };
+            match &desc.kind {
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W16,
+                } => {
+                    if !inside_agg && !self.u16_pure_world1 {
+                        return false;
+                    }
+                }
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never => {
+                    if !inside_agg {
+                        return false;
+                    }
+                }
+                TypeKind::Adt { def, kind, .. } => match kind {
+                    AdtKind::Struct { fields, .. } => {
+                        if !self.adt_def_is_free_of_raw_alloc(*def) {
+                            return false;
+                        }
+                        let th = graph::type_structural_hash(table, p);
+                        for (fi, f) in fields.iter().enumerate() {
+                            let node = PtrNode::AdtField {
+                                def: *def,
+                                type_hash: th,
+                                variant: None,
+                                field: fi as u32,
+                            };
+                            if !self.node_is_free_of_raw_alloc(&node) {
+                                return false;
+                            }
+                            stack.push((f.ty, true));
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        if !self.adt_def_is_free_of_raw_alloc(*def) {
+                            return false;
+                        }
+                        let th = graph::type_structural_hash(table, p);
+                        for (vi, v) in variants.iter().enumerate() {
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let node = PtrNode::AdtField {
+                                    def: *def,
+                                    type_hash: th,
+                                    variant: Some(vi as u32),
+                                    field: fi as u32,
+                                };
+                                if !self.node_is_free_of_raw_alloc(&node) {
+                                    return false;
+                                }
+                                stack.push((f.ty, true));
+                            }
+                        }
+                    }
+                    AdtKind::Union { .. } | AdtKind::Opaque => return false,
+                },
+                TypeKind::Tuple(elems) => {
+                    if elems.is_empty() {
+                        continue;
+                    }
+                    let tdef = graph::ptr_world_tuple_def(table, p);
+                    if !self.adt_def_is_free_of_raw_alloc(tdef) {
+                        return false;
+                    }
+                    let th = graph::type_structural_hash(table, p);
+                    for (fi, &e) in elems.iter().enumerate() {
+                        let node = PtrNode::AnonField {
+                            type_hash: th,
+                            field: fi as u32,
+                        };
+                        if !self.node_is_free_of_raw_alloc(&node) {
+                            return false;
+                        }
+                        stack.push((e, true));
+                    }
+                }
+                TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                    let node = PtrNode::AnonField {
+                        type_hash: graph::type_structural_hash(table, p),
+                        field: 0,
+                    };
+                    if !self.node_is_free_of_raw_alloc(&node) {
+                        return false;
+                    }
+                    stack.push((*element, inside_agg));
+                }
+                TypeKind::Reference { pointee, .. } => {
+                    stack.push((*pointee, false));
+                }
+                TypeKind::RawPointer { .. }
+                | TypeKind::Str
+                | TypeKind::Opaque
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Foreign(_)
+                | TypeKind::Pattern(_) => return false,
+            }
+        }
+        true
     }
 
     /// Whether any component qualified for direct `World2Linear` allocation and loads/stores.

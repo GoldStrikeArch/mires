@@ -1,0 +1,193 @@
+mires: safe SipHash little-endian loads, mires_str_byte_at char boundaries, and direct White_Space lookup.
+
+1. `core/src/hash/sip.rs`: replace `load_int_le!`'s `copy_nonoverlapping` into
+   `&mut data as *mut _ as *mut u8` with `{u16,u32,u64}::from_le_bytes`, preserving
+   exact bit-for-bit SipHash output on both little- and big-endian targets without
+   raw byte-pointer retyping.
+2. `core/src/str/mod.rs`: route `floor_char_boundary` and `ceil_char_boundary` byte reads
+   through `mires_str_byte_at` at runtime via `const_eval_select!`, preserving `const fn`
+   stability while avoiding `str::as_bytes()` materialization under `js-str=bytes`.
+3. `core/src/unicode/unicode_data.rs`: replace `white_space::WHITESPACE_MAP` 256-byte table
+   lookup with a direct 19-code-point `matches!` covering the exact same Unicode `White_Space`
+   non-ASCII set (`0x0085`, `0x00A0`, `0x1680`, `0x2000..=0x200A`, `0x2028`, `0x2029`,
+   `0x202F`, `0x205F`, `0x3000`).
+
+--- a/library/core/src/hash/sip.rs
++++ b/library/core/src/hash/sip.rs
+@@ -2,8 +2,8 @@
+ 
+ #![allow(deprecated)] // the types in this module are deprecated
+ 
++use crate::cmp;
+ use crate::marker::PhantomData;
+-use crate::{cmp, ptr};
+ 
+ /// An implementation of SipHash 1-3.
+ ///
+@@ -93,22 +93,43 @@ macro_rules! compress {
+     }};
+ }
+ 
+-/// Loads an integer of the desired type from a byte stream, in LE order. Uses
+-/// `copy_nonoverlapping` to let the compiler generate the most efficient way
+-/// to load it from a possibly unaligned address.
++/// Loads an integer of the desired type from a byte stream in little-endian
++/// order using `from_le_bytes`, avoiding raw byte-pointer casts to `&mut data`.
+ ///
+ /// Safety: this performs unchecked indexing of `$buf` at
+ /// `$i..$i+size_of::<$int_ty>()`, so that must be in-bounds.
+ macro_rules! load_int_le {
+-    ($buf:expr, $i:expr, $int_ty:ident) => {{
+-        debug_assert!($i + size_of::<$int_ty>() <= $buf.len());
+-        let mut data = 0 as $int_ty;
+-        ptr::copy_nonoverlapping(
+-            $buf.as_ptr().add($i),
+-            &mut data as *mut _ as *mut u8,
+-            size_of::<$int_ty>(),
+-        );
+-        data.to_le()
++    ($buf:expr, $i:expr, u16) => {{
++        debug_assert!($i + 2 <= $buf.len());
++        let b = $buf;
++        let idx = $i;
++        u16::from_le_bytes([*b.get_unchecked(idx), *b.get_unchecked(idx + 1)])
++    }};
++    ($buf:expr, $i:expr, u32) => {{
++        debug_assert!($i + 4 <= $buf.len());
++        let b = $buf;
++        let idx = $i;
++        u32::from_le_bytes([
++            *b.get_unchecked(idx),
++            *b.get_unchecked(idx + 1),
++            *b.get_unchecked(idx + 2),
++            *b.get_unchecked(idx + 3),
++        ])
++    }};
++    ($buf:expr, $i:expr, u64) => {{
++        debug_assert!($i + 8 <= $buf.len());
++        let b = $buf;
++        let idx = $i;
++        u64::from_le_bytes([
++            *b.get_unchecked(idx),
++            *b.get_unchecked(idx + 1),
++            *b.get_unchecked(idx + 2),
++            *b.get_unchecked(idx + 3),
++            *b.get_unchecked(idx + 4),
++            *b.get_unchecked(idx + 5),
++            *b.get_unchecked(idx + 6),
++            *b.get_unchecked(idx + 7),
++        ])
+     }};
+ }
+ 
+--- a/library/core/src/str/mod.rs
++++ b/library/core/src/str/mod.rs
+@@ -138,6 +138,19 @@ fn slice_error_fail_rt(s: &str, begin: usize, end: usize) -> ! {
+     }
+ }
+ 
++#[inline(always)]
++#[rustc_allow_const_fn_unstable(const_eval_select)]
++const fn str_byte_at(s: &str, i: usize) -> u8 {
++    crate::intrinsics::const_eval_select!(
++        @capture { s: &str, i: usize } -> u8:
++        if const {
++            s.as_bytes()[i]
++        } else {
++            crate::str::iter::mires_str_byte_at(s, i)
++        }
++    )
++}
++
+ impl str {
+     /// Returns the length of `self`.
+     ///
+@@ -437,7 +450,7 @@ impl str {
+         if index >= self.len() {
+             return self.len();
+         }
+-        if self.as_bytes()[index].is_utf8_char_boundary() {
++        if str_byte_at(self, index).is_utf8_char_boundary() {
+             return index;
+         }
+         // Unlike `ceil_char_boundary`, the loop is unrolled manually to prevent the compiler from
+@@ -445,24 +458,24 @@ impl str {
+ 
+         // The first byte of `&str` must always be a char boundary, so we can assume `i > 0` below
+         // for any `i` where `self.as_bytes()[i]` is not a char boundary.
+-        debug_assert!(self.as_bytes()[0].is_utf8_char_boundary());
++        debug_assert!(str_byte_at(self, 0).is_utf8_char_boundary());
+ 
+         // SAFETY: `self.as_bytes()[0]` is always a char boundary with valid `&str`
+         unsafe { assert_unchecked(index >= 1) };
+-        if self.as_bytes()[index - 1].is_utf8_char_boundary() {
++        if str_byte_at(self, index - 1).is_utf8_char_boundary() {
+             return index - 1;
+         }
+ 
+         // SAFETY: `self.as_bytes()[0]` is always a char boundary with valid `&str`
+         unsafe { assert_unchecked(index >= 2) };
+-        if self.as_bytes()[index - 2].is_utf8_char_boundary() {
++        if str_byte_at(self, index - 2).is_utf8_char_boundary() {
+             return index - 2;
+         }
+ 
+         // `self.as_bytes()[0]` is always a char boundary with valid `&str`
+         debug_assert!(index >= 3);
+         // The character boundary will be within four bytes of the index
+-        debug_assert!(self.as_bytes()[index - 3].is_utf8_char_boundary());
++        debug_assert!(str_byte_at(self, index - 3).is_utf8_char_boundary());
+         index - 3
+     }
+ 
+@@ -495,7 +508,7 @@ impl str {
+             self.len()
+         } else {
+             let mut i = index;
+-            while !self.as_bytes()[i].is_utf8_char_boundary() {
++            while !str_byte_at(self, i).is_utf8_char_boundary() {
+                 i += 1;
+                 if i >= self.len() {
+                     break;
+--- a/library/core/src/unicode/unicode_data.rs
++++ b/library/core/src/unicode/unicode_data.rs
+@@ -921,27 +921,21 @@ pub mod uppercase {
+ 
+ #[rustfmt::skip]
+ pub mod white_space {
+-    static WHITESPACE_MAP: [u8; 256] = [
+-        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-        0, 0, 0, 0, 0, 0, 0, 0, 0,
+-    ];
+     #[inline]
+     pub const fn lookup(c: char) -> bool {
+         debug_assert!(!c.is_ascii());
+-        match c as u32 >> 8 {
+-            0 => WHITESPACE_MAP[c as usize & 0xff] & 1 != 0,
+-            22 => c as u32 == 0x1680,
+-            32 => WHITESPACE_MAP[c as usize & 0xff] & 2 != 0,
+-            48 => c as u32 == 0x3000,
+-            _ => false,
+-        }
++        matches!(
++            c as u32,
++            0x0085
++                | 0x00A0
++                | 0x1680
++                | 0x2000..=0x200A
++                | 0x2028
++                | 0x2029
++                | 0x202F
++                | 0x205F
++                | 0x3000
++        )
+     }
+ }
+ 

@@ -8,10 +8,11 @@ use mires_object::opts::Profile;
 
 use super::super::value::{self, OrderingExprs};
 use super::super::JsCx;
+use super::analyze::{I64Range, MAX_SAFE_INT53};
 use super::bitwise::{bitwise_pair, shl_pair, shr_pair};
 use super::carriers::{
-    discard_i32_effect, discard_pair_effects, materialize, FreshBool, FreshOverflow, FreshPair,
-    I64PairExpr, Int32Expr, Volatile,
+    const_i32, discard_i32_effect, discard_pair_effects, materialize, FreshBool, FreshOverflow,
+    FreshPair, I64PairExpr, Int32Expr, Volatile,
 };
 use super::helpers::{
     HELPER_HI, HELPER_MUL, HELPER_MUL_OVF, HELPER_OVF, HELPER_RH, HELPER_RL, HELPER_SDIV,
@@ -26,6 +27,31 @@ use super::helpers::{
 pub struct DivRemPairs {
     pub quot: FreshPair,
     pub rem: FreshPair,
+}
+
+/// If `expr` is syntactically guaranteed to evaluate to a non-negative 31-bit Smi integer in
+/// `[0, max]` (`max <= i32::MAX`), returns `Some(max)` so `>>> 0` coercions and 32-bit carry
+/// checks can be elided soundly.
+fn syntactic_u31_max(expr: &Expr) -> Option<u32> {
+    if let Some(c) = const_i32(expr) {
+        return (c >= 0).then_some(c as u32);
+    }
+    match expr {
+        Expr::Binary(JsBinOp::BitAnd, l, r) => {
+            let lm = const_i32(l).filter(|&m| m >= 0).map(|m| m as u32);
+            let rm = const_i32(r).filter(|&m| m >= 0).map(|m| m as u32);
+            match (lm, rm) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(m), None) | (None, Some(m)) => Some(m),
+                (None, None) => None,
+            }
+        }
+        Expr::Binary(JsBinOp::UShr, _, r) => const_i32(r)
+            .filter(|&s| (1..=31).contains(&s))
+            .map(|s| u32::MAX >> (s as u32)),
+        Expr::Cond(_, t, f) => Some(syntactic_u31_max(t)?.max(syntactic_u31_max(f)?)),
+        _ => None,
+    }
 }
 
 /// Computes `I64PairExpr` for `Add`, emitting statements into `stmts`.
@@ -43,6 +69,51 @@ pub fn add_pair(
     }
     if a.is_zero() {
         return b;
+    }
+    // Zero-carry fast path when both operands have `hi === 0` and non-negative 31-bit Smi low
+    // halves (`a_lo + b_lo <= 2^32 - 2 < 2^32`), avoiding both the temp binding and carry check.
+    if a.hi.is_zero() && b.hi.is_zero() {
+        if let (Some(am), Some(bm)) = (
+            syntactic_u31_max(a.lo.as_expr()),
+            syntactic_u31_max(b.lo.as_expr()),
+        ) {
+            if u64::from(am) + u64::from(bm) <= u64::from(u32::MAX) {
+                discard_i32_effect(stmts, a.hi);
+                discard_i32_effect(stmts, b.hi);
+                let lo = Int32Expr::wrap(jsast::binary(
+                    JsBinOp::Add,
+                    a.lo.into_expr(),
+                    b.lo.into_expr(),
+                ));
+                return I64PairExpr::new(lo, Int32Expr::zero());
+            }
+        }
+    }
+    // Increment-by-1 Smi carry fast path (`a + 1` or `1 + b`): unsigned wraparound of `x + 1`
+    // occurs iff `(x + 1) | 0 === 0`, avoiding two `>>> 0` unsigned promotions.
+    if b.is_one() || a.is_one() {
+        let var = if b.is_one() { a } else { b };
+        let sum_lo = Int32Expr::wrap(jsast::binary(
+            JsBinOp::Add,
+            var.lo.into_expr(),
+            jsast::num(1.0),
+        ));
+        let lo_var = sum_lo.bind_temp(cx, stmts);
+        let carry = Int32Expr::from_bool(jsast::binary(
+            JsBinOp::StrictEq,
+            lo_var.as_expr().clone(),
+            jsast::num(0.0),
+        ));
+        let hi_sum = if var.hi.is_zero() {
+            carry
+        } else {
+            Int32Expr::wrap(jsast::binary(
+                JsBinOp::Add,
+                var.hi.into_expr(),
+                carry.into_expr(),
+            ))
+        };
+        return I64PairExpr::new(lo_var, hi_sum);
     }
     let al = a.lo.materialize(cx, stmts);
     let sum_lo = Int32Expr::wrap(jsast::binary(
@@ -82,6 +153,27 @@ pub fn sub_pair(
     }
     if b.is_zero() {
         return a;
+    }
+    // Decrement-by-1 Smi borrow fast path (`a - 1`): unsigned borrow occurs iff `al === 0`,
+    // avoiding two `>>> 0` unsigned promotions.
+    if b.is_one() {
+        let al = a.lo.materialize(cx, stmts);
+        let lo = Int32Expr::wrap(jsast::binary(
+            JsBinOp::Sub,
+            al.as_expr().clone(),
+            jsast::num(1.0),
+        ));
+        let borrow = Int32Expr::from_bool(jsast::binary(
+            JsBinOp::StrictEq,
+            al.into_expr(),
+            jsast::num(0.0),
+        ));
+        let hi = Int32Expr::wrap(jsast::binary(
+            JsBinOp::Sub,
+            a.hi.into_expr(),
+            borrow.into_expr(),
+        ));
+        return I64PairExpr::new(lo, hi);
     }
     let al = a.lo.materialize(cx, stmts);
     let bl = b.lo.materialize(cx, stmts);
@@ -260,15 +352,80 @@ fn mul_pair_small_const(
     I64PairExpr::new(lo, hi)
 }
 
-/// Computes a [`FreshPair`] for 64-bit `Mul` given SSA operand value IDs.
+/// Computes a [`FreshPair`] for 64-bit `Mul` given SSA operand value IDs, exploiting proven
+/// 32-bit Smi and 53-bit exact IEEE-754 safe-int operand ranges from `I64FuncAnalysis`.
 pub fn mul_pair_values(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    _lhs_val: ValueId,
-    _rhs_val: ValueId,
-    a: I64PairExpr,
-    b: I64PairExpr,
+    lhs_val: ValueId,
+    rhs_val: ValueId,
+    mut a: I64PairExpr,
+    mut b: I64PairExpr,
 ) -> FreshPair {
+    if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
+        return FreshPair::settled(I64PairExpr::literal(u128::from(av.wrapping_mul(bv))));
+    }
+    let lr = cx.env.i64_analysis.value_range(lhs_val);
+    let rr = cx.env.i64_analysis.value_range(rhs_val);
+    if let (Some(l), Some(r)) = (lr, rr) {
+        if l.min >= 0 && r.min >= 0 {
+            if let Some(max_prod) = l.max.checked_mul(r.max) {
+                if max_prod <= i128::from(u32::MAX) {
+                    discard_i32_effect(stmts, a.hi);
+                    discard_i32_effect(stmts, b.hi);
+                    return FreshPair::settled(I64PairExpr::new(
+                        imul_opt(a.lo, b.lo),
+                        Int32Expr::zero(),
+                    ));
+                }
+                if l.is_u32()
+                    && r.is_u32()
+                    && max_prod <= MAX_SAFE_INT53
+                    && cx.opts.is_optimized()
+                    && cx.opts.profile() != Some(Profile::ReleaseSize)
+                {
+                    // Exact 53-bit IEEE-754 safe-int non-negative product: `fl(A * B) === A * B`
+                    // with zero rounding error and zero high-lane cross-terms.
+                    discard_i32_effect(stmts, a.hi);
+                    discard_i32_effect(stmts, b.hi);
+                    let al = a.lo.materialize(cx, stmts);
+                    let bl = b.lo.materialize(cx, stmts);
+                    let lo = imul_opt(al.clone(), bl.clone());
+                    let hi = Int32Expr::wrap(jsast::binary(
+                        JsBinOp::Mul,
+                        jsast::binary(JsBinOp::Mul, al.into_u32_expr(), bl.into_u32_expr()),
+                        jsast::num(INV_2_32),
+                    ));
+                    return FreshPair::settled(I64PairExpr::new(lo, hi));
+                }
+            }
+        } else if l.is_i32() && r.is_i32() {
+            let corners = [
+                l.min.checked_mul(r.min),
+                l.min.checked_mul(r.max),
+                l.max.checked_mul(r.min),
+                l.max.checked_mul(r.max),
+            ];
+            if corners
+                .into_iter()
+                .all(|c| c.is_some_and(|p| p >= i128::from(i32::MIN) && p <= i128::from(i32::MAX)))
+            {
+                discard_i32_effect(stmts, a.hi);
+                discard_i32_effect(stmts, b.hi);
+                let lo = imul_opt(a.lo, b.lo).materialize(cx, stmts);
+                let hi = Int32Expr::shr(lo.as_expr().clone(), jsast::num(31.0));
+                return FreshPair::settled(I64PairExpr::new(lo, hi));
+            }
+        }
+    }
+    if lr.is_some_and(I64Range::is_u32) && !a.hi.is_zero() {
+        discard_i32_effect(stmts, a.hi);
+        a.hi = Int32Expr::zero();
+    }
+    if rr.is_some_and(I64Range::is_u32) && !b.hi.is_zero() {
+        discard_i32_effect(stmts, b.hi);
+        b.hi = Int32Expr::zero();
+    }
     mul_pair(cx, stmts, a, b)
 }
 
@@ -366,7 +523,7 @@ pub fn div_rem_pair(
                 }
                 return FreshPair::settled(a);
             }
-            if !signed && bhi == 0 && (blo as u32).is_power_of_two() {
+            if (!signed || a.hi.is_zero()) && bhi == 0 && (blo as u32).is_power_of_two() {
                 let b_u32 = blo as u32;
                 if is_rem {
                     discard_i32_effect(stmts, a.hi);
@@ -460,8 +617,9 @@ pub fn div_rem_pair(
             }
         }
     }
-    // Compile-time zero high halves for unsigned division/remainder: single JS 32-bit `/` or `%`.
-    if !signed && a.hi.is_zero() && b.hi.is_zero() {
+    // Compile-time zero high halves prove both operands lie in `[0, 2^32 - 1]` (non-negative
+    // even for signed `i64`), so division/remainder is a single JS 32-bit `/` or `%`.
+    if a.hi.is_zero() && b.hi.is_zero() {
         discard_i32_effect(stmts, a.hi);
         discard_i32_effect(stmts, b.hi);
         let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
@@ -531,7 +689,7 @@ pub fn div_rem_both_pair(
                     rem: FreshPair::settled(I64PairExpr::zero()),
                 };
             }
-            if !signed && bhi == 0 && (blo as u32).is_power_of_two() {
+            if (!signed || a.hi.is_zero()) && bhi == 0 && (blo as u32).is_power_of_two() {
                 let b_u32 = blo as u32;
                 let a = a.materialize(cx, stmts);
                 let q = shr_pair(
@@ -640,7 +798,7 @@ pub fn div_rem_both_pair(
             }
         }
     }
-    if !signed && a.hi.is_zero() && b.hi.is_zero() {
+    if a.hi.is_zero() && b.hi.is_zero() {
         discard_i32_effect(stmts, a.hi);
         discard_i32_effect(stmts, b.hi);
         let u = materialize(cx, stmts, a.lo.into_u32_expr());
@@ -707,24 +865,24 @@ fn direct_bigint_cmp_operands(
     a: &I64PairExpr,
     b: &I64PairExpr,
 ) -> Option<(Expr, Expr)> {
-    if cx.env.i64_analysis.has_cross_sign_i64_cast {
-        return None;
-    }
+    let taint = &cx.env.i64_analysis.cross_sign_i64;
     match (a.as_unpacked_bigint(), b.as_unpacked_bigint()) {
-        (Some(ax), Some(bx)) => Some((ax.clone(), bx.clone())),
-        (Some(ax), None) => b.const_u64().map(|bv| {
+        (Some(ax), Some(bx)) if taint.is_safe_bigint_expr(ax) && taint.is_safe_bigint_expr(bx) => {
+            Some((ax.clone(), bx.clone()))
+        }
+        (Some(ax), None) if taint.is_safe_bigint_expr(ax) => b.const_u64().map(|bv| {
             (
                 ax.clone(),
                 value::wide_int_literal(signed, 64, u128::from(bv)),
             )
         }),
-        (None, Some(bx)) => a.const_u64().map(|av| {
+        (None, Some(bx)) if taint.is_safe_bigint_expr(bx) => a.const_u64().map(|av| {
             (
                 value::wide_int_literal(signed, 64, u128::from(av)),
                 bx.clone(),
             )
         }),
-        (None, None) => None,
+        _ => None,
     }
 }
 
@@ -804,8 +962,6 @@ pub fn cmp_pair(
         );
     }
 
-    let ah = a.hi.materialize(cx, stmts);
-    let bh = b.hi.materialize(cx, stmts);
     let js_ord = match op {
         BinaryOp::Lt => JsBinOp::Lt,
         BinaryOp::Le => JsBinOp::Le,
@@ -813,6 +969,38 @@ pub fn cmp_pair(
         BinaryOp::Ge => JsBinOp::Ge,
         _ => unreachable!(),
     };
+    let cmp_lo = |a_lo: Int32Expr, b_lo: Int32Expr| -> Expr {
+        if syntactic_u31_max(a_lo.as_expr()).is_some()
+            && syntactic_u31_max(b_lo.as_expr()).is_some()
+        {
+            jsast::binary(js_ord, a_lo.into_expr(), b_lo.into_expr())
+        } else {
+            jsast::binary(js_ord, a_lo.into_u32_expr(), b_lo.into_u32_expr())
+        }
+    };
+    if let (Some(ah_c), Some(bh_c)) = (a.hi.const_val(), b.hi.const_val()) {
+        discard_i32_effect(stmts, a.hi);
+        discard_i32_effect(stmts, b.hi);
+        if ah_c == bh_c {
+            return cmp_lo(a.lo, b.lo);
+        }
+        discard_i32_effect(stmts, a.lo);
+        discard_i32_effect(stmts, b.lo);
+        let less_than = if signed {
+            ah_c < bh_c
+        } else {
+            (ah_c as u32) < (bh_c as u32)
+        };
+        let res = match op {
+            BinaryOp::Lt | BinaryOp::Le => less_than,
+            BinaryOp::Gt | BinaryOp::Ge => !less_than,
+            _ => unreachable!(),
+        };
+        return jsast::boolean(res);
+    }
+
+    let ah = a.hi.materialize(cx, stmts);
+    let bh = b.hi.materialize(cx, stmts);
     let hi_strict = match op {
         BinaryOp::Lt | BinaryOp::Le => JsBinOp::Lt,
         BinaryOp::Gt | BinaryOp::Ge => JsBinOp::Gt,
@@ -828,7 +1016,7 @@ pub fn cmp_pair(
     } else {
         jsast::binary(hi_strict, ah.into_u32_expr(), bh.into_u32_expr())
     };
-    let lo_cmp = jsast::binary(js_ord, a.lo.into_u32_expr(), b.lo.into_u32_expr());
+    let lo_cmp = cmp_lo(a.lo, b.lo);
     jsast::cond(hi_eq, hi_cmp, lo_cmp)
 }
 
@@ -863,6 +1051,38 @@ pub fn three_way_ordering(
             jsast::binary(JsBinOp::Lt, lhs_big.clone(), rhs_big.clone()),
             less,
             jsast::cond(jsast::binary(JsBinOp::Gt, lhs_big, rhs_big), greater, equal),
+        );
+    }
+    if let (Some(ah_c), Some(bh_c)) = (a.hi.const_val(), b.hi.const_val()) {
+        discard_i32_effect(stmts, a.hi);
+        discard_i32_effect(stmts, b.hi);
+        if ah_c != bh_c {
+            discard_i32_effect(stmts, a.lo);
+            discard_i32_effect(stmts, b.lo);
+            let less_than = if signed {
+                ah_c < bh_c
+            } else {
+                (ah_c as u32) < (bh_c as u32)
+            };
+            return if less_than { less } else { greater };
+        }
+        let al = a.lo.materialize(cx, stmts);
+        let bl = b.lo.materialize(cx, stmts);
+        let lo_lt = if syntactic_u31_max(al.as_expr()).is_some()
+            && syntactic_u31_max(bl.as_expr()).is_some()
+        {
+            jsast::binary(JsBinOp::Lt, al.as_expr().clone(), bl.as_expr().clone())
+        } else {
+            jsast::binary(
+                JsBinOp::Lt,
+                al.clone().into_u32_expr(),
+                bl.clone().into_u32_expr(),
+            )
+        };
+        return jsast::cond(
+            jsast::binary(JsBinOp::StrictNe, al.into_expr(), bl.into_expr()),
+            jsast::cond(lo_lt, less, greater),
+            equal,
         );
     }
     let a = a.materialize(cx, stmts);

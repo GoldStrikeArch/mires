@@ -1499,6 +1499,36 @@ impl<'m> InternsPool<'m> {
         self.universes.get(&uk)
     }
 
+    /// Whether `uk` already has a promoted mutable universe in this pool.
+    pub(super) fn has_universe(&self, uk: InternsKey<'m>) -> bool {
+        self.universes.contains_key(&uk)
+    }
+
+    /// Returns a mutable reference to `uk`'s pooled [`Interns`], cloning `base` on first promotion.
+    pub(super) fn get_or_clone_universe_mut(
+        &mut self,
+        uk: InternsKey<'m>,
+        base: &Interns,
+    ) -> &mut Interns {
+        self.universes.entry(uk).or_insert_with(|| base.clone())
+    }
+
+    /// Rolls back `uk`'s pooled [`Interns`] to `mark` (used when a speculative probe declines).
+    pub(super) fn rollback_universe(
+        &mut self,
+        uk: InternsKey<'m>,
+        mark: mires_object::jir::interns::FullInternsCheckpoint,
+    ) {
+        if let Some(u) = self.universes.get_mut(&uk) {
+            u.rollback_full(mark, &[]);
+        }
+    }
+
+    /// Removes a freshly promoted universe entry when its first speculative probe declines.
+    pub(super) fn remove_universe_on_rollback(&mut self, uk: InternsKey<'m>) {
+        self.universes.remove(&uk);
+    }
+
     /// Returns the active `Interns` for `meta` (its pooled mutable universe if promoted, else its
     /// own borrowed/owned table).
     pub(crate) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns

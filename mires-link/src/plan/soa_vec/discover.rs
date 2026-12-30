@@ -731,7 +731,7 @@ pub(super) fn is_coinductively_drop_free(
         }
         if desc.candidate() == RepresentationCandidate::Vec {
             if desc.allocator() == AllocatorIdentity::Global
-                && !heap.non_rc_raw_alloc_reachable()
+                && heap.type_is_free_of_non_rc_raw_alloc(types, cur)
                 && heap.is_native_vec_ty(types, cur)
             {
                 let TypeKind::Adt { args, .. } = &desc.kind else {
@@ -748,7 +748,7 @@ pub(super) fn is_coinductively_drop_free(
         if desc.candidate() == RepresentationCandidate::Box {
             if desc.allocator() == AllocatorIdentity::Global
                 && heap.typed_heap_enabled()
-                && !heap.non_rc_raw_alloc_reachable()
+                && heap.type_is_free_of_non_rc_raw_alloc(types, cur)
             {
                 let TypeKind::Adt { args, .. } = &desc.kind else {
                     return false;
@@ -2449,7 +2449,7 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
                     .iter()
                     .map(|&(name, _, _, _)| {
                         d.exact_of(name)
-                            .map(|fh| combine_hash(b"mires.soa.fn.v1\0", fh, env_hash))
+                            .map(|fh| combine_hash(b"mires.soa.fn.v2\0", fh, env_hash))
                     })
                     .collect();
                 let probe_keys: Vec<Hash128> = keys.iter().copied().flatten().collect();
@@ -3099,6 +3099,9 @@ pub(super) fn extract_candidate_shape_with_pod_flat(
     noop_drop_dyn_principals: &BTreeSet<DefinitionId>,
 ) -> Option<CandidateShape> {
     if pod_flat.is_some_and(|pf| pf.contains(types, elem_ty)) {
+        return None;
+    }
+    if heap.ptr_world().is_some() && !heap.type_is_free_of_non_rc_raw_alloc(types, elem_ty) {
         return None;
     }
     let desc = types.get(elem_ty)?;

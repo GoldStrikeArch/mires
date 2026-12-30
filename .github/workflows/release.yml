@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_ci_check:
+        description: "Skip checking that the CI workflow passed on this commit (workflow_dispatch dry-runs only)."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -23,6 +28,64 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-ci:
+    name: verify-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify CI passed for commit
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_ci_check == true) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 3600 ))
+          while true; do
+            state=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&per_page=20" \
+              --jq '
+                (.workflow_runs // [])
+                | map(select(.event != "schedule"))
+                | sort_by(.run_number)
+                | last
+                | if . == null then "missing"
+                  elif .status != "completed" then "pending:\(.status):\(.html_url)"
+                  else "\(.conclusion):\(.html_url)"
+                  end
+              ')
+            case "${state}" in
+              success:*)
+                echo "CI succeeded for ${COMMIT_SHA}: ${state#success:}"
+                exit 0
+                ;;
+              pending:*)
+                if [ "$(date +%s)" -ge "${deadline}" ]; then
+                  echo "::error::Timed out waiting for CI on ${COMMIT_SHA} (${state#pending:})" >&2
+                  exit 1
+                fi
+                echo "Waiting for CI on ${COMMIT_SHA} (${state#pending:})..."
+                sleep 30
+                ;;
+              missing)
+                if [ "$(date +%s)" -ge "${deadline}" ]; then
+                  echo "::error::No CI workflow run found for ${COMMIT_SHA}; refusing to release untested commit" >&2
+                  exit 1
+                fi
+                echo "Waiting for CI run to appear for ${COMMIT_SHA}..."
+                sleep 15
+                ;;
+              *)
+                echo "::error::Refusing to release ${COMMIT_SHA}: latest CI run did not succeed (${state})" >&2
+                exit 1
+                ;;
+            esac
+          done
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -234,7 +297,7 @@ jobs:
 
   publish:
     name: publish
-    needs: build
+    needs: [verify-ci, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

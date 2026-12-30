@@ -395,7 +395,7 @@ impl<K> Iterator for Drain<'_, K> {
 
     #[inline]
     fn next(&mut self) -> Option<K> {
-        self.iter.next().map(|(k, _)| k)
+        self.iter.next_key()
     }
 
     #[inline]

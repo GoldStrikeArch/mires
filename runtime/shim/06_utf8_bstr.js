@@ -522,6 +522,10 @@ globalThis.__rt.bstr_copy_to = (s, so, dst, n) => {
 
 globalThis.__rt.bytes_is_ascii = (s) => {
   const buf = s.$b;
+  if (typeof buf === "string") {
+    for (let i = s.$o, end = s.$o + s.$l; i < end; i++) if (buf.charCodeAt(i) >= 128) return false;
+    return true;
+  }
   for (let i = s.$o, end = s.$o + s.$l; i < end; i++) if (!(buf[i] < 128)) return false;
   return true;
 };
@@ -2375,11 +2379,25 @@ globalThis.__rt.hstr_to_well_formed = (s) => {
 const _hstr_has_twf_u = typeof "".toWellFormed === "function";
 
 globalThis.__rt.ustr_reverse = (s, start, end) => {
-  if (end - start <= 1) return s;
-  let mid = "";
-  for (let i = end - 1; i >= start; i--) {
-    mid += s.charAt(i);
+  const len = end - start;
+  if (len <= 1) return s;
+  if (_ustr_rev_buf === null) _ustr_rev_buf = new Uint16Array(1024);
+  const buf = _ustr_rev_buf;
+  let mid;
+  if (len <= 1024) {
+    for (let i = 0; i < len; i++) buf[i] = s.charCodeAt(end - 1 - i);
+    mid = String.fromCharCode.apply(null, buf.subarray(0, len));
+  } else {
+    const parts = [];
+    for (let at = end; at > start; at -= 1024) {
+      const lo = at - 1024 > start ? at - 1024 : start;
+      const m = at - lo;
+      for (let i = 0; i < m; i++) buf[i] = s.charCodeAt(at - 1 - i);
+      parts.push(String.fromCharCode.apply(null, buf.subarray(0, m)));
+    }
+    mid = parts.join("");
   }
   return (start > 0 ? s.slice(0, start) : "") + mid + (end < s.length ? s.slice(end) : "");
 };
+let _ustr_rev_buf = null;
 

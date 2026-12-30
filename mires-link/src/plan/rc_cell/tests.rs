@@ -4267,8 +4267,10 @@ fn rc_ptr_eq_commits_unique_identity_sized_payloads_and_declines_shared_ones() {
         .map(jsast::stmt_to_string)
         .collect();
     assert!(
-        slice_peq_js.contains("===") && !slice_peq_js.contains(".$b"),
-        "Rc<[u32]>::ptr_eq must compare fat-slice JS object identity with strict `===` (not `.$b`): {slice_peq_js}"
+        slice_peq_js.contains("$ra === $rb")
+            && slice_peq_js.contains("$ra.$l > 0")
+            && slice_peq_js.contains("$ra.$b === $rb.$b"),
+        "Rc<[u32]>::ptr_eq must compare fat-slice JS object identity with strict `===` plus non-empty buffer/offset/len equality for coerced arrays: {slice_peq_js}"
     );
 }
 
@@ -37009,5 +37011,954 @@ fn wave9c_interprocedural_dom_nodelist_param_prov_positive_and_fail_closed() {
     assert!(
         !run(Mode::NegativeAddressTakenHelper),
         "SOUNDNESS: address-taken helper coerced to FnPtr MUST fail closed"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Wave 2A fat-slice Rc<[T; N]> -> Rc<[T]> with Rc::ptr_eq commit, empty/coerced JS identity semantics, and FromBox fail-closed"
+)]
+fn wave2a_rcfree_fat_slice_array_coercion_with_ptr_eq_positive_and_fail_closed() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        PositiveArrayToSliceWithPtrEq,
+        NegativeFromBoxCombinedWithPtrEq,
+    }
+
+    let run = |mode: Mode| -> (bool, bool, Option<String>) {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let arr_ty = TypeId(4);
+        let slice_ty = TypeId(5);
+        let box_slice_ty = TypeId(6);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Tuple(vec![]),
+            0,
+            false,
+            DropKind::None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(2, TypeKind::Bool, 1, false, DropKind::None));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Array {
+                element: u32_ty,
+                length: 2,
+            },
+            8,
+            true,
+            DropKind::None,
+        ));
+        let mut slice_desc = mk_desc(5, TypeKind::Slice(u32_ty), 0, true, DropKind::None);
+        slice_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap());
+        interns.types.insert(slice_desc);
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 600,
+                },
+                args: vec![slice_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            8,
+            false,
+            DropKind::Own,
+        ));
+
+        let rc_arr = mk_rc_ty(&mut interns, 10, arr_ty);
+        let rc_arr_ref = mk_ref(&mut interns, 11, rc_arr, false);
+        let rc_arr_mut = mk_ref(&mut interns, 12, rc_arr, true);
+        let rc_slice = mk_rc_ty(&mut interns, 13, slice_ty);
+        let rc_slice_ref = mk_ref(&mut interns, 14, rc_slice, false);
+        let rc_slice_mut = mk_ref(&mut interns, 15, rc_slice, true);
+        let slice_ref = mk_ref(&mut interns, 16, slice_ty, false);
+
+        let d_arr_new = mk_direct_ref(&mut interns, "rc_arr_new", 101);
+        let d_arr_clone = mk_direct_ref(&mut interns, "rc_arr_clone", 102);
+        let _d_arr_drop = mk_direct_ref(&mut interns, "rc_arr_dg", 103);
+        let d_slice_deref = mk_direct_ref(&mut interns, "rc_slice_deref", 104);
+        let d_slice_ptr_eq = mk_direct_ref(&mut interns, "rc_slice_ptr_eq", 105);
+        let d_slice_drop = mk_direct_ref(&mut interns, "rc_slice_dg", 106);
+        let d_slice_from_box = mk_direct_ref(&mut interns, "rc_slice_from_box", 107);
+
+        let entry_sig = mk_sig(vec![arr_ty, box_slice_ty], bool_ty, false);
+        let mut eb = FuncBuilder::new(mk_item_id(1), entry_sig.clone());
+        let e = FuncBuilder::ENTRY;
+        let p_arr = eb.param(arr_ty, O);
+        let p_box = eb.param(box_slice_ty, O);
+
+        let ra1 = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_arr_new.item,
+                    link_name: d_arr_new.link_name,
+                },
+                args: vec![p_arr],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcNew),
+            },
+            rc_arr,
+            O,
+        );
+        let ra1_ref = eb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(ra1),
+                path: vec![],
+                mutable: false,
+            },
+            rc_arr_ref,
+            O,
+        );
+        let ra2 = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_arr_clone.item,
+                    link_name: d_arr_clone.link_name,
+                },
+                args: vec![ra1_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            rc_arr,
+            O,
+        );
+        // Coerce BOTH clones of `Rc<[u32; 2]>` separately to `Rc<[u32]>`.
+        let rs1 = eb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: ra1,
+                from: rc_arr,
+                to: rc_slice,
+            },
+            rc_slice,
+            O,
+        );
+        let rs2 = eb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: ra2,
+                from: rc_arr,
+                to: rc_slice,
+            },
+            rc_slice,
+            O,
+        );
+        let rs1_ref = eb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(rs1),
+                path: vec![],
+                mutable: false,
+            },
+            rc_slice_ref,
+            O,
+        );
+        let rs2_ref = eb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(rs2),
+                path: vec![],
+                mutable: false,
+            },
+            rc_slice_ref,
+            O,
+        );
+        let _sl = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_slice_deref.item,
+                    link_name: d_slice_deref.link_name,
+                },
+                args: vec![rs1_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            slice_ref,
+            O,
+        );
+        let eq = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_slice_ptr_eq.item,
+                    link_name: d_slice_ptr_eq.link_name,
+                },
+                args: vec![rs1_ref, rs2_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcPtrEq),
+            },
+            bool_ty,
+            O,
+        );
+        if matches!(mode, Mode::NegativeFromBoxCombinedWithPtrEq) {
+            let r_box = eb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_slice_from_box.item,
+                        link_name: d_slice_from_box.link_name,
+                    },
+                    args: vec![p_box],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcFromBox),
+                },
+                rc_slice,
+                O,
+            );
+            eb.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Value(r_box),
+                    path: vec![],
+                    glue: DropGlue::Direct(d_slice_drop),
+                },
+                O,
+            );
+        }
+        eb.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Value(rs1),
+                path: vec![],
+                glue: DropGlue::Direct(d_slice_drop),
+            },
+            O,
+        );
+        eb.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Value(rs2),
+                path: vec![],
+                glue: DropGlue::Direct(d_slice_drop),
+            },
+            O,
+        );
+        eb.terminate(e, RTerm::Return(Some(eq)));
+
+        let mut entry_refs = vec![
+            "rc_arr_new",
+            "rc_arr_clone",
+            "rc_arr_dg",
+            "rc_slice_deref",
+            "rc_slice_ptr_eq",
+            "rc_slice_dg",
+        ];
+        if matches!(mode, Mode::NegativeFromBoxCombinedWithPtrEq) {
+            entry_refs.push("rc_slice_from_box");
+        }
+        let mut items = vec![
+            mk_item(
+                "entry",
+                1,
+                &interns,
+                BodySemantic::Ordinary,
+                entry_sig,
+                entry_refs,
+                true,
+            ),
+            mk_item(
+                "rc_arr_new",
+                101,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcNew),
+                mk_sig(vec![arr_ty], rc_arr, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_arr_clone",
+                102,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcClone),
+                mk_sig(vec![rc_arr_ref], rc_arr, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_arr_dg",
+                103,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_arr,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_arr_mut], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_slice_deref",
+                104,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcDeref),
+                mk_sig(vec![rc_slice_ref], slice_ref, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_slice_ptr_eq",
+                105,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcPtrEq),
+                mk_sig(vec![rc_slice_ref, rc_slice_ref], bool_ty, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_slice_dg",
+                106,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_slice,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_slice_mut], unit, false),
+                vec![],
+                false,
+            ),
+        ];
+        if matches!(mode, Mode::NegativeFromBoxCombinedWithPtrEq) {
+            items.push(mk_item(
+                "rc_slice_from_box",
+                107,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromBox),
+                mk_sig(vec![box_slice_ty], rc_slice, false),
+                vec![],
+                false,
+            ));
+        }
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::from("entry"), Ok(eb.finish()));
+
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let drop_glue = DropGlueIndex::default();
+        let heap = HeapPlan::default()
+            .with_native_vec(true)
+            .with_native_string(true)
+            .with_fat_str(false);
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+        let mut outcome = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx, true, &mut outcome);
+        let peq_js = outcome
+            .bodies
+            .get(&JsName::from("rc_slice_ptr_eq"))
+            .map(|body| {
+                let fn_stmt = jsast::Stmt::FunctionDecl {
+                    name: "rc_slice_ptr_eq".to_owned(),
+                    params: body.parameters.clone(),
+                    body: body.statements.clone(),
+                };
+                jsast::stmt_to_string(&fn_stmt)
+            });
+        (
+            outcome.committed_rcfree_types.contains(&rc_arr),
+            outcome.committed_rcfree_types.contains(&rc_slice),
+            peq_js,
+        )
+    };
+
+    let (arr_ok, slice_ok, peq_js) = run(Mode::PositiveArrayToSliceWithPtrEq);
+    assert!(
+        arr_ok && slice_ok,
+        "Rc<[u32; 2]> -> Rc<[u32]> with Rc::ptr_eq MUST commit BOTH to rcfree (arr={arr_ok}, slice={slice_ok})"
+    );
+    let peq_js = peq_js.expect("rc_slice_ptr_eq native body committed");
+    assert!(
+        peq_js.contains("$ra") && peq_js.contains("$rb") && peq_js.contains("$l > 0"),
+        "fat-slice rcfree ptr_eq must bind temps and gate $b/$o/$l comparison on $l > 0:\n{peq_js}"
+    );
+    // Execute generated JS in Node to verify all 4 identity cases:
+    // 1. Cloned empty slice sharing `_nv_ea` -> true
+    // 2. Two distinct empty slices sharing `_nv_ea` -> false
+    // 3. Separately coerced clones of the same non-empty `Rc<[u32; 2]>` -> true
+    // 4. Two distinct non-empty `Rc<[u32; 2]>` allocations -> false
+    let script = format!(
+        "{peq_js}\n\
+         const _nv_ea = [];\n\
+         const e1 = {{ ptr: {{ $b: _nv_ea, $o: 0, $l: 0 }} }};\n\
+         const e2 = {{ ptr: {{ $b: _nv_ea, $o: 0, $l: 0 }} }};\n\
+         if (!rc_slice_ptr_eq(e1, e1)) throw new Error('cloned empty slice must compare equal');\n\
+         if (rc_slice_ptr_eq(e1, e2)) throw new Error('distinct empty slices must compare unequal');\n\
+         const a = [1, 2]; const b = [1, 2];\n\
+         const w1 = {{ ptr: {{ $b: a, $o: 0, $l: 2 }} }};\n\
+         const w2 = {{ ptr: {{ $b: a, $o: 0, $l: 2 }} }};\n\
+         const w3 = {{ ptr: {{ $b: b, $o: 0, $l: 2 }} }};\n\
+         if (!rc_slice_ptr_eq(w1, w2)) throw new Error('separately coerced clones of same array must compare equal');\n\
+         if (rc_slice_ptr_eq(w1, w3)) throw new Error('distinct arrays must compare unequal');\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node execution");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let (neg_arr, neg_slice, _) = run(Mode::NegativeFromBoxCombinedWithPtrEq);
+    assert!(
+        !neg_arr && !neg_slice,
+        "SOUNDNESS: Rc<[u32]> combining FromBox with PtrEq MUST fail closed on both coupled types"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Wave 2A unreachable Weak::drop pruning and constant-0 Rc::weak_count on Rc<dyn Fn>, plus fail-closed live Weak construction"
+)]
+fn wave2a_rcfree_prunes_unreachable_weak_drop_and_constant_zero_weak_count_and_fails_closed() {
+    use crate::analysis::heap::HeapPlanExt;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        PositiveDeadWeakDropAndZeroWeakCount,
+        NegativeLiveWeakNewOnDyn,
+        NegativeLiveDowngradeOnConcreteCoercedToDyn,
+    }
+
+    let run = |mode: Mode| -> (bool, bool, Option<String>) {
+        let mut interns = Interns::new();
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_strong = interns.intern_str("strong");
+        let s_weak = interns.intern_str("weak");
+        let s_value = interns.intern_str("value");
+        let s_weak_name = interns.intern_str("Weak");
+        let s_ptr = interns.intern_str("ptr");
+        let s_alloc = interns.intern_str("alloc");
+        let s_global = interns.intern_str("Global");
+
+        let trait_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 0xAA01,
+        };
+        let clos_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 0xBB01,
+        };
+        let unit = TypeId(1);
+        let usize_ty = TypeId(2);
+        let global_alloc = TypeId(3);
+        let clos_ty = TypeId(4);
+        let dyn_fn = TypeId(5);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Tuple(vec![]),
+            0,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 300,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            0,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Closure {
+                def: clos_def,
+                upvars: vec![usize_ty],
+                fn_pointer_shim: None,
+            },
+            4,
+            true,
+            DropKind::None,
+        ));
+        let mut dyn_desc = mk_desc(
+            5,
+            TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: vec![],
+            },
+            0,
+            true,
+            DropKind::Own,
+        );
+        dyn_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
+            .with_drop(DropKind::Own);
+        interns.types.insert(dyn_desc);
+
+        let mk_weak_ty = |interns: &mut Interns, base_id: u128, pointee: TypeId| -> TypeId {
+            let inner_ty = TypeId(base_id);
+            let raw_inner_ty = TypeId(base_id + 1);
+            let weak_ty = TypeId(base_id + 2);
+            interns.types.insert(mk_desc(
+                base_id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: base_id as u64,
+                    },
+                    args: vec![pointee],
+                    abi: NominalAbi::C,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_strong),
+                                ty: usize_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_weak),
+                                ty: usize_ty,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_value),
+                                ty: pointee,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                16,
+                true,
+                DropKind::Structural,
+            ));
+            interns.types.insert(mk_desc(
+                base_id + 1,
+                TypeKind::RawPointer {
+                    pointee: inner_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+                DropKind::None,
+            ));
+            interns.types.insert(mk_desc(
+                base_id + 2,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: (base_id + 2) as u64,
+                    },
+                    args: vec![pointee, global_alloc],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_weak_name,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr),
+                                ty: raw_inner_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_alloc),
+                                ty: global_alloc,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                8,
+                true,
+                DropKind::Own,
+            ));
+            weak_ty
+        };
+
+        let rc_clos = mk_rc_ty(&mut interns, 10, clos_ty);
+        let rc_clos_ref = mk_ref(&mut interns, 11, rc_clos, false);
+        let rc_dyn = mk_rc_ty(&mut interns, 12, dyn_fn);
+        let rc_dyn_ref = mk_ref(&mut interns, 13, rc_dyn, false);
+        let rc_dyn_mut = mk_ref(&mut interns, 14, rc_dyn, true);
+        let dyn_ref = mk_ref(&mut interns, 15, dyn_fn, false);
+        let weak_dyn = mk_weak_ty(&mut interns, 20, dyn_fn); // 20, 21, 22
+        let weak_dyn_mut = mk_ref(&mut interns, 23, weak_dyn, true);
+        let weak_clos = mk_weak_ty(&mut interns, 30, clos_ty); // 30, 31, 32
+
+        let d_clos_new = mk_direct_ref(&mut interns, "rc_clos_new", 101);
+        let d_dyn_deref = mk_direct_ref(&mut interns, "rc_dyn_deref", 102);
+        let d_dyn_dg = mk_direct_ref(&mut interns, "rc_dyn_dg", 103);
+        let d_dyn_weak_count = mk_direct_ref(&mut interns, "rc_dyn_weak_count", 104);
+        let d_weak_dyn_drop = mk_direct_ref(&mut interns, "weak_dyn_drop", 105);
+        let d_weak_dyn_new = mk_direct_ref(&mut interns, "weak_dyn_new", 106);
+        let d_clos_downgrade = mk_direct_ref(&mut interns, "rc_clos_downgrade", 107);
+        let d_dead_helper = mk_direct_ref(&mut interns, "dead_weak_drop_helper", 201);
+
+        // Helper taking `&mut Weak<dyn Fn>` and invoking `NativeWeakDrop`: reachable in the call
+        // graph (e.g. via a generic drop glue) even when no `Weak<dyn Fn>` is ever constructed.
+        let dead_helper_sig = mk_sig(vec![weak_dyn_mut], unit, false);
+        let mut dhb = FuncBuilder::new(d_dead_helper.item, dead_helper_sig.clone());
+        let p_wm = dhb.param(weak_dyn_mut, O);
+        dhb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_weak_dyn_drop.item,
+                    link_name: d_weak_dyn_drop.link_name,
+                },
+                args: vec![p_wm],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
+            },
+            O,
+        );
+        dhb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let entry_sig = mk_sig(vec![clos_ty], usize_ty, false);
+        let mut eb = FuncBuilder::new(mk_item_id(1), entry_sig.clone());
+        let e = FuncBuilder::ENTRY;
+        let p_clos = eb.param(clos_ty, O);
+        let rc_c = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_clos_new.item,
+                    link_name: d_clos_new.link_name,
+                },
+                args: vec![p_clos],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcNew),
+            },
+            rc_clos,
+            O,
+        );
+        if matches!(mode, Mode::NegativeLiveDowngradeOnConcreteCoercedToDyn) {
+            let rc_c_ref = eb.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(rc_c),
+                    path: vec![],
+                    mutable: false,
+                },
+                rc_clos_ref,
+                O,
+            );
+            let _w_c = eb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_clos_downgrade.item,
+                        link_name: d_clos_downgrade.link_name,
+                    },
+                    args: vec![rc_c_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                },
+                weak_clos,
+                O,
+            );
+        }
+        let rc_d = eb.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: rc_c,
+                from: rc_clos,
+                to: rc_dyn,
+            },
+            rc_dyn,
+            O,
+        );
+        let rc_d_ref = eb.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(rc_d),
+                path: vec![],
+                mutable: false,
+            },
+            rc_dyn_ref,
+            O,
+        );
+        let _dref = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_dyn_deref.item,
+                    link_name: d_dyn_deref.link_name,
+                },
+                args: vec![rc_d_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            dyn_ref,
+            O,
+        );
+        let wc = eb.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_dyn_weak_count.item,
+                    link_name: d_dyn_weak_count.link_name,
+                },
+                args: vec![rc_d_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcWeakCount),
+            },
+            usize_ty,
+            O,
+        );
+        if matches!(mode, Mode::NegativeLiveWeakNewOnDyn) {
+            let _w_d = eb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_weak_dyn_new.item,
+                        link_name: d_weak_dyn_new.link_name,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakNew),
+                },
+                weak_dyn,
+                O,
+            );
+        }
+        eb.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Value(rc_d),
+                path: vec![],
+                glue: DropGlue::Direct(d_dyn_dg),
+            },
+            O,
+        );
+        eb.terminate(e, RTerm::Return(Some(wc)));
+
+        let mut entry_refs = vec![
+            "rc_clos_new",
+            "rc_dyn_deref",
+            "rc_dyn_dg",
+            "rc_dyn_weak_count",
+            "dead_weak_drop_helper",
+        ];
+        if matches!(mode, Mode::NegativeLiveWeakNewOnDyn) {
+            entry_refs.push("weak_dyn_new");
+        }
+        if matches!(mode, Mode::NegativeLiveDowngradeOnConcreteCoercedToDyn) {
+            entry_refs.push("rc_clos_downgrade");
+        }
+        let mut items = vec![
+            mk_item(
+                "entry",
+                1,
+                &interns,
+                BodySemantic::Ordinary,
+                entry_sig,
+                entry_refs,
+                true,
+            ),
+            mk_item(
+                "dead_weak_drop_helper",
+                201,
+                &interns,
+                BodySemantic::Ordinary,
+                dead_helper_sig,
+                vec!["weak_dyn_drop"],
+                false,
+            ),
+            mk_item(
+                "rc_clos_new",
+                101,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcNew),
+                mk_sig(vec![clos_ty], rc_clos, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_dyn_deref",
+                102,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcDeref),
+                mk_sig(vec![rc_dyn_ref], dyn_ref, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_dyn_dg",
+                103,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_dyn,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_dyn_mut], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_dyn_weak_count",
+                104,
+                &interns,
+                BodySemantic::Standard(StandardOperation::NativeRcWeakCount),
+                mk_sig(vec![rc_dyn_ref], usize_ty, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "weak_dyn_drop",
+                105,
+                &interns,
+                BodySemantic::Standard(StandardOperation::NativeWeakDrop),
+                mk_sig(vec![weak_dyn_mut], unit, false),
+                vec![],
+                false,
+            ),
+        ];
+        if matches!(mode, Mode::NegativeLiveWeakNewOnDyn) {
+            items.push(mk_item(
+                "weak_dyn_new",
+                106,
+                &interns,
+                BodySemantic::Standard(StandardOperation::NativeWeakNew),
+                mk_sig(vec![], weak_dyn, false),
+                vec![],
+                false,
+            ));
+        }
+        if matches!(mode, Mode::NegativeLiveDowngradeOnConcreteCoercedToDyn) {
+            items.push(mk_item(
+                "rc_clos_downgrade",
+                107,
+                &interns,
+                BodySemantic::Standard(StandardOperation::NativeRcDowngrade),
+                mk_sig(vec![rc_clos_ref], weak_clos, false),
+                vec![],
+                false,
+            ));
+        }
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::from("entry"), Ok(eb.finish()));
+        funcs.insert(JsName::from("dead_weak_drop_helper"), Ok(dhb.finish()));
+
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let drop_glue = DropGlueIndex::default();
+        let mut heap = HeapPlan::test_unregistered();
+        heap.set_ext(HeapPlanExt {
+            noop_drop_dyn_principals: BTreeSet::from([trait_def]),
+            ..HeapPlanExt::default()
+        });
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+        let mut outcome = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx, true, &mut outcome);
+        let wc_js = outcome
+            .bodies
+            .get(&JsName::from("rc_dyn_weak_count"))
+            .map(|body| {
+                jsast::stmt_to_string(&jsast::Stmt::FunctionDecl {
+                    name: "rc_dyn_weak_count".to_owned(),
+                    params: body.parameters.clone(),
+                    body: body.statements.clone(),
+                })
+            });
+        (
+            outcome.committed_rcfree_types.contains(&rc_clos),
+            outcome.committed_rcfree_types.contains(&rc_dyn),
+            wc_js,
+        )
+    };
+
+    let (pos_clos, pos_dyn, pos_wc_js) = run(Mode::PositiveDeadWeakDropAndZeroWeakCount);
+    assert!(
+        pos_clos && pos_dyn,
+        "Rc<Closure> and Rc<dyn Fn> MUST commit rcfree when Weak is never constructed (dead Weak::drop + constant-0 weak_count)"
+    );
+    let wc_js = pos_wc_js.expect("rc_dyn_weak_count native body must commit");
+    assert!(
+        wc_js.contains("return 0;"),
+        "rcfree Rc::weak_count with zero constructed Weaks must emit return 0; got:\n{wc_js}"
+    );
+
+    let (neg_new_clos, neg_new_dyn, _) = run(Mode::NegativeLiveWeakNewOnDyn);
+    assert!(
+        !neg_new_clos && !neg_new_dyn,
+        "SOUNDNESS: reachable Weak::new on dyn Fn MUST fail closed and decline rcfree"
+    );
+
+    let (neg_dg_clos, neg_dg_dyn, _) = run(Mode::NegativeLiveDowngradeOnConcreteCoercedToDyn);
+    assert!(
+        !neg_dg_clos && !neg_dg_dyn,
+        "SOUNDNESS: reachable Rc::downgrade on concrete Rc coerced to Rc<dyn Fn> MUST fail closed"
     );
 }

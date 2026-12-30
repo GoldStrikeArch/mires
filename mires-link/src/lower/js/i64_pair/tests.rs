@@ -7962,6 +7962,188 @@ for (const v of [0, 1, 0x7fffffff, -0x80000000, -1]) {{
         );
         run_node("i64_pair_into_bigint_zero_hi_and_zero_lo", &script);
     }
+
+    #[test]
+    fn per_value_cross_sign_taint_preserves_unrelated_bigint_cmp_and_safe_int53_mul_fast_paths() {
+        const U64: TypeId = TypeId(0);
+        const I64: TypeId = TypeId(1);
+        const U16: TypeId = TypeId(2);
+        const U32: TypeId = TypeId(3);
+        const BOOL: TypeId = TypeId(4);
+
+        let mut interns = Interns::default();
+        interns.intern_type(int_desc(U64, false, 64, IntRepr::BigInt));
+        interns.intern_type(int_desc(I64, true, 64, IntRepr::BigInt));
+        interns.intern_type(int_desc(U16, false, 16, IntRepr::Number));
+        interns.intern_type(int_desc(U32, false, 32, IntRepr::Number));
+        interns.intern_type(base_desc(BOOL, TypeKind::Bool, 1));
+        let empty_flat = crate::plan::flat_i64_array::FlatI64ArrayPlan::default();
+
+        // 1. One cross-sign cast (`x_i64 as u64 == y_u64`) in the same function MUST NOT disable
+        //    direct BigInt comparison on unrelated untainted params (`a_u64 == b_u64`).
+        let mut b1 = FuncBuilder::new(item(960), sig(vec![I64, U64, U64, U64], BOOL));
+        let x_i64 = b1.param(I64, NO_ORIGIN);
+        let y_u64 = b1.param(U64, NO_ORIGIN);
+        let a_u64 = b1.param(U64, NO_ORIGIN);
+        let b_u64 = b1.param(U64, NO_ORIGIN);
+        let x_as_u64 = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: x_i64,
+                from: I64,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let cross_eq = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: x_as_u64,
+                r: y_u64,
+                ty: U64,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let clean_eq = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: a_u64,
+                r: b_u64,
+                ty: U64,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let both = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: cross_eq,
+                r: clean_eq,
+                ty: BOOL,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(both)));
+        let mixed =
+            lower_func_e2e_with_flat("mixed_cross_and_clean", b1.finish(), &interns, &empty_flat);
+        let mixed_js = jsast::stmt_to_string(&mixed.item.decl);
+        assert!(
+            mixed_js.contains("$v2 === $v3") || mixed_js.contains("$v2===$v3"),
+            "unrelated u64 params must still use direct BigInt === despite cross-sign cast elsewhere:\n{mixed_js}"
+        );
+
+        // 2. Widening `u16 as u64 * u16 as u64`: product <= (2^16-1)^2 < 2^32 -> single Math.imul,
+        //    zero `INV_2_32` / `0.5` / `HELPER_MUL`.
+        let mut b2 = FuncBuilder::new(item(961), sig(vec![U16, U16], U64));
+        let p_a = b2.param(U16, NO_ORIGIN);
+        let p_b = b2.param(U16, NO_ORIGIN);
+        let a64 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: p_a,
+                from: U16,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let b64 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: p_b,
+                from: U16,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let prod = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: a64,
+                r: b64,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(prod)));
+        let u16_mul = lower_func_e2e_with_flat("u16_mul_u64", b2.finish(), &interns, &empty_flat);
+        let u16_mul_js = jsast::stmt_to_string(&u16_mul.item.decl);
+        assert!(
+            !u16_mul_js.contains("2.3283064365386963e-10") && !u16_mul_js.contains(HELPER_MUL),
+            "u16*u16->u64 product fits in u32 and must emit zero hi-word f64 multiply:\n{u16_mul_js}"
+        );
+
+        // 3. Widening `u32 as u64 * u16 as u64`: product <= 2^48 < 2^53 (exact IEEE-754 safe int) ->
+        //    must avoid `+ 0.5` rounding bias and `HELPER_MUL`.
+        let mut b3 = FuncBuilder::new(item(962), sig(vec![U32, U16], U64));
+        let q_a = b3.param(U32, NO_ORIGIN);
+        let q_b = b3.param(U16, NO_ORIGIN);
+        let qa64 = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: q_a,
+                from: U32,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let qb64 = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: q_b,
+                from: U16,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let prod53 = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: qa64,
+                r: qb64,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b3.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(prod53)));
+        let safe53_mul =
+            lower_func_e2e_with_flat("u32_u16_mul_u64", b3.finish(), &interns, &empty_flat);
+        let safe53_mul_js = jsast::stmt_to_string(&safe53_mul.item.decl);
+        assert!(
+            !safe53_mul_js.contains("+ 0.5") && !safe53_mul_js.contains(HELPER_MUL),
+            "u32*u16->u64 fits in 53-bit safe int and must omit + 0.5 rounding:\n{safe53_mul_js}"
+        );
+
+        let script = format!(
+            r#"{mixed_js}
+{u16_mul_js}
+{safe53_mul_js}
+if (mixed_cross_and_clean(-1n, 18446744073709551615n, 42n, 42n) !== true) throw new Error("mixed true failed");
+if (mixed_cross_and_clean(-1n, 18446744073709551615n, 42n, 43n) !== false) throw new Error("mixed false failed");
+if (u16_mul_u64(65535, 65535) !== 4294836225n) throw new Error("u16_mul_u64 max failed");
+if (u32_u16_mul_u64(4294967295, 65535) !== 281470681677825n) throw new Error("u32_u16_mul_u64 max failed");
+"#
+        );
+        run_node("per_value_cross_sign_and_safe_int53_mul", &script);
+    }
 }
 
 #[test]

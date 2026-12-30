@@ -1,0 +1,62 @@
+mires: native slice::fill diagnostic hook for primitive Copy slices.
+
+1. `core/src/slice/specialize.rs`: route `SpecFill` for primitive 32-bit/float/bool/char
+   slices (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `usize`, `isize`, `f32`, `f64`, `bool`,
+   `char`) through a single `#[inline(never)] #[rustc_diagnostic_item = "mires_slice_fill"]`
+   helper `mires_slice_fill<T: Copy>` with a safe indexed loop fallback, allowing
+   `mires-link` to lower directly to native `buf.fill(val, off, off + len)` while
+   preserving exact fallback semantics for `_field_view`, byte views, and World-2 linear
+   slices.
+
+--- a/library/core/src/slice/specialize.rs
++++ b/library/core/src/slice/specialize.rs
+@@ -24,24 +24,31 @@
+     }
+ }
+ 
+-impl SpecFill<u8> for [u8] {
+-    fn spec_fill(&mut self, value: u8) {
+-        // SAFETY: The pointer is derived from a reference, so it's writable.
+-        unsafe {
+-            crate::intrinsics::write_bytes(self.as_mut_ptr(), value, self.len());
+-        }
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_slice_fill"]
++fn mires_slice_fill<T: Copy>(slice: &mut [T], value: T) {
++    let mut i = 0;
++    let len = slice.len();
++    while i < len {
++        // SAFETY: `i < len == slice.len()`.
++        unsafe { *slice.get_unchecked_mut(i) = value };
++        i += 1;
+     }
+ }
+ 
+-impl SpecFill<i8> for [i8] {
+-    fn spec_fill(&mut self, value: i8) {
+-        // SAFETY: The pointer is derived from a reference, so it's writable.
+-        unsafe {
+-            crate::intrinsics::write_bytes(self.as_mut_ptr(), value.cast_unsigned(), self.len());
++macro spec_fill_prim {
++    ($($type:ty)*) => {$(
++        impl SpecFill<$type> for [$type] {
++            #[inline]
++            fn spec_fill(&mut self, value: $type) {
++                mires_slice_fill(self, value);
++            }
+         }
+-    }
++    )*}
+ }
+ 
++spec_fill_prim! { u8 i8 u16 i16 u32 i32 usize isize f32 f64 bool char }
++
+ macro spec_fill_int {
+     ($($type:ty)*) => {$(
+         impl SpecFill<$type> for [$type] {
+@@ -67,4 +74,4 @@
+     )*}
+ }
+ 
+-spec_fill_int! { u16 i16 u32 i32 u64 i64 u128 i128 usize isize }
++spec_fill_int! { u64 i64 u128 i128 }

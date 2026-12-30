@@ -1195,4 +1195,192 @@ for profile in release-fast release-speed; do
 	echo "  PASS [ptrset $profile]: daemon incremental slot-overwrite HashSet<*const T> (1339 -> 1435)"
 done
 
+echo "==> Checking ThinLTO warm-cache NullNiche #[js_export] facade parity"
+niche_proj="$tmp/proj-niche-export"
+mkdir -p "$niche_proj/src"
+cp "$root/Cargo.lock" "$niche_proj/Cargo.lock"
+cat >"$niche_proj/Cargo.toml" <<EOF
+[package]
+name = "niche_app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+cat >"$niche_proj/src/detail.rs" <<'EOF'
+#[derive(Clone)]
+#[mires::js_export]
+pub struct Detail {
+    pub id: u32,
+    pub label: String,
+}
+
+#[mires::js_export(name = "inspect_detail")]
+pub fn inspect_detail(present: bool) -> Option<Detail> {
+    if present {
+        Some(Detail {
+            id: 7,
+            label: "ok".to_owned(),
+        })
+    } else {
+        None
+    }
+}
+EOF
+write_niche_lib() {
+	local rev="$1"
+	cat >"$niche_proj/src/lib.rs" <<EOF
+pub mod detail;
+
+#[mires::js_export(name = "bump_rev")]
+pub fn bump_rev() -> u32 {
+    ${rev}
+}
+EOF
+}
+
+for profile in release-fast release-speed release-size; do
+	t_nc="$tmp/target-niche-$profile"
+	c_nc="$tmp/cache-niche-$profile"
+	write_niche_lib 1
+	(
+		cd "$niche_proj"
+		MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DIR="$c_nc" "$cargo_mires" build \
+			--manifest-path "$niche_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_nc" \
+			--out-dir "$tmp/out-niche-$profile-v1" >/dev/null
+	)
+	# Warm full-hit rebuild AND warm partial-hit rebuild after editing another module.
+	(
+		cd "$niche_proj"
+		MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DIR="$c_nc" "$cargo_mires" build \
+			--manifest-path "$niche_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_nc" \
+			--out-dir "$tmp/out-niche-$profile-hit" >/dev/null
+	)
+	write_niche_lib 2
+	(
+		cd "$niche_proj"
+		MIRES_DAEMON_DISABLE=1 MIRES_CACHE_DIR="$c_nc" "$cargo_mires" build \
+			--manifest-path "$niche_proj/Cargo.toml" \
+			--profile "$profile" \
+			--mires-root "$root" \
+			--target-dir "$t_nc" \
+			--out-dir "$tmp/out-niche-$profile-partial" >/dev/null
+	)
+	for stage in v1 hit partial; do
+		want_rev=1
+		if [ "$stage" = "partial" ]; then want_rev=2; fi
+		node --input-type=module -e "
+			import assert from 'node:assert/strict';
+			import { inspect_detail, bump_rev } from '$tmp/out-niche-$profile-$stage/niche_app.mjs';
+			assert.equal(bump_rev(), $want_rev);
+			assert.equal(inspect_detail(false), undefined);
+			assert.deepEqual(inspect_detail(true), { id: 7, label: 'ok' });
+		"
+	done
+	echo "  PASS [niche-export $profile]: cold, full-hit, and partial-hit Option<Detail> facades"
+done
+
+echo "==> Checking opt-in leaf-replay invalidation for aliased same-crate-name path deps"
+alias_ws="$tmp/proj-leaf-alias"
+mkdir -p "$alias_ws/old/src" "$alias_ws/new/src" "$alias_ws/app/src"
+cp "$root/Cargo.lock" "$alias_ws/app/Cargo.lock"
+cat >"$alias_ws/old/Cargo.toml" <<'EOF'
+[package]
+name = "domain_compat"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+"name" = "domain"
+EOF
+cat >"$alias_ws/old/src/lib.rs" <<'EOF'
+pub fn read() -> u32 {
+    u32::from(env!("LEGACY_N").as_bytes()[0] - b'0') * 10
+        + u32::from(include_bytes!("../digit.txt")[0] - b'0')
+}
+EOF
+printf '1\n' >"$alias_ws/old/digit.txt"
+
+cat >"$alias_ws/new/Cargo.toml" <<'EOF'
+[package]
+name = "domain"
+version = "2.0.0"
+edition = "2021"
+
+[dependencies]
+legacy = { path = "../old", package = "domain_compat" }
+EOF
+cat >"$alias_ws/new/src/lib.rs" <<'EOF'
+pub fn read() -> u32 {
+    legacy::read()
+}
+EOF
+
+cat >"$alias_ws/app/Cargo.toml" <<EOF
+[package]
+name = "alpha_leaf_alias"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+domain = { path = "../new" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+cat >"$alias_ws/app/src/lib.rs" <<'EOF'
+#[mires::js_export]
+pub fn answer() -> u32 {
+    domain::read()
+}
+EOF
+
+t_la="$tmp/target-leaf-alias"
+run_leaf_alias() {
+	local legacy_n="$1"
+	local expected="$2"
+	local out_dir="$3"
+	(
+		cd "$alias_ws/app"
+		MIRES_DAEMON_DISABLE=1 MIRES_LEAF_FASTPATH=1 LEGACY_N="$legacy_n" "$cargo_mires" build \
+			--manifest-path "$alias_ws/app/Cargo.toml" \
+			--mires-root "$root" \
+			--target-dir "$t_la" \
+			--out-dir "$out_dir" >/dev/null
+	)
+	local got
+	got=$(node --input-type=module -e "import { answer } from '$out_dir/alpha_leaf_alias.mjs'; console.log(answer());")
+	if [ "$got" != "$expected" ]; then
+		echo "FAIL [leaf-alias LEGACY_N=$legacy_n]: expected $expected, got $got" >&2
+		exit 1
+	fi
+}
+run_leaf_alias 1 11 "$tmp/out-leaf-alias-1"
+run_leaf_alias 1 11 "$tmp/out-leaf-alias-2"
+run_leaf_alias 2 21 "$tmp/out-leaf-alias-3"
+printf '2\n' >"$alias_ws/old/digit.txt"
+run_leaf_alias 2 22 "$tmp/out-leaf-alias-4"
+echo "  PASS [leaf-alias]: env and include_bytes changes invalidate aliased same-crate-name path dep"
+
 echo "==> incremental-rebuild-e2e.sh PASSED"

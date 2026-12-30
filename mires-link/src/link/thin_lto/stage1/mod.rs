@@ -88,7 +88,7 @@ pub(crate) use self::repr_probe::specialize_enum_subset_once;
 pub(crate) use self::summary::GlobalDecisionFlags;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v30\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v31\0";
 
 /// Soft item cap per partition before oversized crate partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.

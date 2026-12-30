@@ -692,24 +692,30 @@ globalThis.__rt._w2_enable = (() => {
     return BigInt(hi) * big2_32 + BigInt(lo);
   };
 
-  const storeI64 = (addr, val) => {
-    if (big32 === null) {
-      big32 = BigInt(32);
-      big2_32 = BigInt(4294967296);
-    }
-    const off = addr & W2_MASK;
-    const u = BigInt.asUintN(64, val);
-    const lo = Number(BigInt.asUintN(32, u));
-    const hi = Number(u >> big32);
-    if ((off & 3) === 0) {
-      const w = off >>> 2;
-      u32[w] = lo;
-      u32[w + 1] = hi;
-    } else {
-      dv.setUint32(off, lo, true);
-      dv.setUint32(off + 4, hi, true);
-    }
-  };
+  const hasDvBig = typeof DataView !== "undefined" && typeof DataView.prototype.setBigUint64 === "function";
+
+  const storeI64 = hasDvBig
+    ? (addr, val) => {
+        dv.setBigUint64(addr & W2_MASK, val, true);
+      }
+    : (addr, val) => {
+        if (big32 === null) {
+          big32 = BigInt(32);
+          big2_32 = BigInt(4294967296);
+        }
+        const off = addr & W2_MASK;
+        const u = BigInt.asUintN(64, val);
+        const lo = Number(BigInt.asUintN(32, u));
+        const hi = Number(u >> big32);
+        if ((off & 3) === 0) {
+          const w = off >>> 2;
+          u32[w] = lo;
+          u32[w + 1] = hi;
+        } else {
+          dv.setUint32(off, lo, true);
+          dv.setUint32(off + 4, hi, true);
+        }
+      };
 
   const w2 = {
     active: false,

@@ -811,7 +811,20 @@ pub(super) fn emit_operand(em: &mut Emitter<'_>, indent: &str, op: &Operand) -> 
                 return Some("undefined".to_owned());
             }
             let js_place = walk_place(em, indent, place)?;
-            read_js_place(em, indent, &js_place)
+            let val = read_js_place(em, indent, &js_place)?;
+            // Moving out of a dereferenced place (`let old = *b; *b = new;`) must detach from
+            // the referent's JS object/slot so a subsequent in-place overwrite through the same
+            // pointer cannot clobber the moved value.
+            if place
+                .projection
+                .iter()
+                .any(|p| matches!(p, Projection::Deref))
+                && table.needs_clone(op.ty)
+            {
+                emit_clone_expr(em, indent, op.ty, val, 0, false)
+            } else {
+                Some(val)
+            }
         }
         OperandKind::RuntimeCheck(b) => emit_scalar_bits(em, u128::from(*b), op.ty, 0),
         OperandKind::Constant(c) => emit_constant(em, c, op.ty),

@@ -7476,3 +7476,19 @@ test("real cargo-mires build keeps ssr chunk with react-dom preconnect off use-c
     tmp.cleanup();
   }
 });
+
+test("shouldPrependUseClient auto mode ignores react-dom server resource hints (preconnect/preload)", () => {
+  const preconnectOnly = `import { preconnect, preload as p } from "react-dom";\nexport function warm() { preconnect("https://cdn.example"); return p; }\n`;
+  assert.equal(shouldPrependUseClient(preconnectOnly, "auto"), false);
+  assert.equal(shouldPrependUseClient(preconnectOnly, true), true);
+
+  const portalClient = `import { preconnect, createPortal } from "react-dom";\nexport function f() { return createPortal; }\n`;
+  assert.equal(shouldPrependUseClient(portalClient, "auto"), true);
+
+  const nsReactDom = `import * as ReactDOM from "react-dom";\nexport function f() { return ReactDOM; }\n`;
+  assert.equal(shouldPrependUseClient(nsReactDom, "auto"), true);
+
+  const reactDomClient = `import { createRoot } from "react-dom/client";\nexport function f() { return createRoot; }\n`;
+  assert.equal(shouldPrependUseClient(reactDomClient, "auto"), true);
+});
+

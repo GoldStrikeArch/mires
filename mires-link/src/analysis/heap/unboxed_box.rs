@@ -30,6 +30,7 @@ use mires_object::jir::types::{
 };
 
 use crate::analysis::byte_views::reachable_blocks;
+use crate::analysis::ptr_world::PtrWorldPlan;
 use crate::item::LinkItem;
 use crate::lower::js::value;
 use crate::plan::pod_flat::PodFlatPlan;
@@ -138,7 +139,8 @@ pub(super) fn tuple_box_pointee_def(key: &super::NonAdtBoxKey) -> DefinitionId {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct UnboxedBoxMeta {
     /// `DefinitionId` of the peeled indirect `Struct` / `Enum` pointee `T` (checked against
-    /// `boxes.boxed_defs` and `boxes.raw_field_projected_defs` at finalization).
+    /// `boxes.boxed_defs`, `boxes.raw_field_projected_defs`, and `boxes.slot_mutated_boxed_defs`
+    /// at finalization).
     pub(super) pointee_def: DefinitionId,
     /// All transitively contained `Box<U, Global>` `TypeId`s reachable inside `T` while proving
     /// coinductive drop-freeness; if any inner box is disqualified, the outer box fails closed.
@@ -682,7 +684,7 @@ fn is_safe_field_raw_view(
 
 /// Returns `true` iff unpeeled `ty` is `alloc::boxed::Box<_, Global>`.
 #[inline]
-pub(super) fn is_global_box_ty(table: &TypeTable, ty: TypeId) -> bool {
+pub(crate) fn is_global_box_ty(table: &TypeTable, ty: TypeId) -> bool {
     table.get(ty).is_some_and(|d| {
         d.candidate() == RepresentationCandidate::Box && d.allocator() == AllocatorIdentity::Global
     })
@@ -2492,6 +2494,7 @@ pub(super) fn solve_unboxed_box_types(
     disqualified: &super::TrackedSet<TypeId>,
     boxed_defs: &super::TrackedSet<DefinitionId>,
     raw_field_projected_defs: &BTreeSet<DefinitionId>,
+    slot_mutated_boxed_defs: &BTreeSet<DefinitionId>,
 ) -> BTreeSet<TypeId> {
     if disqualified.is_all() || boxed_defs.is_all() {
         return BTreeSet::new();
@@ -2504,6 +2507,7 @@ pub(super) fn solve_unboxed_box_types(
                 all_non_adt_boxed || raw_field_projected_defs.contains(&meta.pointee_def)
             } else {
                 boxed_defs.contains(&meta.pointee_def)
+                    || slot_mutated_boxed_defs.contains(&meta.pointee_def)
             };
             if disqualified.contains(&box_ty)
                 || pointee_boxed
@@ -2513,6 +2517,55 @@ pub(super) fn solve_unboxed_box_types(
             } else {
                 Some(box_ty)
             }
+        })
+        .collect()
+}
+
+/// Component-scoped raw-allocation-aware variant of [`solve_unboxed_box_types`]: under
+/// `TypedHeapMode::Unregistered` when unrelated raw allocations exist in other components
+/// (e.g. `RawAllocReach::RcOnly`), admits only `Box<T, Global>` candidates whose pointee
+/// definition and every reachable `TypeTable` view of `box_ty` are proven isolated from raw
+/// allocations, World-2, raw-byte, and opaque components by [`PtrWorldPlan`].
+pub(super) fn solve_unboxed_box_types_with_ptr_world(
+    candidates: &BTreeMap<TypeId, UnboxedBoxMeta>,
+    disqualified: &super::TrackedSet<TypeId>,
+    boxed_defs: &super::TrackedSet<DefinitionId>,
+    raw_field_projected_defs: &BTreeSet<DefinitionId>,
+    slot_mutated_boxed_defs: &BTreeSet<DefinitionId>,
+    ptr_world: &PtrWorldPlan,
+    type_tables: &[&TypeTable],
+) -> BTreeSet<TypeId> {
+    let base = solve_unboxed_box_types(
+        candidates,
+        disqualified,
+        boxed_defs,
+        raw_field_projected_defs,
+        slot_mutated_boxed_defs,
+    );
+    if base.is_empty() || ptr_world.all_components_free_of_raw_alloc() {
+        return base;
+    }
+    base.into_iter()
+        .filter(|&box_ty| {
+            let Some(meta) = candidates.get(&box_ty) else {
+                return false;
+            };
+            let is_tuple = meta.pointee_def.crate_id == TUPLE_BOX_DEF_CRATE_ID;
+            if !is_tuple && !ptr_world.adt_def_is_free_of_raw_alloc(meta.pointee_def) {
+                return false;
+            }
+            let mut matched_any_table = false;
+            for &types in type_tables {
+                if types.get(box_ty).is_some() {
+                    matched_any_table = true;
+                    if !ptr_world.type_is_free_of_raw_alloc(types, box_ty) {
+                        return false;
+                    }
+                }
+            }
+            // Fail closed when no reachable `TypeTable` could verify a candidate (always required
+            // for tuple pointees whose synthetic `DefinitionId` uses `PTR_WORLD_TUPLE_DEF_CRATE_ID`).
+            matched_any_table
         })
         .collect()
 }
@@ -3014,6 +3067,7 @@ mod tests {
                 &super::super::TrackedSet::from_parts(false, disqualified),
                 &super::super::TrackedSet::empty(),
                 &BTreeSet::from([quad_def]),
+                &BTreeSet::new(),
             );
             solved.contains(&t_box_quad)
         };
@@ -3705,6 +3759,7 @@ mod tests {
                 &super::super::TrackedSet::from_parts(false, disqualified),
                 boxed_defs,
                 raw_field_projected_defs,
+                &BTreeSet::new(),
             )
         };
 
@@ -4150,6 +4205,7 @@ mod tests {
                 &candidates,
                 &super::super::TrackedSet::from_parts(false, disqualified),
                 &super::super::TrackedSet::empty(),
+                &BTreeSet::new(),
                 &BTreeSet::new(),
             )
         };
@@ -4886,6 +4942,7 @@ mod tests {
                 &super::super::TrackedSet::from_parts(false, disqualified),
                 &super::super::TrackedSet::empty(),
                 &BTreeSet::new(),
+                &BTreeSet::new(),
             )
         };
 
@@ -4913,5 +4970,205 @@ mod tests {
                 "{label} MUST fail closed and disqualify Box<Node>"
             );
         }
+    }
+
+    #[test]
+    fn solve_unboxed_box_types_with_ptr_world_isolates_unrelated_raw_alloc() {
+        use crate::analysis::byte_views::ByteViewMode;
+        use crate::analysis::heap::World2Mode;
+        use crate::analysis::ptr_world::{
+            ComponentByteView, ComponentSummary, PtrComponentId, PtrWorldKind, PtrWorldSolveConfig,
+        };
+        use mires_object::jir::types::TransparentField;
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let clean_ty = TypeId(2);
+        let dirty_ty = TypeId(3);
+        let raw_clean = TypeId(4);
+        let raw_dirty = TypeId(5);
+        let box_clean = TypeId(6);
+        let box_dirty = TypeId(7);
+
+        let clean_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 10,
+        };
+        let dirty_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 20,
+        };
+        let box_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 99,
+        };
+
+        let nz4 = NonZeroU64::new(4).expect("non-zero");
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        for (ty, def, sname) in [
+            (clean_ty, clean_def, "CleanBoxNode"),
+            (dirty_ty, dirty_def, "DirtyBoxNode"),
+        ] {
+            let name = interns.intern_str(sname);
+            let f_key = FieldKey::Name(interns.intern_str("v"));
+            let mut js = JsFacts::plain(ty);
+            js.is_indirect = true;
+            interns.types.insert(TypeDescriptor {
+                id: ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def,
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: f_key,
+                            ty: u32_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js,
+            });
+        }
+        for (raw_ty, box_ty, pt) in [
+            (raw_clean, box_clean, clean_ty),
+            (raw_dirty, box_dirty, dirty_ty),
+        ] {
+            let mut raw_js = JsFacts::plain(raw_ty);
+            raw_js.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: raw_ty,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: raw_js,
+            });
+            let box_name = interns.intern_str("Box");
+            let mut box_js = JsFacts::plain(raw_ty);
+            box_js.shape = JsShape::Pointer(PointerForm::Slot);
+            box_js.transparent = Some(TransparentField {
+                field: FieldIdx(0),
+                ty: raw_ty,
+            });
+            interns.types.insert(TypeDescriptor {
+                id: box_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: box_def,
+                    args: vec![pt],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: box_name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: raw_ty,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: box_js,
+            });
+        }
+
+        let ptr_world = PtrWorldPlan {
+            components: IndexVec::from(vec![
+                ComponentSummary {
+                    world: PtrWorldKind::MixedStraddling {
+                        needs_w2_guard: false,
+                        needs_blk_check: true,
+                    },
+                    byte_view: ComponentByteView::ProxyFreeElideScalar,
+                    may_be_raw_alloc: true,
+                    has_int_to_ptr: false,
+                    touches_raw_bytes: true,
+                    scalar_only_raw_alloc: false,
+                },
+                ComponentSummary::pure_world1(),
+            ]),
+            node_to_component: BTreeMap::new(),
+            item_summaries: BTreeMap::new(),
+            escaped_raw_byte_structs: BTreeSet::from([dirty_def]),
+            u16_pure_world1: true,
+            any_world2_linear: false,
+            opaque_component: PtrComponentId(0),
+            config: PtrWorldSolveConfig::from_modes(
+                true,
+                true,
+                World2Mode::Off,
+                ByteViewMode::ProxyFreeElideScalar,
+                true,
+                false,
+            ),
+        };
+
+        let candidates = BTreeMap::from([
+            (
+                box_clean,
+                UnboxedBoxMeta {
+                    pointee_def: clean_def,
+                    inner_boxes: Vec::new(),
+                },
+            ),
+            (
+                box_dirty,
+                UnboxedBoxMeta {
+                    pointee_def: dirty_def,
+                    inner_boxes: Vec::new(),
+                },
+            ),
+        ]);
+        let solved = solve_unboxed_box_types_with_ptr_world(
+            &candidates,
+            &super::super::TrackedSet::empty(),
+            &super::super::TrackedSet::empty(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &ptr_world,
+            &[&interns.types],
+        );
+        assert!(
+            solved.contains(&box_clean),
+            "isolated Box<CleanBoxNode> must unbox despite unrelated raw-alloc component"
+        );
+        assert!(
+            !solved.contains(&box_dirty),
+            "raw-alloc-connected Box<DirtyBoxNode> must fail closed"
+        );
+        let disq_slot_mut = solve_unboxed_box_types_with_ptr_world(
+            &candidates,
+            &super::super::TrackedSet::empty(),
+            &super::super::TrackedSet::empty(),
+            &BTreeSet::new(),
+            &BTreeSet::from([clean_def]),
+            &ptr_world,
+            &[&interns.types],
+        );
+        assert!(
+            !disq_slot_mut.contains(&box_clean),
+            "slot_mutated_boxed_defs MUST fail closed and disqualify Box<CleanBoxNode>"
+        );
     }
 }

@@ -821,8 +821,7 @@ fn finalize_boxes_task(cx: &FinalizeTaskCx<'_>) -> (FinalizedBoxes, BTreeSet<Typ
             cx.index,
             &cx.scratch.reachable_jir_list,
             &cx.scratch.fallback_items_list,
-            &boxes.boxed_defs,
-            &boxes.raw_field_projected_defs,
+            &boxes,
         )
     } else {
         BTreeSet::new()
@@ -1339,6 +1338,7 @@ fn build_final_heap_plan(parts: FinalHeapPlanParts) -> HeapPlan {
         boxed_non_adt_keys: parts.boxes.boxed_non_adt_keys,
         raw_field_projected_defs: parts.boxes.raw_field_projected_defs,
         raw_field_projected_non_adt_keys: parts.boxes.raw_field_projected_non_adt_keys,
+        slot_mutated_boxed_defs: parts.boxes.slot_mutated_boxed_defs,
         smi_u32_fields: BTreeSet::new(),
         split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: parts.packed_arr_vec_types,
@@ -2021,10 +2021,10 @@ struct FastBoxScanAcc {
     dyn_unsized: FastBoxedSet,
     dyn_unsized_zsts_all: bool,
     dyn_unsized_zsts: LookupSet<HashZstKey>,
-    dyn_unsized_by_principal: LookupMap<DefinitionId, FastBoxedSet>,
-    dyn_unsized_zsts_by_principal: LookupMap<DefinitionId, (bool, LookupSet<HashZstKey>)>,
-    dyn_unref_principals: LookupSet<DefinitionId>,
-    dyn_upcast_edges: LookupSet<(DefinitionId, DefinitionId)>,
+    dyn_unsized_by_principal: LookupMap<TypeId, FastBoxedSet>,
+    dyn_unsized_zsts_by_principal: LookupMap<TypeId, (bool, LookupSet<HashZstKey>)>,
+    dyn_unref_principals: LookupSet<TypeId>,
+    dyn_upcast_edges: LookupSet<(TypeId, TypeId)>,
     any_opaque_dyn_unref: bool,
     has_identity_only_raw_ptrs: bool,
     identity_map_key_ptrs: FastBoxedSet,
@@ -3323,10 +3323,9 @@ fn solve_unboxed_box_types_dense(
     index: &DenseHeapIndex<'_>,
     reachable_jir_list: &[u32],
     fallback_items_list: &[u32],
-    boxed_defs: &TrackedSet<DefinitionId>,
-    raw_field_projected_defs: &BTreeSet<DefinitionId>,
+    boxes: &FinalizedBoxes,
 ) -> BTreeSet<TypeId> {
-    if boxed_defs.is_all() {
+    if boxes.boxed_defs.is_all() {
         return BTreeSet::new();
     }
     let mut disq = TrackedSet::empty();
@@ -3363,8 +3362,9 @@ fn solve_unboxed_box_types_dense(
     super::super::unboxed_box::solve_unboxed_box_types(
         &cands,
         &disq,
-        boxed_defs,
-        raw_field_projected_defs,
+        &boxes.boxed_defs,
+        &boxes.raw_field_projected_defs,
+        &boxes.slot_mutated_boxed_defs,
     )
 }
 
@@ -3579,7 +3579,7 @@ mod tests {
             c.boxed.boxed_defs.push(mk_def(i % 10));
             c.copy_one_boxed.boxed_defs.push(mk_def(i % 7));
             c.needs_weakmap_box.push(mk_def(i % 5));
-            c.dyn_unref_principals.push(mk_def(i % 4));
+            c.dyn_unref_principals.push(TypeId(u128::from(i % 4) + 1));
             c.adt_inline_embeds_known
                 .push((mk_def(i % 6), vec![mk_def((i + 1) % 6)]));
             c.any_opaque_dyn_unref = i == 19;

@@ -39,6 +39,15 @@ export function defaultDtsShimFilename(virtualId = DEFAULT_VIRTUAL_ID) {
   return sanitized.length > 0 ? `mires-env-${sanitized}.d.ts` : DEFAULT_DTS_SHIM_FILENAME;
 }
 
+const REACT_DOM_SERVER_EXPORTS = new Set([
+  "preconnect",
+  "preload",
+  "preloadModule",
+  "preinit",
+  "preinitModule",
+  "prefetchDNS",
+]);
+
 function isReactServerImport(specifier) {
   return (
     specifier === "react-dom/server" ||
@@ -55,6 +64,240 @@ function isReactClientImport(specifier) {
       specifier === "react-dom" ||
       specifier === "react-dom/client")
   );
+}
+
+/**
+ * Returns `true` when `code` contains any static import/re-export from `"react-dom"` other than
+ * pure named imports of React 19 server resource hints (`preconnect`, `preload`, etc.).
+ */
+function hasNonServerReactDomImport(code) {
+  if (typeof code !== "string" || !code.includes("react-dom")) {
+    return false;
+  }
+  const len = code.length;
+  let i = 0;
+  let prevNonTriviaChar = "";
+  const isIdentStart = (ch) =>
+    (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+  const isIdentPart = (ch) => isIdentStart(ch) || (ch >= "0" && ch <= "9");
+
+  const skipTrivia = () => {
+    while (i < len) {
+      const ch = code[i];
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\uFEFF") {
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && i + 1 < len && code[i + 1] === "/") {
+        i += 2;
+        while (i < len && code[i] !== "\n" && code[i] !== "\r") i += 1;
+        continue;
+      }
+      if (ch === "/" && i + 1 < len && code[i + 1] === "*") {
+        i += 2;
+        while (i + 1 < len && !(code[i] === "*" && code[i + 1] === "/")) i += 1;
+        i = Math.min(len, i + 2);
+        continue;
+      }
+      break;
+    }
+  };
+
+  const readStringLiteral = () => {
+    const quote = code[i];
+    i += 1;
+    let value = "";
+    while (i < len) {
+      const ch = code[i];
+      if (ch === "\\") {
+        if (i + 1 < len) {
+          value += code[i + 1];
+          i += 2;
+        } else {
+          i = len;
+        }
+        continue;
+      }
+      if (ch === quote) {
+        i += 1;
+        return value;
+      }
+      value += ch;
+      i += 1;
+    }
+    return null;
+  };
+
+  const readIdent = () => {
+    if (i >= len || !isIdentStart(code[i])) return null;
+    const start = i;
+    i += 1;
+    while (i < len && isIdentPart(code[i])) i += 1;
+    return code.slice(start, i);
+  };
+
+  while (i < len) {
+    skipTrivia();
+    if (i >= len) break;
+    const ch = code[i];
+    if (ch === '"' || ch === "'") {
+      readStringLiteral();
+      prevNonTriviaChar = '"';
+      continue;
+    }
+    if (ch === "`") {
+      i += 1;
+      while (i < len) {
+        if (code[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (code[i] === "`") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      prevNonTriviaChar = "`";
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const word = readIdent();
+      if ((word === "import" || word === "export") && prevNonTriviaChar !== ".") {
+        skipTrivia();
+        if (word === "import" && i < len && (code[i] === '"' || code[i] === "'")) {
+          const lit = readStringLiteral();
+          if (lit === "react-dom") return true;
+          prevNonTriviaChar = '"';
+          continue;
+        }
+        if (word === "import" && i < len && code[i] === "{") {
+          i += 1;
+          const names = [];
+          let validNamed = true;
+          while (i < len) {
+            skipTrivia();
+            if (i >= len) {
+              validNamed = false;
+              break;
+            }
+            if (code[i] === "}") {
+              i += 1;
+              break;
+            }
+            const exported = readIdent();
+            if (!exported) {
+              validNamed = false;
+              break;
+            }
+            names.push(exported);
+            skipTrivia();
+            if (i < len && isIdentStart(code[i])) {
+              const maybeAs = readIdent();
+              if (maybeAs === "as") {
+                skipTrivia();
+                if (!readIdent()) {
+                  validNamed = false;
+                  break;
+                }
+                skipTrivia();
+              } else {
+                validNamed = false;
+                break;
+              }
+            }
+            if (i < len && code[i] === ",") {
+              i += 1;
+            } else if (i < len && code[i] === "}") {
+              i += 1;
+              break;
+            } else {
+              validNamed = false;
+              break;
+            }
+          }
+          skipTrivia();
+          if (validNamed && readIdent() === "from") {
+            skipTrivia();
+            if (i < len && (code[i] === '"' || code[i] === "'")) {
+              const lit = readStringLiteral();
+              if (
+                lit === "react-dom" &&
+                (names.length === 0 || names.some((n) => !REACT_DOM_SERVER_EXPORTS.has(n)))
+              ) {
+                return true;
+              }
+              prevNonTriviaChar = '"';
+              continue;
+            }
+          }
+        }
+        // Scan remaining statement for `from "react-dom"` (default/namespace/export-from imports).
+        let stmtBraces = 0;
+        let seenFrom = false;
+        while (i < len) {
+          skipTrivia();
+          if (i >= len) break;
+          const sc = code[i];
+          if (sc === ";" || sc === "\n") {
+            i += 1;
+            break;
+          }
+          if (sc === "{") {
+            stmtBraces += 1;
+            seenFrom = false;
+            i += 1;
+            continue;
+          }
+          if (sc === "}") {
+            stmtBraces = Math.max(0, stmtBraces - 1);
+            seenFrom = false;
+            i += 1;
+            continue;
+          }
+          if (sc === '"' || sc === "'") {
+            const lit = readStringLiteral();
+            if (seenFrom && stmtBraces === 0 && lit === "react-dom") {
+              return true;
+            }
+            seenFrom = false;
+            continue;
+          }
+          if (isIdentStart(sc)) {
+            const sw = readIdent();
+            if (stmtBraces === 0 && sw === "from") {
+              seenFrom = true;
+              continue;
+            }
+            if (
+              word === "export" &&
+              stmtBraces === 0 &&
+              (sw === "function" ||
+                sw === "class" ||
+                sw === "const" ||
+                sw === "let" ||
+                sw === "var" ||
+                sw === "default" ||
+                sw === "async")
+            ) {
+              break;
+            }
+            seenFrom = false;
+            continue;
+          }
+          if (sc === "(" || sc === "=") break;
+          i += 1;
+        }
+        prevNonTriviaChar = "a";
+        continue;
+      }
+      prevNonTriviaChar = "a";
+      continue;
+    }
+    prevNonTriviaChar = ch;
+    i += 1;
+  }
+  return false;
 }
 
 function stripLeadingCommentsAndWhitespace(code) {
@@ -387,11 +630,21 @@ export function extractModuleImportSpecifiers(code) {
   return specifiers;
 }
 
-function collectModuleImportSpecifiersTransitive(code, modulePath, visited = new Set()) {
+function collectModuleImportAnalysisTransitive(code, modulePath, visited = new Set()) {
   const direct = extractModuleImportSpecifiers(code);
-  const all = new Set(direct);
+  const specifiers = new Set(direct);
+  let hasClientImport = false;
+  for (const spec of direct) {
+    if (spec === "react-dom") {
+      if (hasNonServerReactDomImport(code)) {
+        hasClientImport = true;
+      }
+    } else if (isReactClientImport(spec)) {
+      hasClientImport = true;
+    }
+  }
   if (!modulePath) {
-    return all;
+    return { specifiers, hasClientImport };
   }
   const baseDir = path.dirname(path.resolve(modulePath));
   for (const spec of direct) {
@@ -409,14 +662,18 @@ function collectModuleImportSpecifiersTransitive(code, modulePath, visited = new
     visited.add(partPath);
     try {
       const partCode = fs.readFileSync(partPath, "utf8");
-      for (const nested of collectModuleImportSpecifiersTransitive(partCode, partPath, visited)) {
-        all.add(nested);
+      const nested = collectModuleImportAnalysisTransitive(partCode, partPath, visited);
+      for (const s of nested.specifiers) {
+        specifiers.add(s);
+      }
+      if (nested.hasClientImport) {
+        hasClientImport = true;
       }
     } catch {
       // ignore unreadable part
     }
   }
-  return all;
+  return { specifiers, hasClientImport };
 }
 
 function isSynthesizedRscClientSpecifier(spec) {
@@ -445,7 +702,7 @@ export function shouldPrependUseClient(code, useClientMode = false, modulePath =
   if (useClientMode !== true && useClientMode !== "auto") {
     return false;
   }
-  const specifiers = collectModuleImportSpecifiersTransitive(code, modulePath);
+  const { specifiers, hasClientImport } = collectModuleImportAnalysisTransitive(code, modulePath);
   for (const spec of specifiers) {
     if (isReactServerImport(spec) || isSynthesizedRscClientSpecifier(spec)) {
       return false;
@@ -454,12 +711,7 @@ export function shouldPrependUseClient(code, useClientMode = false, modulePath =
   if (useClientMode === true) {
     return true;
   }
-  for (const spec of specifiers) {
-    if (isReactClientImport(spec)) {
-      return true;
-    }
-  }
-  return false;
+  return hasClientImport;
 }
 
 export function normalizeDtsShimOption(raw, label = "unplugin-mires") {

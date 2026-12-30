@@ -160,7 +160,7 @@ impl MarshalEmitter<'_, '_> {
         })
     }
 
-    fn string_rust_to_js(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
+    pub(super) fn string_rust_to_js(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
         if self.cx.heap.native_string_enabled() {
             if self.cx.str_repr.is_host_utf16() {
                 return jsast::member(expr, "s");

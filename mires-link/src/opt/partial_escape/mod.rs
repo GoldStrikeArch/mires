@@ -6458,15 +6458,17 @@ impl Analysis {
             }
         }
 
-        // A `CopyOf(call_result)` node (`self.node_of(source).is_none()`) splits a real call return
-        // value into baseline `Field(0..N)` reads. Only virtualize one when `func` actually
-        // accesses a field of that node; otherwise leave `OpKind::Copy(call_result)` intact so we
-        // neither fabricate redundant field splits nor break opaque native carriers (e.g. native
+        // A `CopyOf(source)` node splits a real `source` (either a non-node call result or a node
+        // whose `from` escapes during solving) into baseline `Field(0..N)` reads. Only allow
+        // reading from a real `source` when `func` actually accesses a field of that node;
+        // otherwise leave `OpKind::Copy(source)` intact so we neither fabricate redundant
+        // `Field(0..N)` + `Aggregate` splits nor break opaque native carriers (e.g. native
         // collection iterators) whose runtime fields differ from baseline Rust structs.
-        let has_call_copy = self.nodes.iter().any(
-            |node| matches!(node.origin, NodeOrigin::CopyOf(src) if self.node_of(src).is_none()),
-        );
-        let node_has_field_access = if has_call_copy {
+        let has_copy_of = self
+            .nodes
+            .iter()
+            .any(|node| matches!(node.origin, NodeOrigin::CopyOf(_)));
+        let node_has_field_access = if has_copy_of {
             let n_nodes = self.nodes.len();
             let mut flags = vec![false; n_nodes];
             let mut rev_edges: Vec<Vec<NodeId>> = vec![Vec::new(); n_nodes];
@@ -6611,18 +6613,23 @@ impl Analysis {
                     // A copy fixes its variant at the copy site. An object the copy reads its fields back
                     // out of can be *given another variant* behind its back — `*r = None`, a `&mut` call,
                     // `mem::replace` — and the copy would then read the old variant's fields off the new
-                    // object. Only a shape with one variant is safe to copy out of a real object.
-                    let can_read_from_real = match &node.layout {
-                        NodeLayout::Single { variant, fields } => {
-                            candidates::field_reads_resolve(
-                                table,
-                                node.shape.ty,
-                                *variant,
-                                fields.len(),
-                            ) && table.variant_count(node.shape.ty) <= 1
-                        }
-                        NodeLayout::MultiEnum(_) => false,
-                    };
+                    // object. Only a shape with one variant is safe to copy out of a real object, and
+                    // only when `func` actually accesses a field of `id` (otherwise reading `Field(0..N)`
+                    // out of an escaped `from` fabricates redundant field splits and breaks opaque native
+                    // carriers such as native collection iterators whose runtime fields differ from
+                    // baseline Rust structs).
+                    let can_read_from_real = node_has_field_access[id]
+                        && match &node.layout {
+                            NodeLayout::Single { variant, fields } => {
+                                candidates::field_reads_resolve(
+                                    table,
+                                    node.shape.ty,
+                                    *variant,
+                                    fields.len(),
+                                ) && table.variant_count(node.shape.ty) <= 1
+                            }
+                            NodeLayout::MultiEnum(_) => false,
+                        };
                     if !can_read_from_real {
                         constraints.implications.push((from, id));
                     }

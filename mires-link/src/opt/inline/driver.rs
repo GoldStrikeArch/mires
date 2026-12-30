@@ -369,6 +369,23 @@ impl<'a> InternsResolver<'a> {
     }
 }
 
+/// Snapshot token for rolling back speculative mutations to a caller's [`Interns`] table
+/// (such as helper strings/types synthesized during a `HostIntrinsic::BoxRef`/`BoxMut` probe).
+pub(super) struct CallerInternsMark<'m> {
+    kind: CallerInternsMarkKind<'m>,
+}
+
+enum CallerInternsMarkKind<'m> {
+    PoolInsertedFresh(InternsKey<'m>),
+    PoolCheckpoint(
+        InternsKey<'m>,
+        mires_object::jir::interns::FullInternsCheckpoint,
+    ),
+    OwnedCheckpoint(mires_object::jir::interns::FullInternsCheckpoint),
+    ScratchFreshCheckout,
+    ScratchCheckpoint(mires_object::jir::interns::FullInternsCheckpoint),
+}
+
 pub(super) enum ImportBackend<'a, 'w, 'p, 'm> {
     Pool(&'p mut InternsPool<'m>),
     Scratch(ScratchBackend<'a, 'w, 'p, 'm>),
@@ -396,6 +413,91 @@ impl<'a, 'w, 'p, 'm> ImportBackend<'a, 'w, 'p, 'm> {
         match self {
             Self::Pool(pool) => pool.interns_of_work(meta),
             Self::Scratch(scratch) => scratch.caller_interns(),
+        }
+    }
+
+    /// Checks out mutable access to the caller's [`Interns`] table together with a rollback
+    /// [`CallerInternsMark`] and `used_pool` flag so speculative synthesis can be undone cleanly
+    /// if a probe fails verification or exceeds the cost budget.
+    pub(super) fn caller_interns_mut_with_mark<'b>(
+        &'b mut self,
+        caller: &'b mut WorkMeta<'m>,
+    ) -> (&'b mut Interns, CallerInternsMark<'m>, bool) {
+        match self {
+            Self::Pool(pool) => {
+                if matches!(caller.interns, Cow::Borrowed(_)) {
+                    let uk = caller.universe_key();
+                    let inserted_fresh = !pool.has_universe(uk);
+                    let target = pool.get_or_clone_universe_mut(uk, caller.interns.as_ref());
+                    let mark = if inserted_fresh {
+                        CallerInternsMark {
+                            kind: CallerInternsMarkKind::PoolInsertedFresh(uk),
+                        }
+                    } else {
+                        CallerInternsMark {
+                            kind: CallerInternsMarkKind::PoolCheckpoint(
+                                uk,
+                                target.checkpoint_full(),
+                            ),
+                        }
+                    };
+                    (target, mark, true)
+                } else {
+                    let target = caller.interns.to_mut();
+                    let mark = CallerInternsMark {
+                        kind: CallerInternsMarkKind::OwnedCheckpoint(target.checkpoint_full()),
+                    };
+                    (target, mark, false)
+                }
+            }
+            Self::Scratch(scratch) => {
+                let was_none = scratch.checked_out.is_none();
+                let co = scratch.checked_out.get_or_insert_with(|| {
+                    scratch
+                        .scratch_pool
+                        .checkout(scratch.caller_base_key, scratch.caller_base)
+                });
+                let target = co.interns_mut();
+                let mark = if was_none {
+                    CallerInternsMark {
+                        kind: CallerInternsMarkKind::ScratchFreshCheckout,
+                    }
+                } else {
+                    CallerInternsMark {
+                        kind: CallerInternsMarkKind::ScratchCheckpoint(target.checkpoint_full()),
+                    }
+                };
+                caller.interns = Cow::Borrowed(caller.universe);
+                (target, mark, true)
+            }
+        }
+    }
+
+    /// Rolls back mutations made after [`Self::caller_interns_mut_with_mark`].
+    pub(super) fn rollback_caller_interns(
+        &mut self,
+        caller: &mut WorkMeta<'m>,
+        mark: CallerInternsMark<'m>,
+    ) {
+        match (self, mark.kind) {
+            (Self::Pool(pool), CallerInternsMarkKind::PoolInsertedFresh(uk)) => {
+                pool.remove_universe_on_rollback(uk);
+            }
+            (Self::Pool(pool), CallerInternsMarkKind::PoolCheckpoint(uk, cp)) => {
+                pool.rollback_universe(uk, cp);
+            }
+            (Self::Pool(_), CallerInternsMarkKind::OwnedCheckpoint(cp)) => {
+                caller.interns.to_mut().rollback_full(cp, &[]);
+            }
+            (Self::Scratch(scratch), CallerInternsMarkKind::ScratchFreshCheckout) => {
+                *scratch.checked_out = None;
+            }
+            (Self::Scratch(scratch), CallerInternsMarkKind::ScratchCheckpoint(cp)) => {
+                if let Some(co) = scratch.checked_out.as_mut() {
+                    co.interns_mut().rollback_full(cp, &[]);
+                }
+            }
+            _ => unreachable!("invariant: CallerInternsMark must match the backend that minted it"),
         }
     }
 
@@ -1073,6 +1175,48 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 let Some(op) = block.op(op_index) else {
                     continue;
                 };
+                // Post-repr `HostIntrinsic::BoxRef` / `BoxMut` closures are SSA-inlined directly
+                // inside `CallerWorker::try_inline_host_box_borrow_closures`; add a hard DAG edge
+                // so the closure body optimizes bottom-up before its caller and is visible in
+                // parallel workers' `LookupOverlay`.
+                if allow_std_post_repr {
+                    if let Some(cl_name) = super::worker::resolve_host_box_borrow_closure_name(
+                        func,
+                        op,
+                        caller_interns,
+                        self.config.items,
+                    ) {
+                        if cl_name.as_str() != caller.as_str() {
+                            if let Some(&callee_i) = node_idx.get(cl_name.as_str()) {
+                                if !seen_hard.contains(&callee_i) {
+                                    let callee = &nodes[callee_i];
+                                    let retargeted = self
+                                        .config
+                                        .call_retargets
+                                        .and_then(|map| map.get(cl_name.as_str()))
+                                        .is_some_and(|retargets| !retargets.is_empty());
+                                    if !retargeted
+                                        && !self.recursive.contains(callee)
+                                        && (self.config.zombie_free)(callee)
+                                        && metadata
+                                            .get(callee)
+                                            .is_some_and(|cm| caller_meta.compatible(cm))
+                                        && funcs.get(callee).is_some_and(|res| {
+                                            res.as_ref().is_ok_and(|cf| {
+                                                !cf.sig.abi.caller_location
+                                                    && !cf.sig.abi.inline.is_never()
+                                            })
+                                        })
+                                    {
+                                        seen_hard.insert(callee_i);
+                                        hard.push(callee_i);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let OpKind::Call {
                     callee: RCallee::Direct { item, link_name },
                     args,
@@ -1454,7 +1598,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         };
         let lookup = SiteLookup::plain(funcs, metadata);
         let sites = self.collect_sites_silent(caller, func, current_metadata, lookup);
-        if sites.is_empty() {
+        if sites.is_empty()
+            && !(self.config.allow_std_post_repr
+                && super::worker::func_has_host_box_borrow_call(
+                    func.as_func(),
+                    self.pool.interns_of(current_metadata),
+                ))
+        {
             return;
         }
         self.run_prepared_caller_sequential(caller, &sites, funcs, metadata);
@@ -3860,7 +4010,13 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         };
         let lookup = SiteLookup::plain(funcs, metadata);
         let sites = self.collect_sites(caller, func, current_metadata, lookup);
-        if sites.is_empty() {
+        if sites.is_empty()
+            && !(self.config.allow_std_post_repr
+                && super::worker::func_has_host_box_borrow_call(
+                    func.as_func(),
+                    self.pool.interns_of(current_metadata),
+                ))
+        {
             return SeqCommitSummary::default();
         }
         self.run_prepared_caller_sequential(caller, &sites, funcs, metadata)
@@ -4535,7 +4691,10 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
         };
 
         let (mut work_res, worker_delta, mut min_rejected_budget_delta, mut max_speed_ok_delta) =
-            if sites.is_empty() {
+            if sites.is_empty()
+                && !(shared.config.allow_std_post_repr
+                    && super::worker::func_has_host_box_borrow_call(func.as_func(), caller_base))
+            {
                 let mut empty = empty_work_result();
                 empty.stats = collect_stats;
                 (empty, None, None, None)

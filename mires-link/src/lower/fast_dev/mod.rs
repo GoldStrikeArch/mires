@@ -1952,6 +1952,15 @@ impl Screener<'_> {
             }
             OperandKind::Move(place) => {
                 self.screen_place(place, PlaceAccess::Read, moved_since_init)?;
+                if place
+                    .projection
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                    && self.input.table.needs_clone(op.ty)
+                    && !can_inline_clone(self.input.table, op.ty)
+                {
+                    return None;
+                }
                 if place.projection.is_empty() {
                     self.usage[place.local].whole_moves =
                         self.usage[place.local].whole_moves.saturating_add(1);

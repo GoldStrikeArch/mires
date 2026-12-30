@@ -236,6 +236,9 @@ pub(crate) struct PlannedAbi {
     site_retargets: BTreeMap<JsName, BTreeMap<(RBlockId, usize), ItemId>>,
     call_retargets: BTreeMap<JsName, crate::lower::CallRetargets>,
     callers: BTreeMap<ItemId, BTreeSet<JsName>>,
+    /// Internal `#[track_caller]` items in `flat` whose dead trailing `$loc` parameter is
+    /// stripped as part of ABI rewriting (and whose direct call sites are marked `NotTracked`).
+    stripped_caller_loc: BTreeSet<ItemId>,
 }
 
 impl PlannedAbi {
@@ -642,6 +645,11 @@ impl PlannedAbi {
         if !name_collision {
             debug_assert_eq!(spill_names.len(), registers as usize);
             debug_assert_eq!(sentinel_err.is_some(), self.needs_sentinel_err());
+            let stripped_caller_loc: BTreeSet<ItemId> = self
+                .stripped_caller_loc
+                .into_iter()
+                .filter(|id| self.flat.contains_key(id))
+                .collect();
             return AbiPlan {
                 flat: self.flat,
                 names: self.names,
@@ -655,6 +663,7 @@ impl PlannedAbi {
                 site_retargets: self.site_retargets,
                 call_retargets: self.call_retargets,
                 callers: self.callers,
+                stripped_caller_loc,
             };
         }
         let mut declined = self.declined;
@@ -711,6 +720,11 @@ impl PlannedAbi {
         let sentinel_err = self.needs_sentinel_err().then(|| sentinel_err_name.clone());
         debug_assert_eq!(spill_names.len(), registers as usize);
         debug_assert_eq!(sentinel_err.is_some(), self.needs_sentinel_err());
+        let stripped_caller_loc: BTreeSet<ItemId> = self
+            .stripped_caller_loc
+            .into_iter()
+            .filter(|id| self.flat.contains_key(id))
+            .collect();
         AbiPlan {
             flat: self.flat,
             names: self.names,
@@ -724,6 +738,7 @@ impl PlannedAbi {
             site_retargets: self.site_retargets,
             call_retargets: self.call_retargets,
             callers: self.callers,
+            stripped_caller_loc,
         }
     }
 }
@@ -763,9 +778,23 @@ pub struct AbiPlan {
     /// Proven direct callers of each selected semantic item, used to keep exact-cost groups
     /// coupled where two ABI changes meet in one body.
     pub(super) callers: BTreeMap<ItemId, BTreeSet<JsName>>,
+    /// Subset of `flat` keys whose dead trailing `$loc` parameter is stripped in place during
+    /// ABI rewriting (always a subset of `flat.keys()`).
+    pub(super) stripped_caller_loc: BTreeSet<ItemId>,
 }
 
 impl AbiPlan {
+    /// Whether `item`'s dead trailing `$loc` parameter is stripped by this ABI plan.
+    #[inline]
+    pub(crate) fn is_stripped_caller_loc(&self, item: ItemId) -> bool {
+        self.stripped_caller_loc.contains(&item)
+    }
+
+    /// Items in `flat` whose dead trailing `$loc` parameter is stripped by this ABI plan.
+    #[inline]
+    pub(crate) fn stripped_caller_loc_items(&self) -> &BTreeSet<ItemId> {
+        &self.stripped_caller_loc
+    }
     /// Whether the plan makes the program no promises, which is what a retry falls back to.
     pub fn is_empty(&self) -> bool {
         self.flat.is_empty()
@@ -976,7 +1005,9 @@ impl AbiPlan {
                     .names
                     .get(&item)
                     .is_some_and(|target| self.clones.contains_key(target));
-                !is_clone && sig_is_phase_c_only_no_spill(&self.flat[&item])
+                !is_clone
+                    && !self.stripped_caller_loc.contains(&item)
+                    && sig_is_phase_c_only_no_spill(&self.flat[&item])
             })
             .collect();
 
@@ -1197,6 +1228,15 @@ impl AbiPlan {
                 .is_some_and(|r| r.sentinel().is_some() || r.niche_product().is_some())
         });
         let sentinel_err = has_sentinel.then(|| self.sentinel_err.clone()).flatten();
+        let stripped_caller_loc: BTreeSet<ItemId> = if self.stripped_caller_loc.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.stripped_caller_loc
+                .iter()
+                .copied()
+                .filter(|id| flat.contains_key(id))
+                .collect()
+        };
         AbiPlan {
             flat,
             names,
@@ -1210,6 +1250,7 @@ impl AbiPlan {
             site_retargets,
             call_retargets,
             callers,
+            stripped_caller_loc,
         }
     }
 
@@ -1627,6 +1668,9 @@ impl AbiPlan {
             }
         }
         if let Some(sig) = callee_sig {
+            if self.stripped_caller_loc.contains(&func.item) {
+                strip_unused_trailing_loc_param(func);
+            }
             rewrite_callee_with_dynamic_witness(
                 func,
                 sig,
@@ -2194,6 +2238,10 @@ struct ProgramCallScan {
     pinned_by_tracked_caller: BTreeSet<ItemId>,
     invoke_call_sites: LookupSet<ItemId>,
     ineligible: BTreeSet<ItemId>,
+    /// Internal `#[track_caller]` items in scope whose trailing `$loc` parameter is provably
+    /// dead independently of any other callee's `$loc` strip, so they can be stripped and
+    /// flattened in place (including inside partition-local ThinLTO planning).
+    dead_caller_loc: BTreeSet<ItemId>,
 }
 
 /// Plans the flat ABI while retaining the baseline signature of `excluded` items.
@@ -2441,6 +2489,8 @@ impl AbiPlan {
                 table,
                 funcs,
                 &index,
+                opts,
+                chunked,
                 &mut effective_excluded,
                 &mut plan,
                 &scope,
@@ -2504,6 +2554,7 @@ impl AbiPlan {
                 &flat,
                 &call_scan.callers,
                 &call_scan.result_used,
+                &call_scan.dead_caller_loc,
                 &mut pool,
                 &mut plan,
             );
@@ -2661,8 +2712,13 @@ fn hash_sorted_item_ids(hasher: &mut mires_object::jir::hash::Hasher128, ids: &[
 
 fn hash_func_scan_result(res: &FuncScanResult) -> mires_object::jir::hash::Hash128 {
     let mut hasher = mires_object::jir::hash::Hasher128::new();
-    hasher.write(b"mires.abi_flat.scan.v1\0");
-    hasher.write(&[u8::from(res.caller_location)]);
+    hasher.write(b"mires.abi_flat.scan.v3\0");
+    let loc_tag = match res.caller_loc {
+        CallerLocScan::NotTracked => 0u8,
+        CallerLocScan::Live => 1u8,
+        CallerLocScan::DeadCandidate => 2u8,
+    };
+    hasher.write(&[loc_tag]);
     hash_sorted_item_ids(&mut hasher, &res.named);
     hash_sorted_item_ids(&mut hasher, &res.dropped);
     hash_sorted_item_ids(&mut hasher, &res.callees);
@@ -2670,6 +2726,7 @@ fn hash_func_scan_result(res: &FuncScanResult) -> mires_object::jir::hash::Hash1
     hash_sorted_item_ids(&mut hasher, &res.result_used);
     hash_sorted_item_ids(&mut hasher, &res.invoke_call_sites);
     hash_sorted_item_ids(&mut hasher, &res.unmodeled_refs);
+    hash_sorted_item_ids(&mut hasher, &res.direct_loc_forward_callees);
     hasher.finish()
 }
 
@@ -2770,7 +2827,7 @@ pub(crate) fn scan_single_item_abi_facts(
     name: &JsName,
     item: Option<&LinkItem>,
     func: &Func,
-    types: Option<&TypeTable>,
+    interns: Option<&crate::jir::interns::Interns>,
     by_name: &LookupMap<&str, ItemId>,
 ) -> (mires_object::jir::hash::Hash128, Vec<ItemId>) {
     let entry = FuncEntry {
@@ -2779,7 +2836,7 @@ pub(crate) fn scan_single_item_abi_facts(
         func: Ok(func),
         table_idx: None,
     };
-    let mut res = scan_one_func(&entry, func, types, by_name);
+    let mut res = scan_one_func(&entry, func, interns, by_name);
     let hash = hash_func_scan_result(&res);
     res.callees.sort_unstable();
     res.callees.dedup();
@@ -3571,6 +3628,18 @@ fn record_physical_summaries(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallerLocScan {
+    /// Function does not take a trailing `$loc` parameter (`!func.sig.abi.caller_location`).
+    NotTracked,
+    /// Function takes `$loc` and uses it directly (or cannot be proved dead).
+    Live,
+    /// Function takes `$loc`, its trailing `$loc` parameter is unused, and it has no local
+    /// `caller_location` / `Assert` / non-direct `Forward` uses (eligible if all
+    /// `direct_loc_forward_callees` are already `!caller_location`).
+    DeadCandidate,
+}
+
 struct FuncScanResult {
     named: Vec<ItemId>,
     dropped: Vec<ItemId>,
@@ -3579,7 +3648,86 @@ struct FuncScanResult {
     result_used: Vec<ItemId>,
     invoke_call_sites: Vec<ItemId>,
     unmodeled_refs: Vec<ItemId>,
-    caller_location: bool,
+    caller_loc: CallerLocScan,
+    direct_loc_forward_callees: Vec<ItemId>,
+}
+
+fn func_last_param_is_unused(func: &Func) -> bool {
+    let Some(&last_param) = func.params().last() else {
+        return false;
+    };
+    !func.blocks.iter().any(|block| {
+        let mut used = false;
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if v == last_param {
+                    used = true;
+                }
+            });
+            if used {
+                return true;
+            }
+        }
+        block.term.for_each_use(|v| {
+            if v == last_param {
+                used = true;
+            }
+        });
+        used
+    })
+}
+
+fn strip_unused_trailing_loc_param(func: &mut Func) -> bool {
+    if !func.sig.abi.caller_location
+        || func.sig.abi.spread.is_some()
+        || func.params().len() != func.sig.arguments.len() + 1
+        || usize::from(func.sig.abi.parameters) != func.params().len()
+        || !func_last_param_is_unused(func)
+    {
+        return false;
+    }
+    let Some(removed) = func.params_mut().pop() else {
+        return false;
+    };
+    func.sig.abi.parameters = func.sig.abi.parameters.saturating_sub(1);
+    func.sig.abi.caller_location = false;
+    let mut values = std::mem::take(&mut func.values).into_vec();
+    values.remove(removed.0 as usize);
+    func.values = values.into();
+    let remap_val = |v: ValueId| {
+        if v.0 > removed.0 {
+            ValueId(v.0 - 1)
+        } else {
+            v
+        }
+    };
+    for block in &mut func.blocks {
+        for p in &mut block.params {
+            *p = remap_val(*p);
+        }
+        for mut op in block.all_ops_mut() {
+            if let Some(res) = op.result_mut() {
+                *res = remap_val(*res);
+            }
+            op.visit_values_mut(|v| *v = remap_val(*v));
+        }
+        block.term.visit_values_mut(|v| *v = remap_val(*v));
+    }
+    true
+}
+
+/// Conservatively matches any standard panic lang item name that `OpKind::Assert` can resolve
+/// implicitly via `names_lang_fn`, preventing partition-local `$loc` stripping from dropping `$loc`
+/// on a panic helper reachable from another partition's `OpKind::Assert`.
+fn is_panic_lang_fn_name(name: &str) -> bool {
+    let Some((stem, hash)) = name.rsplit_once("$h") else {
+        return false;
+    };
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let leaf = stem.rsplit('$').next().unwrap_or(stem);
+    leaf.starts_with("panic_")
 }
 
 fn scan_tree_vec(tree: &ConstTree, named: &mut Vec<ItemId>) {
@@ -3690,16 +3838,27 @@ fn is_rc_intercepted_standard_op(op: StandardOperation) -> bool {
 fn scan_one_func(
     entry: &FuncEntry<'_>,
     func: &Func,
-    types: Option<&TypeTable>,
+    interns: Option<&crate::jir::interns::Interns>,
     by_name: &LookupMap<&str, ItemId>,
 ) -> FuncScanResult {
+    use mires_object::jir::origin::CallerLocation;
+
+    let types = interns.map(|ins| &ins.types);
     let mut named = Vec::new();
     let mut dropped = Vec::new();
     let mut callees = Vec::new();
     let mut excluded = Vec::new();
     let mut result_used = Vec::new();
     let mut invoke_call_sites = Vec::new();
+    let mut direct_loc_forward_callees = Vec::new();
     let mut non_fn_cache: [Option<TypeId>; 32] = [None; 32];
+    let caller_tracks = func.sig.abi.caller_location;
+    let last_param_unused = caller_tracks
+        && func.sig.abi.spread.is_none()
+        && func.params().len() == func.sig.arguments.len() + 1
+        && usize::from(func.sig.abi.parameters) == func.params().len()
+        && func_last_param_is_unused(func);
+    let mut self_uses_caller_loc = caller_tracks && interns.is_none();
 
     for block in &func.blocks {
         for (op_index, op) in block.all_ops().enumerate() {
@@ -3711,17 +3870,30 @@ fn scan_one_func(
                     }
                 }
                 OpKind::Intrinsic {
+                    name: iname,
                     fallback,
                     types: ty_args,
+                    track_caller,
                     ..
                 } => {
                     if let Some(fallback) = fallback {
                         named.push(fallback.item);
                     }
+                    if caller_tracks
+                        && !matches!(track_caller, CallerLocation::Site(_))
+                        && interns.is_none_or(|ins| ins.str(*iname) == Some("caller_location"))
+                    {
+                        self_uses_caller_loc = true;
+                    }
                     if let Some(types) = types {
                         for &ty in ty_args {
                             scan_type_vec(ty, types, &mut named, &mut non_fn_cache);
                         }
+                    }
+                }
+                OpKind::Assert { track_caller, .. } => {
+                    if caller_tracks && !matches!(track_caller, CallerLocation::Site(_)) {
+                        self_uses_caller_loc = true;
                     }
                 }
                 OpKind::Drop {
@@ -3734,8 +3906,11 @@ fn scan_one_func(
                     callee,
                     args,
                     semantic: CallSemantic::Host(payload),
-                    ..
+                    track_caller,
                 } => {
+                    if caller_tracks && matches!(track_caller, CallerLocation::Forward) {
+                        self_uses_caller_loc = true;
+                    }
                     if let RCallee::Direct { item, .. } = callee {
                         named.push(*item);
                     }
@@ -3757,13 +3932,20 @@ fn scan_one_func(
                     callee: RCallee::Direct { item, .. },
                     args,
                     semantic,
-                    ..
+                    track_caller,
                 } => {
+                    // Backend `str_op` (e.g. `SliceStartsWithU8`, `StrStartsWith`) tags call sites
+                    // with `CallSemantic::Standard(op)` without tagging the callee's `BodySemantic`.
+                    // Exclude every unconditionally call-site-intercepted standard op (except
+                    // `SliceSort`/`SliceSortCmp`, whose closure capture param `abi_flat` flattens)
+                    // so `abi_flat` never reshapes a callee that `byte_view` and `bstr_ops` expect
+                    // to intercept at the call site.
                     let is_intercepted_std_site = matches!(
                         semantic,
                         CallSemantic::Standard(op)
                             if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(*op)
                                 || is_rc_intercepted_standard_op(*op)
+                                || crate::analysis::reach::InterceptedOpPolicy::is_unconditionally_intercepted_call_site(*op)
                     );
                     let has_non_baseline_arg = args.iter().any(|&arg| {
                         func.values
@@ -3773,6 +3955,11 @@ fn scan_one_func(
                     if is_intercepted_std_site || has_non_baseline_arg {
                         excluded.push(*item);
                     }
+                    if caller_tracks
+                        && matches!(track_caller, CallerLocation::Forward | CallerLocation::None)
+                    {
+                        direct_loc_forward_callees.push(*item);
+                    }
                     callees.push(*item);
                     if op.result.is_some() {
                         result_used.push(*item);
@@ -3781,6 +3968,11 @@ fn scan_one_func(
                         invoke_call_sites.push(*item);
                     }
                 }
+                OpKind::Call { track_caller, .. }
+                    if caller_tracks && matches!(track_caller, CallerLocation::Forward) =>
+                {
+                    self_uses_caller_loc = true;
+                }
                 _ => {}
             }
         }
@@ -3788,6 +3980,8 @@ fn scan_one_func(
 
     callees.sort_unstable();
     callees.dedup();
+    direct_loc_forward_callees.sort_unstable();
+    direct_loc_forward_callees.dedup();
 
     // A summary reference without a matching direct call may depend on the original ABI.
     let mut unmodeled_refs = Vec::new();
@@ -3802,6 +3996,14 @@ fn scan_one_func(
         }
     }
 
+    let caller_loc = if !caller_tracks {
+        CallerLocScan::NotTracked
+    } else if last_param_unused && !self_uses_caller_loc {
+        CallerLocScan::DeadCandidate
+    } else {
+        CallerLocScan::Live
+    };
+
     FuncScanResult {
         named,
         dropped,
@@ -3810,14 +4012,21 @@ fn scan_one_func(
         result_used,
         invoke_call_sites,
         unmodeled_refs,
-        caller_location: func.sig.abi.caller_location,
+        caller_loc,
+        direct_loc_forward_callees,
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "program/partition reference and caller-location scan shared by whole-program and ThinLTO planning"
+)]
 fn scan_program_refs_and_callers<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     index: &PartitionIndex<'_>,
+    opts: &Opts,
+    chunked: bool,
     excluded: &mut BTreeSet<ItemId>,
     plan: &mut PlannedAbi,
     scope: &PlanScope<'_>,
@@ -3868,14 +4077,16 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     let per_func = if lowered_entries.len() > 32 && crate::par::num_threads() > 1 {
         crate::par::map(&lowered_entries, |&(entry_idx, func)| {
             let entry = &index.entries[entry_idx];
-            scan_one_func(entry, func, index.entry_types(entry), &by_name)
+            let interns = index.entry_cached_table(entry).map(|t| t.interns);
+            scan_one_func(entry, func, interns, &by_name)
         })
     } else {
         lowered_entries
             .iter()
             .map(|&(entry_idx, func)| {
                 let entry = &index.entries[entry_idx];
-                scan_one_func(entry, func, index.entry_types(entry), &by_name)
+                let interns = index.entry_cached_table(entry).map(|t| t.interns);
+                scan_one_func(entry, func, interns, &by_name)
             })
             .collect()
     };
@@ -3884,7 +4095,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     // `callee_takes_caller_location`'s arity check in `call/mod.rs::caller_location_argument`,
     // so a `#[track_caller]` caller does not need to pin their ABI (unlocking `I64Pair` / flat
     // ABI for internal callees such as `hashbrown::RawTable::entry` called from `#[track_caller]`
-    // framework APIs). Unknown/external callees and `#[track_caller]` callees remain pinned.
+    // framework APIs). Unknown/external callees and live `#[track_caller]` callees remain pinned.
     let non_tracked_callees: LookupSet<ItemId> = lowered_entries
         .iter()
         .filter_map(|&(_, func)| (!func.sig.abi.caller_location).then_some(func.item))
@@ -3893,11 +4104,12 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
         LookupMap::with_capacity(lowered_entries.len());
     let mut dropped: Vec<ItemId> = Vec::new();
     let mut result_used: LookupSet<ItemId> = LookupSet::new();
-    let mut pinned_by_tracked_caller: BTreeSet<ItemId> = BTreeSet::new();
     let mut invoke_call_sites: LookupSet<ItemId> = LookupSet::new();
     let mut unmodeled_refs: Vec<ItemId> = Vec::new();
+    let mut tracked_caller_callees: Vec<Vec<ItemId>> = Vec::new();
+    let mut dead_loc_candidates: Vec<(usize, ItemId, Vec<ItemId>)> = Vec::new();
 
-    for ((entry_idx, _), res) in lowered_entries.iter().copied().zip(per_func) {
+    for ((entry_idx, func), res) in lowered_entries.iter().copied().zip(per_func) {
         if let Some(meta) = scan_meta.as_deref_mut() {
             let hash = hash_func_scan_result(&res);
             let mut callees = res.callees.clone();
@@ -3911,11 +4123,10 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
         for &callee in &res.callees {
             callers.entry(callee).or_default().push(entry_idx);
         }
-        if res.caller_location {
-            for callee in res.callees {
-                if !non_tracked_callees.contains(&callee) {
-                    pinned_by_tracked_caller.insert(callee);
-                }
+        if res.caller_loc != CallerLocScan::NotTracked {
+            tracked_caller_callees.push(res.callees);
+            if opts.is_optimized() && !chunked && res.caller_loc == CallerLocScan::DeadCandidate {
+                dead_loc_candidates.push((entry_idx, func.item, res.direct_loc_forward_callees));
             }
         }
         result_used.extend(res.result_used);
@@ -3942,6 +4153,63 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     ineligible.extend(excluded.iter().copied());
     ineligible.extend(unmodeled_refs);
 
+    // Self-contained dead `$loc` candidates: every direct `Forward|None` call inside the body
+    // already targets a `!caller_location` callee, so stripping `$loc` on any subset selected by
+    // economic screening or ThinLTO rollback is independently sound.
+    let mut dead_caller_loc: BTreeSet<ItemId> = BTreeSet::new();
+    for (entry_idx, item_id, forward_callees) in dead_loc_candidates {
+        if ineligible.contains(&item_id) {
+            continue;
+        }
+        let entry = &index.entries[entry_idx];
+        let Some(item) = entry.item else {
+            continue;
+        };
+        if item.linkage != Linkage::internal()
+            || item.linkage.is_root()
+            || opts.roots().iter().any(|r| r == entry.name.as_str())
+            || is_panic_lang_fn_name(entry.name.as_str())
+        {
+            continue;
+        }
+        if matches!(
+            item.jir.semantic(),
+            Some(
+                BodySemantic::DropGlue { .. }
+                    | BodySemantic::JsExport
+                    | BodySemantic::JsExportUnchecked
+                    | BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+                    | BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs,
+            )
+        ) || matches!(
+            item.jir.semantic(),
+            Some(BodySemantic::Standard(op)) if InterceptedOpPolicy::is_abi_flat_pinned(op)
+        ) {
+            continue;
+        }
+        if !callers.contains_key(&item_id) {
+            continue;
+        }
+        if forward_callees
+            .iter()
+            .all(|callee| non_tracked_callees.contains(callee))
+        {
+            dead_caller_loc.insert(item_id);
+        }
+    }
+
+    let mut pinned_by_tracked_caller: BTreeSet<ItemId> = BTreeSet::new();
+    for callees in tracked_caller_callees {
+        for callee in callees {
+            if !non_tracked_callees.contains(&callee) && !dead_caller_loc.contains(&callee) {
+                pinned_by_tracked_caller.insert(callee);
+            }
+        }
+    }
+
     ProgramCallScan {
         non_call_named,
         callers,
@@ -3949,6 +4217,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
         pinned_by_tracked_caller,
         invoke_call_sites,
         ineligible,
+        dead_caller_loc,
     }
 }
 
@@ -3967,8 +4236,16 @@ fn build_potential_params(
         let cached_table = index.entry_cached_table(&index.entries[entry_idx])?;
         let types = cached_table.table;
         let mut any_some = false;
-        let shapes: Vec<Option<FlatParam>> = func
-            .params()
+        // For `#[track_caller]` functions, ignore the trailing synthetic `$loc` parameter so
+        // `shapes.len() == func.sig.arguments.len()` matches the post-strip user parameters.
+        let user_params = if func.sig.abi.caller_location
+            && func.params().len() == func.sig.arguments.len() + 1
+        {
+            &func.params()[..func.sig.arguments.len()]
+        } else {
+            func.params()
+        };
+        let shapes: Vec<Option<FlatParam>> = user_params
             .iter()
             .map(|&param| {
                 let def = func.values[param];
@@ -4883,12 +5160,13 @@ fn evaluate_initial_candidate<'a>(
 
     let potential = cx.potential_params.get(&func.item);
     let compute_refusal = || {
-        let refusal = refuses(
+        let refusal = refuses_with_dead_loc(
             item.map(|item| &item.linkage),
             semantic,
             func,
             cx.chunked,
             &cx.call_scan.ineligible,
+            &cx.call_scan.dead_caller_loc,
         )
         .or_else(|| {
             cx.call_scan
@@ -4956,9 +5234,14 @@ fn evaluate_initial_candidate<'a>(
             cx.opts.is_optimized() && !item_intercepted_standard,
         )
     };
+    let user_param_len = if cx.call_scan.dead_caller_loc.contains(&func.item) {
+        func.sig.arguments.len()
+    } else {
+        func.params().len()
+    };
     let mut shapes = potential
         .cloned()
-        .unwrap_or_else(|| vec![None; func.params().len()]);
+        .unwrap_or_else(|| vec![None; user_param_len]);
     if let Some(allowed_pos) = slice_sort_allowed_param {
         let is_sort_cmp = matches!(
             semantic,
@@ -6789,12 +7072,17 @@ fn prune_isolated_tagged(candidates: &mut BTreeMap<ItemId, Candidate>, optimized
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "materializes solved flat candidates alongside dead caller-location strips"
+)]
 fn materialize_flat_candidates(
     index: &PartitionIndex<'_>,
     candidates: BTreeMap<ItemId, Candidate>,
     flat: &LookupMap<ItemId, Vec<bool>>,
     callers: &LookupMap<ItemId, Vec<usize>>,
     result_used: &LookupSet<ItemId>,
+    dead_caller_loc: &BTreeSet<ItemId>,
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
 ) {
@@ -6859,6 +7147,9 @@ fn materialize_flat_candidates(
         plan.select(&candidate.name, &sig);
         plan.names.insert(item, target);
         plan.flat.insert(item, sig);
+        if !candidate.canonical && dead_caller_loc.contains(&item) {
+            plan.stripped_caller_loc.insert(item);
+        }
     }
 }
 
@@ -7071,13 +7362,34 @@ pub(super) fn refuses(
     chunked: bool,
     ineligible: &BTreeSet<ItemId>,
 ) -> Option<BoundaryDecline> {
+    let empty_dead_loc = BTreeSet::new();
+    refuses_with_dead_loc(
+        linkage,
+        semantic,
+        func,
+        chunked,
+        ineligible,
+        &empty_dead_loc,
+    )
+}
+
+fn refuses_with_dead_loc(
+    linkage: Option<&Linkage>,
+    semantic: Option<BodySemantic>,
+    func: &Func,
+    chunked: bool,
+    ineligible: &BTreeSet<ItemId>,
+    dead_caller_loc: &BTreeSet<ItemId>,
+) -> Option<BoundaryDecline> {
     if chunked {
         return Some(BoundaryDecline::Chunks);
     }
     if linkage? != &Linkage::internal() {
         return Some(BoundaryDecline::Exported);
     }
-    if func.sig.abi.spread.is_some() || func.sig.abi.caller_location {
+    if func.sig.abi.spread.is_some()
+        || (func.sig.abi.caller_location && !dead_caller_loc.contains(&func.item))
+    {
         return Some(BoundaryDecline::SpreadAbi);
     }
     if matches!(
@@ -8478,9 +8790,144 @@ fn by_value_ref_site_ok(
     true
 }
 
+/// Verifies that every non-entry block parameter in `aliases` receives strictly virtual incoming
+/// edges (either already in `aliases` or a local `None` construct whose own uses stay strictly
+/// virtual), guaranteeing Phase C `finish_virtual_carriers` never prunes or declines the call site.
+fn by_value_opt_ref_joined_params_ok(
+    func: &Func,
+    caller_index: &CallerResultIndex,
+    aliases: &AliasSet,
+    shape: ByValueOptRefResultShape,
+) -> bool {
+    let mut joined_params: Vec<(RBlockId, usize)> = Vec::new();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        if bi == RBlockId(0) {
+            continue;
+        }
+        for (pos, &param) in block.params.iter().enumerate() {
+            if aliases.contains(&param) {
+                joined_params.push((bi, pos));
+            }
+        }
+    }
+    if joined_params.is_empty() {
+        return true;
+    }
+    let is_local_virtual_none = |arg: ValueId| -> bool {
+        let Some(def) = func.values.get(arg) else {
+            return false;
+        };
+        if def.ty != shape.ty || def.carrier != Carrier::Baseline {
+            return false;
+        }
+        let Some(def_op) = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .find(|op| op.result == Some(arg))
+        else {
+            return false;
+        };
+        let is_none_ctor = match &def_op.kind {
+            OpKind::Aggregate {
+                ty,
+                variant,
+                active_field: None,
+                fields,
+            } => *ty == shape.ty && *variant == shape.none_variant && fields.is_empty(),
+            OpKind::Const(ConstTree::Variant { variant, fields }) => {
+                variant.as_u32() == shape.none_variant && fields.is_empty()
+            }
+            _ => false,
+        };
+        if !is_none_ctor {
+            return false;
+        }
+        let arg_singleton = AliasSet::singleton(arg);
+        for &(ubi, usite) in caller_index.uses_of(arg) {
+            if usite == TERM_SITE {
+                let term = &func.blocks[ubi].term;
+                if let RTerm::Switch { scrut, .. } = term {
+                    if *scrut == arg {
+                        return false;
+                    }
+                }
+                if matches!(term, RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) if *v == arg) {
+                    return false;
+                }
+                let mut edges_ok = true;
+                term.for_each_target(|target| {
+                    if !edges_ok {
+                        return;
+                    }
+                    let Some(target_block) = func.blocks.get(target.block) else {
+                        if target.args.contains(&arg) {
+                            edges_ok = false;
+                        }
+                        return;
+                    };
+                    for (pos, edge_arg) in target.args.iter().enumerate() {
+                        if *edge_arg == arg
+                            && (target.block == RBlockId(0)
+                                || target_block
+                                    .params
+                                    .get(pos)
+                                    .is_none_or(|p| !aliases.contains(p)))
+                        {
+                            edges_ok = false;
+                            return;
+                        }
+                    }
+                });
+                if !edges_ok {
+                    return false;
+                }
+            } else {
+                let Some(uop) = func.blocks[ubi].op(usite as usize) else {
+                    return false;
+                };
+                if !matches!(
+                    &uop.kind,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if arg_singleton.contains(r) && path.is_empty()
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    for &(target_bi, param_pos) in &joined_params {
+        let mut saw_edge = false;
+        for block in &func.blocks {
+            for (edge_block, edge_args) in block.term.edges() {
+                if edge_block != target_bi {
+                    continue;
+                }
+                saw_edge = true;
+                let Some(&arg) = edge_args.get(param_pos) else {
+                    return false;
+                };
+                if !aliases.contains(&arg) && !is_local_virtual_none(arg) {
+                    return false;
+                }
+            }
+        }
+        if !saw_edge {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `value: Option<&T>` (returned by a `ByValueOptRef` call) is consumed strictly without
 /// escaping or observing reference identity (`Discriminant`, `Field(some_variant, some_field)`
-/// whose unwrapped `&T` passes [`by_value_ref_site_ok`], `Copy`, `Move`, and no-op `Drop`).
+/// whose unwrapped `&T` passes [`by_value_ref_site_ok`], `Copy`, `Move`, internal `Phi` joins
+/// with local `None` constructs, and no-op `Drop`).
 fn by_value_opt_ref_site_ok(
     func: &Func,
     caller_index: &CallerResultIndex,
@@ -8488,30 +8935,7 @@ fn by_value_opt_ref_site_ok(
     value: ValueId,
     shape: ByValueOptRefResultShape,
 ) -> bool {
-    let mut aliases = AliasSet::singleton(value);
-    let mut queue = Vec::with_capacity(4);
-    queue.push(value);
-    let mut head = 0usize;
-    while head < queue.len() {
-        let cur = queue[head];
-        head += 1;
-        for &(bi, site) in caller_index.uses_of(cur) {
-            if site == TERM_SITE {
-                return false;
-            }
-            let Some(op) = func.blocks[bi].op(site as usize) else {
-                continue;
-            };
-            if matches!(&op.kind, OpKind::Copy(s) | OpKind::Move(s) if *s == cur) {
-                let Some(res) = op.result else {
-                    return false;
-                };
-                if aliases.insert(res) {
-                    queue.push(res);
-                }
-            }
-        }
-    }
+    let (aliases, queue) = collect_block_param_aliases(func, caller_index, value, true);
     if queue.iter().any(|&alias| {
         func.values
             .get(alias)
@@ -8519,10 +8943,23 @@ fn by_value_opt_ref_site_ok(
     }) {
         return false;
     }
+    if !by_value_opt_ref_joined_params_ok(func, caller_index, &aliases, shape) {
+        return false;
+    }
+    let mut saw_term_use = false;
     for &alias in &queue {
         for &(bi, site) in caller_index.uses_of(alias) {
             if site == TERM_SITE {
-                return false;
+                if !check_unboxed_enum_term(
+                    func,
+                    &func.blocks[bi].term,
+                    &aliases,
+                    false,
+                    &mut saw_term_use,
+                ) {
+                    return false;
+                }
+                continue;
             }
             let Some(op) = func.blocks[bi].op(site as usize) else {
                 continue;
@@ -8588,10 +9025,11 @@ pub(super) fn tagged_result_site_unboxed_for_test(
     )
 }
 
-/// Whether `value` (returned by a small 2..=4-variant `TaggedShape` direct call) is consumed
-/// strictly unboxed (discriminant switches, valid variant field reads, `Move`/copy-safe `Copy`,
-/// block-param `Phi` joins, no-op `Drop`, and tail `Return` passthrough when the caller returns
-/// the exact same `TaggedShape`).
+/// Whether `value` (returned by a 2..=8-variant `TaggedShape` direct call) is consumed strictly
+/// unboxed (discriminant switches, valid variant field reads, identity-free immutable field
+/// borrows `if let Enum::V(ref x) = res`, `Move`/copy-safe `Copy`, block-param `Phi` joins,
+/// no-op `Drop`, and tail `Return` passthrough when the caller returns the exact same
+/// `TaggedShape`).
 fn tagged_result_site_unboxed(
     func: &Func,
     caller_index: &CallerResultIndex,
@@ -8643,6 +9081,37 @@ fn tagged_result_site_unboxed(
                         .and_then(|r| func.ty(r))
                         .is_some_and(|t| types.is_zst(t));
                     if !res_zst && !tagged.fields.contains(&(v, *field)) {
+                        return false;
+                    }
+                    saw_use = true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(base),
+                    path,
+                    mutable: false,
+                } if aliases.contains(base) => {
+                    let Some((v, f, field_ty)) = (match path.as_slice() {
+                        [Proj::Downcast { variant }, Proj::Field { field, ty }] => {
+                            Some((*variant, *field, *ty))
+                        }
+                        [Proj::Field { field, ty }] => Some((0, *field, *ty)),
+                        _ => None,
+                    }) else {
+                        return false;
+                    };
+                    if types.is_zst(field_ty) || types.needs_clone(field_ty) {
+                        return false;
+                    }
+                    if !tagged.fields.contains(&(v, f)) {
+                        return false;
+                    }
+                    let Some(ref_val) = op.result else {
+                        return false;
+                    };
+                    let Some(ref_ty) = func.ty(ref_val) else {
+                        return false;
+                    };
+                    if !by_value_ref_site_ok(func, caller_index, ref_val, ref_ty, field_ty) {
                         return false;
                     }
                     saw_use = true;

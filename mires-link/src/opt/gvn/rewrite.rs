@@ -16,7 +16,7 @@ use crate::jir::repr::{
     RCallee, RTerm, Root, ValueDef, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, StandardOperation, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, TypeKind};
+use crate::jir::types::{AdtKind, BoundaryKind, RepresentationCandidate, TypeKind};
 use crate::jir::TypeTable;
 
 use crate::opt::dynamic_witness::{self, ActualSource, GvnShadowSite, WitnessPass};
@@ -767,6 +767,22 @@ impl GvnState<'_> {
             || func.values[dom_val].carrier != Carrier::Baseline
             || is_thin_indirect_borrow_ty(self.table, mut_ty) != Some(true)
             || self.table.pointee(func.values[dom_val].ty) != self.table.pointee(mut_ty)
+        {
+            return false;
+        }
+        // Keep field-projected `&mut` borrows on native map/set carriers intact so `mem::take` /
+        // `mem::replace` can rebind the parent field in O(1) rather than going through an
+        // indirect thin-borrow overwrite.
+        if self
+            .table
+            .pointee(mut_ty)
+            .and_then(|p| self.table.get(self.table.peeled(p)))
+            .is_some_and(|desc| {
+                matches!(
+                    desc.boundary_kind(),
+                    BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
+                ) || desc.candidate() == RepresentationCandidate::BTreeMap
+            })
         {
             return false;
         }

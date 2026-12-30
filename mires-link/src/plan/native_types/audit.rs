@@ -69,6 +69,10 @@ pub(crate) struct TypeAudit {
     /// or remain live across a subsequent call/effect, so every `.next()` must allocate a fresh
     /// `{ $b, $o }` slot object for direct values.
     pub(super) maps_with_values_next_reuse_unsafe: BTreeSet<TypeId>,
+    /// Tier-2 `StdHashMap`/`HostHashMap` TypeIds whose `Values::next` cannot safely reuse a single
+    /// per-iterator `$s` slot object (e.g. iterator escapes/aliases, `&V` survives across a
+    /// subsequent `.next()` or store to the iterator cell, or `Values` is called indirectly/via vtable).
+    pub(super) maps_with_tier2_values_reuse_unsafe: BTreeSet<TypeId>,
 }
 
 impl TypeAudit {
@@ -82,6 +86,7 @@ impl TypeAudit {
             && self.copied_iter_types.is_empty()
             && self.baked_native_map_meta.is_empty()
             && self.maps_with_values_next_reuse_unsafe.is_empty()
+            && self.maps_with_tier2_values_reuse_unsafe.is_empty()
     }
 
     fn merge(&mut self, other: Self) {
@@ -96,6 +101,8 @@ impl TypeAudit {
         self.copied_iter_types.extend(other.copied_iter_types);
         self.maps_with_values_next_reuse_unsafe
             .extend(other.maps_with_values_next_reuse_unsafe);
+        self.maps_with_tier2_values_reuse_unsafe
+            .extend(other.maps_with_tier2_values_reuse_unsafe);
         for (map_ty, other_meta) in other.baked_native_map_meta {
             match self.baked_native_map_meta.entry(map_ty) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -126,6 +133,8 @@ impl TypeAudit {
             .extend(other.copied_iter_types.iter().copied());
         self.maps_with_values_next_reuse_unsafe
             .extend(other.maps_with_values_next_reuse_unsafe.iter().copied());
+        self.maps_with_tier2_values_reuse_unsafe
+            .extend(other.maps_with_tier2_values_reuse_unsafe.iter().copied());
         for (&map_ty, other_meta) in &other.baked_native_map_meta {
             match self.baked_native_map_meta.entry(map_ty) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -4729,6 +4738,26 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                             audit.maps_with_mut_handle.insert(info.map_ty);
                                         }
                                     }
+                                    CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                                        HashIterFamily::MapValues,
+                                    )) => {
+                                        audit.maps_with_get_identity.insert(info.map_ty);
+                                        audit
+                                            .maps_with_tier2_values_reuse_unsafe
+                                            .insert(info.map_ty);
+                                    }
+                                    CollectionItemOp::Basic(MapOp::Values)
+                                    | CollectionItemOp::HashAux(
+                                        HashAuxOp::IterSizeHint(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterLen(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterClone(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterDefault(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterDrop(HashIterFamily::MapValues),
+                                    ) => {
+                                        audit
+                                            .maps_with_tier2_values_reuse_unsafe
+                                            .insert(info.map_ty);
+                                    }
                                     CollectionItemOp::Basic(MapOp::Get | MapOp::GetKeyValue)
                                     | CollectionItemOp::BTreeExt(
                                         BTreeExtOp::FirstKeyValue
@@ -4737,9 +4766,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | BTreeExtOp::IterNextBack(BTreeExtIterFamily::Range),
                                     )
                                     | CollectionItemOp::HashAux(HashAuxOp::IterNext(
-                                        HashIterFamily::HostIter
-                                        | HashIterFamily::MapIter
-                                        | HashIterFamily::MapValues,
+                                        HashIterFamily::HostIter | HashIterFamily::MapIter,
                                     )) => {
                                         audit.maps_with_get_identity.insert(info.map_ty);
                                     }
@@ -4759,7 +4786,6 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                                         | MapOp::RemoveEntry
                                         | MapOp::Iter
                                         | MapOp::Keys
-                                        | MapOp::Values
                                         | MapOp::IntoIter
                                         | MapOp::IntoKeys
                                         | MapOp::IntoValues
@@ -5607,6 +5633,259 @@ fn is_stdlib_buf_or_iter_internal(item: &LinkItem, interns: &Interns) -> bool {
         || path.contains("ptr::eq"))
 }
 
+fn is_direct_shared_ref_to(types: &TypeTable, ty: TypeId, v_peeled: TypeId) -> bool {
+    matches!(
+        types.get(types.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if types.peeled(*pointee) == v_peeled
+    )
+}
+
+/// True when `val` traces locally to a fresh immutable borrow `&local_owned` of a local cell or
+/// owned value whose peeled type IS `vp` (never a deref/reborrow of an incoming `&vp` reference),
+/// so casting `val: &vp -> *const vp` cannot alias or observe any map-entry slot identity.
+fn is_local_owned_borrow_of_val(
+    func: &Func,
+    types: &TypeTable,
+    def_map: &[Option<&OpKind>],
+    mut val: ValueId,
+    vp: TypeId,
+) -> bool {
+    for _ in 0..8 {
+        let Some(Some(kind)) = def_map.get(val.0 as usize) else {
+            return false;
+        };
+        match kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => {
+                val = *src;
+            }
+            OpKind::BorrowView {
+                root: Root::Value(r),
+                path,
+                mutable: false,
+            } if path.as_slice() == [Proj::Deref] => {
+                val = *r;
+            }
+            OpKind::BorrowView {
+                root,
+                path,
+                mutable: false,
+            } if path.is_empty() => {
+                return func.root_ty(*root).is_some_and(|rt| types.peeled(rt) == vp);
+            }
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    false
+}
+
+/// True when `item` (`name`) is a non-exported, non-address-taken `core::slice::from_ref::<vp>`
+/// helper whose ONLY reachable uses in the closed world are direct calls passing a fresh borrow of
+/// a local owned `vp` value (so its internal `&vp -> *const vp` cast can never observe a map slot).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "closed-world slice::from_ref verification requires full program tables and active map exclusions"
+)]
+fn is_local_only_slice_from_ref_helper<F: std::borrow::Borrow<Func>>(
+    name: &JsName,
+    item: &LinkItem,
+    interns: &Interns,
+    vp: TypeId,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    reachable: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    active_maps: &BTreeSet<TypeId>,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+    excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
+) -> bool {
+    if item.linkage.is_exported()
+        || item.linkage.is_root()
+        || item.kind == ItemKind::Import
+        || item.dts.is_some()
+    {
+        return false;
+    }
+    let (_, path) = semantic_ops::item_origin_info(item, interns);
+    let is_slice_from_ref = (path.starts_with("core::slice::")
+        || path.starts_with("std::slice::")
+        || path.starts_with("alloc::slice::"))
+        && path.ends_with("::from_ref");
+    if !is_slice_from_ref {
+        return false;
+    }
+    let sig_opt = item.jir.fn_signature().or_else(|| {
+        funcs
+            .get(name)
+            .and_then(|r| r.as_ref().ok())
+            .map(|f| &f.borrow().sig)
+    });
+    let Some(sig) = sig_opt else {
+        return false;
+    };
+    if sig.arguments.len() != 1 || !is_direct_shared_ref_to(&interns.types, sig.arguments[0], vp) {
+        return false;
+    }
+    let ret_is_slice_of_vp = matches!(
+        interns
+            .types
+            .get(interns.types.peeled(sig.result))
+            .map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            interns
+                .types
+                .get(interns.types.peeled(*pointee))
+                .map(|d| &d.kind),
+            Some(TypeKind::Slice(elem)) if interns.types.peeled(*elem) == vp
+        )
+    );
+    if !ret_is_slice_of_vp {
+        return false;
+    }
+
+    let mut const_links: BTreeSet<&str> = BTreeSet::new();
+    for caller_name in reachable {
+        if caller_name == name || excluded_replaced_bodies.contains_key(caller_name) {
+            continue;
+        }
+        if supported_map_items
+            .get(caller_name)
+            .is_some_and(|info| info.is_active_in(active_maps, active_iter_types))
+        {
+            continue;
+        }
+        let Some(caller_item) = table.get(caller_name) else {
+            return false;
+        };
+        if caller_item.kind == ItemKind::Import {
+            continue;
+        }
+        let Some(caller_interns) = caller_item.jir.interns() else {
+            return false;
+        };
+        if crate::analysis::heap::is_dead_native_hook_item(heap, caller_item)
+            || is_intercepted_blk_box_new_item(heap, caller_item)
+            || crate::analysis::heap::native_vec_drop_glue_elem(heap, caller_item).is_some()
+            || is_stdlib_buf_or_iter_internal(caller_item, caller_interns)
+            || caller_item.jir.semantic().is_some_and(|sem| {
+                matches!(
+                    sem,
+                    BodySemantic::Standard(op) if is_ref_slot_identity_free_std_op(op)
+                )
+            })
+        {
+            continue;
+        }
+        if let Some(Ok(caller_f)) = funcs.get(caller_name) {
+            let cf = caller_f.borrow();
+            let mut caller_defs: Option<Vec<Option<&OpKind>>> = None;
+            for block in &cf.blocks {
+                for op in block.all_ops() {
+                    if let OpKind::Const(tree) = &op.kind {
+                        const_links.clear();
+                        collect_const_tree_links(tree, caller_interns, &mut const_links);
+                        if const_links.contains(name.as_str()) {
+                            return false;
+                        }
+                    } else if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        ..
+                    } = &op.kind
+                    {
+                        if caller_interns.str(*link_name) == Some(name.as_str()) {
+                            if args.len() != 1 {
+                                return false;
+                            }
+                            let defs = caller_defs.get_or_insert_with(|| {
+                                let mut m = vec![None; cf.values.len()];
+                                for b in &cf.blocks {
+                                    for o in b.all_ops() {
+                                        if let Some(r) = o.result {
+                                            if let Some(slot) = m.get_mut(r.0 as usize) {
+                                                *slot = Some(&o.kind);
+                                            }
+                                        }
+                                    }
+                                }
+                                m
+                            });
+                            if !is_local_owned_borrow_of_val(
+                                cf,
+                                &caller_interns.types,
+                                defs,
+                                args[0],
+                                vp,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            match caller_item.jir.body() {
+                Some(Body::Vtable(vt)) => {
+                    for method in &vt.methods {
+                        if let VtableMethod::Method(r) = method {
+                            if caller_interns.str(r.link_name) == Some(name.as_str()) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                Some(Body::Static(st)) => {
+                    const_links.clear();
+                    collect_const_tree_links(&st.init, caller_interns, &mut const_links);
+                    if const_links.contains(name.as_str()) {
+                        return false;
+                    }
+                }
+                Some(Body::Function(_)) | None => return false,
+            }
+        }
+    }
+    true
+}
+
 fn is_ref_slot_identity_free_std_op(op: StandardOperation) -> bool {
     matches!(
         op,
@@ -5615,6 +5894,12 @@ fn is_ref_slot_identity_free_std_op(op: StandardOperation) -> bool {
             | StandardOperation::RcPtrEq
             | StandardOperation::RcSameAlloc
             | StandardOperation::RcStrongCount
+            | StandardOperation::NativeRcClone
+            | StandardOperation::NativeRcDeref
+            | StandardOperation::NativeRcStrongCount
+            | StandardOperation::NativeRcWeakCount
+            | StandardOperation::NativeRcDowngrade
+            | StandardOperation::NativeRcIsUnique
             | StandardOperation::VecNew
             | StandardOperation::VecWithCapacity
             | StandardOperation::VecLen
@@ -5841,11 +6126,28 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
 
         let func = func_opt.expect("checked is_some above");
         let reached = crate::analysis::byte_views::reachable_blocks(func, types);
+        let mut func_defs: Option<Vec<Option<&OpKind>>> = None;
         let mut hit = Vec::new();
         for &vp in &unique_vs {
             // Skip scanning this function if none of its value/cell types exist in `types` or
             // mention `vp` at all.
             if types.get(vp).is_none() {
+                continue;
+            }
+            if is_local_only_slice_from_ref_helper(
+                name,
+                item,
+                interns,
+                vp,
+                table,
+                funcs,
+                reachable,
+                heap,
+                supported_map_items,
+                active_maps,
+                active_iter_types,
+                excluded_replaced_bodies,
+            ) {
                 continue;
             }
             let mut fn_observes = false;
@@ -5872,10 +6174,30 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                                 break 'scan;
                             }
                         }
-                        OpKind::Cast { from, to, .. } => {
-                            if ty_mentions_ref_to(types, *from, vp)
-                                || ty_mentions_ref_to(types, *to, vp)
-                                || res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
+                        OpKind::Cast { v, from, to, .. } => {
+                            let local_owned_to_ptr = is_direct_shared_ref_to(types, *from, vp)
+                                && !ty_mentions_ref_to(types, *to, vp)
+                                && !res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp))
+                                && {
+                                    let defs = func_defs.get_or_insert_with(|| {
+                                        let mut m = vec![None; func.values.len()];
+                                        for b in &func.blocks {
+                                            for o in b.all_ops() {
+                                                if let Some(r) = o.result {
+                                                    if let Some(slot) = m.get_mut(r.0 as usize) {
+                                                        *slot = Some(&o.kind);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        m
+                                    });
+                                    is_local_owned_borrow_of_val(func, types, defs, *v, vp)
+                                };
+                            if !local_owned_to_ptr
+                                && (ty_mentions_ref_to(types, *from, vp)
+                                    || ty_mentions_ref_to(types, *to, vp)
+                                    || res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp)))
                             {
                                 fn_observes = true;
                                 break 'scan;
@@ -6267,12 +6589,20 @@ enum GetRefAuditKind {
     Option,
     /// `&Option<&V>` obtained by borrowing `Option<&V>` (e.g. for `Option::is_some`).
     OptionRef,
-    /// `&&V` obtained by borrowing the payload field of `Option<&V>`.
+    /// `&&V` obtained by borrowing the payload field of `Option<&V>` or borrowing `&V`.
     Double,
     /// `&V` extracted from `Option<&V>`.
     Direct,
-    /// Tuple wrapper (e.g. `FnMut::call_mut` argument `(accum, &V)`) carrying `Direct` at `field`.
+    /// Tuple or closure struct wrapper (e.g. `FnMut::call_mut` argument `(accum, &V)`) carrying
+    /// `Direct` (`&V`) at `field`.
     WrapperTuple(u32),
+    /// Shared reference `&Wrapper` to a `WrapperTuple(field)`.
+    WrapperTupleRef(u32),
+    /// Tuple or closure struct wrapper (e.g. non-`move` closure capturing `self: &V` by ref)
+    /// carrying `Double` (`&&V`) at `field`.
+    WrapperDouble(u32),
+    /// Shared reference `&Closure` to a `WrapperDouble(field)`.
+    WrapperDoubleRef(u32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6399,7 +6729,7 @@ fn get_result_is_identity_free(
         opt_ref,
         GetRefAuditKind::Option,
         false,
-        6,
+        8,
         &mut visited_callees,
     ) == CalleeIdentityOutcome::Consumed
 }
@@ -6588,6 +6918,652 @@ fn btree_values_next_result_is_immediate_deref_only(
         for (target, _) in block.term.edges() {
             if visited.insert((target, saw_effect)) {
                 queue.push((target, 0, saw_effect));
+            }
+        }
+    }
+    true
+}
+
+/// Proves that a Tier-2 `HashMap`/`HostHashMap` `Values::next` call at `(call_bb, call_op_idx)`
+/// (whose `res: Option<&V>` has already passed `get_result_is_identity_free`) steps an unaliased
+/// local iterator cell `iter_cell` and no SSA value or local cell derived from `res` can be read
+/// after any subsequent `.next()` or store to `iter_cell` (including across loop back-edges).
+///
+/// When true for every reachable `Values::next` call site (and `Values` is never copied, exported,
+/// or called indirectly/virtually), reusing one per-iterator `$s` slot object is observationally
+/// indistinguishable from allocating a fresh `{ $b, $o }` (and `[v]`) on every `.next()` step.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "verifies unaliased local Values iterator cell, strict dominance of tracked values, and forward CFG non-overlap"
+)]
+fn tier2_values_next_reuse_safe(
+    shared: &SharedFuncAudit<'_>,
+    types: &TypeTable,
+    interns: &Interns,
+    func: &Func,
+    uses: &FuncUses<'_>,
+    map_ty: TypeId,
+    call_bb: RBlockId,
+    call_op_idx: usize,
+    args: &[ValueId],
+    res: ValueId,
+) -> bool {
+    let [iter_arg] = args else {
+        return false;
+    };
+    let Some(res_desc) = func
+        .values
+        .get(res)
+        .and_then(|d| types.get(types.peeled(d.ty)))
+    else {
+        return false;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &res_desc.kind
+    else {
+        return false;
+    };
+    let mut found = None;
+    for var in variants {
+        if let [f] = var.fields.as_slice() {
+            if let Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) = types.get(types.peeled(f.ty)).map(|d| &d.kind)
+            {
+                found = Some(types.peeled(*pointee));
+            }
+        }
+    }
+    let Some(v_peeled) = found else {
+        return false;
+    };
+
+    let mut def_map: Vec<Option<&OpKind>> = vec![None; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(r) = op.result {
+                if let Some(slot) = def_map.get_mut(r.0 as usize) {
+                    *slot = Some(&op.kind);
+                }
+            }
+        }
+    }
+
+    // 1. Trace `iter_arg` to a local owned `Cell(iter_cell)`.
+    let mut cur = *iter_arg;
+    let mut iter_cell: Option<CellId> = None;
+    for _ in 0..8 {
+        let Some(Some(kind)) = def_map.get(cur.0 as usize) else {
+            return false;
+        };
+        match kind {
+            OpKind::Copy(s)
+            | OpKind::Move(s)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: s,
+                ..
+            } => cur = *s,
+            OpKind::BorrowView {
+                root: Root::Value(r),
+                path,
+                mutable: true,
+            } if path.as_slice() == [Proj::Deref] => cur = *r,
+            OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                mutable: true,
+            } if path.is_empty() => {
+                iter_cell = Some(*c);
+                break;
+            }
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    let Some(iter_cell) = iter_cell else {
+        return false;
+    };
+
+    // 2. Verify `iter_cell` never escapes and collect every op that mutates or steps `iter_cell`.
+    let mut iter_mut_locs: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut seen_iter_borrows: BTreeSet<ValueId> = BTreeSet::new();
+    let mut iter_borrow_work: Vec<ValueId> = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let b_id = RBlockId(bi as u32);
+        for (oi, op) in block.all_ops().enumerate() {
+            match &op.kind {
+                OpKind::CellAlloc(c) if *c == iter_cell => {}
+                OpKind::CellStore { cell, .. } if *cell == iter_cell => {
+                    iter_mut_locs.insert((b_id, oi));
+                }
+                OpKind::CellLoad(c) if *c == iter_cell => return false,
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                } if *c == iter_cell => {
+                    if !path.is_empty() {
+                        return false;
+                    }
+                    let Some(bv) = op.result else {
+                        return false;
+                    };
+                    if seen_iter_borrows.insert(bv) {
+                        iter_borrow_work.push(bv);
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == iter_cell => return false,
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    path,
+                    glue,
+                } if *c == iter_cell => {
+                    if !path.is_empty() {
+                        return false;
+                    }
+                    let drop_ok = match glue {
+                        DropGlue::None => true,
+                        DropGlue::Dynamic => false,
+                        DropGlue::Direct(target) => interns
+                            .str(target.link_name)
+                            .and_then(|s| shared.supported_map_items.get(s))
+                            .is_some_and(|info| {
+                                info.map_ty == map_ty
+                                    && info.op
+                                        == CollectionItemOp::HashAux(HashAuxOp::IterDrop(
+                                            HashIterFamily::MapValues,
+                                        ))
+                            }),
+                    };
+                    if !drop_ok {
+                        return false;
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
+            }
+        }
+    }
+    while let Some(bv) = iter_borrow_work.pop() {
+        if uses
+            .term_uses
+            .get(bv.0 as usize)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return false;
+        }
+        for &(use_bb, use_idx, use_op) in uses.op_uses.get(bv.0 as usize).into_iter().flatten() {
+            match &use_op.kind {
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    glue: DropGlue::None,
+                    ..
+                } if *r == bv => {}
+                OpKind::Copy(s)
+                | OpKind::Move(s)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: s,
+                    ..
+                } if *s == bv => {
+                    let Some(out) = use_op.result else {
+                        return false;
+                    };
+                    if seen_iter_borrows.insert(out) {
+                        iter_borrow_work.push(out);
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    ..
+                } if *r == bv && path.as_slice() == [Proj::Deref] => {
+                    let Some(out) = use_op.result else {
+                        return false;
+                    };
+                    if seen_iter_borrows.insert(out) {
+                        iter_borrow_work.push(out);
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args: cargs,
+                    ..
+                } if cargs.as_slice() == [bv] => {
+                    let Some(info) = interns
+                        .str(*link_name)
+                        .and_then(|s| shared.supported_map_items.get(s))
+                    else {
+                        return false;
+                    };
+                    if info.map_ty != map_ty {
+                        return false;
+                    }
+                    if info.op
+                        == CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues))
+                    {
+                        iter_mut_locs.insert((use_bb, use_idx));
+                    } else if !matches!(
+                        info.op,
+                        CollectionItemOp::HashAux(
+                            HashAuxOp::IterSizeHint(HashIterFamily::MapValues)
+                                | HashAuxOp::IterLen(HashIterFamily::MapValues)
+                        )
+                    ) {
+                        return false;
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
+            }
+        }
+    }
+
+    // 3. Compute strict dominance by `call_bb`: `target` is strictly dominated by `call_bb` iff
+    //    `target != call_bb` and `target` is unreachable from entry `RBlockId(0)` in `G \ {call_bb}`.
+    let mut reachable_without_call_bb: BTreeSet<RBlockId> = BTreeSet::new();
+    if call_bb != RBlockId(0) {
+        let mut dom_stack = vec![RBlockId(0)];
+        reachable_without_call_bb.insert(RBlockId(0));
+        while let Some(b) = dom_stack.pop() {
+            for (succ, _) in func.blocks[b].term.edges() {
+                if succ != call_bb && reachable_without_call_bb.insert(succ) {
+                    dom_stack.push(succ);
+                }
+            }
+        }
+    }
+    let sdom_by_call_bb =
+        |target: RBlockId| target != call_bb && !reachable_without_call_bb.contains(&target);
+
+    // 4. Collect all local SSA values and single-scope local cells that can carry `res`'s `$s` slot.
+    let mut tracked_vals: BTreeSet<ValueId> = BTreeSet::from([res]);
+    let mut tracked_cells: BTreeSet<CellId> = BTreeSet::new();
+    let mut val_work: Vec<ValueId> = vec![res];
+    while let Some(v) = val_work.pop() {
+        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
+            let term = &func.blocks[b_id].term;
+            match term {
+                RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    if let RTerm::Switch { scrut, .. } = *term {
+                        if scrut == v {
+                            return false;
+                        }
+                    }
+                    for (target, edge_args) in term.edges() {
+                        for (idx, &a) in edge_args.iter().enumerate() {
+                            if a == v {
+                                if !sdom_by_call_bb(target) {
+                                    return false;
+                                }
+                                let Some(&param) = func.blocks[target].params.get(idx) else {
+                                    return false;
+                                };
+                                if tracked_vals.insert(param) {
+                                    val_work.push(param);
+                                }
+                            }
+                        }
+                    }
+                }
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => return false,
+            }
+        }
+        for &(_, _, op) in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+            match &op.kind {
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    glue: DropGlue::None,
+                    ..
+                } if *r == v => {}
+                OpKind::Discriminant(s) if *s == v => {}
+                OpKind::Deref(s) if *s == v => {
+                    if let Some(out) = op.result {
+                        if ty_mentions_ref_to(types, func.values[out].ty, v_peeled)
+                            && tracked_vals.insert(out)
+                        {
+                            val_work.push(out);
+                        }
+                    }
+                }
+                OpKind::Copy(s)
+                | OpKind::Move(s)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: s,
+                    ..
+                }
+                | OpKind::Field { base: s, .. }
+                | OpKind::BorrowView {
+                    root: Root::Value(s),
+                    ..
+                } if *s == v => {
+                    if let Some(out) = op.result {
+                        if tracked_vals.insert(out) {
+                            val_work.push(out);
+                        }
+                    }
+                }
+                OpKind::Aggregate { fields, .. } if fields.contains(&v) => {
+                    let Some(out) = op.result else {
+                        return false;
+                    };
+                    if tracked_vals.insert(out) {
+                        val_work.push(out);
+                    }
+                }
+                OpKind::Call { .. } => {
+                    if let Some(out) = op.result {
+                        if ty_mentions_ref_to(types, func.values[out].ty, v_peeled)
+                            && tracked_vals.insert(out)
+                        {
+                            val_work.push(out);
+                        }
+                    }
+                }
+                OpKind::CellStore { cell, v: src } if *src == v => {
+                    if tracked_cells.insert(*cell) {
+                        for b in &func.blocks {
+                            for co in b.all_ops() {
+                                match &co.kind {
+                                    OpKind::CellAlloc(c) | OpKind::CellStore { cell: c, .. }
+                                        if c == cell => {}
+                                    OpKind::Drop {
+                                        root: Root::Cell(c),
+                                        glue: DropGlue::None,
+                                        ..
+                                    } if c == cell => {}
+                                    OpKind::CellLoad(c)
+                                    | OpKind::BorrowView {
+                                        root: Root::Cell(c),
+                                        mutable: false,
+                                        ..
+                                    } if c == cell => {
+                                        let Some(out) = co.result else {
+                                            return false;
+                                        };
+                                        if tracked_vals.insert(out) {
+                                            val_work.push(out);
+                                        }
+                                    }
+                                    OpKind::BorrowView {
+                                        root: Root::Cell(c),
+                                        mutable: true,
+                                        ..
+                                    }
+                                    | OpKind::RawView {
+                                        root: Root::Cell(c),
+                                        ..
+                                    }
+                                    | OpKind::Drop {
+                                        root: Root::Cell(c),
+                                        ..
+                                    } if c == cell => return false,
+                                    OpKind::Const(_)
+                                    | OpKind::Copy(_)
+                                    | OpKind::Move(_)
+                                    | OpKind::Aggregate { .. }
+                                    | OpKind::Repeat { .. }
+                                    | OpKind::Field { .. }
+                                    | OpKind::SetField { .. }
+                                    | OpKind::Discriminant(_)
+                                    | OpKind::SetDiscriminant { .. }
+                                    | OpKind::CellAlloc(_)
+                                    | OpKind::CellLoad(_)
+                                    | OpKind::CellStore { .. }
+                                    | OpKind::BorrowView { .. }
+                                    | OpKind::RawView { .. }
+                                    | OpKind::SliceView { .. }
+                                    | OpKind::Deref(_)
+                                    | OpKind::StoreThrough { .. }
+                                    | OpKind::Binary { .. }
+                                    | OpKind::Unary { .. }
+                                    | OpKind::Cast { .. }
+                                    | OpKind::Call { .. }
+                                    | OpKind::Intrinsic { .. }
+                                    | OpKind::Host { .. }
+                                    | OpKind::Drop { .. }
+                                    | OpKind::Assert { .. }
+                                    | OpKind::SpillRead(_)
+                                    | OpKind::SpillWrite { .. }
+                                    | OpKind::NativeMap(_)
+                                    | OpKind::VtableEq { .. } => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
+            }
+        }
+    }
+
+    // 5. Verify no tracked cell can be read across a loop back-edge before being overwritten in the
+    //    new iteration (prevents `let mut prev = None; for x in map.values() { use(prev); prev = Some(x); }`).
+    let call_block_plain_len = func.blocks[call_bb].plain_ops.len();
+    for &tc in &tracked_cells {
+        let mut cell_vis: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut cell_q: Vec<(RBlockId, usize)> = Vec::new();
+        if call_op_idx < call_block_plain_len {
+            cell_q.push((call_bb, call_op_idx + 1));
+        } else if let RTerm::Invoke { normal, unwind, .. } = &func.blocks[call_bb].term {
+            if cell_vis.insert(normal.block) {
+                cell_q.push((normal.block, 0));
+            }
+            if cell_vis.insert(unwind.block) {
+                cell_q.push((unwind.block, 0));
+            }
+        } else {
+            return false;
+        }
+        while let Some((bb, start_idx)) = cell_q.pop() {
+            let block = &func.blocks[bb];
+            let mut written = false;
+            for (oi, op) in block.all_ops().enumerate().skip(start_idx) {
+                if bb == call_bb && oi == call_op_idx {
+                    written = true;
+                    break;
+                }
+                if let OpKind::CellStore { cell, .. } = &op.kind {
+                    if *cell == tc {
+                        written = true;
+                        break;
+                    }
+                } else if matches!(
+                    &op.kind,
+                    OpKind::CellLoad(c)
+                        | OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            ..
+                        } if *c == tc
+                ) {
+                    return false;
+                }
+            }
+            if !written {
+                for (succ, _) in block.term.edges() {
+                    if cell_vis.insert(succ) {
+                        cell_q.push((succ, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Forward CFG walk from `(call_bb, call_op_idx)`: verify no op or terminator reads any
+    //    tracked value/cell after crossing any other mutation/step of `iter_cell`.
+    let mut visited: BTreeSet<(RBlockId, bool)> = BTreeSet::new();
+    let mut queue: Vec<(RBlockId, usize, bool)> = Vec::new();
+    if call_op_idx < call_block_plain_len {
+        queue.push((call_bb, call_op_idx + 1, false));
+    } else if let RTerm::Invoke { normal, unwind, .. } = &func.blocks[call_bb].term {
+        if visited.insert((normal.block, false)) {
+            queue.push((normal.block, 0, false));
+        }
+        if visited.insert((unwind.block, false)) {
+            queue.push((unwind.block, 0, false));
+        }
+    } else {
+        return false;
+    }
+
+    while let Some((bb, start_idx, mut saw_iter_mut)) = queue.pop() {
+        let block = &func.blocks[bb];
+        let mut hit_redef = false;
+        for (oi, op) in block.all_ops().enumerate().skip(start_idx) {
+            if bb == call_bb && oi == call_op_idx {
+                hit_redef = true;
+                break;
+            }
+            if saw_iter_mut
+                && !matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                )
+            {
+                let uses_tracked_val = op.kind.uses().iter().any(|u| tracked_vals.contains(u));
+                let uses_tracked_cell = matches!(
+                    &op.kind,
+                    OpKind::CellLoad(c)
+                        | OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            ..
+                        } if tracked_cells.contains(c)
+                );
+                if uses_tracked_val || uses_tracked_cell {
+                    return false;
+                }
+            }
+            if iter_mut_locs.contains(&(bb, oi)) {
+                saw_iter_mut = true;
+            }
+        }
+        if hit_redef {
+            continue;
+        }
+        if saw_iter_mut && block.term.uses().iter().any(|u| tracked_vals.contains(u)) {
+            return false;
+        }
+        for (target, _) in block.term.edges() {
+            if visited.insert((target, saw_iter_mut)) {
+                queue.push((target, 0, saw_iter_mut));
             }
         }
     }
@@ -6869,6 +7845,32 @@ fn get_result_is_identity_free_from(
                         stack.push((res, GetRefAuditKind::Direct));
                     }
                 }
+                (
+                    GetRefAuditKind::Double,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v => {
+                    let next_kind = match path.as_slice() {
+                        [Proj::Deref] => GetRefAuditKind::Double,
+                        [Proj::Deref, Proj::Deref, rest @ ..]
+                            if rest.iter().all(|p| {
+                                matches!(p, Proj::Field { .. } | Proj::Downcast { .. })
+                            }) =>
+                        {
+                            GetRefAuditKind::Direct
+                        }
+                        _ => return CalleeIdentityOutcome::Unsafe,
+                    };
+                    let Some(res) = op.result else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    if visited.insert((res, next_kind)) {
+                        stack.push((res, next_kind));
+                    }
+                }
                 (GetRefAuditKind::Direct, OpKind::Deref(src)) if *src == v => {
                     // Reads the scalar `V` value; reference identity is not observed.
                 }
@@ -7059,6 +8061,21 @@ fn get_result_is_identity_free_from(
                         stack.push((res, next_kind));
                     }
                 }
+                (GetRefAuditKind::Double, OpKind::Aggregate { fields, .. }) => {
+                    let Some(res) = op.result else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    let mut matches = fields.iter().enumerate().filter(|&(_, &f)| f == v);
+                    let (Some((fi, _)), None) = (matches.next(), matches.next()) else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    let Ok(idx) = u32::try_from(fi) else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    if visited.insert((res, GetRefAuditKind::WrapperDouble(idx))) {
+                        stack.push((res, GetRefAuditKind::WrapperDouble(idx)));
+                    }
+                }
                 (GetRefAuditKind::WrapperTuple(fi), OpKind::Field { base, field, .. })
                     if *base == v =>
                 {
@@ -7071,6 +8088,34 @@ fn get_result_is_identity_free_from(
                         }
                     }
                 }
+                (GetRefAuditKind::WrapperDouble(fi), OpKind::Field { base, field, .. })
+                    if *base == v =>
+                {
+                    if *field == fi {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Double)) {
+                            stack.push((res, GetRefAuditKind::Double));
+                        }
+                    }
+                }
+                (GetRefAuditKind::WrapperTupleRef(fi), OpKind::Deref(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    if visited.insert((res, GetRefAuditKind::WrapperTuple(fi))) {
+                        stack.push((res, GetRefAuditKind::WrapperTuple(fi)));
+                    }
+                }
+                (GetRefAuditKind::WrapperDoubleRef(fi), OpKind::Deref(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
+                    if visited.insert((res, GetRefAuditKind::WrapperDouble(fi))) {
+                        stack.push((res, GetRefAuditKind::WrapperDouble(fi)));
+                    }
+                }
                 (
                     GetRefAuditKind::WrapperTuple(fi),
                     OpKind::BorrowView {
@@ -7079,6 +8124,14 @@ fn get_result_is_identity_free_from(
                         mutable: false,
                     },
                 ) if *r == v => match path.as_slice() {
+                    [] => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::WrapperTupleRef(fi))) {
+                            stack.push((res, GetRefAuditKind::WrapperTupleRef(fi)));
+                        }
+                    }
                     [Proj::Field { field, .. }] if *field == fi => {
                         let Some(res) = op.result else {
                             return CalleeIdentityOutcome::Unsafe;
@@ -7087,7 +8140,12 @@ fn get_result_is_identity_free_from(
                             stack.push((res, GetRefAuditKind::Double));
                         }
                     }
-                    [Proj::Field { field, .. }, Proj::Deref] if *field == fi => {
+                    [Proj::Field { field, .. }, Proj::Deref, rest @ ..]
+                        if *field == fi
+                            && rest.iter().all(|p| {
+                                matches!(p, Proj::Field { .. } | Proj::Downcast { .. })
+                            }) =>
+                    {
                         let Some(res) = op.result else {
                             return CalleeIdentityOutcome::Unsafe;
                         };
@@ -7099,23 +8157,149 @@ fn get_result_is_identity_free_from(
                     _ => return CalleeIdentityOutcome::Unsafe,
                 },
                 (
+                    GetRefAuditKind::WrapperTupleRef(fi),
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v => match path.as_slice() {
+                    [Proj::Deref] => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::WrapperTupleRef(fi))) {
+                            stack.push((res, GetRefAuditKind::WrapperTupleRef(fi)));
+                        }
+                    }
+                    [Proj::Deref, Proj::Field { field, .. }] if *field == fi => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Double)) {
+                            stack.push((res, GetRefAuditKind::Double));
+                        }
+                    }
+                    [Proj::Deref, Proj::Field { field, .. }, Proj::Deref, rest @ ..]
+                        if *field == fi
+                            && rest.iter().all(|p| {
+                                matches!(p, Proj::Field { .. } | Proj::Downcast { .. })
+                            }) =>
+                    {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Direct)) {
+                            stack.push((res, GetRefAuditKind::Direct));
+                        }
+                    }
+                    [Proj::Deref, Proj::Field { field, .. }, ..] if *field != fi => {}
+                    _ => return CalleeIdentityOutcome::Unsafe,
+                },
+                (
+                    GetRefAuditKind::WrapperDouble(fi),
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v => match path.as_slice() {
+                    [] => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::WrapperDoubleRef(fi))) {
+                            stack.push((res, GetRefAuditKind::WrapperDoubleRef(fi)));
+                        }
+                    }
+                    [Proj::Field { field, .. }, Proj::Deref] if *field == fi => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Double)) {
+                            stack.push((res, GetRefAuditKind::Double));
+                        }
+                    }
+                    [Proj::Field { field, .. }, Proj::Deref, Proj::Deref, rest @ ..]
+                        if *field == fi
+                            && rest.iter().all(|p| {
+                                matches!(p, Proj::Field { .. } | Proj::Downcast { .. })
+                            }) =>
+                    {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Direct)) {
+                            stack.push((res, GetRefAuditKind::Direct));
+                        }
+                    }
+                    [Proj::Field { field, .. }, ..] if *field != fi => {}
+                    _ => return CalleeIdentityOutcome::Unsafe,
+                },
+                (
+                    GetRefAuditKind::WrapperDoubleRef(fi),
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v => match path.as_slice() {
+                    [Proj::Deref] => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::WrapperDoubleRef(fi))) {
+                            stack.push((res, GetRefAuditKind::WrapperDoubleRef(fi)));
+                        }
+                    }
+                    [Proj::Deref, Proj::Field { field, .. }, Proj::Deref] if *field == fi => {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Double)) {
+                            stack.push((res, GetRefAuditKind::Double));
+                        }
+                    }
+                    [Proj::Deref, Proj::Field { field, .. }, Proj::Deref, Proj::Deref, rest @ ..]
+                        if *field == fi
+                            && rest.iter().all(|p| {
+                                matches!(p, Proj::Field { .. } | Proj::Downcast { .. })
+                            }) =>
+                    {
+                        let Some(res) = op.result else {
+                            return CalleeIdentityOutcome::Unsafe;
+                        };
+                        if visited.insert((res, GetRefAuditKind::Direct)) {
+                            stack.push((res, GetRefAuditKind::Direct));
+                        }
+                    }
+                    [Proj::Deref, Proj::Field { field, .. }, ..] if *field != fi => {}
+                    _ => return CalleeIdentityOutcome::Unsafe,
+                },
+                (
                     GetRefAuditKind::Direct,
                     OpKind::BorrowView {
                         root: Root::Value(r),
                         path,
                         mutable: false,
                     },
-                ) if *r == v
-                    && matches!(path.first(), Some(Proj::Deref))
-                    && path[1..]
-                        .iter()
-                        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. })) =>
-                {
+                ) if *r == v => {
+                    let next_kind = if path.is_empty() {
+                        GetRefAuditKind::Double
+                    } else if matches!(path.first(), Some(Proj::Deref))
+                        && path[1..]
+                            .iter()
+                            .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. }))
+                    {
+                        GetRefAuditKind::Direct
+                    } else {
+                        return CalleeIdentityOutcome::Unsafe;
+                    };
                     let Some(res) = op.result else {
                         return CalleeIdentityOutcome::Unsafe;
                     };
-                    if visited.insert((res, GetRefAuditKind::Direct)) {
-                        stack.push((res, GetRefAuditKind::Direct));
+                    if visited.insert((res, next_kind)) {
+                        stack.push((res, next_kind));
                     }
                 }
                 (_, OpKind::CellStore { cell, v: src }) if *src == v => {
@@ -7178,17 +8362,113 @@ fn get_result_is_identity_free_from(
                                         {
                                             Some(GetRefAuditKind::Direct)
                                         }
+                                        (GetRefAuditKind::Double, [Proj::Deref]) => {
+                                            Some(GetRefAuditKind::Double)
+                                        }
+                                        (
+                                            GetRefAuditKind::Double,
+                                            [Proj::Deref, Proj::Deref, rest @ ..],
+                                        ) if rest.iter().all(|pr| {
+                                            matches!(pr, Proj::Field { .. } | Proj::Downcast { .. })
+                                        }) =>
+                                        {
+                                            Some(GetRefAuditKind::Direct)
+                                        }
+                                        (GetRefAuditKind::WrapperTuple(fi), []) => {
+                                            Some(GetRefAuditKind::WrapperTupleRef(fi))
+                                        }
                                         (
                                             GetRefAuditKind::WrapperTuple(fi),
                                             [Proj::Field { field, .. }],
                                         ) if *field == fi => Some(GetRefAuditKind::Double),
                                         (
                                             GetRefAuditKind::WrapperTuple(fi),
-                                            [Proj::Field { field, .. }, Proj::Deref],
-                                        ) if *field == fi => Some(GetRefAuditKind::Direct),
+                                            [Proj::Field { field, .. }, Proj::Deref, rest @ ..],
+                                        ) if *field == fi
+                                            && rest.iter().all(|pr| {
+                                                matches!(
+                                                    pr,
+                                                    Proj::Field { .. } | Proj::Downcast { .. }
+                                                )
+                                            }) =>
+                                        {
+                                            Some(GetRefAuditKind::Direct)
+                                        }
                                         (
                                             GetRefAuditKind::WrapperTuple(fi),
                                             [Proj::Field { field, .. }, ..],
+                                        ) if *field != fi => None,
+                                        (GetRefAuditKind::WrapperTupleRef(fi), [Proj::Deref]) => {
+                                            Some(GetRefAuditKind::WrapperTupleRef(fi))
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperTupleRef(fi),
+                                            [Proj::Deref, Proj::Field { field, .. }],
+                                        ) if *field == fi => Some(GetRefAuditKind::Double),
+                                        (
+                                            GetRefAuditKind::WrapperTupleRef(fi),
+                                            [Proj::Deref, Proj::Field { field, .. }, Proj::Deref, rest @ ..],
+                                        ) if *field == fi
+                                            && rest.iter().all(|pr| {
+                                                matches!(
+                                                    pr,
+                                                    Proj::Field { .. } | Proj::Downcast { .. }
+                                                )
+                                            }) =>
+                                        {
+                                            Some(GetRefAuditKind::Direct)
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperTupleRef(fi),
+                                            [Proj::Deref, Proj::Field { field, .. }, ..],
+                                        ) if *field != fi => None,
+                                        (GetRefAuditKind::WrapperDouble(fi), []) => {
+                                            Some(GetRefAuditKind::WrapperDoubleRef(fi))
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperDouble(fi),
+                                            [Proj::Field { field, .. }, Proj::Deref],
+                                        ) if *field == fi => Some(GetRefAuditKind::Double),
+                                        (
+                                            GetRefAuditKind::WrapperDouble(fi),
+                                            [Proj::Field { field, .. }, Proj::Deref, Proj::Deref, rest @ ..],
+                                        ) if *field == fi
+                                            && rest.iter().all(|pr| {
+                                                matches!(
+                                                    pr,
+                                                    Proj::Field { .. } | Proj::Downcast { .. }
+                                                )
+                                            }) =>
+                                        {
+                                            Some(GetRefAuditKind::Direct)
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperDouble(fi),
+                                            [Proj::Field { field, .. }, ..],
+                                        ) if *field != fi => None,
+                                        (GetRefAuditKind::WrapperDoubleRef(fi), [Proj::Deref]) => {
+                                            Some(GetRefAuditKind::WrapperDoubleRef(fi))
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperDoubleRef(fi),
+                                            [Proj::Deref, Proj::Field { field, .. }, Proj::Deref],
+                                        ) if *field == fi => Some(GetRefAuditKind::Double),
+                                        (
+                                            GetRefAuditKind::WrapperDoubleRef(fi),
+                                            [Proj::Deref, Proj::Field { field, .. }, Proj::Deref, Proj::Deref, rest @ ..],
+                                        ) if *field == fi
+                                            && rest.iter().all(|pr| {
+                                                matches!(
+                                                    pr,
+                                                    Proj::Field { .. } | Proj::Downcast { .. }
+                                                )
+                                            }) =>
+                                        {
+                                            Some(GetRefAuditKind::Direct)
+                                        }
+                                        (
+                                            GetRefAuditKind::WrapperDoubleRef(fi),
+                                            [Proj::Deref, Proj::Field { field, .. }, ..],
                                         ) if *field != fi => None,
                                         _ => {
                                             cell_ok = false;
@@ -7344,7 +8624,7 @@ fn get_pair_result_is_identity_free_rec(
     let check_val_ref = |val: ValueId, kind: GetRefAuditKind| -> bool {
         let mut vc = BTreeSet::new();
         get_result_is_identity_free_from(
-            shared, interns, func_name, func, uses, val, kind, false, 6, &mut vc,
+            shared, interns, func_name, func, uses, val, kind, false, 8, &mut vc,
         ) == CalleeIdentityOutcome::Consumed
     };
 
@@ -7975,7 +9255,7 @@ fn get_mut_result_is_local_only_from(
                         res,
                         GetRefAuditKind::Direct,
                         false,
-                        6,
+                        8,
                         &mut vc,
                     ) != CalleeIdentityOutcome::Consumed
                     {
@@ -15132,12 +16412,45 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                         self.audit.maps_with_values_next_reuse_unsafe.insert(map_ty);
                     }
                 }
+            } else if op_kind
+                == CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues))
+                && self.shared.active_maps.contains(&map_ty)
+            {
+                if let Some(res) = op.result {
+                    self.ensure_uses();
+                    if !get_result_is_identity_free(
+                        self.shared,
+                        self.interns,
+                        self.item_name,
+                        self.func,
+                        self.uses(),
+                        res,
+                    ) {
+                        self.audit.maps_with_get_identity.insert(map_ty);
+                        self.audit
+                            .maps_with_tier2_values_reuse_unsafe
+                            .insert(map_ty);
+                    } else if !tier2_values_next_reuse_safe(
+                        self.shared,
+                        self.types,
+                        self.interns,
+                        self.func,
+                        self.uses(),
+                        map_ty,
+                        b_id,
+                        op_idx,
+                        args,
+                        res,
+                    ) {
+                        self.audit
+                            .maps_with_tier2_values_reuse_unsafe
+                            .insert(map_ty);
+                    }
+                }
             } else if matches!(
                 op_kind,
                 CollectionItemOp::Basic(MapOp::Get)
-                    | CollectionItemOp::HashAux(HashAuxOp::IterNext(
-                        HashIterFamily::MapValues | HashIterFamily::SetIter
-                    ))
+                    | CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::SetIter))
             ) && self.shared.active_maps.contains(&map_ty)
             {
                 if let Some(res) = op.result {
@@ -15209,8 +16522,25 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     self.audit.maps_with_mut_handle.insert(info.map_ty);
                 }
             }
-            CollectionItemOp::Basic(MapOp::Get)
-            | CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues)) => {
+            CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues)) => {
+                self.audit
+                    .maps_with_tier2_values_reuse_unsafe
+                    .insert(info.map_ty);
+                if let Some(res) = op.result {
+                    self.ensure_uses();
+                    if !get_result_is_identity_free(
+                        self.shared,
+                        self.interns,
+                        self.item_name,
+                        self.func,
+                        self.uses(),
+                        res,
+                    ) {
+                        self.audit.maps_with_get_identity.insert(info.map_ty);
+                    }
+                }
+            }
+            CollectionItemOp::Basic(MapOp::Get) => {
                 if let Some(res) = op.result {
                     self.ensure_uses();
                     if !get_result_is_identity_free(
@@ -15260,6 +16590,18 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     .maps_with_values_next_reuse_unsafe
                     .insert(info.map_ty);
             }
+            CollectionItemOp::Basic(MapOp::Values)
+            | CollectionItemOp::HashAux(
+                HashAuxOp::IterSizeHint(HashIterFamily::MapValues)
+                | HashAuxOp::IterLen(HashIterFamily::MapValues)
+                | HashAuxOp::IterClone(HashIterFamily::MapValues)
+                | HashAuxOp::IterDefault(HashIterFamily::MapValues)
+                | HashAuxOp::IterDrop(HashIterFamily::MapValues),
+            ) => {
+                self.audit
+                    .maps_with_tier2_values_reuse_unsafe
+                    .insert(info.map_ty);
+            }
             CollectionItemOp::Basic(
                 MapOp::New
                 | MapOp::WithCapacity
@@ -15276,7 +16618,6 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 | MapOp::RemoveEntry
                 | MapOp::Iter
                 | MapOp::Keys
-                | MapOp::Values
                 | MapOp::IntoIter
                 | MapOp::IntoKeys
                 | MapOp::IntoValues
@@ -16643,6 +17984,7 @@ pub(super) fn prove_map_extensions<F: std::borrow::Borrow<Func>>(
                     obj_id_raw_ptr,
                     string_key_cap_unobserved: false,
                     btree_values_reuse_slot: false,
+                    tier2_values_reuse_slot: false,
                 },
             );
         }
@@ -20520,7 +21862,7 @@ mod w9b_tests {
         use mires_object::jir::origin::OriginId;
         use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
         use mires_object::jir::types::{
-            FieldDescriptor, IntWidth, JsFacts, LayoutFacts, NominalAbi, StructMeta,
+            FieldDescriptor, IntWidth, JsFacts, LayoutFacts, StructMeta,
         };
         use mires_object::jir::CallerLocation;
 
@@ -20576,7 +21918,7 @@ mod w9b_tests {
                     local_hash: 100,
                 },
                 args: Vec::new(),
-                abi: NominalAbi::Rust,
+                abi: mires_object::jir::types::NominalAbi::Rust,
                 boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_iter,
@@ -20606,7 +21948,7 @@ mod w9b_tests {
                     local_hash: 101,
                 },
                 args: Vec::new(),
-                abi: NominalAbi::Rust,
+                abi: mires_object::jir::types::NominalAbi::Rust,
                 boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_adapter,
@@ -21295,5 +22637,478 @@ mod w9b_tests {
                 "prior RTerm::Invoke returning a reference MUST force Snapshot"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests WrapperDouble/WrapperDoubleRef closure identity-free propagation and tier2_values_next_reuse_safe positive + negative cases"
+    )]
+    fn wrapper_double_closure_and_tier2_values_reuse_safe_audit() {
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            EnumBoundaryKind, EnumMeta, FieldDescriptor, FieldKey, VariantDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_rc_deref = interns.intern_str("rc_deref");
+        let s_make_iter = interns.intern_str("make_iter");
+        let s_iter_next = interns.intern_str("values_next");
+        let s_body_helper = interns.intern_str("body_helper");
+
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let ref_u32 = TypeId(3);
+        let double_ref_u32 = TypeId(4);
+        let closure_ty = TypeId(5);
+        let ref_closure = TypeId(6);
+        let map_ty = TypeId(7);
+        let iter_ty = TypeId(8);
+        let mut_iter_ty = TypeId(9);
+        let opt_ref_u32 = TypeId(10);
+
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ref_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: double_ref_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ref_u32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(double_ref_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: closure_ty,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 5,
+                },
+                upvars: vec![double_ref_u32],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(closure_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_closure,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: closure_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ref_closure),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: map_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty]),
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(map_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: iter_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty]),
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(iter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: mut_iter_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: iter_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(mut_iter_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: opt_ref_u32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![ref_u32],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: ref_u32,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: EnumBoundaryKind::Option,
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(opt_ref_u32),
+        });
+
+        let table = BTreeMap::new();
+        let mut supported_map_items = BTreeMap::new();
+        supported_map_items.insert(
+            JsName::new("values_next".to_owned()),
+            SupportedMapItem {
+                kind: NativeCollectionKind::HostHashMap,
+                map_ty,
+                aux_ty: None,
+                op: CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::MapValues)),
+            },
+        );
+        let excluded_replaced_bodies = BTreeMap::new();
+        let active_maps = BTreeSet::from([map_ty]);
+        let active_iter_types = BTreeMap::new();
+        let audited_vtables = BTreeSet::new();
+        let virtual_audit = VirtualTraitAudit::default();
+        let fn_ptr_audit = FnPtrAudit::default();
+        let forwarding_shims = ForwardingShimIndex::default();
+        let pure_ptr_helpers = BTreeMap::new();
+        let safe_pure_cast_helpers = BTreeSet::new();
+        let safe_raw_view_helpers = BTreeSet::new();
+        let is_audited_fn = |_: &str| false;
+        let lookup_func = |_: &str| -> Option<&Func> { None };
+        let shared = SharedFuncAudit {
+            table: &table,
+            core_crate_id: None,
+            supported_map_items: &supported_map_items,
+            excluded_replaced_bodies: &excluded_replaced_bodies,
+            active_maps: &active_maps,
+            active_iter_types: &active_iter_types,
+            audited_vtables: &audited_vtables,
+            virtual_audit: &virtual_audit,
+            fn_ptr_audit: &fn_ptr_audit,
+            forwarding_shims: &forwarding_shims,
+            used_forwarding_shims: None,
+            pure_ptr_helpers: &pure_ptr_helpers,
+            safe_pure_cast_helpers: &safe_pure_cast_helpers,
+            safe_raw_view_helpers: &safe_raw_view_helpers,
+            is_audited_fn: &is_audited_fn,
+            lookup_func: &lookup_func,
+        };
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        // 1. `Direct` -> `BorrowView([])` (`Double`) -> `Aggregate` (`WrapperDouble(0)`) ->
+        //    `BorrowView([])` (`WrapperDoubleRef(0)`) -> `Deref` -> `Field(0)` -> `Deref` ->
+        //    `NativeRcDeref` must prove `CalleeIdentityOutcome::Consumed`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(400),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_u32],
+                    result: u32_ty,
+                },
+            );
+            let p0 = b.param(ref_u32, OriginId(0));
+            let dbl = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(p0),
+                    path: vec![],
+                    mutable: false,
+                },
+                double_ref_u32,
+                OriginId(0),
+            );
+            let cl = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: closure_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![dbl],
+                },
+                closure_ty,
+                OriginId(0),
+            );
+            let cl_ref = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(cl),
+                    path: vec![],
+                    mutable: false,
+                },
+                ref_closure,
+                OriginId(0),
+            );
+            let cl_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Deref(cl_ref),
+                closure_ty,
+                OriginId(0),
+            );
+            let dbl2 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: cl_val,
+                    variant: None,
+                    field: 0,
+                },
+                double_ref_u32,
+                OriginId(0),
+            );
+            let dir = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Deref(dbl2),
+                ref_u32,
+                OriginId(0),
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(401),
+                        link_name: s_rc_deref,
+                    },
+                    args: vec![dir],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                },
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            let func = b.finish();
+            let uses = FuncUses::build(&func);
+            let mut visited = BTreeSet::new();
+            assert_eq!(
+                get_result_is_identity_free_from(
+                    &shared,
+                    &interns,
+                    "closure_capture_test",
+                    &func,
+                    &uses,
+                    p0,
+                    GetRefAuditKind::Direct,
+                    false,
+                    8,
+                    &mut visited,
+                ),
+                CalleeIdentityOutcome::Consumed,
+                "non-move closure capturing &V by ref (WrapperDouble/WrapperDoubleRef) must remain identity-free"
+            );
+        }
+
+        // 2. `tier2_values_next_reuse_safe` positive (local iter_cell loop with body call) vs
+        //    negative (overlapping second `.next()` before reading first result).
+        let run_reuse_case = |overlapping_second_next: bool| -> bool {
+            let mut b = FuncBuilder::new(
+                mk_item(410),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 0,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![],
+                    result: unit_ty,
+                },
+            );
+            let iter_cell = b.cell(iter_ty, false, OriginId(0));
+            let it0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(411),
+                        link_name: s_make_iter,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                iter_ty,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore {
+                    cell: iter_cell,
+                    v: it0,
+                },
+                OriginId(0),
+            );
+            let loop_bb = b.block();
+            let body_bb = b.block();
+            let exit_bb = b.block();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(loop_bb)));
+
+            let iter_ref = b.op(
+                loop_bb,
+                OpKind::BorrowView {
+                    root: Root::Cell(iter_cell),
+                    path: vec![],
+                    mutable: true,
+                },
+                mut_iter_ty,
+                OriginId(0),
+            );
+            let opt = b.op(
+                loop_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(412),
+                        link_name: s_iter_next,
+                    },
+                    args: vec![iter_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                opt_ref_u32,
+                OriginId(0),
+            );
+            let discr = b.op(loop_bb, OpKind::Discriminant(opt), u32_ty, OriginId(0));
+            b.terminate(
+                loop_bb,
+                RTerm::Switch {
+                    scrut: discr,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget::bare(exit_bb),
+                    }],
+                    default: BlockTarget::bare(body_bb),
+                },
+            );
+
+            let elem = b.op(
+                body_bb,
+                OpKind::Field {
+                    base: opt,
+                    variant: Some(1),
+                    field: 0,
+                },
+                ref_u32,
+                OriginId(0),
+            );
+            if overlapping_second_next {
+                let iter_ref2 = b.op(
+                    body_bb,
+                    OpKind::BorrowView {
+                        root: Root::Cell(iter_cell),
+                        path: vec![],
+                        mutable: true,
+                    },
+                    mut_iter_ty,
+                    OriginId(0),
+                );
+                let _ = b.op(
+                    body_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(412),
+                            link_name: s_iter_next,
+                        },
+                        args: vec![iter_ref2],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    opt_ref_u32,
+                    OriginId(0),
+                );
+            }
+            let _val = b.op(body_bb, OpKind::Deref(elem), u32_ty, OriginId(0));
+            let _ = b.op(
+                body_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(413),
+                        link_name: s_body_helper,
+                    },
+                    args: vec![elem],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                unit_ty,
+                OriginId(0),
+            );
+            b.terminate(body_bb, RTerm::Goto(BlockTarget::bare(loop_bb)));
+            b.terminate(exit_bb, RTerm::Return(None));
+
+            let func = b.finish();
+            let uses = FuncUses::build(&func);
+            tier2_values_next_reuse_safe(
+                &shared,
+                &interns.types,
+                &interns,
+                &func,
+                &uses,
+                map_ty,
+                loop_bb,
+                1,
+                &[iter_ref],
+                opt,
+            )
+        };
+
+        assert!(
+            run_reuse_case(false),
+            "unaliased local Values loop calling non-escaping helper must pass tier2_values_next_reuse_safe"
+        );
+        assert!(
+            !run_reuse_case(true),
+            "reading first Values::next result after a second Values::next MUST fail closed"
+        );
     }
 }

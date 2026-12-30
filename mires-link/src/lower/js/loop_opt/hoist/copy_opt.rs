@@ -29,8 +29,14 @@ use crate::lower::js::ast_util::{
 };
 use crate::lower::js::loop_opt::util::stmts_have_loop;
 
-/// Maximum statement count of a loop eligible for invariant-guard unswitching.
+/// Maximum statement count of a loop eligible for symmetric invariant-guard unswitching (and
+/// maximum statement count of the duplicated fast path for one-sided slow-arm unswitching).
 const MAX_UNSWITCH_BODY_STMTS: usize = 128;
+
+/// Maximum total statement count of a loop body containing large one-sided cold branches
+/// (e.g. inline open-addressed Tier-1 hash-map probes/updates) that stay once in `else` and are
+/// never duplicated into the fast loop.
+const MAX_UNSWITCH_OUTER_BODY_STMTS: usize = 640;
 
 /// Maximum consecutive words per element (`k ∈ 1..=4`) recognized for contiguous copy loops.
 const MAX_COPY_WORDS: u32 = 4;
@@ -410,56 +416,55 @@ fn is_pure_local_invariant_guard(
     }
 }
 
-/// Matches `obj.size === 0` (`is_zero = true`) or `obj.size !== 0` / `obj.size > 0` (`is_zero = false`)
-/// on a loop-invariant local `obj`.
-fn match_invariant_size_zero_cmp<'a>(
+/// Matches `obj.size` (with optional `| 0` / `>>> 0` coercion) on a loop-invariant local `obj`.
+fn match_invariant_obj_size<'a>(
     expr: &'a Expr,
     local_names: &HashSet<String>,
     assigned_in_loop: &HashSet<String>,
-) -> Option<(&'a str, bool)> {
-    let is_inv_obj = |e: &'a Expr| -> Option<&'a str> {
-        let Expr::Member(obj, prop) = e else {
-            return None;
-        };
-        if prop != "size" {
-            return None;
-        }
-        let Expr::Ident(id) = obj.as_ref() else {
-            return None;
-        };
-        (local_names.contains(id) && !assigned_in_loop.contains(id)).then_some(id.as_str())
-    };
-    let is_zero = |e: &Expr| exact_i32(e) == Some(0);
-    let Expr::Binary(op, l, r) = expr else {
+) -> Option<&'a str> {
+    let Expr::Member(obj, prop) = strip_int32_coercion(expr) else {
         return None;
     };
-    match op {
-        BinOp::StrictEq => {
-            if let Some(id) = is_inv_obj(l) {
-                is_zero(r).then_some((id, true))
-            } else if let Some(id) = is_inv_obj(r) {
-                is_zero(l).then_some((id, true))
-            } else {
-                None
-            }
-        }
-        BinOp::StrictNe => {
-            if let Some(id) = is_inv_obj(l) {
-                is_zero(r).then_some((id, false))
-            } else if let Some(id) = is_inv_obj(r) {
-                is_zero(l).then_some((id, false))
-            } else {
-                None
-            }
-        }
-        BinOp::Gt => is_inv_obj(l).and_then(|id| is_zero(r).then_some((id, false))),
-        BinOp::Lt => is_inv_obj(r).and_then(|id| is_zero(l).then_some((id, false))),
-        _ => None,
+    if prop != "size" {
+        return None;
     }
+    let Expr::Ident(id) = obj.as_ref() else {
+        return None;
+    };
+    (local_names.contains(id) && !assigned_in_loop.contains(id)).then_some(id.as_str())
 }
 
-/// Collects invariant `obj` names when `expr` is a conjunction of `obj.size === 0` (`want_zero = true`)
-/// or disjunction of `obj.size !== 0` / `obj.size > 0` (`want_zero = false`), up to 4 distinct maps.
+/// Collects invariant `obj` names from `obj.size` or a bitwise-OR chain `a.size | b.size` (with
+/// optional `| 0` / `>>> 0` coercions), bounded to at most 4 distinct maps.
+fn collect_bitor_size_objs<'a>(
+    expr: &'a Expr,
+    local_names: &HashSet<String>,
+    assigned_in_loop: &HashSet<String>,
+    out: &mut Vec<&'a str>,
+) -> bool {
+    let e = strip_int32_coercion(expr);
+    if let Some(id) = match_invariant_obj_size(e, local_names, assigned_in_loop) {
+        if !out.contains(&id) {
+            if out.len() >= 4 {
+                return false;
+            }
+            out.push(id);
+        }
+        return true;
+    }
+    if let Expr::Binary(BinOp::BitOr, l, r) = e {
+        return collect_bitor_size_objs(l, local_names, assigned_in_loop, out)
+            && collect_bitor_size_objs(r, local_names, assigned_in_loop, out);
+    }
+    false
+}
+
+/// Collects invariant `obj` names when `expr` guarantees the empty-map fast path whenever every
+/// collected `obj.size === 0`:
+/// - `want_zero = true`: conjunction of `obj.size === 0`, `(a.size | b.size) === 0`, or `!obj.size`
+/// - `want_zero = false`: disjunction of `obj.size !== 0`, `obj.size > 0`, `0 < obj.size`,
+///   `(a.size | b.size) !== 0`, or bare truthiness `obj.size` / `a.size | b.size` (each with
+///   optional `| 0` / `>>> 0` coercions), up to 4 distinct maps.
 fn collect_map_size_guard_objs<'a>(
     expr: &'a Expr,
     want_zero: bool,
@@ -467,18 +472,38 @@ fn collect_map_size_guard_objs<'a>(
     assigned_in_loop: &HashSet<String>,
     out: &mut Vec<&'a str>,
 ) -> bool {
-    if out.len() >= 4 {
-        return false;
-    }
-    if let Some((id, is_zero)) = match_invariant_size_zero_cmp(expr, local_names, assigned_in_loop)
-    {
-        if is_zero == want_zero {
-            if !out.contains(&id) {
-                out.push(id);
+    let is_zero = |e: &Expr| exact_i32(e) == Some(0);
+    if let Expr::Binary(op, l, r) = expr {
+        match op {
+            BinOp::StrictEq if want_zero => {
+                if is_zero(r) {
+                    return collect_bitor_size_objs(l, local_names, assigned_in_loop, out);
+                }
+                if is_zero(l) {
+                    return collect_bitor_size_objs(r, local_names, assigned_in_loop, out);
+                }
+                return false;
             }
-            return true;
+            BinOp::StrictNe if !want_zero => {
+                if is_zero(r) {
+                    return collect_bitor_size_objs(l, local_names, assigned_in_loop, out);
+                }
+                if is_zero(l) {
+                    return collect_bitor_size_objs(r, local_names, assigned_in_loop, out);
+                }
+                return false;
+            }
+            BinOp::Gt if !want_zero && is_zero(r) => {
+                return collect_bitor_size_objs(l, local_names, assigned_in_loop, out);
+            }
+            BinOp::Lt if !want_zero && is_zero(l) => {
+                return collect_bitor_size_objs(r, local_names, assigned_in_loop, out);
+            }
+            _ => {}
         }
-        return false;
+    }
+    if !want_zero && collect_bitor_size_objs(expr, local_names, assigned_in_loop, out) {
+        return true;
     }
     match expr {
         Expr::Unary(UnOp::Not, inner) => {
@@ -1045,6 +1070,57 @@ fn specialize_stmts_with_facts(stmts: &mut Vec<Stmt>, facts: &[UnswitchFact]) {
     }
 }
 
+/// Bundles 2..=4 separate one-sided `MapSizeFastPath` guards inside the same indexed loop (e.g.
+/// `if (src_ext.size !== 0) { ... }` followed by `if (dst_ext.size !== 0) { ... }`) when all
+/// remaining statements form a compact, pure fast loop (`<= MAX_UNSWITCH_BODY_STMTS`).
+fn try_collect_multi_map_size_guards(
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+    assigned_in_loop: &HashSet<String>,
+) -> Option<(Vec<usize>, Expr)> {
+    let mut guard_indices: Vec<usize> = Vec::new();
+    let mut fast_conds: Vec<Expr> = Vec::new();
+    let mut fast_stmts_count = 0usize;
+    for (idx, s) in body.iter().enumerate() {
+        if let Stmt::If(guard, then_arm, else_opt) = s {
+            let else_arm: &[Stmt] = else_opt.as_deref().unwrap_or(&[]);
+            if !stmts_have_top_level_lexical_decl(then_arm)
+                && !stmts_have_top_level_lexical_decl(else_arm)
+            {
+                if let Some(InvariantGuard::MapSizeFastPath { fast_cond, .. }) =
+                    classify_invariant_guard(
+                        guard,
+                        local_names,
+                        assigned_in_loop,
+                        then_arm.is_empty(),
+                        else_arm.is_empty(),
+                    )
+                {
+                    if guard_indices.len() >= 4 {
+                        return None;
+                    }
+                    guard_indices.push(idx);
+                    if !fast_conds.contains(&fast_cond) {
+                        fast_conds.push(fast_cond);
+                    }
+                    continue;
+                }
+            }
+        }
+        if stmts_have_non_pure_fast_loop_op(std::slice::from_ref(s), local_names) {
+            return None;
+        }
+        fast_stmts_count += count_stmts(std::slice::from_ref(s));
+        if fast_stmts_count > MAX_UNSWITCH_BODY_STMTS {
+            return None;
+        }
+    }
+    if guard_indices.len() < 2 || fast_conds.is_empty() {
+        return None;
+    }
+    Some((guard_indices, and_chain(fast_conds)))
+}
+
 fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<Stmt> {
     let (label, cond_opt, body) = match stmt {
         Stmt::While(c, b) => (None, Some(c), b),
@@ -1056,8 +1132,9 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
         },
         _ => return None,
     };
+    let total_stmts = count_stmts(body);
     if body.is_empty()
-        || count_stmts(body) > MAX_UNSWITCH_BODY_STMTS
+        || total_stmts > MAX_UNSWITCH_OUTER_BODY_STMTS
         || stmts_have_try_or_fn_decl(body)
     {
         return None;
@@ -1088,6 +1165,16 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
         {
             continue;
         }
+        let is_one_sided = then_arm.is_empty() ^ else_arm.is_empty();
+        if is_one_sided {
+            // One-sided unswitching never duplicates the cold arm; bound only the duplicated
+            // surrounding fast-path statements.
+            if count_stmts(&body[..idx]) + count_stmts(&body[idx + 1..]) > MAX_UNSWITCH_BODY_STMTS {
+                continue;
+            }
+        } else if total_stmts > MAX_UNSWITCH_BODY_STMTS {
+            continue;
+        }
         let Some(guard_kind) = classify_invariant_guard(
             guard,
             local_names,
@@ -1109,7 +1196,7 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
             && is_tiny_index_arm(else_arm)
             && !(then_arm.is_empty() && else_arm.is_empty());
         let asymmetric_slow_call_arm = loop_has_index_or_imul
-            && (then_arm.is_empty() ^ else_arm.is_empty())
+            && is_one_sided
             && cond_opt.is_none_or(|c| !expr_has_call(c))
             && {
                 let slow_arm = if then_arm.is_empty() {
@@ -1117,13 +1204,41 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
                 } else {
                     then_arm.as_slice()
                 };
-                (stmts_have_loop(slow_arm) || stmts_have_any_non_math_call(slow_arm))
+                (matches!(guard_kind, InvariantGuard::MapSizeFastPath { .. })
+                    || stmts_have_loop(slow_arm)
+                    || stmts_have_any_non_math_call(slow_arm))
                     && !stmts_have_non_pure_fast_loop_op(&body[..idx], local_names)
                     && !stmts_have_non_pure_fast_loop_op(&body[idx + 1..], local_names)
             };
         if asymmetric_inner_loop || tiny_index_dispatch || asymmetric_slow_call_arm {
             chosen = Some((idx, guard_kind));
             break;
+        }
+    }
+
+    if chosen.is_none() && loop_has_index_or_imul && cond_opt.is_none_or(|c| !expr_has_call(c)) {
+        if let Some((guard_indices, fast_cond)) =
+            try_collect_multi_map_size_guards(body, local_names, &assigned_in_loop)
+        {
+            let fast_body: Vec<Stmt> = body
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !guard_indices.contains(idx))
+                .map(|(_, s)| s.clone())
+                .collect();
+            let core = match cond_opt {
+                Some(c) => Stmt::While(c.clone(), fast_body),
+                None => Stmt::LoopForever(fast_body),
+            };
+            let fast_loop = match label {
+                Some(lbl) => Stmt::Labeled(lbl.to_owned(), Box::new(core)),
+                None => core,
+            };
+            return Some(Stmt::If(
+                fast_cond,
+                vec![fast_loop],
+                Some(vec![stmt.clone()]),
+            ));
         }
     }
 
@@ -5769,6 +5884,241 @@ for (const arr of [[1, 2, 3, 4], []]) {{
         assert!(
             out.status.success(),
             "Node post-unswitch constant-fold parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn unswitches_stride3_copy_loop_with_large_tier1_cold_branch_and_multi_map_guards() {
+        // Build a synthetic >160-stmt cold arm representing Wave 1C's inline Tier-1 open-addressed
+        // int-map probe/insert/remove body (which exceeds `MAX_UNSWITCH_BODY_STMTS = 128`).
+        let mk_large_cold_arm = |n_pad: usize, call_fn: &str, map_id: &str| -> Vec<Stmt> {
+            let mut stmts = Vec::with_capacity(n_pad + 1);
+            for k in 0..n_pad {
+                stmts.push(jsast::assign_stmt(
+                    AssignTarget::ident("cold_tmp"),
+                    jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(k as f64)),
+                ));
+            }
+            stmts.push(jsast::expr_stmt(jsast::call(
+                jsast::id(call_fn),
+                vec![jsast::id(map_id), jsast::id("i")],
+            )));
+            stmts
+        };
+
+        let mk_stride3_body_prefix = || -> Vec<Stmt> {
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("off"),
+                    jsast::call(
+                        jsast::member(jsast::id("Math"), "imul"),
+                        vec![jsast::id("i"), jsast::num(3.0)],
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::id("dst"), jsast::id("off")),
+                    jsast::index(jsast::id("src"), jsast::id("off")),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(
+                        jsast::id("dst"),
+                        jsast::binary(BinOp::Add, jsast::id("off"), jsast::num(1.0)),
+                    ),
+                    jsast::index(
+                        jsast::id("src"),
+                        jsast::binary(BinOp::Add, jsast::id("off"), jsast::num(1.0)),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(
+                        jsast::id("dst"),
+                        jsast::binary(BinOp::Add, jsast::id("off"), jsast::num(2.0)),
+                    ),
+                    jsast::index(
+                        jsast::id("src"),
+                        jsast::binary(BinOp::Add, jsast::id("off"), jsast::num(2.0)),
+                    ),
+                ),
+            ]
+        };
+
+        // 1. Single huge (>160-stmt) cold arm gated by `(src_ext.size >>> 0) !== 0 || (dst_ext.size >>> 0) !== 0`.
+        let mk_large_single = |name: &str| {
+            let mut body = mk_stride3_body_prefix();
+            body.push(Stmt::If(
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::member(jsast::id("src_ext"), "size"),
+                            jsast::num(0.0),
+                        ),
+                        jsast::num(0.0),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::member(jsast::id("dst_ext"), "size"),
+                            jsast::num(0.0),
+                        ),
+                        jsast::num(0.0),
+                    ),
+                ),
+                mk_large_cold_arm(160, "touch_ext", "src_ext"),
+                None,
+            ));
+            body.push(jsast::assign_stmt(
+                AssignTarget::ident("i"),
+                jsast::i32_wrap(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0))),
+            ));
+            Stmt::FunctionDecl {
+                name: name.to_owned(),
+                params: vec![
+                    "src".to_owned(),
+                    "dst".to_owned(),
+                    "n".to_owned(),
+                    "src_ext".to_owned(),
+                    "dst_ext".to_owned(),
+                ],
+                body: vec![
+                    jsast::lets(vec![
+                        ("i".to_owned(), Some(jsast::num(0.0))),
+                        ("off".to_owned(), Some(jsast::num(0.0))),
+                        ("cold_tmp".to_owned(), Some(jsast::num(0.0))),
+                    ]),
+                    Stmt::While(
+                        jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                        body,
+                    ),
+                ],
+            }
+        };
+
+        // 2. Two separate one-sided Tier-1 map guards (`if (src_ext.size)` + `if (dst_ext.size !== 0)`)
+        //    in the same stride-3 copy loop, combined into one outer fast-path check.
+        let mk_multi_guard = |name: &str| {
+            let mut body = mk_stride3_body_prefix();
+            body.push(Stmt::If(
+                jsast::member(jsast::id("src_ext"), "size"),
+                mk_large_cold_arm(90, "touch_ext", "src_ext"),
+                None,
+            ));
+            body.push(Stmt::If(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(jsast::id("dst_ext"), "size"),
+                    jsast::num(0.0),
+                ),
+                mk_large_cold_arm(90, "touch_ext", "dst_ext"),
+                None,
+            ));
+            body.push(jsast::assign_stmt(
+                AssignTarget::ident("i"),
+                jsast::i32_wrap(jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0))),
+            ));
+            Stmt::FunctionDecl {
+                name: name.to_owned(),
+                params: vec![
+                    "src".to_owned(),
+                    "dst".to_owned(),
+                    "n".to_owned(),
+                    "src_ext".to_owned(),
+                    "dst_ext".to_owned(),
+                ],
+                body: vec![
+                    jsast::lets(vec![
+                        ("i".to_owned(), Some(jsast::num(0.0))),
+                        ("off".to_owned(), Some(jsast::num(0.0))),
+                        ("cold_tmp".to_owned(), Some(jsast::num(0.0))),
+                    ]),
+                    Stmt::While(
+                        jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                        body,
+                    ),
+                ],
+            }
+        };
+
+        let orig_single = mk_large_single("orig_single");
+        let mut opt_single = mk_large_single("opt_single");
+        run_loop_opt(&mut opt_single);
+        let opt_single_js = jsast::stmt_to_string(&opt_single);
+        assert!(
+            opt_single_js.contains("Uint8Array") && opt_single_js.contains("copyWithin"),
+            "large >160-stmt Tier-1 cold arm with `>>> 0` size guard must unswitch and emit copyWithin/set:\n{opt_single_js}"
+        );
+        // Verify the 160-stmt cold arm was NOT duplicated (touch_ext still appears only once).
+        assert_eq!(
+            opt_single_js.matches("touch_ext").count(),
+            1,
+            "cold arm must stay once in else without duplication:\n{opt_single_js}"
+        );
+
+        let orig_multi = mk_multi_guard("orig_multi");
+        let mut opt_multi = mk_multi_guard("opt_multi");
+        run_loop_opt(&mut opt_multi);
+        let opt_multi_js = jsast::stmt_to_string(&opt_multi);
+        assert!(
+            opt_multi_js.contains("Uint8Array") && opt_multi_js.contains("copyWithin"),
+            "two separate one-sided Tier-1 map guards must bundle into one outer fast path + copyWithin/set:\n{opt_multi_js}"
+        );
+        assert_eq!(
+            opt_multi_js.matches("touch_ext").count(),
+            2,
+            "both cold arms must stay once in else without duplication:\n{opt_multi_js}"
+        );
+
+        let script = format!(
+            r#"
+let touched = 0;
+function touch_ext(ext, i) {{ touched += i + 1; }}
+{orig_single_js}
+{opt_single_js}
+{orig_multi_js}
+{opt_multi_js}
+const emptyT1 = () => ({{ c: new Uint8Array(0), k: new Uint32Array(0), v: null, m: -1, size: 0, tomb: 0, s: 1 }});
+const nonEmptyT1 = () => ({{ c: new Uint8Array(8), k: new Uint32Array(8), v: [], m: 7, size: 1, tomb: 0, s: 1 }});
+for (const [origFn, optFn, label] of [
+  [orig_single, opt_single, "single"],
+  [orig_multi, opt_multi, "multi"],
+]) {{
+  // 1. Both empty Tier-1 maps -> fast path bulk copy
+  const s = Uint32Array.from({{ length: 60 }}, (_, i) => i + 1);
+  const d1 = new Uint32Array(60), d2 = new Uint32Array(60);
+  touched = 0;
+  origFn(s, d1, 20, emptyT1(), emptyT1());
+  optFn(s, d2, 20, emptyT1(), emptyT1());
+  if (JSON.stringify(Array.from(d1)) !== JSON.stringify(Array.from(d2)) || touched !== 0)
+    throw new Error(label + " empty mismatch");
+  // 2. Non-empty dst_ext -> slow path runs touch_ext
+  const d3 = new Uint32Array(60), d4 = new Uint32Array(60);
+  touched = 0;
+  origFn(s, d3, 5, emptyT1(), nonEmptyT1());
+  const expectTouched = touched;
+  touched = 0;
+  optFn(s, d4, 5, emptyT1(), nonEmptyT1());
+  if (JSON.stringify(Array.from(d3)) !== JSON.stringify(Array.from(d4)) || touched !== expectTouched)
+    throw new Error(label + " non-empty mismatch");
+  // 3. Hostile object with throwing `size` getter on 0-trip MUST NOT throw!
+  const hostile = {{ get size() {{ throw new Error("hostile getter on 0-trip"); }} }};
+  optFn(s, d4, 0, hostile, hostile);
+}}
+"#,
+            orig_single_js = jsast::stmt_to_string(&orig_single),
+            orig_multi_js = jsast::stmt_to_string(&orig_multi),
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node large Tier-1 / multi-map unswitch parity failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

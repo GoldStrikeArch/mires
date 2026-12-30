@@ -931,6 +931,14 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                             f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
                         });
                     }
+                    if let Some(pt) = self
+                        .func
+                        .cells
+                        .get(c)
+                        .and_then(|cd| value::pointee_of(self.table(), cd.ty))
+                    {
+                        self.record_structs_in_ty(r, pt);
+                    }
                 } else {
                     self.uf
                         .add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));

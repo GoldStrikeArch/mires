@@ -77,7 +77,7 @@ impl Drop for TimeoutHandle {
 /// ```
 #[must_use = "dropping IntervalHandle immediately cancels the interval; keep it alive or call `.forget()`"]
 pub struct IntervalHandle {
-    active: Option<(u32, DisposableCallback<(), ()>)>,
+    active: Option<(u32, Option<DisposableCallback<(), ()>>)>,
 }
 
 impl fmt::Debug for IntervalHandle {
@@ -105,7 +105,7 @@ impl IntervalHandle {
 
     /// Detaches this interval from RAII cleanup so it keeps running until page unload.
     pub fn forget(mut self) {
-        if let Some((_, disposable)) = self.active.take() {
+        if let Some((_, Some(disposable))) = self.active.take() {
             let _ = disposable.forget();
         }
     }
@@ -231,17 +231,29 @@ pub fn set_timeout(ms: u32, handler: impl FnOnce() + 'static) -> TimeoutHandle {
     }
 }
 
+fn set_interval_inner<F: FnMut() + 'static>(ms: u32, handler: F) -> IntervalHandle {
+    if core::mem::needs_drop::<F>() {
+        let disposable = JsFn::<(), ()>::new_disposable_mut(handler);
+        let id = js_set_interval(disposable.as_fn(), ms);
+        IntervalHandle {
+            active: Some((id, Some(disposable))),
+        }
+    } else {
+        let cb = JsFn::<(), ()>::new_mut(handler);
+        let id = js_set_interval(cb, ms);
+        IntervalHandle {
+            active: Some((id, None)),
+        }
+    }
+}
+
 /// Schedules a repeating callback every `ms` milliseconds (`setInterval`) backed by a disposable
 /// closure.
 ///
 /// Dropping the returned [`IntervalHandle`] automatically calls `clearInterval` and disposes the
 /// captured Rust closure unless `.forget()` is called.
 pub fn set_interval(ms: u32, handler: impl FnMut() + 'static) -> IntervalHandle {
-    let disposable = JsFn::<(), ()>::new_disposable_mut(handler);
-    let id = js_set_interval(disposable.as_fn(), ms);
-    IntervalHandle {
-        active: Some((id, disposable)),
-    }
+    set_interval_inner(ms, handler)
 }
 
 /// Schedules a repeating callback every `ms` milliseconds managed by an RAII [`ScheduledInterval`]
@@ -261,15 +273,28 @@ pub fn request_animation_frame(handler: impl FnOnce(f64) + 'static) -> Animation
     }
 }
 
+fn request_animation_frame_mut_inner<F: FnMut(f64) + 'static>(handler: F) -> AnimationFrameHandle {
+    if core::mem::needs_drop::<F>() {
+        let disposable = JsFn::<(f64,), ()>::new_disposable_mut(handler);
+        let id = js_request_animation_frame(disposable.as_fn());
+        AnimationFrameHandle {
+            active: Some(id),
+            disposable: Some(disposable),
+        }
+    } else {
+        let cb = JsFn::<(f64,), ()>::new_mut(handler);
+        let id = js_request_animation_frame(cb);
+        AnimationFrameHandle {
+            active: Some(id),
+            disposable: None,
+        }
+    }
+}
+
 /// Schedules an animation frame callback accepting a reusable `FnMut(f64)` closure backed by a
 /// disposable callback.
 pub fn request_animation_frame_mut(handler: impl FnMut(f64) + 'static) -> AnimationFrameHandle {
-    let disposable = JsFn::<(f64,), ()>::new_disposable_mut(handler);
-    let id = js_request_animation_frame(disposable.as_fn());
-    AnimationFrameHandle {
-        active: Some(id),
-        disposable: Some(disposable),
-    }
+    request_animation_frame_mut_inner(handler)
 }
 
 /// Queues a one-shot microtask (`queueMicrotask`).

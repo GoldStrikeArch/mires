@@ -1,0 +1,446 @@
+mires: managed-first VecDeque ring-buffer operations and internal iteration.
+
+1. `alloc/src/collections/vec_deque/mod.rs`:
+   - Replace `ptr::swap` in `VecDeque::swap` with direct `buffer_read`/`buffer_write`.
+   - Replace per-element `ptr::copy_nonoverlapping(..., 1)` in `copy_slice_reversed` with
+     element-wise `ptr::read`/`ptr::write`.
+   - Eliminate `Enumerate` wrapper in `write_iter` and `slice::from_raw_parts_mut` in
+     `make_contiguous` (reusing `self.buffer_range(...)`).
+   - Clone directly from `as_slices()` in `Clone::{clone, clone_from}` and move elements
+     via `buffer_write` in `From<[T; N]>`.
+2. `alloc/src/collections/vec_deque/into_iter.rs`: replace `slice::Iter` + `Map` closures
+   in `try_fold`/`try_rfold` with direct index loops preserving exact `Guard` drop/unwind
+   semantics, and replace `raw_arr.as_mut_ptr().cast()` + `copy_nonoverlapping` in
+   `next_chunk` with element-wise `MaybeUninit::write`.
+3. `alloc/src/collections/vec_deque/{spec_extend,spec_from_iter}.rs`: use `iter.for_each`
+   internal iteration in `SpecExtend` / `SpecExtendFront` default impls and build directly
+   via `VecDeque::new()` + `extend` in `SpecFromIter` default impl.
+
+--- a/library/alloc/src/collections/vec_deque/mod.rs
++++ b/library/alloc/src/collections/vec_deque/mod.rs
+@@ -120,7 +120,15 @@
+ impl<T: Clone, A: Allocator + Clone> Clone for VecDeque<T, A> {
+     fn clone(&self) -> Self {
+         let mut deq = Self::with_capacity_in(self.len(), self.allocator().clone());
+-        deq.extend(self.iter().cloned());
++        let (front, back) = self.as_slices();
++        for item in front {
++            // SAFETY: `deq` has capacity `>= self.len() == front.len() + back.len()`.
++            unsafe { deq.push_unchecked(item.clone()) };
++        }
++        for item in back {
++            // SAFETY: `deq` has capacity `>= self.len() == front.len() + back.len()`.
++            unsafe { deq.push_unchecked(item.clone()) };
++        }
+         deq
+     }
+ 
+@@ -130,7 +138,16 @@
+     /// as it avoids reallocation if possible.
+     fn clone_from(&mut self, source: &Self) {
+         self.clear();
+-        self.extend(source.iter().cloned());
++        self.reserve(source.len());
++        let (front, back) = source.as_slices();
++        for item in front {
++            // SAFETY: `self` was cleared and reserved capacity for `source.len()` elements.
++            unsafe { self.push_unchecked(item.clone()) };
++        }
++        for item in back {
++            // SAFETY: `self` was cleared and reserved capacity for `source.len()` elements.
++            unsafe { self.push_unchecked(item.clone()) };
++        }
+     }
+ }
+ 
+@@ -587,11 +604,16 @@
+     unsafe fn copy_slice_reversed(&mut self, dst: WrappedIndex, src: &[T]) {
+         /// # Safety
+         ///
+-        /// See [`ptr::copy_nonoverlapping`].
+-        unsafe fn copy_nonoverlapping_reversed<T>(src: *const T, dst: *mut T, count: usize) {
+-            for i in 0..count {
+-                // SAFETY: Upheld by caller.
+-                unsafe { ptr::copy_nonoverlapping(src.add(count - 1 - i), dst.add(i), 1) };
++        /// `dst..dst + src.len()` must be valid for writes and non-overlapping with `src`.
++        unsafe fn copy_reversed<T>(src: &[T], dst: *mut T) {
++            let count = src.len();
++            let mut i = 0;
++            while i < count {
++                // SAFETY: `i < count == src.len()` and `dst.add(i)` is valid for writes.
++                unsafe {
++                    ptr::write(dst.add(i), ptr::read(src.get_unchecked(count - 1 - i)));
++                }
++                i += 1;
+             }
+         }
+ 
+@@ -600,22 +622,14 @@
+         if src.len() <= head_room {
+             // ignore-tidy-undocumented-unsafe
+             unsafe {
+-                copy_nonoverlapping_reversed(
+-                    src.as_ptr(),
+-                    self.ptr().add(dst.as_index()),
+-                    src.len(),
+-                );
++                copy_reversed(src, self.ptr().add(dst.as_index()));
+             }
+         } else {
+             let (left, right) = src.split_at(src.len() - head_room);
+             // ignore-tidy-undocumented-unsafe
+             unsafe {
+-                copy_nonoverlapping_reversed(
+-                    right.as_ptr(),
+-                    self.ptr().add(dst.as_index()),
+-                    right.len(),
+-                );
+-                copy_nonoverlapping_reversed(left.as_ptr(), self.ptr(), left.len());
++                copy_reversed(right, self.ptr().add(dst.as_index()));
++                copy_reversed(left, self.ptr());
+             }
+         }
+     }
+@@ -633,9 +647,11 @@
+         iter: impl Iterator<Item = T>,
+         written: &mut usize,
+     ) {
++        let mut off = 0;
+         // ignore-tidy-undocumented-unsafe
+-        iter.enumerate().for_each(|(i, element)| unsafe {
+-            self.buffer_write(dst.add(i), element);
++        iter.for_each(|element| unsafe {
++            self.buffer_write(dst.add(off), element);
++            off += 1;
+             *written += 1;
+         });
+     }
+@@ -1062,10 +1078,19 @@
+     pub fn swap(&mut self, i: usize, j: usize) {
+         assert!(i < self.len());
+         assert!(j < self.len());
++        if i == j || T::IS_ZST {
++            return;
++        }
+         let ri = self.to_wrapped_index(i);
+         let rj = self.to_wrapped_index(j);
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { ptr::swap(self.ptr().add(ri.as_index()), self.ptr().add(rj.as_index())) }
++        // SAFETY: `i != j` and both indices are in bounds (`< self.len() <= self.capacity()`),
++        // so `ri` and `rj` refer to distinct initialized slots in the ring buffer.
++        unsafe {
++            let a = self.buffer_read(ri);
++            let b = self.buffer_read(rj);
++            self.buffer_write(ri, b);
++            self.buffer_write(rj, a);
++        }
+     }
+ 
+     /// Returns the number of elements the deque can hold without
+@@ -2998,14 +3023,14 @@
+         }
+ 
+         if self.is_contiguous() {
++            let start = self.head.as_index();
+             // ignore-tidy-undocumented-unsafe
+             unsafe {
+-                return slice::from_raw_parts_mut(self.ptr().add(self.head.as_index()), self.len);
++                return &mut *self.buffer_range(start..start + self.len);
+             }
+         }
+ 
+         let &mut Self { head, len, .. } = self;
+-        let ptr = self.ptr();
+         let cap = self.capacity();
+ 
+         let free = cap - len;
+@@ -3138,8 +3163,9 @@
+             }
+         }
+ 
++        let start = self.head.as_index();
+         // ignore-tidy-undocumented-unsafe
+-        unsafe { slice::from_raw_parts_mut(ptr.add(self.head.as_index()), self.len) }
++        unsafe { &mut *self.buffer_range(start..start + self.len) }
+     }
+ 
+     /// Rotates the double-ended queue `n` places to the left.
+@@ -4118,9 +4144,15 @@
+         let mut deq = VecDeque::with_capacity(N);
+         let arr = ManuallyDrop::new(arr);
+         if !<T>::IS_ZST {
+-            // SAFETY: VecDeque::with_capacity ensures that there is enough capacity.
+-            unsafe {
+-                ptr::copy_nonoverlapping(arr.as_ptr(), deq.ptr(), N);
++            let mut i = 0;
++            while i < N {
++                // SAFETY: `deq` has capacity `>= N`, `i < N`, and each element is moved once
++                // out of `ManuallyDrop<[T; N]>`.
++                unsafe {
++                    let elem = ptr::read(arr.get_unchecked(i));
++                    deq.buffer_write(WrappedIndex::from_arbitrary_number(i), elem);
++                }
++                i += 1;
+             }
+         }
+         deq.head = WrappedIndex::zero();
+--- a/library/alloc/src/collections/vec_deque/into_iter.rs
++++ b/library/alloc/src/collections/vec_deque/into_iter.rs
+@@ -101,25 +101,24 @@
+         let mut guard = Guard { deque: &mut self.inner, consumed: 0 };
+ 
+         let (head, tail) = guard.deque.as_slices();
+-
+-        init = head
+-            .iter()
+-            .map(|elem| {
+-                guard.consumed += 1;
+-                // SAFETY: Because we incremented `guard.consumed`, the
+-                // deque effectively forgot the element, so we can take
+-                // ownership
+-                unsafe { ptr::read(elem) }
+-            })
+-            .try_fold(init, &mut f)?;
+-
+-        tail.iter()
+-            .map(|elem| {
+-                guard.consumed += 1;
+-                // SAFETY: Same as above.
+-                unsafe { ptr::read(elem) }
+-            })
+-            .try_fold(init, &mut f)
++        let mut i = 0;
++        while i < head.len() {
++            guard.consumed += 1;
++            // SAFETY: `i < head.len()` and incrementing `guard.consumed` ensures
++            // the deque forgets this element on drop, unwind, or short-circuit.
++            let item = unsafe { ptr::read(head.get_unchecked(i)) };
++            init = f(init, item)?;
++            i += 1;
++        }
++        let mut j = 0;
++        while j < tail.len() {
++            guard.consumed += 1;
++            // SAFETY: Same as above.
++            let item = unsafe { ptr::read(tail.get_unchecked(j)) };
++            init = f(init, item)?;
++            j += 1;
++        }
++        Try::from_output(init)
+     }
+ 
+     #[inline]
+@@ -141,38 +140,59 @@
+         &mut self,
+     ) -> Result<[Self::Item; N], array::IntoIter<Self::Item, N>> {
+         let mut raw_arr = [const { MaybeUninit::uninit() }; N];
+-        let raw_arr_ptr = raw_arr.as_mut_ptr().cast();
+         let (head, tail) = self.inner.as_slices();
+ 
+         if head.len() >= N {
+-            // SAFETY: By manually adjusting the head and length of the deque, we effectively
+-            // make it forget the first `N` elements, so taking ownership of them is safe.
+-            unsafe { ptr::copy_nonoverlapping(head.as_ptr(), raw_arr_ptr, N) };
++            let mut i = 0;
++            while i < N {
++                // SAFETY: By advancing `head` and decrementing `len` below, the deque
++                // forgets the first `N` elements so taking ownership is sound.
++                unsafe {
++                    raw_arr.get_unchecked_mut(i).write(ptr::read(head.get_unchecked(i)));
++                }
++                i += 1;
++            }
+             self.inner.head = self.inner.to_wrapped_index(N);
+             self.inner.len -= N;
+             // SAFETY: We initialized the entire array with items from `head`
+             return Ok(unsafe { raw_arr.transpose().assume_init() });
+         }
+ 
+-        // SAFETY: Same argument as above.
+-        unsafe { ptr::copy_nonoverlapping(head.as_ptr(), raw_arr_ptr, head.len()) };
+-        let remaining = N - head.len();
+-
+-        if tail.len() >= remaining {
++        let head_len = head.len();
++        let mut i = 0;
++        while i < head_len {
+             // SAFETY: Same argument as above.
+             unsafe {
+-                ptr::copy_nonoverlapping(tail.as_ptr(), raw_arr_ptr.add(head.len()), remaining)
+-            };
++                raw_arr.get_unchecked_mut(i).write(ptr::read(head.get_unchecked(i)));
++            }
++            i += 1;
++        }
++        let remaining = N - head_len;
++
++        if tail.len() >= remaining {
++            let mut j = 0;
++            while j < remaining {
++                // SAFETY: Same argument as above.
++                unsafe {
++                    raw_arr.get_unchecked_mut(head_len + j).write(ptr::read(tail.get_unchecked(j)));
++                }
++                j += 1;
++            }
+             self.inner.head = self.inner.to_wrapped_index(N);
+             self.inner.len -= N;
+             // SAFETY: We initialized the entire array with items from `head` and `tail`
+             Ok(unsafe { raw_arr.transpose().assume_init() })
+         } else {
+-            // SAFETY: Same argument as above.
+-            unsafe {
+-                ptr::copy_nonoverlapping(tail.as_ptr(), raw_arr_ptr.add(head.len()), tail.len())
+-            };
+-            let init = head.len() + tail.len();
++            let tail_len = tail.len();
++            let mut j = 0;
++            while j < tail_len {
++                // SAFETY: Same argument as above.
++                unsafe {
++                    raw_arr.get_unchecked_mut(head_len + j).write(ptr::read(tail.get_unchecked(j)));
++                }
++                j += 1;
++            }
++            let init = head_len + tail_len;
+             // We completely drained all the deques elements.
+             self.inner.head = WrappedIndex::zero();
+             self.inner.len = 0;
+@@ -223,23 +243,23 @@
+         let mut guard = Guard { deque: &mut self.inner, consumed: 0 };
+ 
+         let (head, tail) = guard.deque.as_slices();
+-
+-        init = tail
+-            .iter()
+-            .map(|elem| {
+-                guard.consumed += 1;
+-                // SAFETY: See `try_fold`'s safety comment.
+-                unsafe { ptr::read(elem) }
+-            })
+-            .try_rfold(init, &mut f)?;
+-
+-        head.iter()
+-            .map(|elem| {
+-                guard.consumed += 1;
+-                // SAFETY: Same as above.
+-                unsafe { ptr::read(elem) }
+-            })
+-            .try_rfold(init, &mut f)
++        let mut j = tail.len();
++        while j > 0 {
++            j -= 1;
++            guard.consumed += 1;
++            // SAFETY: See `try_fold`'s safety comment.
++            let item = unsafe { ptr::read(tail.get_unchecked(j)) };
++            init = f(init, item)?;
++        }
++        let mut i = head.len();
++        while i > 0 {
++            i -= 1;
++            guard.consumed += 1;
++            // SAFETY: Same as above.
++            let item = unsafe { ptr::read(head.get_unchecked(i)) };
++            init = f(init, item)?;
++        }
++        Try::from_output(init)
+     }
+ 
+     #[inline]
+--- a/library/alloc/src/collections/vec_deque/spec_extend.rs
++++ b/library/alloc/src/collections/vec_deque/spec_extend.rs
+@@ -16,28 +16,18 @@
+     I: Iterator<Item = T>,
+ {
+     default fn spec_extend(&mut self, mut iter: I) {
+-        // This function should be the moral equivalent of:
+-        //
+-        // for item in iter {
+-        //     self.push_back(item);
+-        // }
++        let Some(first) = iter.next() else {
++            return;
++        };
++        let (lower, _) = iter.size_hint();
++        self.reserve(lower.saturating_add(1));
+ 
+-        while let Some(element) = iter.next() {
+-            let (lower, _) = iter.size_hint();
+-            self.reserve(lower.saturating_add(1));
++        // SAFETY: We just reserved space for at least one element.
++        unsafe { self.push_unchecked(first) };
+ 
+-            // SAFETY: We just reserved space for at least one element.
+-            unsafe { self.push_unchecked(element) };
+-
+-            // Inner loop to avoid repeatedly calling `reserve`.
+-            while self.len < self.capacity() {
+-                let Some(element) = iter.next() else {
+-                    return;
+-                };
+-                // SAFETY: The loop condition guarantees that `self.len() < self.capacity()`.
+-                unsafe { self.push_unchecked(element) };
+-            }
+-        }
++        iter.for_each(|element| {
++            self.push_back(element);
++        });
+     }
+ }
+ 
+@@ -130,28 +120,18 @@
+ {
+     #[track_caller]
+     default fn spec_extend_front(&mut self, mut iter: I) {
+-        // This function should be the moral equivalent of:
+-        //
+-        // for item in iter {
+-        //     self.push_front(item);
+-        // }
++        let Some(first) = iter.next() else {
++            return;
++        };
++        let (lower, _) = iter.size_hint();
++        self.reserve(lower.saturating_add(1));
+ 
+-        while let Some(element) = iter.next() {
+-            let (lower, _) = iter.size_hint();
+-            self.reserve(lower.saturating_add(1));
++        // SAFETY: We just reserved space for at least one element.
++        unsafe { self.push_front_unchecked(first) };
+ 
+-            // SAFETY: We just reserved space for at least one element.
+-            unsafe { self.push_front_unchecked(element) };
+-
+-            // Inner loop to avoid repeatedly calling `reserve`.
+-            while self.len < self.capacity() {
+-                let Some(element) = iter.next() else {
+-                    return;
+-                };
+-                // SAFETY: The loop condition guarantees that `self.len() < self.capacity()`.
+-                unsafe { self.push_front_unchecked(element) };
+-            }
+-        }
++        iter.for_each(|element| {
++            self.push_front(element);
++        });
+     }
+ }
+ 
+--- a/library/alloc/src/collections/vec_deque/spec_from_iter.rs
++++ b/library/alloc/src/collections/vec_deque/spec_from_iter.rs
+@@ -10,11 +10,9 @@
+     I: Iterator<Item = T>,
+ {
+     default fn spec_from_iter(iterator: I) -> Self {
+-        // Since converting is O(1) now, just re-use the `Vec` logic for
+-        // anything where we can't do something extra-special for `VecDeque`,
+-        // especially as that could save us some monomorphization work
+-        // if one uses the same iterators (like slice ones) with both.
+-        crate::vec::Vec::from_iter(iterator).into()
++        let mut deq = VecDeque::new();
++        deq.extend(iterator);
++        deq
+     }
+ }
+ 

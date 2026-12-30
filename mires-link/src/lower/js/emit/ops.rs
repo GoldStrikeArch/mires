@@ -1081,12 +1081,14 @@ impl<'a> JsCx<'a> {
                 .iter()
                 .map(|&a| a.then_some(usize::MAX))
                 .collect();
+            let allow_needs_drop_calls = desc.layout.needs_drop();
             if !self.aliases_die_before_copy(
                 &borrow_seeds,
                 copy_bb,
                 copy_idx,
                 &after_limit,
                 &can_reach_copy,
+                allow_needs_drop_calls,
             ) {
                 return false;
             }
@@ -2489,12 +2491,14 @@ impl<'a> JsCx<'a> {
         if alias_seeds.is_empty() {
             return true;
         }
+        let allow_needs_drop_calls = self.table.get(ty).is_some_and(|d| d.layout.needs_drop());
         self.aliases_die_before_copy(
             &alias_seeds,
             copy_bb,
             copy_idx,
             &after_limit,
             &can_reach_copy,
+            allow_needs_drop_calls,
         )
     }
 
@@ -2513,6 +2517,7 @@ impl<'a> JsCx<'a> {
         copy_idx: usize,
         after_limit: &[Option<usize>],
         can_reach_copy: &[bool],
+        allow_needs_drop_calls: bool,
     ) -> bool {
         use mires_jir_ssa::repr::{RCallee, RTerm};
         use mires_object::jir::semantic::{CallSemantic, CastKind, DropGlue, UnaryOp};
@@ -2697,9 +2702,10 @@ impl<'a> JsCx<'a> {
                             semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
                             ..
                         } if cur_is_ref
-                            && args.iter().all(|&a| {
-                                a == cur || !other_arg_can_smuggle_ref(a, &mut ref_cache)
-                            }) =>
+                            && (allow_needs_drop_calls
+                                || args.iter().all(|&a| {
+                                    a == cur || !other_arg_can_smuggle_ref(a, &mut ref_cache)
+                                })) =>
                         {
                             if let Some(r) = op.result {
                                 let rty = self.func.values[r].ty;
@@ -2743,7 +2749,8 @@ impl<'a> JsCx<'a> {
                                         args,
                                         semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
                                         ..
-                                    } if args.iter().all(|&a| a == cur || !other_arg_can_smuggle_ref(a, &mut ref_cache))
+                                    } if allow_needs_drop_calls
+                                        || args.iter().all(|&a| a == cur || !other_arg_can_smuggle_ref(a, &mut ref_cache))
                                 );
                             if !ok {
                                 return false;

@@ -720,10 +720,29 @@ pub(crate) const fn subscriber_is_stateless<Sub>() -> bool {
     core::mem::size_of::<Sub>() == 0
 }
 
+/// Wraps a React-managed cleanup closure (returned from `useEffect`, `useLayoutEffect`, or
+/// `useSyncExternalStore`'s `subscribe`) in a one-shot JS callback without registering a
+/// `FinalizationRegistry` entry.
+///
+/// Soundness: React retains the returned cleanup function on the committed Fiber and invokes it
+/// deterministically once before re-running the effect/subscription or on unmount (including
+/// under React StrictMode double-invocation). Wrapping `cleanup` in [`core::mem::ManuallyDrop`]
+/// hides its drop glue from `JsFn::new_once`'s GC-fallback `FinalizationRegistry`, while
+/// [`core::mem::ManuallyDrop::into_inner`] moves `cleanup` back out on invocation so every
+/// captured resource runs its full Rust `Drop` deterministically (including on unwind).
+#[inline(always)]
+fn wrap_react_cleanup<C: FnOnce() + 'static>(cleanup: C) -> JsValue {
+    let slot = core::mem::ManuallyDrop::new(cleanup);
+    JsFn::<(), ()>::new_once(move || {
+        core::mem::ManuallyDrop::into_inner(slot)();
+    })
+    .as_value()
+}
+
 #[inline(always)]
 fn wrap_subscribe_result(unsub: Option<Box<dyn FnOnce()>>) -> JsValue {
     match unsub {
-        Some(unsub) => JsFn::<(), ()>::new_once(unsub).as_value(),
+        Some(unsub) => wrap_react_cleanup(unsub),
         None => JsValue::undefined(),
     }
 }
@@ -1231,7 +1250,7 @@ pub fn use_effect_with_cleanup<C: FnOnce() + 'static>(
         return;
     }
     let cb = JsFn::new(move || match effect() {
-        Some(cleanup) => JsFn::<(), ()>::new_once(cleanup).as_value(),
+        Some(cleanup) => wrap_react_cleanup(cleanup),
         None => JsValue::undefined(),
     });
     react_use_effect(cb, deps.into_deps());
@@ -1262,7 +1281,7 @@ pub fn use_layout_effect_with_cleanup<C: FnOnce() + 'static>(
         return;
     }
     let cb = JsFn::new(move || match effect() {
-        Some(cleanup) => JsFn::<(), ()>::new_once(cleanup).as_value(),
+        Some(cleanup) => wrap_react_cleanup(cleanup),
         None => JsValue::undefined(),
     });
     react_use_layout_effect(cb, deps.into_deps());

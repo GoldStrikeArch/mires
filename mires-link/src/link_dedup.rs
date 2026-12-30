@@ -1965,36 +1965,44 @@ pub(crate) fn merge_duplicates(
         return summary;
     }
 
-    let Some((mut state, mut groups)) =
+    if let Some((mut state, mut groups)) =
         DedupState::build(table, reachable, pinned, opts.roots(), mode)
-    else {
-        return summary;
-    };
+    {
+        for group in &groups {
+            if let Some(item) = table.get_mut(state.items[group.winner].name) {
+                item.optimization.select(
+                    "link-dedup",
+                    "merged-duplicate-bodies",
+                    format!(
+                        "{} further reachable items print this body under another name",
+                        group.victims.len()
+                    ),
+                );
+            }
+        }
 
-    for group in &groups {
-        if let Some(item) = table.get_mut(state.items[group.winner].name) {
-            item.optimization.select(
-                "link-dedup",
-                "merged-duplicate-bodies",
-                format!(
-                    "{} further reachable items print this body under another name",
-                    group.victims.len()
-                ),
-            );
+        for round in 0..MAX_ROUNDS {
+            let rewritten_fn_ids =
+                state.commit_round(table, &groups, &mut summary, conflicts.as_deref_mut());
+            if round + 1 == MAX_ROUNDS || rewritten_fn_ids.is_empty() {
+                break;
+            }
+            groups = state.rehash_and_find_groups(table, &rewritten_fn_ids);
+            if groups.is_empty() {
+                break;
+            }
         }
     }
 
-    for round in 0..MAX_ROUNDS {
-        let rewritten_fn_ids =
-            state.commit_round(table, &groups, &mut summary, conflicts.as_deref_mut());
-        if round + 1 == MAX_ROUNDS || rewritten_fn_ids.is_empty() {
-            break;
-        }
-        groups = state.rehash_and_find_groups(table, &rewritten_fn_ids);
-        if groups.is_empty() {
-            break;
-        }
-    }
+    merge_structural_duplicates(
+        table,
+        reachable,
+        pinned,
+        opts.roots(),
+        mode,
+        &mut summary,
+        conflicts,
+    );
     summary
 }
 
@@ -2422,6 +2430,1295 @@ fn is_mergeable(
     extra_roots: &LookupSet<&str>,
 ) -> bool {
     item.linkage.is_internal() && !pinned.contains(name) && !extra_roots.contains(name.as_str())
+}
+
+// -------------------------------------------------------------------------------------------------
+// Structural link deduplication: alpha-equivalence (`let`-order + param/local/label normalization)
+// and mutually-recursive 2-cycle canonicalization.
+// -------------------------------------------------------------------------------------------------
+
+/// Binary length-prefixed canonical token stream for alpha-equivalent function comparison.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct CanonBody(Vec<u8>);
+
+impl CanonBody {
+    fn hash64(&self) -> u64 {
+        let mut h = BodyHasher::new();
+        // Mix in 8-byte chunks deterministically without allocating.
+        h.mix_u64(self.0.len() as u64);
+        let (chunks, rem) = self.0.as_chunks::<8>();
+        for &chunk in chunks {
+            h.mix_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h.mix_u64(tail);
+        }
+        h.finish()
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AlphaBraceKind {
+    Stmt,
+    Obj,
+    TemplateExpr,
+}
+
+struct AlphaDeclScope {
+    start: usize,
+    end: usize,
+    is_uninit_top_let: bool,
+}
+
+struct AlphaScopeAnalysis<'a> {
+    params: Vec<&'a str>,
+    body_start: usize,
+    body_end: usize,
+    hoisted_let_end: usize,
+    local_scopes: BTreeMap<&'a str, Vec<AlphaDeclScope>>,
+    label_positions: BTreeSet<usize>,
+    in_obj_brace_tok: Vec<bool>,
+}
+
+fn find_matching_token_delim(
+    body: &[(Token, bool)],
+    code: &str,
+    open_idx: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, &(tok, _)) in body.iter().enumerate().skip(open_idx) {
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+        let text = tok.text(code);
+        if text == open {
+            depth += 1;
+        } else if text == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn find_for_stmt_end(body: &[(Token, bool)], code: &str, for_idx: usize) -> Option<usize> {
+    let open_paren = for_idx + 1;
+    if body
+        .get(open_paren)
+        .is_none_or(|(t, _)| t.kind != TokenKind::Punct || t.text(code) != "(")
+    {
+        return None;
+    }
+    let close_paren = find_matching_token_delim(body, code, open_paren, "(", ")")?;
+    let body_tok = close_paren + 1;
+    let &(first, _) = body.get(body_tok)?;
+    if first.kind == TokenKind::Punct && first.text(code) == "{" {
+        return find_matching_token_delim(body, code, body_tok, "{", "}");
+    }
+    // Braceless single-statement `for` body: scan to top-level `;`, failing closed on nested
+    // control structures.
+    let mut depth = 0usize;
+    for (idx, &(tok, _)) in body.iter().enumerate().skip(body_tok) {
+        let text = tok.text(code);
+        if depth == 0 {
+            if tok.kind == TokenKind::Punct && text == ";" {
+                return Some(idx);
+            }
+            if tok.kind == TokenKind::Ident
+                && matches!(text, "if" | "for" | "while" | "do" | "switch" | "try")
+            {
+                return None;
+            }
+        }
+        match (tok.kind, text) {
+            (TokenKind::TemplateHead, _) | (TokenKind::Punct, "(" | "[" | "{") => depth += 1,
+            (TokenKind::TemplateTail, _) | (TokenKind::Punct, ")" | "]" | "}") => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_forbidden_alpha_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "eval"
+            | "with"
+            | "arguments"
+            | "this"
+            | "super"
+            | "function"
+            | "class"
+            | "var"
+            | "import"
+            | "export"
+            | "yield"
+            | "await"
+    )
+}
+
+fn is_js_reserved_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "let"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "await"
+    )
+}
+
+struct AlphaBraceLayout {
+    stmt_block_close: Vec<Option<usize>>,
+    in_obj_brace_tok: Vec<bool>,
+    enclosing_stmt_block: Vec<(usize, usize)>,
+}
+
+fn classify_alpha_braces(body: &[(Token, bool)], code: &str) -> Option<AlphaBraceLayout> {
+    let n = body.len();
+    let mut brace_stack: Vec<(AlphaBraceKind, usize)> = Vec::new();
+    let mut stmt_block_close: Vec<Option<usize>> = vec![None; n];
+    let mut in_obj_brace_tok: Vec<bool> = vec![false; n];
+    let mut paren_depth = 0usize;
+
+    for (i, &(tok, _)) in body.iter().enumerate() {
+        let text = tok.text(code);
+        let in_obj = matches!(brace_stack.last(), Some((AlphaBraceKind::Obj, _)));
+        in_obj_brace_tok[i] = in_obj;
+        match (tok.kind, text) {
+            (TokenKind::TemplateHead, _) => brace_stack.push((AlphaBraceKind::TemplateExpr, i)),
+            (TokenKind::TemplateTail, _) => {
+                if matches!(brace_stack.last(), Some((AlphaBraceKind::TemplateExpr, _))) {
+                    brace_stack.pop();
+                } else {
+                    return None;
+                }
+            }
+            (TokenKind::Punct, "(") => paren_depth += 1,
+            (TokenKind::Punct, ")") => paren_depth = paren_depth.saturating_sub(1),
+            (TokenKind::Punct, "{") => {
+                let kind = if is_object_literal_brace(body, i, code, in_obj || paren_depth > 0) {
+                    AlphaBraceKind::Obj
+                } else {
+                    AlphaBraceKind::Stmt
+                };
+                brace_stack.push((kind, i));
+            }
+            (TokenKind::Punct, "}") => {
+                let (kind, open_idx) = brace_stack.pop()?;
+                if kind == AlphaBraceKind::Stmt {
+                    stmt_block_close[open_idx] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !brace_stack.is_empty() || paren_depth != 0 {
+        return None;
+    }
+
+    let mut enclosing_stmt_block: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut active_stmt_blocks: Vec<(usize, usize)> = vec![(0, n)];
+    for (i, &(tok, _)) in body.iter().enumerate() {
+        let text = tok.text(code);
+        if tok.kind == TokenKind::Punct
+            && text == "}"
+            && active_stmt_blocks
+                .last()
+                .is_some_and(|&(_, close)| close == i)
+        {
+            active_stmt_blocks.pop();
+        }
+        enclosing_stmt_block.push(*active_stmt_blocks.last()?);
+        if tok.kind == TokenKind::Punct && text == "{" {
+            if let Some(close) = stmt_block_close[i] {
+                active_stmt_blocks.push((i, close));
+            }
+        }
+    }
+
+    Some(AlphaBraceLayout {
+        stmt_block_close,
+        in_obj_brace_tok,
+        enclosing_stmt_block,
+    })
+}
+
+fn peel_leading_uninit_lets<'a>(
+    body: &[(Token, bool)],
+    code: &'a str,
+    param_set: &BTreeSet<&'a str>,
+    self_name: &str,
+    partner_name: Option<&str>,
+    local_scopes: &mut BTreeMap<&'a str, Vec<AlphaDeclScope>>,
+) -> Option<usize> {
+    let n = body.len();
+    let mut hoisted_let_end = 0usize;
+    while hoisted_let_end < n
+        && body[hoisted_let_end].0.kind == TokenKind::Ident
+        && body[hoisted_let_end].0.text(code) == "let"
+    {
+        let mut cur = hoisted_let_end + 1;
+        let mut names = Vec::new();
+        let mut ok = true;
+        loop {
+            let Some(&(t, _)) = body.get(cur) else {
+                ok = false;
+                break;
+            };
+            if t.kind != TokenKind::Ident {
+                ok = false;
+                break;
+            }
+            let name = t.text(code);
+            if is_forbidden_alpha_ident(name)
+                || is_js_reserved_keyword(name)
+                || param_set.contains(name)
+                || name == self_name
+                || partner_name == Some(name)
+                || name.contains("\\u")
+            {
+                ok = false;
+                break;
+            }
+            names.push(name);
+            cur += 1;
+            let Some(&(sep, _)) = body.get(cur) else {
+                ok = false;
+                break;
+            };
+            if sep.kind == TokenKind::Punct && sep.text(code) == "," {
+                cur += 1;
+                continue;
+            }
+            if sep.kind == TokenKind::Punct && sep.text(code) == ";" {
+                cur += 1;
+                break;
+            }
+            ok = false;
+            break;
+        }
+        if !ok || names.is_empty() {
+            break;
+        }
+        for name in names {
+            if local_scopes.contains_key(name) {
+                return None;
+            }
+            local_scopes.insert(
+                name,
+                vec![AlphaDeclScope {
+                    start: 0,
+                    end: n,
+                    is_uninit_top_let: true,
+                }],
+            );
+        }
+        hoisted_let_end = cur;
+    }
+    Some(hoisted_let_end)
+}
+
+struct AlphaScanEnv<'b, 'a> {
+    body: &'b [(Token, bool)],
+    code: &'a str,
+    hoisted_let_end: usize,
+    layout: &'b AlphaBraceLayout,
+    param_set: &'b BTreeSet<&'a str>,
+    self_name: &'b str,
+    partner_name: Option<&'b str>,
+}
+
+fn scan_alpha_decls_and_labels<'b, 'a>(
+    env: &AlphaScanEnv<'b, 'a>,
+    local_scopes: &mut BTreeMap<&'a str, Vec<AlphaDeclScope>>,
+) -> Option<BTreeSet<usize>> {
+    let AlphaScanEnv {
+        body,
+        code,
+        hoisted_let_end,
+        layout,
+        param_set,
+        self_name,
+        partner_name,
+    } = *env;
+    let n = body.len();
+    let mut labels: BTreeSet<&'a str> = BTreeSet::new();
+    let mut label_positions: BTreeSet<usize> = BTreeSet::new();
+    let mut i = hoisted_let_end;
+    while i < n {
+        let (tok, preceded_by_nl) = body[i];
+        let text = tok.text(code);
+        if tok.kind == TokenKind::Punct && text == "=>" {
+            return None;
+        }
+        if tok.kind != TokenKind::Ident {
+            i += 1;
+            continue;
+        }
+        let is_prop = prev_is_member_dot(body, i, code);
+        let in_obj = layout.in_obj_brace_tok[i];
+        let next_punct = body
+            .get(i + 1)
+            .filter(|(t, _)| t.kind == TokenKind::Punct)
+            .map(|(t, _)| t.text(code));
+        if is_prop || (in_obj && next_punct == Some(":")) {
+            i += 1;
+            continue;
+        }
+        if text.contains("\\u") || is_forbidden_alpha_ident(text) {
+            return None;
+        }
+
+        // Statement label definition `lbl:` (never a JS keyword such as `default:`).
+        if !in_obj && !is_js_reserved_keyword(text) && next_punct == Some(":") {
+            let at_stmt_start = i == 0
+                || (body[i - 1].0.kind == TokenKind::Punct
+                    && matches!(body[i - 1].0.text(code), "{" | "}" | ";" | ":" | ")"))
+                || (body[i - 1].0.kind == TokenKind::Ident
+                    && matches!(body[i - 1].0.text(code), "else" | "do"));
+            if at_stmt_start {
+                if !labels.insert(text) {
+                    return None;
+                }
+                label_positions.insert(i);
+                i += 2;
+                continue;
+            }
+        }
+        // `break lbl` / `continue lbl`.
+        if !preceded_by_nl
+            && i > 0
+            && body[i - 1].0.kind == TokenKind::Ident
+            && matches!(body[i - 1].0.text(code), "break" | "continue")
+            && !prev_is_member_dot(body, i - 1, code)
+        {
+            if !labels.contains(text) {
+                return None;
+            }
+            label_positions.insert(i);
+            i += 1;
+            continue;
+        }
+
+        if matches!(text, "let" | "const") {
+            let is_for_head = i >= 2
+                && body[i - 1].0.kind == TokenKind::Punct
+                && body[i - 1].0.text(code) == "("
+                && body[i - 2].0.kind == TokenKind::Ident
+                && body[i - 2].0.text(code) == "for";
+            let (scope_start, scope_end) = if is_for_head {
+                (i - 2, find_for_stmt_end(body, code, i - 2)? + 1)
+            } else {
+                layout.enclosing_stmt_block[i]
+            };
+            let mut cur = i + 1;
+            loop {
+                let &(decl_tok, _) = body.get(cur)?;
+                if decl_tok.kind != TokenKind::Ident {
+                    return None;
+                }
+                let name = decl_tok.text(code);
+                if is_forbidden_alpha_ident(name)
+                    || is_js_reserved_keyword(name)
+                    || param_set.contains(name)
+                    || name == self_name
+                    || partner_name == Some(name)
+                    || name.contains("\\u")
+                {
+                    return None;
+                }
+                let entry = local_scopes.entry(name).or_default();
+                if entry
+                    .iter()
+                    .any(|s| !(scope_end <= s.start || scope_start >= s.end))
+                {
+                    return None;
+                }
+                entry.push(AlphaDeclScope {
+                    start: scope_start,
+                    end: scope_end,
+                    is_uninit_top_let: false,
+                });
+                cur += 1;
+                let mut depth = 0usize;
+                let mut more = false;
+                while cur < n {
+                    let t = body[cur].0;
+                    let tx = t.text(code);
+                    if depth == 0 {
+                        if t.kind == TokenKind::Punct && tx == "," {
+                            more = true;
+                            cur += 1;
+                            break;
+                        }
+                        if (t.kind == TokenKind::Punct && matches!(tx, ";" | ")"))
+                            || (t.kind == TokenKind::Ident && matches!(tx, "in" | "of"))
+                        {
+                            break;
+                        }
+                    }
+                    match (t.kind, tx) {
+                        (TokenKind::TemplateHead, _) | (TokenKind::Punct, "(" | "[" | "{") => {
+                            depth += 1;
+                        }
+                        (TokenKind::TemplateTail, _) | (TokenKind::Punct, ")" | "]" | "}") => {
+                            depth = depth.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                    cur += 1;
+                }
+                if !more {
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if text == "catch"
+            && i + 4 < n
+            && body[i + 1].0.kind == TokenKind::Punct
+            && body[i + 1].0.text(code) == "("
+            && body[i + 2].0.kind == TokenKind::Ident
+            && body[i + 3].0.kind == TokenKind::Punct
+            && body[i + 3].0.text(code) == ")"
+            && body[i + 4].0.kind == TokenKind::Punct
+            && body[i + 4].0.text(code) == "{"
+        {
+            let name = body[i + 2].0.text(code);
+            let close = layout.stmt_block_close[i + 4]?;
+            if is_forbidden_alpha_ident(name)
+                || is_js_reserved_keyword(name)
+                || param_set.contains(name)
+                || name == self_name
+                || partner_name == Some(name)
+                || name.contains("\\u")
+            {
+                return None;
+            }
+            let scope_start = i + 2;
+            let scope_end = close + 1;
+            let entry = local_scopes.entry(name).or_default();
+            if entry
+                .iter()
+                .any(|s| !(scope_end <= s.start || scope_start >= s.end))
+            {
+                return None;
+            }
+            entry.push(AlphaDeclScope {
+                start: scope_start,
+                end: scope_end,
+                is_uninit_top_let: false,
+            });
+            i += 3;
+            continue;
+        }
+
+        i += 1;
+    }
+    Some(label_positions)
+}
+
+fn analyze_alpha_scopes<'a>(
+    tokens: &[(Token, bool)],
+    code: &'a str,
+    self_name: &str,
+    partner_name: Option<&str>,
+) -> Option<AlphaScopeAnalysis<'a>> {
+    let (params, body_start, body_end) = parse_fn_body_span(tokens, code, self_name)?;
+    let mut param_set: BTreeSet<&'a str> = BTreeSet::new();
+    for &p in &params {
+        if is_forbidden_alpha_ident(p)
+            || is_js_reserved_keyword(p)
+            || p == self_name
+            || partner_name == Some(p)
+            || p.contains("\\u")
+            || !param_set.insert(p)
+        {
+            return None;
+        }
+    }
+
+    let body = &tokens[body_start..body_end];
+    let layout = classify_alpha_braces(body, code)?;
+    let mut local_scopes: BTreeMap<&'a str, Vec<AlphaDeclScope>> = BTreeMap::new();
+    let hoisted_let_end = peel_leading_uninit_lets(
+        body,
+        code,
+        &param_set,
+        self_name,
+        partner_name,
+        &mut local_scopes,
+    )?;
+    let scan_env = AlphaScanEnv {
+        body,
+        code,
+        hoisted_let_end,
+        layout: &layout,
+        param_set: &param_set,
+        self_name,
+        partner_name,
+    };
+    let label_positions = scan_alpha_decls_and_labels(&scan_env, &mut local_scopes)?;
+
+    // Verify no bound local/param is used as an object shorthand property `{ x }` and no
+    // non-property identifier matching a local name ever appears outside its declared lexical
+    // scope (which would mean an outer/global reference of the same name).
+    for (idx, &(tok, _)) in body.iter().enumerate().skip(hoisted_let_end) {
+        if tok.kind != TokenKind::Ident || label_positions.contains(&idx) {
+            continue;
+        }
+        let is_prop = prev_is_member_dot(body, idx, code);
+        let in_obj = layout.in_obj_brace_tok[idx];
+        let next_punct = body
+            .get(idx + 1)
+            .filter(|(t, _)| t.kind == TokenKind::Punct)
+            .map(|(t, _)| t.text(code));
+        if is_prop || (in_obj && next_punct == Some(":")) {
+            continue;
+        }
+        let text = tok.text(code);
+        let is_bound = param_set.contains(text) || local_scopes.contains_key(text);
+        if is_bound && in_obj {
+            let prev_punct = idx
+                .checked_sub(1)
+                .filter(|&p| body[p].0.kind == TokenKind::Punct)
+                .map(|p| body[p].0.text(code));
+            if matches!(prev_punct, Some("{" | ",")) && matches!(next_punct, Some("," | "}")) {
+                return None;
+            }
+        }
+        if let Some(scopes) = local_scopes.get(text) {
+            if !scopes.iter().any(|s| idx >= s.start && idx < s.end) {
+                return None;
+            }
+        }
+    }
+
+    Some(AlphaScopeAnalysis {
+        params,
+        body_start,
+        body_end,
+        hoisted_let_end,
+        local_scopes,
+        label_positions,
+        in_obj_brace_tok: layout.in_obj_brace_tok,
+    })
+}
+
+fn token_kind_tag(kind: TokenKind) -> u8 {
+    match kind {
+        TokenKind::Ident => 0x10,
+        TokenKind::Number => 0x11,
+        TokenKind::String => 0x12,
+        TokenKind::Regex => 0x13,
+        TokenKind::TemplateNoSub => 0x14,
+        TokenKind::TemplateHead => 0x15,
+        TokenKind::TemplateMiddle => 0x16,
+        TokenKind::TemplateTail => 0x17,
+        TokenKind::Punct => 0x18,
+        TokenKind::Whitespace
+        | TokenKind::Newline
+        | TokenKind::LineComment
+        | TokenKind::BlockComment => 0x1f,
+    }
+}
+
+fn needs_asi_newline_marker(
+    body: &[(Token, bool)],
+    idx: usize,
+    code: &str,
+    hoisted_let_end: usize,
+) -> bool {
+    if idx <= hoisted_let_end || !body[idx].1 {
+        return false;
+    }
+    let prev = body[idx - 1].0;
+    let prev_text = prev.text(code);
+    if prev.kind == TokenKind::Ident
+        && matches!(
+            prev_text,
+            "return" | "throw" | "break" | "continue" | "yield"
+        )
+    {
+        return true;
+    }
+    if prev.kind == TokenKind::Punct && matches!(prev_text, "++" | "--") {
+        return true;
+    }
+    let prev_continues = prev.kind == TokenKind::Punct
+        && matches!(
+            prev_text,
+            ";" | "{" | "}" | "," | "(" | "[" | ":" | "=" | "?"
+        );
+    let cur = body[idx].0;
+    let cur_continues =
+        cur.kind == TokenKind::Punct && matches!(cur.text(code), ";" | "}" | ")" | "]" | ",");
+    !prev_continues && !cur_continues
+}
+
+/// Canonicalizes a plain `function NAME(p0, p1, ...) { ... }` body modulo alpha-renaming of
+/// parameters, block-scoped locals (`let`/`const`/`catch`), leading uninitialized `let` ordering
+/// (and unused uninitialized `let` slots), statement labels, self-recursion (`self_name`), and
+/// optional mutually-recursive partner (`partner_name`).
+///
+/// Fails closed (`None`) on any dynamic or non-trivial construct (`eval`, `with`, `arguments`,
+/// nested `function`/`class`/`=>`, `var`, destructuring, shadowing, shorthand bindings, or outer
+/// references sharing a local's name).
+fn canonicalize_fn_alpha(
+    code: &str,
+    self_name: &str,
+    partner_name: Option<&str>,
+) -> Option<CanonBody> {
+    let tokens = collect_code_tokens_with_newlines(code);
+    let info = analyze_alpha_scopes(&tokens, code, self_name, partner_name)?;
+    let body = &tokens[info.body_start..info.body_end];
+
+    let param_index: LookupMap<&str, u32> = info
+        .params
+        .iter()
+        .enumerate()
+        .map(|(idx, &p)| (p, idx as u32))
+        .collect();
+
+    let mut local_ids: LookupMap<(&str, usize), u32> = LookupMap::default();
+    let mut used_uninit_top_let_ids: Vec<u32> = Vec::new();
+    let mut label_ids: LookupMap<&str, u32> = LookupMap::default();
+    let mut body_bytes: Vec<u8> = Vec::with_capacity(code.len());
+
+    for (idx, &(tok, _)) in body.iter().enumerate().skip(info.hoisted_let_end) {
+        if needs_asi_newline_marker(body, idx, code, info.hoisted_let_end) {
+            body_bytes.push(0x06);
+        }
+        let text = tok.text(code);
+        if tok.kind == TokenKind::Ident {
+            if info.label_positions.contains(&idx) {
+                let next_id = label_ids.len() as u32;
+                let lid = *label_ids.entry(text).or_insert(next_id);
+                body_bytes.push(0x03);
+                body_bytes.extend_from_slice(&lid.to_le_bytes());
+                continue;
+            }
+            let is_prop = prev_is_member_dot(body, idx, code);
+            let is_obj_key = info.in_obj_brace_tok[idx]
+                && body
+                    .get(idx + 1)
+                    .is_some_and(|(n, _)| n.kind == TokenKind::Punct && n.text(code) == ":");
+            if !is_prop && !is_obj_key {
+                if text == self_name {
+                    body_bytes.push(0x04);
+                    continue;
+                }
+                if partner_name == Some(text) {
+                    body_bytes.push(0x05);
+                    continue;
+                }
+                if let Some(&pid) = param_index.get(text) {
+                    body_bytes.push(0x01);
+                    body_bytes.extend_from_slice(&pid.to_le_bytes());
+                    continue;
+                }
+                if let Some(scopes) = info.local_scopes.get(text) {
+                    let scope_idx = scopes.iter().position(|s| idx >= s.start && idx < s.end)?;
+                    let key = (text, scope_idx);
+                    let lid = match local_ids.get(&key) {
+                        Some(&existing) => existing,
+                        None => {
+                            let fresh = local_ids.len() as u32;
+                            local_ids.insert(key, fresh);
+                            if scopes[scope_idx].is_uninit_top_let {
+                                used_uninit_top_let_ids.push(fresh);
+                            }
+                            fresh
+                        }
+                    };
+                    body_bytes.push(0x02);
+                    body_bytes.extend_from_slice(&lid.to_le_bytes());
+                    continue;
+                }
+            }
+        }
+        body_bytes.push(token_kind_tag(tok.kind));
+        body_bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        body_bytes.extend_from_slice(text.as_bytes());
+    }
+
+    let mut out = Vec::with_capacity(10 + used_uninit_top_let_ids.len() * 5 + body_bytes.len());
+    out.push(0x08);
+    out.extend_from_slice(&(info.params.len() as u32).to_le_bytes());
+    for lid in used_uninit_top_let_ids {
+        out.push(0x07);
+        out.extend_from_slice(&lid.to_le_bytes());
+    }
+    out.push(0x09);
+    out.extend_from_slice(&body_bytes);
+    Some(CanonBody(out))
+}
+
+fn find_alpha_groups(
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &IndexVec<LiveId, LiveItemState<'_>>,
+    mut shape_ctx: Option<&mut ShapeSafeContext>,
+) -> Vec<IdGroup> {
+    let fn_ids: Vec<(LiveId, &LinkItem)> = items
+        .iter_enumerated()
+        .filter(|(_, st)| st.alive() && st.is_fn())
+        .filter_map(|(id, st)| table.get(st.name).map(|item| (id, item)))
+        .collect();
+    if fn_ids.len() < 2 {
+        return Vec::new();
+    }
+
+    let workers = crate::par::num_threads();
+    let canon_entries: Vec<(LiveId, u64, CanonBody)> = if fn_ids.len() > 256 && workers > 1 {
+        let n_chunks = (workers * 4).clamp(1, fn_ids.len());
+        let chunk_size = fn_ids.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[(LiveId, &LinkItem)]> = fn_ids.chunks(chunk_size).collect();
+        crate::par::map(&chunks, |chunk| {
+            chunk
+                .iter()
+                .filter_map(|&(id, item)| {
+                    let canon = canonicalize_fn_alpha(item.code(), item.name.as_str(), None)?;
+                    let digest = canon.hash64();
+                    Some((id, digest, canon))
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        fn_ids
+            .iter()
+            .filter_map(|&(id, item)| {
+                let canon = canonicalize_fn_alpha(item.code(), item.name.as_str(), None)?;
+                let digest = canon.hash64();
+                Some((id, digest, canon))
+            })
+            .collect()
+    };
+
+    let mut buckets: IdentityMap<Vec<(LiveId, CanonBody)>> =
+        IdentityMap::with_capacity_and_hasher(canon_entries.len(), IdentityBuildHasher::default());
+    let mut multi_hashes: Vec<u64> = Vec::new();
+    for (id, digest, canon) in canon_entries {
+        let entry = buckets.entry(digest).or_default();
+        if entry.len() == 1 {
+            multi_hashes.push(digest);
+        }
+        entry.push((id, canon));
+    }
+    if multi_hashes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups = Vec::new();
+    for digest in multi_hashes {
+        let Some(mut members) = buckets.remove(&digest) else {
+            continue;
+        };
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_unstable_by_key(|(id, _)| *id);
+        if let Some(ctx) = shape_ctx.as_deref_mut() {
+            let mut exact: BTreeMap<(CanonBody, ShapeClass), Vec<LiveId>> = BTreeMap::new();
+            for (id, canon) in members {
+                if let Some(item) = table.get(items[id].name) {
+                    let shape = ctx.shape_class(id, item).clone();
+                    exact.entry((canon, shape)).or_default().push(id);
+                }
+            }
+            for ids in exact.into_values() {
+                if ids.len() < 2 {
+                    continue;
+                }
+                let winner = ids[0];
+                let victims: Vec<LiveId> = ids[1..]
+                    .iter()
+                    .copied()
+                    .filter(|&id| items[id].mergeable())
+                    .collect();
+                if !victims.is_empty() {
+                    groups.push(IdGroup { winner, victims });
+                }
+            }
+        } else {
+            let mut exact: BTreeMap<CanonBody, Vec<LiveId>> = BTreeMap::new();
+            for (id, canon) in members {
+                exact.entry(canon).or_default().push(id);
+            }
+            for ids in exact.into_values() {
+                if ids.len() < 2 {
+                    continue;
+                }
+                let winner = ids[0];
+                let victims: Vec<LiveId> = ids[1..]
+                    .iter()
+                    .copied()
+                    .filter(|&id| items[id].mergeable())
+                    .collect();
+                if !victims.is_empty() {
+                    groups.push(IdGroup { winner, victims });
+                }
+            }
+        }
+    }
+    groups.sort_unstable_by_key(|g| g.winner);
+    groups
+}
+
+/// Finds identical mutually-recursive 2-cycles `(a <-> b)` and `(c <-> d)` modulo alpha-renaming
+/// and partner symmetry, returning atomic merge groups `(c -> a, d -> b)` for non-overlapping
+/// mergeable victim pairs.
+fn find_mutual_pair_groups(
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &IndexVec<LiveId, LiveItemState<'_>>,
+    mut shape_ctx: Option<&mut ShapeSafeContext>,
+) -> Vec<IdGroup> {
+    let mut name_to_id: LookupMap<&str, LiveId> = LookupMap::with_capacity(items.len());
+    for (id, st) in items.iter_enumerated() {
+        if st.alive() && st.is_fn() {
+            name_to_id.insert(st.name.as_str(), id);
+        }
+    }
+
+    let mut pairs: Vec<(LiveId, LiveId)> = Vec::new();
+    for (a_id, st) in items.iter_enumerated() {
+        if !st.alive() || !st.is_fn() {
+            continue;
+        }
+        let Some(a_item) = table.get(st.name) else {
+            continue;
+        };
+        for ref_name in &a_item.refs {
+            let Some(&b_id) = name_to_id.get(ref_name.as_str()) else {
+                continue;
+            };
+            if b_id <= a_id {
+                continue;
+            }
+            if let Some(b_item) = table.get(items[b_id].name) {
+                if b_item.refs.contains(st.name) {
+                    pairs.push((a_id, b_id));
+                }
+            }
+        }
+    }
+    if pairs.len() < 2 {
+        return Vec::new();
+    }
+
+    type PairKey = (CanonBody, CanonBody, Option<(ShapeClass, ShapeClass)>);
+    let mut by_key: BTreeMap<PairKey, Vec<(LiveId, LiveId)>> = BTreeMap::new();
+    for (a_id, b_id) in pairs {
+        let (Some(a_item), Some(b_item)) =
+            (table.get(items[a_id].name), table.get(items[b_id].name))
+        else {
+            continue;
+        };
+        let (Some(ca), Some(cb)) = (
+            canonicalize_fn_alpha(
+                a_item.code(),
+                a_item.name.as_str(),
+                Some(b_item.name.as_str()),
+            ),
+            canonicalize_fn_alpha(
+                b_item.code(),
+                b_item.name.as_str(),
+                Some(a_item.name.as_str()),
+            ),
+        ) else {
+            continue;
+        };
+        let (shape_ab, shape_ba) = match shape_ctx.as_deref_mut() {
+            Some(ctx) => {
+                let sa = ctx.shape_class(a_id, a_item).clone();
+                let sb = ctx.shape_class(b_id, b_item).clone();
+                (Some((sa.clone(), sb.clone())), Some((sb, sa)))
+            }
+            None => (None, None),
+        };
+        let fwd_key: PairKey = (ca.clone(), cb.clone(), shape_ab);
+        let rev_key: PairKey = (cb, ca, shape_ba);
+        if fwd_key <= rev_key {
+            by_key.entry(fwd_key).or_default().push((a_id, b_id));
+        } else {
+            by_key.entry(rev_key).or_default().push((b_id, a_id));
+        }
+    }
+
+    let mut claimed: BTreeSet<LiveId> = BTreeSet::new();
+    let mut winner_victims: BTreeMap<LiveId, Vec<LiveId>> = BTreeMap::new();
+    for mut members in by_key.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_unstable();
+        let Some(&(w0, w1)) = members
+            .iter()
+            .find(|&&(a, b)| !claimed.contains(&a) && !claimed.contains(&b))
+        else {
+            continue;
+        };
+        let mut absorbed_any = false;
+        for &(v0, v1) in &members {
+            if (v0, v1) == (w0, w1) {
+                continue;
+            }
+            if v0 == w0
+                || v0 == w1
+                || v1 == w0
+                || v1 == w1
+                || claimed.contains(&v0)
+                || claimed.contains(&v1)
+                || !items[v0].mergeable()
+                || !items[v1].mergeable()
+            {
+                continue;
+            }
+            claimed.insert(v0);
+            claimed.insert(v1);
+            winner_victims.entry(w0).or_default().push(v0);
+            winner_victims.entry(w1).or_default().push(v1);
+            absorbed_any = true;
+        }
+        if absorbed_any {
+            claimed.insert(w0);
+            claimed.insert(w1);
+        }
+    }
+
+    winner_victims
+        .into_iter()
+        .map(|(winner, mut victims)| {
+            victims.sort_unstable();
+            IdGroup { winner, victims }
+        })
+        .collect()
+}
+
+/// Runs post-exact structural deduplication (alpha-equivalence with `let`-order canonicalization,
+/// plus mutually-recursive 2-cycle merging) over remaining live functions, respecting
+/// [`LinkDedupMode::ShapeSafe`] and source-map column rebasing.
+fn merge_structural_duplicates(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    pinned: &BTreeSet<JsName>,
+    extra_roots: &[String],
+    mode: LinkDedupMode,
+    summary: &mut DedupSummary,
+    mut conflicts: Option<&mut Vec<ConflictRecord>>,
+) {
+    let _prof = crate::profile::scope("link.dedup.structural");
+    let mut dead_names: LookupSet<&str> = LookupSet::default();
+    for rec in summary.records() {
+        for merged in &rec.merged {
+            dead_names.insert(merged.as_str());
+        }
+    }
+    let mut reach_map: LookupMap<&str, &JsName> = LookupMap::with_capacity(reachable.len());
+    for name in reachable {
+        if !dead_names.contains(name.as_str()) {
+            reach_map.entry(name.as_str()).or_insert(name);
+        }
+    }
+    let mut extra_roots_set: LookupSet<&str> = LookupSet::with_capacity(extra_roots.len());
+    for root in extra_roots {
+        extra_roots_set.insert(root.as_str());
+    }
+
+    let cap = reach_map.len();
+    let mut items: IndexVec<LiveId, LiveItemState<'_>> = IndexVec::with_capacity(cap);
+    let mut live_items: IndexVec<LiveId, &LinkItem> = IndexVec::with_capacity(cap);
+    let mut fn_count = 0usize;
+    for (name, item) in table.iter() {
+        let Some(&reach_name) = reach_map.get(name.as_str()) else {
+            continue;
+        };
+        let item_is_fn = item.kind == ItemKind::Fn;
+        let mergeable = item_is_fn && is_mergeable(item, name, pinned, &extra_roots_set);
+        let id = items.push(LiveItemState {
+            name: reach_name,
+            fn_hash: 0,
+            visited_gen: 0,
+            flags: LiveItemFlags::new(item_is_fn, mergeable),
+        });
+        let live_id = live_items.push(item);
+        debug_assert_eq!(id, live_id);
+        if item_is_fn {
+            fn_count += 1;
+        }
+    }
+    if fn_count < 2 {
+        return;
+    }
+
+    let mut shape_ctx = match mode {
+        LinkDedupMode::ShapeSafe => Some(ShapeSafeContext::build(
+            &live_items,
+            &items,
+            pinned,
+            &extra_roots_set,
+        )),
+        LinkDedupMode::Full | LinkDedupMode::Off => None,
+    };
+    drop(live_items);
+
+    let mut caller_graph: Option<CallerGraph> = None;
+    let mut cur_gen = 0u32;
+
+    for _round in 0..MAX_ROUNDS {
+        let mut groups = find_alpha_groups(table, &items, shape_ctx.as_mut());
+        let kind_reason = if !groups.is_empty() {
+            "merged-alpha-equivalent-bodies"
+        } else {
+            groups = find_mutual_pair_groups(table, &items, shape_ctx.as_mut());
+            "merged-mutual-recursive-pairs"
+        };
+        if groups.is_empty() {
+            break;
+        }
+
+        if caller_graph.is_none() {
+            let cur_live: IndexVec<LiveId, &LinkItem> =
+                items.iter().map(|st| &table[st.name]).collect();
+            caller_graph = Some(CallerGraph::build(&cur_live, &items));
+        }
+        let graph = caller_graph.as_mut().expect("caller graph initialized");
+        let any_fn_changed = commit_structural_round(
+            table,
+            &mut items,
+            graph,
+            &mut cur_gen,
+            &groups,
+            kind_reason,
+            summary,
+            conflicts.as_deref_mut(),
+        );
+        if !any_fn_changed {
+            break;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared structural dedup commit step threading live-item state, caller graph, summary, and conflict recorder"
+)]
+fn commit_structural_round(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    items: &mut IndexVec<LiveId, LiveItemState<'_>>,
+    graph: &mut CallerGraph,
+    cur_gen: &mut u32,
+    groups: &[IdGroup],
+    kind_reason: &'static str,
+    summary: &mut DedupSummary,
+    mut conflicts: Option<&mut Vec<ConflictRecord>>,
+) -> bool {
+    for group in groups {
+        if let Some(item) = table.get_mut(items[group.winner].name) {
+            item.optimization.select(
+                "link-dedup",
+                kind_reason,
+                format!(
+                    "{} further reachable items have structurally equivalent bodies",
+                    group.victims.len()
+                ),
+            );
+        }
+    }
+
+    let victim_count: usize = groups.iter().map(|g| g.victims.len()).sum();
+    let mut survivor: LookupMap<&str, (LiveId, LiveId)> = LookupMap::with_capacity(victim_count);
+    let mut min_victim_len = usize::MAX;
+    let mut max_victim_len = 0usize;
+    for group in groups {
+        for &victim_id in &group.victims {
+            let st = &mut items[victim_id];
+            st.mark_dead();
+            let vname = st.name.as_str();
+            min_victim_len = min_victim_len.min(vname.len());
+            max_victim_len = max_victim_len.max(vname.len());
+            survivor.insert(vname, (victim_id, group.winner));
+        }
+    }
+
+    for group in groups {
+        let winner_name = items[group.winner].name;
+        let mut bytes_saved = 0usize;
+        let (winner_key, mut winner) = table
+            .remove_entry(winner_name)
+            .expect("a merge group's surviving item is in the table");
+        let mut best_jir_victim: Option<LiveId> = None;
+        for &victim_id in &group.victims {
+            let Some(duplicate) = table.get(items[victim_id].name) else {
+                continue;
+            };
+            bytes_saved += duplicate.js.len();
+            let cur_jir = match best_jir_victim {
+                Some(best_id) => &table[items[best_id].name].jir,
+                None => &winner.jir,
+            };
+            if decide_alias_body(&winner, cur_jir, duplicate, conflicts.as_deref_mut()) {
+                best_jir_victim = Some(victim_id);
+            }
+            winner.optimization.merge(&duplicate.optimization);
+            winner.allocator_provider = winner
+                .allocator_provider
+                .merge(duplicate.allocator_provider);
+            absorb_zombies(&mut winner, duplicate);
+        }
+        if let Some(best_id) = best_jir_victim {
+            if let Some(duplicate) = table.get_mut(items[best_id].name) {
+                winner.jir = std::mem::take(&mut duplicate.jir);
+            }
+        }
+        winner.optimization.apply("link-dedup");
+        table.insert(winner_key, winner);
+
+        let record = summary
+            .records
+            .entry(winner_name.clone())
+            .or_insert_with(|| DedupRecord {
+                winner: winner_name.clone(),
+                merged: BTreeSet::new(),
+                bytes_saved: 0,
+            });
+        record
+            .merged
+            .extend(group.victims.iter().map(|&id| items[id].name.clone()));
+        record.bytes_saved += bytes_saved;
+    }
+
+    *cur_gen = cur_gen.wrapping_add(1);
+    if *cur_gen == 0 {
+        for st in items.iter_mut() {
+            st.visited_gen = 0;
+        }
+        *cur_gen = 1;
+    }
+    let gen = *cur_gen;
+    let mut to_rewrite_ids: Vec<LiveId> = Vec::new();
+    for group in groups {
+        for &victim_id in &group.victims {
+            graph.for_each_caller(victim_id, |caller_id| {
+                let st = &mut items[caller_id];
+                if st.alive() && st.visited_gen != gen {
+                    st.visited_gen = gen;
+                    to_rewrite_ids.push(caller_id);
+                }
+            });
+        }
+    }
+    to_rewrite_ids.sort_unstable();
+    if to_rewrite_ids.is_empty() {
+        return false;
+    }
+
+    let to_rewrite: Vec<(LiveId, &LinkItem)> = to_rewrite_ids
+        .iter()
+        .filter_map(|&cid| table.get(items[cid].name).map(|item| (cid, item)))
+        .collect();
+    let rewritten: Vec<RewrittenCaller> = to_rewrite
+        .iter()
+        .filter_map(|&(cid, item)| {
+            let mut replaced_refs: Vec<(LiveId, LiveId)> = Vec::new();
+            for referenced in &item.refs {
+                if let Some(&(victim_id, winner_id)) = survivor.get(referenced.as_str()) {
+                    replaced_refs.push((victim_id, winner_id));
+                }
+            }
+            if replaced_refs.is_empty() {
+                return None;
+            }
+            let (js, map) = crate::minify::apply_renames_mapped_with(&item.js, &item.map, |id| {
+                let len = id.len();
+                if len < min_victim_len || len > max_victim_len {
+                    return None;
+                }
+                survivor
+                    .get(id)
+                    .map(|&(_, winner_id)| items[winner_id].name.as_str())
+            });
+            let js_changed = js != item.js;
+            Some(RewrittenCaller {
+                cid,
+                js,
+                map,
+                replaced_refs,
+                js_changed,
+            })
+        })
+        .collect();
+    drop(to_rewrite);
+
+    let mut any_fn_changed = false;
+    for entry in rewritten {
+        let caller_name = items[entry.cid].name;
+        if let Some(item) = table.get_mut(caller_name) {
+            item.js = entry.js;
+            item.map = entry.map;
+            summary.rewritten_items.insert(caller_name.clone());
+            for (victim_id, winner_id) in entry.replaced_refs {
+                item.refs.remove(items[victim_id].name);
+                item.refs.insert(items[winner_id].name.clone());
+                if items[winner_id].mergeable() {
+                    graph.add_edge(winner_id, entry.cid);
+                }
+            }
+            if entry.js_changed && items[entry.cid].is_fn() {
+                any_fn_changed = true;
+            }
+        }
+    }
+    any_fn_changed
 }
 
 #[cfg(test)]
@@ -3802,5 +5099,165 @@ mod tests {
             None,
         );
         assert!(!opt_out_summary.references_changed());
+    }
+
+    #[test]
+    fn alpha_equivalent_and_mutual_pair_dedup_merges_soundly_and_fails_closed() {
+        let mut tbl = table(vec![
+            // 1. Alpha-equivalent functions differing in param names, local names, leading
+            //    uninitialized `let` order, dead uninitialized `let`, labels, and `catch` binding.
+            item(
+                "alpha_a$h1",
+                "function alpha_a$h1($p0, $p1) {\n  let $l2, $l1;\n  $L0: for (let i = 0; i < $p1; i++) {\n    try { $l1 = $p0.val + i; if ($l1 > 10) break $L0; } catch ($e0) { $l2 = $e0; }\n  }\n  return $l1;\n}\n",
+            ),
+            item(
+                "alpha_b$h2",
+                "function alpha_b$h2(x, n) {\n  let dead, acc, err;\n  outer: for (let j = 0; j < n; j++) {\n    try { acc = x.val + j; if (acc > 10) break outer; } catch (ex) { err = ex; }\n  }\n  return acc;\n}\n",
+            ),
+            // 2. Fail-closed negative controls:
+            //    (a) distinct property access (`x.val` vs `x.other`) must NOT merge.
+            item(
+                "diff_prop$h3",
+                "function diff_prop$h3(x, n) {\n  let acc, err;\n  outer: for (let j = 0; j < n; j++) {\n    try { acc = x.other + j; if (acc > 10) break outer; } catch (ex) { err = ex; }\n  }\n  return acc;\n}\n",
+            ),
+            //    (b) object shorthand `{ a }` vs `{ b }` must NOT merge (renaming changes key!).
+            item("short_a$h4", "function short_a$h4(a) { return { a }; }\n"),
+            item("short_b$h5", "function short_b$h5(b) { return { b }; }\n"),
+            //    (c) block-local shadowing an outer global read must NOT merge.
+            item(
+                "outer_a$h6",
+                "function outer_a$h6(c) { if (c) { let x = 1; return x; } return x; }\n",
+            ),
+            item(
+                "outer_b$h7",
+                "function outer_b$h7(c) { if (c) { let y = 1; return y; } return y; }\n",
+            ),
+            //    (d) `eval` must fail closed.
+            item("eval_a$h8", "function eval_a$h8(a) { return eval(a); }\n"),
+            item("eval_b$h9", "function eval_b$h9(b) { return eval(b); }\n"),
+            // 3. Mutually-recursive 2-cycle twins (with alpha-renamed params/locals!).
+            item(
+                "even_a$ha",
+                "function even_a$ha(n) { return n === 0 ? 1 : odd_a$hb(n - 1); }\n",
+            ),
+            item(
+                "odd_a$hb",
+                "function odd_a$hb(n) { return n === 0 ? 0 : even_a$ha(n - 1); }\n",
+            ),
+            item(
+                "even_b$hc",
+                "function even_b$hc(k) { return k === 0 ? 1 : odd_b$hd(k - 1); }\n",
+            ),
+            item(
+                "odd_b$hd",
+                "function odd_b$hd(k) { return k === 0 ? 0 : even_b$hc(k - 1); }\n",
+            ),
+            // 4. Caller calling all merged victims.
+            item(
+                "caller$h0",
+                "function caller$h0(o, n) { return alpha_b$h2(o, n) + even_b$hc(n) + odd_b$hd(n) + diff_prop$h3(o, n) + short_a$h4(n).a + short_b$h5(n).b + outer_a$h6(n) + outer_b$h7(n) + eval_a$h8(n) + eval_b$h9(n); }\n",
+            ),
+        ]);
+        let reachable: Vec<JsName> = tbl.keys().cloned().collect();
+        let full_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSize);
+        let summary = merge_duplicates(&mut tbl, &reachable, &BTreeSet::new(), &full_opts, None);
+
+        let winners: Vec<(&str, Vec<&str>)> = summary
+            .records()
+            .map(|r| {
+                (
+                    r.winner.as_str(),
+                    r.merged.iter().map(JsName::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            winners,
+            vec![
+                ("alpha_a$h1", vec!["alpha_b$h2"]),
+                ("even_a$ha", vec!["even_b$hc"]),
+                ("odd_a$hb", vec!["odd_b$hd"]),
+            ]
+        );
+        let caller_js = &tbl[&JsName::new("caller$h0".to_owned())].js;
+        assert!(caller_js.contains("alpha_a$h1(o, n)"), "{caller_js}");
+        assert!(caller_js.contains("even_a$ha(n)"), "{caller_js}");
+        assert!(caller_js.contains("odd_a$hb(n)"), "{caller_js}");
+        assert!(!caller_js.contains("alpha_b$h2"), "{caller_js}");
+        assert!(!caller_js.contains("even_b$hc"), "{caller_js}");
+        assert!(!caller_js.contains("odd_b$hd"), "{caller_js}");
+    }
+
+    #[test]
+    fn alpha_dedup_respects_shape_safe_monomorphism_under_release_speed() {
+        let mut entry = item(
+            "entry$h0",
+            "function entry$h0(a, b, n) { let s = 0; for (let i = 0; i < n; i++) { s += hot_a$h1(a) + hot_b$h2(b) + cold_ok_a$h3(a) + cold_ok_b$h4(b); } return s; }\n",
+        );
+        entry.linkage = Linkage::exported(JsName::new("entry$h0".to_owned()));
+
+        let mut tbl = table(vec![
+            entry,
+            // Hot alpha-equivalent pair over DISTINCT TypeIds with property IC -> MUST NOT merge.
+            with_summary(
+                item(
+                    "hot_a$h1",
+                    "function hot_a$h1(a) { let x = a.val; return x + 1; }\n",
+                ),
+                &[101],
+                1,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "hot_b$h2",
+                    "function hot_b$h2(p) { let q = p.val; return q + 1; }\n",
+                ),
+                &[102],
+                1,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            // Hot alpha-equivalent pair over SAME TypeId -> MUST merge cleanly!
+            with_summary(
+                item(
+                    "cold_ok_a$h3",
+                    "function cold_ok_a$h3(a) { let x = a.val; return x + 2; }\n",
+                ),
+                &[201],
+                1,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+            with_summary(
+                item(
+                    "cold_ok_b$h4",
+                    "function cold_ok_b$h4(p) { let q = p.val; return q + 2; }\n",
+                ),
+                &[201],
+                1,
+                ThinFlags::EMPTY,
+                None,
+                None,
+            ),
+        ]);
+        let reachable: Vec<JsName> = tbl.keys().cloned().collect();
+        let speed_opts = crate::opts::Opts::for_profile(crate::opts::Profile::ReleaseSpeed);
+        let summary = merge_duplicates(&mut tbl, &reachable, &BTreeSet::new(), &speed_opts, None);
+
+        let winners: Vec<(&str, Vec<&str>)> = summary
+            .records()
+            .map(|r| {
+                (
+                    r.winner.as_str(),
+                    r.merged.iter().map(JsName::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(winners, vec![("cold_ok_a$h3", vec!["cold_ok_b$h4"])]);
     }
 }

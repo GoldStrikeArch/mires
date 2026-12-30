@@ -2943,3 +2943,109 @@ fn metadata_cache_tracks_src_workspace_member_and_glob_edge_cases() {
         );
     }
 }
+
+#[test]
+fn metadata_cache_invalidates_nested_target_dir_with_cachedir_tag() {
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+    use std::time::{Duration, SystemTime};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-nested-target-cachedir-tag",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let ws_toml = ws.join("Cargo.toml");
+    fs::write(
+        &ws_toml,
+        "[workspace]\nresolver = \"2\"\nmembers = [\"packages/**/component\"]\n",
+    )
+    .unwrap();
+    let a_dir = ws.join("packages").join("a").join("component");
+    let a_toml = a_dir.join("Cargo.toml");
+    fs::create_dir_all(a_dir.join("src")).unwrap();
+    fs::write(
+        &a_toml,
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(a_dir.join("src").join("lib.rs"), "pub fn a() {}\n").unwrap();
+
+    // A nested `packages/target` directory containing `CACHEDIR.TAG` is NOT the workspace root's
+    // Cargo target directory; Cargo's `**` glob still discovers workspace members inside it.
+    let nested_target = ws.join("packages").join("target");
+    let pending_parent = nested_target.join("cache").join("work");
+    fs::create_dir_all(&pending_parent).unwrap();
+    fs::write(
+        nested_target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("alpha 0.1.0 ({tag})"),
+                "name": "alpha",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": a_toml,
+                "targets": [{ "name": "alpha", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("alpha 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("alpha 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&ws_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+    let mut calls = 0usize;
+    let t0 = SystemTime::now() + Duration::from_secs(10);
+    let _ =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &no_env, Some(&default_home), t0, || {
+            calls += 1;
+            Ok(make_json("v1"))
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+
+    let beta_dir = pending_parent.join("component");
+    fs::create_dir_all(beta_dir.join("src")).unwrap();
+    fs::write(
+        beta_dir.join("Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(beta_dir.join("src").join("lib.rs"), "pub fn b() {}\n").unwrap();
+
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        t0 + Duration::from_secs(5),
+        || {
+            calls += 1;
+            Ok(make_json("v2-beta"))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls, 2,
+        "adding a workspace member under `packages/target/` with CACHEDIR.TAG must invalidate cache"
+    );
+}

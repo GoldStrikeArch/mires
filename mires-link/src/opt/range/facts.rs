@@ -9,7 +9,7 @@ use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::analysis::field_effects::FieldEffects;
 use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
 use crate::jir::types::{AllocatorIdentity, RepresentationCandidate, TypeKind};
 use crate::jir::TypeTable;
@@ -145,6 +145,8 @@ impl Analysis {
         let doms = Dominators::of(func);
 
         let mut has_vec = func.cells.iter().any(|c| is_global_vec_ty(table, c.ty));
+        let mut escaped_cells: IndexVec<CellId, bool> =
+            IndexVec::from_elem(false, func.cells.len());
         let mut defs: IndexVec<ValueId, Option<OpSite>> = IndexVec::from_elem(None, n);
         let mut def_blocks: IndexVec<ValueId, RBlockId> = IndexVec::from_elem(RBlockId(0), n);
         for (block_id, block) in func.blocks.iter_enumerated() {
@@ -159,14 +161,30 @@ impl Analysis {
                     });
                     def_blocks[result] = block_id;
                 }
-                if !has_vec {
-                    if let OpKind::BorrowView { path, .. } = &op.kind {
-                        if path.iter().any(|step| {
-                            matches!(step, Proj::Field { ty, .. } if is_global_vec_ty(table, *ty))
-                        }) {
+                match &op.kind {
+                    OpKind::BorrowView { root, path, .. } => {
+                        if let Root::Cell(c) = *root {
+                            if let Some(slot) = escaped_cells.get_mut(c) {
+                                *slot = true;
+                            }
+                        }
+                        if !has_vec
+                            && path.iter().any(|step| {
+                                matches!(step, Proj::Field { ty, .. } if is_global_vec_ty(table, *ty))
+                            })
+                        {
                             has_vec = true;
                         }
                     }
+                    OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        if let Some(slot) = escaped_cells.get_mut(*c) {
+                            *slot = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -227,6 +245,7 @@ impl Analysis {
             vec_root_ty: BTreeMap::new(),
             val_place: BTreeMap::new(),
             vec_internal_mutated: BTreeSet::new(),
+            escaped_cells,
             mode,
         };
         let no_excluded = BTreeSet::new();

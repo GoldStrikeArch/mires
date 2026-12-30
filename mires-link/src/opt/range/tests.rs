@@ -10805,3 +10805,551 @@ fn signed_and_unsigned_reverse_range_loop_bounds_checks_and_witnesses() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies disjoint ElemPtr/CellStore BCE preservation across loops, VecAsMutSlice, and chains alongside fail-closed soundness checks"
+)]
+fn disjoint_elem_write_preserves_slice_and_vec_len_across_loop_and_chains() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(200);
+    const REF_MUT_SLICE: TypeId = TypeId(201);
+    const REF_MUT_U8: TypeId = TypeId(202);
+    const RAW_MUT_U8: TypeId = TypeId(203);
+    const VEC_U8: TypeId = TypeId(204);
+    const REF_MUT_VEC_U8: TypeId = TypeId(205);
+    let sized = LayoutFacts::unknown(true);
+
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: JsFacts::plain(BOOL),
+    });
+    {
+        let mut js = JsFacts::plain(REF_MUT_SLICE);
+        js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        tbl.insert(TypeDescriptor {
+            id: REF_MUT_SLICE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE,
+                mutable: true,
+            },
+            layout: sized,
+            js,
+        });
+    }
+    {
+        let mut js = JsFacts::plain(REF_MUT_U8);
+        js.shape = JsShape::Pointer(PointerForm::Slot);
+        tbl.insert(TypeDescriptor {
+            id: REF_MUT_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U8,
+                mutable: true,
+            },
+            layout: sized,
+            js,
+        });
+    }
+    {
+        let mut js = JsFacts::plain(RAW_MUT_U8);
+        js.shape = JsShape::Pointer(PointerForm::Slot);
+        tbl.insert(TypeDescriptor {
+            id: RAW_MUT_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U8,
+                mutable: true,
+            },
+            layout: sized,
+            js,
+        });
+    }
+    {
+        let mut js = JsFacts::plain(VEC_U8);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        tbl.insert(TypeDescriptor {
+            id: VEC_U8,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 500,
+                },
+                args: vec![U8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: crate::jir::types::AdtKind::Struct {
+                    name: StrId(1),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: sized,
+            js,
+        });
+    }
+    {
+        let mut js = JsFacts::plain(REF_MUT_VEC_U8);
+        js.shape = JsShape::Pointer(PointerForm::Thin);
+        tbl.insert(TypeDescriptor {
+            id: REF_MUT_VEC_U8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: VEC_U8,
+                mutable: true,
+            },
+            layout: sized,
+            js,
+        });
+    }
+
+    let emit_cmp = |b: &mut FuncBuilder, blk: RBlockId, op: BinaryOp, l: ValueId, r: ValueId| {
+        b.op(blk, OpKind::Binary { op, l, r, ty: U32 }, BOOL, NO_ORIGIN)
+    };
+    let emit_assert = |b: &mut FuncBuilder, blk: RBlockId, idx: ValueId, len: ValueId| {
+        let cond = emit_cmp(b, blk, BinaryOp::Lt, idx, len);
+        b.effect(
+            blk,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: idx,
+                },
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+    };
+
+    // --- Part 1: Loop writing `arr[i] = 42u8` + unrelated non-escaped `CellStore` ---
+    // Tests both direct `arr` length preservation AND chained `len(arr) <= len(other)` preservation
+    // across the loop backedge (`lhs_reread` in `try_direct_guard` / `try_intermediate_guard`)!
+    #[derive(Clone, Copy)]
+    enum LoopEffect {
+        ElemWriteAndScratchCell,
+        UnknownCall,
+        RawViewWrite,
+    }
+    for (label, mode, expected_removed) in [
+        (
+            "safe ElemPtr write + non-escaped CellStore",
+            LoopEffect::ElemWriteAndScratchCell,
+            2u32,
+        ),
+        ("unknown call", LoopEffect::UnknownCall, 0u32),
+        ("RawView write", LoopEffect::RawViewWrite, 0u32),
+    ] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let prehdr = b.block();
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let arr = b.param(REF_MUT_SLICE, NO_ORIGIN);
+        let other = b.param(REF_SLICE, NO_ORIGIN);
+        let scratch = b.cell(U32, false, NO_ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(scratch), NO_ORIGIN);
+
+        let c0 = constant(&mut b, entry, 0);
+        let c1 = constant(&mut b, entry, 1);
+        let len_a0 = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: arr,
+                ty: REF_MUT_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let len_b0 = metadata(&mut b, entry, other);
+        let le_guard = emit_cmp(&mut b, entry, BinaryOp::Le, len_a0, len_b0);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: le_guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(prehdr),
+            },
+        );
+        b.terminate(prehdr, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+
+        let i = b.block_param(hdr, U32, NO_ORIGIN);
+        let len_a1 = b.op(
+            hdr,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: arr,
+                ty: REF_MUT_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let lt_guard = emit_cmp(&mut b, hdr, BinaryOp::Lt, i, len_a1);
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: lt_guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let v42 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 42,
+                width: IntWidth::W8,
+            }),
+            U8,
+            NO_ORIGIN,
+        );
+        match mode {
+            LoopEffect::ElemWriteAndScratchCell => {
+                let elem_ptr = b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Value(arr),
+                        path: vec![Proj::Deref, Proj::Index(i)],
+                        mutable: true,
+                    },
+                    REF_MUT_U8,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    body,
+                    OpKind::StoreThrough {
+                        ptr: elem_ptr,
+                        v: v42,
+                    },
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    body,
+                    OpKind::CellStore {
+                        cell: scratch,
+                        v: i,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            LoopEffect::UnknownCall => effect_call(&mut b, body),
+            LoopEffect::RawViewWrite => {
+                let raw_ptr = b.op(
+                    body,
+                    OpKind::RawView {
+                        root: Root::Value(arr),
+                        path: vec![Proj::Deref, Proj::Index(i)],
+                        mutable: true,
+                    },
+                    RAW_MUT_U8,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    body,
+                    OpKind::StoreThrough {
+                        ptr: raw_ptr,
+                        v: v42,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+        }
+        let len_a2 = b.op(
+            body,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: arr,
+                ty: REF_MUT_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let len_b2 = metadata(&mut b, body, other);
+        emit_assert(&mut b, body, i, len_a2);
+        emit_assert(&mut b, body, i, len_b2);
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(c0)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre verify loop BCE fixture");
+        let mut ws = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        func.verify(&tbl).expect("post verify loop BCE fixture");
+        ws.check(&func, &tbl)
+            .expect("loop BCE witnesses must verify");
+        assert_eq!(
+            stats.asserts_removed, expected_removed,
+            "loop BCE mismatch for {label}"
+        );
+    }
+
+    // --- Part 2: `Vec<u8>` via `NativeVecAsMutSlice` + `ElemPtr` write vs `NativeVecPop` / call ---
+    #[derive(Clone, Copy)]
+    enum VecEffect {
+        ElemWriteAndScratchCell,
+        VecPop,
+        UnknownCall,
+        RawViewWrite,
+    }
+    let mk_std_call = |std_op: StandardOperation, args: Vec<ValueId>| OpKind::Call {
+        callee: RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 600,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(0),
+        },
+        args,
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Standard(std_op),
+    };
+    for (label, mode, expected_removed) in [
+        (
+            "Vec ElemPtr write + non-escaped CellStore",
+            VecEffect::ElemWriteAndScratchCell,
+            1u32,
+        ),
+        ("Vec::pop", VecEffect::VecPop, 0u32),
+        ("unknown call", VecEffect::UnknownCall, 0u32),
+        ("RawView write on Vec slice", VecEffect::RawViewWrite, 0u32),
+    ] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let body = b.block();
+        let exit = b.block();
+        let vec_ref = b.param(REF_MUT_VEC_U8, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+        let scratch = b.cell(U32, false, NO_ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(scratch), NO_ORIGIN);
+
+        let s1 = b.op(
+            entry,
+            mk_std_call(StandardOperation::NativeVecAsMutSlice, vec![vec_ref]),
+            REF_MUT_SLICE,
+            NO_ORIGIN,
+        );
+        let len1 = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: s1,
+                ty: REF_MUT_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let guard = emit_cmp(&mut b, entry, BinaryOp::Lt, idx, len1);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let v7 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W8,
+            }),
+            U8,
+            NO_ORIGIN,
+        );
+        match mode {
+            VecEffect::ElemWriteAndScratchCell => {
+                let elem_ptr = b.op(
+                    body,
+                    OpKind::BorrowView {
+                        root: Root::Value(s1),
+                        path: vec![Proj::Deref, Proj::Index(idx)],
+                        mutable: true,
+                    },
+                    REF_MUT_U8,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    body,
+                    OpKind::StoreThrough {
+                        ptr: elem_ptr,
+                        v: v7,
+                    },
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    body,
+                    OpKind::CellStore {
+                        cell: scratch,
+                        v: idx,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            VecEffect::VecPop => {
+                b.effect(
+                    body,
+                    mk_std_call(StandardOperation::NativeVecPop, vec![vec_ref]),
+                    NO_ORIGIN,
+                );
+            }
+            VecEffect::UnknownCall => effect_call(&mut b, body),
+            VecEffect::RawViewWrite => {
+                let raw_ptr = b.op(
+                    body,
+                    OpKind::RawView {
+                        root: Root::Value(s1),
+                        path: vec![Proj::Deref, Proj::Index(idx)],
+                        mutable: true,
+                    },
+                    RAW_MUT_U8,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    body,
+                    OpKind::StoreThrough {
+                        ptr: raw_ptr,
+                        v: v7,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+        }
+        let s2 = b.op(
+            body,
+            mk_std_call(StandardOperation::NativeVecAsMutSlice, vec![vec_ref]),
+            REF_MUT_SLICE,
+            NO_ORIGIN,
+        );
+        let len2 = b.op(
+            body,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: s2,
+                ty: REF_MUT_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        emit_assert(&mut b, body, idx, len2);
+        b.terminate(body, RTerm::Return(Some(idx)));
+        b.terminate(exit, RTerm::Return(Some(len1)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre verify Vec BCE fixture");
+        let mut ws = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        func.verify(&tbl).expect("post verify Vec BCE fixture");
+        ws.check(&func, &tbl).expect("Vec BCE witness must verify");
+        assert_eq!(
+            stats.asserts_removed, expected_removed,
+            "Vec BCE mismatch for {label}"
+        );
+    }
+
+    // --- Part 3: Fail-closed soundness — `Vec::push` MUST invalidate LHS `len(v) <= len(other)` ---
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let mid = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let vec_ref = b.param(REF_MUT_VEC_U8, NO_ORIGIN);
+        let other = b.param(REF_SLICE, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+
+        let len_v0 = b.op(
+            entry,
+            mk_std_call(StandardOperation::VecLen, vec![vec_ref]),
+            U32,
+            NO_ORIGIN,
+        );
+        let len_b0 = metadata(&mut b, entry, other);
+        let le_guard = emit_cmp(&mut b, entry, BinaryOp::Le, len_v0, len_b0);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: le_guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(mid),
+            },
+        );
+        let v9 = b.op(
+            mid,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 9,
+                width: IntWidth::W8,
+            }),
+            U8,
+            NO_ORIGIN,
+        );
+        // Pushing grows `vec_ref`, invalidating `len_v1 <= len_b0`!
+        b.effect(
+            mid,
+            mk_std_call(StandardOperation::NativeVecPush, vec![vec_ref, v9]),
+            NO_ORIGIN,
+        );
+        let len_v1 = b.op(
+            mid,
+            mk_std_call(StandardOperation::VecLen, vec![vec_ref]),
+            U32,
+            NO_ORIGIN,
+        );
+        let lt_guard = emit_cmp(&mut b, mid, BinaryOp::Lt, idx, len_v1);
+        b.terminate(
+            mid,
+            RTerm::Switch {
+                scrut: lt_guard,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let len_b1 = metadata(&mut b, body, other);
+        emit_assert(&mut b, body, idx, len_b1);
+        b.terminate(body, RTerm::Return(Some(idx)));
+        b.terminate(exit, RTerm::Return(Some(len_b0)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre verify Vec::push LHS fixture");
+        let mut ws = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        func.verify(&tbl)
+            .expect("post verify Vec::push LHS fixture");
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "Vec::push between len(v) <= len(other) and i < len(v) MUST NOT elide bounds check on other"
+        );
+    }
+}

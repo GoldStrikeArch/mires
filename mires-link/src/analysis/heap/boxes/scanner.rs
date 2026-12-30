@@ -350,6 +350,7 @@ impl<'a> BoxFuncScanner<'a> {
                 if let TypeKind::Adt { def, .. } = &desc.kind {
                     if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
                         self.acc.slot_mutated.boxed_defs.insert(*def);
+                        self.acc.adt_inline_embeds.record(table, *def, peeled);
                     }
                 }
                 continue;
@@ -358,6 +359,7 @@ impl<'a> BoxFuncScanner<'a> {
                 if let TypeKind::Adt { def, args, .. } = &desc.kind {
                     if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
                         self.acc.slot_mutated.boxed_defs.insert(*def);
+                        self.acc.adt_inline_embeds.record(table, *def, peeled);
                     }
                     if let Some(&elem) = args.first() {
                         stack.push(elem);
@@ -1507,6 +1509,17 @@ impl<'a> BoxFuncScanner<'a> {
         let to_dyn_principal = dyn_principal_of_target(table, to);
         let to_is_dyn = to_dyn_principal.is_some();
         if let Some(principal_opt) = to_dyn_principal {
+            // Propagate `dyn_unref` backward across distinct `dyn -> dyn` pointer coercions
+            // (e.g. `dyn Trait + Send -> dyn Trait`).
+            match (dyn_principal_of_target(table, from), principal_opt) {
+                (Some(Some(from_p)), Some(to_p)) if from_p != to_p => {
+                    self.acc.dyn_upcast_edges.insert((from_p, to_p));
+                }
+                (Some(None), Some(_)) | (Some(Some(_)), None) => {
+                    self.acc.any_opaque_dyn_unref = true;
+                }
+                _ => {}
+            }
             // Unsizing `&T -> &dyn Trait` does not call `__rt.box` unless some reachable site
             // invokes `__rt.unref` on a `dyn` fat pointer of the same (or supertrait) principal.
             // Raw-pointer unsizes (`Box<T> -> Box<dyn Trait>`) also record into `copy_one_boxed`
@@ -1585,6 +1598,22 @@ impl<'a> BoxFuncScanner<'a> {
         let from_is_ref = !value::is_raw(table, from);
         let to_pt = value::pointee_of(table, to);
         let to_is_ref = to_pt.is_some() && !value::is_raw(table, to);
+        if self.is_dyn_ty(from_pt) {
+            if let Some(tp) = to_pt.filter(|tp| self.is_dyn_ty(*tp)) {
+                match (
+                    dyn_principal_of_pointee(table, from_pt),
+                    dyn_principal_of_pointee(table, tp),
+                ) {
+                    (Some(Some(from_p)), Some(Some(to_p))) if from_p != to_p => {
+                        self.acc.dyn_upcast_edges.insert((from_p, to_p));
+                    }
+                    (Some(None), Some(Some(_))) | (Some(Some(_)), Some(None)) => {
+                        self.acc.any_opaque_dyn_unref = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if self.is_dyn_ty(from_pt)
             && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
             && !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref)
@@ -1691,6 +1720,22 @@ impl<'a> BoxFuncScanner<'a> {
         let from_is_ref = !value::is_raw(table, from);
         let to_pt = value::pointee_of(table, to);
         let to_is_ref = to_pt.is_some() && !value::is_raw(table, to);
+        if self.is_dyn_ty(from_pt) {
+            if let Some(tp) = to_pt.filter(|tp| self.is_dyn_ty(*tp)) {
+                match (
+                    dyn_principal_of_pointee(table, from_pt),
+                    dyn_principal_of_pointee(table, tp),
+                ) {
+                    (Some(Some(from_p)), Some(Some(to_p))) if from_p != to_p => {
+                        self.acc.dyn_upcast_edges.insert((from_p, to_p));
+                    }
+                    (Some(None), Some(Some(_))) | (Some(Some(_)), Some(None)) => {
+                        self.acc.any_opaque_dyn_unref = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if self.is_dyn_ty(from_pt)
             && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
             && (*kind == CastKind::PointerExposeProvenance
@@ -3629,7 +3674,7 @@ mod scanner_slice_view_tests {
         assert!(
             !scan_fn(&fn_box_downcast)
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "Box<dyn Any> multi-step RawView downcast_ref must not mark dyn_unref_principals"
         );
 
@@ -3690,7 +3735,7 @@ mod scanner_slice_view_tests {
         assert!(
             scan_fn(&fn_mut_downcast)
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "mutable downcast_mut must fail closed and record dyn_unref_principals"
         );
 
@@ -3749,7 +3794,7 @@ mod scanner_slice_view_tests {
         assert!(
             scan_fn(&fn_raw_store)
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "direct StoreThrough on downcast *mut Props must fail closed into dyn_unref_principals"
         );
 
@@ -3809,7 +3854,7 @@ mod scanner_slice_view_tests {
         assert!(
             scan_fn(&fn_const_to_mut)
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "*const dyn Any -> *mut Props escalation must fail closed into dyn_unref_principals"
         );
 
@@ -3868,7 +3913,7 @@ mod scanner_slice_view_tests {
         assert!(
             scan_fn(&fn_raw_box_deref)
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "RawView dereferencing through raw *const Box<dyn Any> must fail closed"
         );
 
@@ -4066,7 +4111,7 @@ mod scanner_slice_view_tests {
         assert!(
             !scan_with(&interns, &fn_rc_downcast)
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "unsized-tail raw cast *const RcInner<dyn Any> -> *const RcInner<Props> must not record dyn_unref_principals"
         );
 
@@ -4163,13 +4208,13 @@ mod scanner_slice_view_tests {
         assert!(
             !scan_with(&interns, &mk_box_drop_fn(false))
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "Box<dyn Any>::drop RawView used only by Drop + size_of_val + GlobalAllocator dealloc must not record dyn_unref"
         );
         assert!(
             scan_with(&interns, &mk_box_drop_fn(true))
                 .dyn_unref_principals
-                .contains(&any_def),
+                .contains(&t_dyn_any),
             "Box<dyn Any> RawView flowing to non-global custom_free MUST fail closed into dyn_unref_principals"
         );
     }

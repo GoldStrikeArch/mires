@@ -1,0 +1,176 @@
+mires: avoid raw ptr::read in SpecFill, multi-byte compare_bytes poisoning in SlicePartialEq, and ControlFlow transmute in SlicePartialOrd.
+
+1. `core/src/slice/specialize.rs`: in `SpecFill` for `TrivialClone`, assign `value.clone()`
+   instead of `unsafe { ptr::read(&value) }`.
+2. `core/src/slice/cmp.rs`:
+   - Pass `&[Self]` / `&[B]` to `SlicePartialEq::equal_same_length`, restrict `compare_bytes`
+     to 1-byte `BytewiseEq` types (`Self::SIZE == 1`, plus `Self::SIZE == 0 => true`), and
+     compare multi-byte `BytewiseEq` slices (`[u32]`, `[i32]`, etc.) via an element-wise
+     index loop so `*const T -> *const u8` never poisons typed arrays with byte views.
+   - Replace `as_underlying(transmute(ControlFlow))` in `<[T] as PartialOrd>::{lt,le,gt,ge}`
+     with direct `matches!` on `ControlFlow::Break(true)` / `!ControlFlow::Break(false)`,
+     preserving exact `NaN` and `const_cmp` semantics.
+
+--- a/library/core/src/slice/cmp.rs
++++ b/library/core/src/slice/cmp.rs
+@@ -17,11 +17,8 @@ where
+ {
+     #[inline]
+     fn eq(&self, other: &[U]) -> bool {
+-        let len = self.len();
+-        if len == other.len() {
+-            // SAFETY: Just checked that they're the same length, and the pointers
+-            // come from references-to-slices so they're guaranteed readable.
+-            unsafe { SlicePartialEq::equal_same_length(self.as_ptr(), other.as_ptr(), len) }
++        if self.len() == other.len() {
++            SlicePartialEq::equal_same_length(self, other)
+         } else {
+             false
+         }
+@@ -41,17 +38,6 @@ const impl<T: [const] Ord> Ord for [T] {
+     }
+ }
+ 
+-#[inline]
+-const fn as_underlying(x: ControlFlow<bool>) -> u8 {
+-    // SAFETY: This will only compile if `bool` and `ControlFlow<bool>` have the same
+-    // size (which isn't guaranteed but this is libcore). Because they have the same
+-    // size, it's a niched implementation, which in one byte means there can't be
+-    // any uninitialized memory. The callers then only check for `0` or `1` from this,
+-    // which must necessarily match the `Break` variant, and we're fine no matter
+-    // what ends up getting picked as the value representing `Continue(())`.
+-    unsafe { crate::mem::transmute(x) }
+-}
+-
+ /// Implements comparison of slices [lexicographically](Ord#lexicographical-comparison).
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+@@ -62,27 +48,19 @@ const impl<T: [const] PartialOrd> PartialOrd for [T] {
+     }
+     #[inline]
+     fn lt(&self, other: &Self) -> bool {
+-        // This is certainly not the obvious way to implement these methods.
+-        // Unfortunately, using anything that looks at the discriminant means that
+-        // LLVM sees a check for `2` (aka `ControlFlow<bool>::Continue(())`) and
+-        // gets very distracted by that, ending up generating extraneous code.
+-        // This should be changed to something simpler once either LLVM is smarter,
+-        // see <https://github.com/llvm/llvm-project/issues/132678>, or we generate
+-        // niche discriminant checks in a way that doesn't trigger it.
+-
+-        as_underlying(self.__chaining_less(other)) == 1
++        matches!(self.__chaining_less(other), ControlFlow::Break(true))
+     }
+     #[inline]
+     fn le(&self, other: &Self) -> bool {
+-        as_underlying(self.__chaining_less(other)) != 0
++        !matches!(self.__chaining_less(other), ControlFlow::Break(false))
+     }
+     #[inline]
+     fn gt(&self, other: &Self) -> bool {
+-        as_underlying(self.__chaining_greater(other)) == 1
++        matches!(self.__chaining_greater(other), ControlFlow::Break(true))
+     }
+     #[inline]
+     fn ge(&self, other: &Self) -> bool {
+-        as_underlying(self.__chaining_greater(other)) != 0
++        !matches!(self.__chaining_greater(other), ControlFlow::Break(false))
+     }
+     #[inline]
+     fn __chaining_less(&self, other: &Self) -> ControlFlow<bool> {
+@@ -97,10 +75,9 @@ const impl<T: [const] PartialOrd> PartialOrd for [T] {
+ #[doc(hidden)]
+ // intermediate trait for specialization of slice's PartialEq
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+-const trait SlicePartialEq<B> {
+-    /// # Safety
+-    /// `lhs` and `rhs` are both readable for `len` elements
+-    unsafe fn equal_same_length(lhs: *const Self, rhs: *const B, len: usize) -> bool;
++const trait SlicePartialEq<B>: Sized {
++    /// Precondition: `lhs.len() == rhs.len()`.
++    fn equal_same_length(lhs: &[Self], rhs: &[B]) -> bool;
+ }
+ 
+ // Generic slice equality
+@@ -114,15 +91,15 @@ where
+     // such as in `<str as PartialEq>::eq`.
+     // The codegen backend can still inline it later if needed.
+     #[rustc_no_mir_inline]
+-    default unsafe fn equal_same_length(lhs: *const Self, rhs: *const B, len: usize) -> bool {
++    default fn equal_same_length(lhs: &[Self], rhs: &[B]) -> bool {
+         // Implemented as explicit indexing rather
+         // than zipped iterators for performance reasons.
+         // See PR https://github.com/rust-lang/rust/pull/116846
+         // FIXME(const_hack): make this a `for idx in 0..len` loop.
++        let len = lhs.len();
+         let mut idx = 0;
+         while idx < len {
+-            // SAFETY: idx < len, so both are in-bounds and readable
+-            if unsafe { *lhs.add(idx) != *rhs.add(idx) } {
++            if lhs[idx] != rhs[idx] {
+                 return false;
+             }
+             idx += 1;
+@@ -132,22 +109,35 @@ where
+     }
+ }
+ 
+-// When each element can be compared byte-wise, we can compare all the bytes
+-// from the whole size in one call to the intrinsics.
++// Restrict `compare_bytes` to 1-byte `BytewiseEq` elements so multi-byte slices
++// (such as `[u32]`, `[i32]`) compare element-wise without `*const T -> *const u8`
++// byte-view poisoning.
+ #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+ const impl<A, B> SlicePartialEq<B> for A
+ where
+     A: [const] BytewiseEq<B>,
+ {
+     #[inline]
+-    unsafe fn equal_same_length(lhs: *const Self, rhs: *const B, len: usize) -> bool {
+-        // SAFETY: by our precondition, `lhs` and `rhs` are guaranteed to be valid
+-        // for reading `len` values, which also means the size is guaranteed
+-        // not to overflow because it exists in memory;
+-        unsafe {
+-            let size = crate::intrinsics::unchecked_mul(len, Self::SIZE);
+-            compare_bytes(lhs as _, rhs as _, size) == 0
++    fn equal_same_length(lhs: &[Self], rhs: &[B]) -> bool {
++        if const { Self::SIZE == 0 } {
++            return true;
+         }
++        if const { Self::SIZE == 1 } {
++            // SAFETY: `lhs` and `rhs` have equal length and 1-byte `BytewiseEq` elements.
++            return unsafe {
++                compare_bytes(lhs.as_ptr().cast(), rhs.as_ptr().cast(), lhs.len()) == 0
++            };
++        }
++        let len = lhs.len();
++        let mut idx = 0;
++        while idx < len {
++            if lhs[idx] != rhs[idx] {
++                return false;
++            }
++            idx += 1;
++        }
++
++        true
+     }
+ }
+ 
+--- a/library/core/src/slice/specialize.rs
++++ b/library/core/src/slice/specialize.rs
+@@ -1,5 +1,4 @@
+ use crate::clone::TrivialClone;
+-use crate::ptr;
+ 
+ pub(super) trait SpecFill<T> {
+     fn spec_fill(&mut self, value: T);
+@@ -20,9 +19,7 @@ impl<T: Clone> SpecFill<T> for [T] {
+ impl<T: TrivialClone> SpecFill<T> for [T] {
+     default fn spec_fill(&mut self, value: T) {
+         for item in self.iter_mut() {
+-            // SAFETY: `TrivialClone` indicates that this is equivalent to
+-            // calling `Clone::clone`
+-            *item = unsafe { ptr::read(&value) };
++            *item = value.clone();
+         }
+     }
+ }

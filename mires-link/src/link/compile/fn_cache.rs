@@ -5957,6 +5957,7 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
         boxed_non_adt_keys,
         raw_field_projected_defs,
         raw_field_projected_non_adt_keys,
+        slot_mutated_boxed_defs,
         observed_zst_fields,
         packed_arr_vec_types,
         smi_arr_vec_types,
@@ -6018,6 +6019,18 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
         } else {
             for &def in input.closure.adt_defs() {
                 hasher.write(&[u8::from(raw_field_projected_defs.contains(&def))]);
+            }
+        }
+    }
+    hasher.write(&[u8::from(!slot_mutated_boxed_defs.is_empty())]);
+    if !slot_mutated_boxed_defs.is_empty() {
+        if use_base_heap {
+            for &def in input.closure.adt_defs() {
+                hasher.write(&[u8::from(env.base_heap_slot_mut_boxed_defs.contains(&def))]);
+            }
+        } else {
+            for &def in input.closure.adt_defs() {
+                hasher.write(&[u8::from(slot_mutated_boxed_defs.contains(&def))]);
             }
         }
     }
@@ -7102,6 +7115,7 @@ pub(crate) struct LinkPhaseEnvHash<'a> {
     base_heap: &'a HeapPlan,
     base_heap_boxed_defs: LookupSet<DefinitionId>,
     base_heap_raw_proj_defs: LookupSet<DefinitionId>,
+    base_heap_slot_mut_boxed_defs: LookupSet<DefinitionId>,
     base_heap_vec_ty_flags: LookupMap<TypeId, u8>,
     base_heap_smi_u32_by_ty: LookupMap<TypeId, Vec<u32>>,
     base_heap_split_i64_by_ty: LookupMap<TypeId, Vec<u32>>,
@@ -7318,6 +7332,11 @@ impl<'a> LinkPhaseEnvHash<'a> {
         for &def in obs.raw_field_projected_defs {
             base_heap_raw_proj_defs.insert(def);
         }
+        let mut base_heap_slot_mut_boxed_defs =
+            LookupSet::with_capacity(obs.slot_mutated_boxed_defs.len());
+        for &def in obs.slot_mutated_boxed_defs {
+            base_heap_slot_mut_boxed_defs.insert(def);
+        }
         let mut base_heap_vec_ty_flags: LookupMap<TypeId, u8> = LookupMap::new();
         for &ty in obs.packed_arr_vec_types {
             *base_heap_vec_ty_flags.entry(ty).or_insert(0) |= 1 << 0;
@@ -7528,6 +7547,7 @@ impl<'a> LinkPhaseEnvHash<'a> {
             base_heap,
             base_heap_boxed_defs,
             base_heap_raw_proj_defs,
+            base_heap_slot_mut_boxed_defs,
             base_heap_vec_ty_flags,
             base_heap_smi_u32_by_ty,
             base_heap_split_i64_by_ty,
@@ -10217,6 +10237,7 @@ fn hash_heap_plan_full(
         boxed_non_adt_keys,
         raw_field_projected_defs,
         raw_field_projected_non_adt_keys,
+        slot_mutated_boxed_defs,
         observed_zst_fields,
         packed_arr_vec_types,
         smi_arr_vec_types,
@@ -10261,6 +10282,7 @@ fn hash_heap_plan_full(
         }
     }
     hasher_write_def_set(hasher, raw_field_projected_defs);
+    hasher_write_def_set(hasher, slot_mutated_boxed_defs);
     hasher.write(&(raw_field_projected_non_adt_keys.len() as u64).to_le_bytes());
     for k in raw_field_projected_non_adt_keys {
         hash_non_adt_box_key(hasher, k);

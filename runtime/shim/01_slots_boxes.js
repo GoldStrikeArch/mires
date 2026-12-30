@@ -146,7 +146,7 @@ globalThis.__rt._track_elem = (buf, idx, es) => {
       }
       if (cur.$b !== undefined && cur.$b[cur.$o] === v) return v;
     }
-    _box_set_obj(v, es > 1 ? { $b: buf, $o: idx, $es: es } : { $b: buf, $o: idx });
+    _box_set_obj(v, { $b: buf, $o: idx, $es: es > 1 ? es : undefined });
   }
   return v;
 };
@@ -203,9 +203,7 @@ globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
       }
       _box_set_obj(
         v,
-        ps !== undefined && ps > 16
-          ? { $b: obj, $o: key, $f: 1, $bo: bo, $ps: ps }
-          : { $b: obj, $o: key, $f: 1, $bo: bo },
+        { $b: obj, $o: key, $f: 1, $bo: bo, $ps: ps !== undefined && ps > 16 ? ps : undefined },
       );
     }
   }

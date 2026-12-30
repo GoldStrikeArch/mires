@@ -59,9 +59,15 @@ globalThis.__rt.nstr_into_vec = (s) => {
       typed: undefined,
       raw: undefined,
       split: undefined,
+      regions: undefined,
       hdr: undefined,
       sv: undefined,
       svk: undefined,
+      sv2: undefined,
+      svk2: undefined,
+      svp: undefined,
+      zfill: false,
+      align: 16,
     });
   }
   return {
@@ -334,7 +340,7 @@ globalThis.__rt._mk_arr = (n) => {
     case 7: return [undefined, undefined, undefined, undefined, undefined, undefined, undefined];
     case 8: return [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
   }
-  if (n > 4096) return new Array(n);
+  if (n > 4096) return new Array(n).fill(undefined);
   if (_mk_arr_tpl === null) {
     const t = [];
     for (let i = 0; i < 64; i++) t.push(undefined);
@@ -349,11 +355,7 @@ globalThis.__rt._mk_arr = (n) => {
 };
 let _mk_arr_tpl = null;
 globalThis.__rt._grow_arr = (a, next) => {
-  if (next - a.length > 4096) {
-    a.length = next;
-  } else {
-    for (let i = a.length; i < next; i++) a.push(undefined);
-  }
+  for (let i = a.length; i < next; i++) a.push(undefined);
   if (globalThis.__rt._addr_on_grow !== null) globalThis.__rt._addr_on_grow(a, -1);
 };
 globalThis.__rt._bc_buf = new ArrayBuffer(8);
@@ -808,8 +810,8 @@ globalThis.__rt.u16_key = (buf, off, len) => {
   let out = "";
   for (let at = 0; at < len; at += 1024) {
     const end = at + 1024 < len ? at + 1024 : len;
-    const chunk = new Array(end - at);
-    for (let i = 0; i < chunk.length; i++) chunk[i] = buf[off + at + i];
+    const chunk = [];
+    for (let i = 0, m = end - at; i < m; i++) chunk.push(buf[off + at + i]);
     out += String.fromCharCode.apply(null, chunk);
   }
   return out;
@@ -828,7 +830,7 @@ globalThis.__rt._t1_alloc = (kKind, vKind, cap) => {
   const k = kKind === 0 ? new Uint32Array(cap) : kKind === 1 ? new Int32Array(cap) : new Float64Array(cap);
   let v = null;
   if (vKind >= 0) {
-    if (vKind === 8) v = new Array(cap);
+    if (vKind === 8) v = globalThis.__rt._mk_arr(cap);
     else {
       switch (vKind) {
         case 0: v = new Uint8Array(cap); break;
@@ -865,7 +867,36 @@ globalThis.__rt._t1_grow = (m, kKind, vKind, minCap) => {
   const v = next.v;
   const mask = newCap - 1;
   const s = m.s;
-  if (kKind === 2) {
+  const hasV = v !== null;
+  if (kKind === 0) {
+    for (let i = 0; i < oldCap; i++) {
+      if (oldC[i] < 128) continue;
+      const key = oldK[i];
+      let h = (key ^ s) | 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      let dst = h & mask;
+      while (c[dst] !== 0) dst = (dst + 1) & mask;
+      c[dst] = 0x80 | (h >>> 25);
+      k[dst] = key;
+      if (hasV) v[dst] = oldV[i];
+    }
+  } else if (kKind === 1) {
+    for (let i = 0; i < oldCap; i++) {
+      if (oldC[i] < 128) continue;
+      const key = oldK[i];
+      let h = (key ^ s) | 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      let dst = h & mask;
+      while (c[dst] !== 0) dst = (dst + 1) & mask;
+      c[dst] = 0x80 | (h >>> 25);
+      k[dst] = key;
+      if (hasV) v[dst] = oldV[i];
+    }
+  } else {
     for (let i = 0; i < oldCap; i++) {
       if (oldC[i] < 128) continue;
       const key = oldK[i];
@@ -879,21 +910,7 @@ globalThis.__rt._t1_grow = (m, kKind, vKind, minCap) => {
       while (c[dst] !== 0) dst = (dst + 1) & mask;
       c[dst] = 0x80 | (h >>> 25);
       k[dst] = key;
-      if (v !== null) v[dst] = oldV[i];
-    }
-  } else {
-    for (let i = 0; i < oldCap; i++) {
-      if (oldC[i] < 128) continue;
-      const key = oldK[i];
-      let h = (key ^ s) | 0;
-      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
-      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-      h = (h ^ (h >>> 16)) >>> 0;
-      let dst = h & mask;
-      while (c[dst] !== 0) dst = (dst + 1) & mask;
-      c[dst] = 0x80 | (h >>> 25);
-      k[dst] = key;
-      if (v !== null) v[dst] = oldV[i];
+      if (hasV) v[dst] = oldV[i];
     }
   }
   m.c = c;
@@ -906,14 +923,14 @@ globalThis.__rt._t1_grow = (m, kKind, vKind, minCap) => {
 globalThis.__rt.t1_new = (kKind, vKind, cap) => {
   if (cap > 0x2fffffff) globalThis.__rt._cap_overflow();
   _t1_seed = (Math.imul(_t1_seed, 1664525) + 1013904223) | 0;
-  const s = _t1_seed;
-  if (cap === 0) {
-    const a = globalThis.__rt._t1_alloc(kKind, vKind, 0);
-    return { c: a.c, k: a.k, v: a.v, m: -1, size: 0, tomb: 0, s };
+  // Keep `m.s` within 31-bit signed Smi range so `m` never transitions its map to HeapNumber.
+  const s = _t1_seed >> 1;
+  let n = 0;
+  if (cap !== 0) {
+    const need = Math.ceil((cap * 4) / 3) + 1;
+    n = 8;
+    while (n < need) n <<= 1;
   }
-  const need = Math.ceil((cap * 4) / 3) + 1;
-  let n = 8;
-  while (n < need) n <<= 1;
   const a = globalThis.__rt._t1_alloc(kKind, vKind, n);
   return { c: a.c, k: a.k, v: a.v, m: n - 1, size: 0, tomb: 0, s };
 };
@@ -1140,7 +1157,7 @@ globalThis.__rt.t1_clone = (m, kKind, vKind, valCloneFn) => {
     if (vKind === 8) {
       const ov = m.v;
       const len = ov.length;
-      v = new Array(len);
+      v = globalThis.__rt._mk_arr(len);
       if (valCloneFn) {
         for (let i = 0; i < len; i++) {
           if (c[i] >= 128) v[i] = valCloneFn(ov[i]);
@@ -1577,19 +1594,19 @@ globalThis.__rt.bt_iter_drop = (it, dk, dv) => {
 globalThis.__rt.bt_clone = (m, ck, cv) => {
   const go = !ck && !cv
     ? (n) => {
-        const c = n.c !== null ? new Array(n.c.length) : null;
-        if (c !== null) { for (let i = 0; i < c.length; i++) c[i] = go(n.c[i]); }
+        const c = n.c !== null ? [] : null;
+        if (c !== null) { for (let i = 0; i < n.c.length; i++) c.push(go(n.c[i])); }
         return { k: n.k.slice(), v: n.v === null ? null : n.v.slice(), c: c };
       }
     : (n) => {
-        const len = n.k.length, k = new Array(len), v = n.v === null ? null : new Array(len);
-        const c = n.c !== null ? new Array(len + 1) : null;
+        const len = n.k.length, k = [], v = n.v === null ? null : [];
+        const c = n.c !== null ? [] : null;
         for (let i = 0; i < len; i++) {
-          if (c !== null) c[i] = go(n.c[i]);
-          k[i] = ck ? ck(n.k[i]) : n.k[i];
-          if (v !== null) v[i] = cv ? cv(n.v[i]) : n.v[i];
+          if (c !== null) c.push(go(n.c[i]));
+          k.push(ck ? ck(n.k[i]) : n.k[i]);
+          if (v !== null) v.push(cv ? cv(n.v[i]) : n.v[i]);
         }
-        if (c !== null) c[len] = go(n.c[len]);
+        if (c !== null) c.push(go(n.c[len]));
         return { k: k, v: v, c: c };
       };
   return { r: go(m.r), size: m.size };

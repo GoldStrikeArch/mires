@@ -30,10 +30,12 @@ test('heap block MRU cache preserves alloc, unscale, realloc, dealloc and use-af
   const rt = runtime();
   const a = rt.alloc(16, 4);
   const b = rt.alloc(32, 4);
-  // JSArray backing carries only the internal `_blk` symbol and zero own enumerable keys.
+  // JSArray backing carries only the internal `_blk` symbol and packed 0..len-1 indices
+  // (zero non-index enumerable keys, zero V8 holes).
   assert.deepEqual(Object.getOwnPropertySymbols(a.$b), [rt._blk]);
   assert.deepEqual(Object.getOwnPropertySymbols(b.$b), [rt._blk]);
-  assert.equal(Object.keys(a.$b).length, 0);
+  assert.deepEqual(Object.keys(a.$b).filter((k) => !/^\d+$/.test(k)), []);
+  assert.equal(Object.keys(a.$b).length, 16);
 
   const ua = rt.unscale(a, 4);
   assert.equal(rt._heap_block(ua.$b).es, 4);
@@ -150,4 +152,57 @@ test('shim hot-path microbenchmarks (printed, not asserted)', () => {
   })()`, context);
   console.log('# shim hot-path timing (in-realm)');
   console.table(rows);
+});
+
+test('Wave 1A V8 hygiene: packed arrays, monomorphic _blocks/_track_* shapes, and O(N) ustr_reverse', () => {
+  const rt = runtime();
+
+  // 1. Packed arrays (no holes: every index 0..len-1 is an own element).
+  const a = rt.alloc(16, 4);
+  assert.equal(Object.keys(a.$b).length, 16);
+  const ta = rt.t_alloc_arr(12, undefined, false);
+  assert.equal(Object.keys(ta.$b).length, 12);
+  const tr = rt.t_realloc_arr(ta, 32);
+  assert.equal(Object.keys(tr.$b).length, 32);
+  const big = rt._mk_arr(5000);
+  assert.equal(big.length, 5000);
+  assert.equal(0 in big && 4999 in big, true);
+  rt._grow_arr(big, 10000);
+  assert.equal(big.length, 10000);
+  assert.equal(9999 in big, true);
+  const t1 = rt.t1_new(0, 8, 10);
+  assert.equal(Object.keys(t1.v).length, t1.v.length);
+  const t1c = rt.t1_clone(t1, 0, 8);
+  assert.equal(Object.keys(t1c.v).length, t1c.v.length);
+
+  // 2. Monomorphic `_blocks` shape: `nstr_into_vec` matches `_register` key-for-key in order.
+  const vec = rt.nstr_into_vec({ s: 'hello', cap: 8 });
+  assert.deepEqual(
+    Object.keys(rt._blk_get(vec.buf.inner.ptr.$b)),
+    Object.keys(rt._blk_get(a.$b)),
+  );
+
+  // 3. Monomorphic `_track_elem` and `_track_field` slot descriptors.
+  const arr = [{ x: 1 }, { x: 2 }];
+  rt._track_elem(arr, 0, 1);
+  rt._track_elem(arr, 1, 16);
+  assert.deepEqual(Object.keys(rt._boxes.get(arr[0])), Object.keys(rt._boxes.get(arr[1])));
+  assert.equal(rt._boxes.get(arr[0]).$es, undefined);
+  assert.equal(rt._boxes.get(arr[1]).$es, 16);
+
+  const obj = { a: { k: 1 }, b: { k: 2 } };
+  rt._track_field(obj, 'a', 0, 8);
+  rt._track_field(obj, 'b', 8, 32);
+  assert.deepEqual(Object.keys(rt._boxes.get(obj.a)), Object.keys(rt._boxes.get(obj.b)));
+  assert.equal(rt._boxes.get(obj.a).$ps, undefined);
+  assert.equal(rt._boxes.get(obj.b).$ps, 32);
+
+  // 4. O(N) ustr_reverse matches exact UTF-16 code-unit reversal across short & >1024-char spans.
+  assert.equal(rt.ustr_reverse('abcdef', 1, 5), 'aedcbf');
+  const longStr = 'a'.repeat(500) + '0123456789'.repeat(300) + 'z'.repeat(500);
+  const rev = rt.ustr_reverse(longStr, 500, 3500);
+  assert.equal(rev.length, longStr.length);
+  assert.equal(rev.slice(0, 500), 'a'.repeat(500));
+  assert.equal(rev.slice(500, 3500), '9876543210'.repeat(300));
+  assert.equal(rev.slice(3500), 'z'.repeat(500));
 });

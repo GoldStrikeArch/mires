@@ -1,17 +1,48 @@
 //! Single-threaded `Mutex` and `MutexGuard` with poison tracking.
 
-use crate::cell::{Cell, UnsafeCell};
+use crate::cell::UnsafeCell;
 use crate::fmt;
 use crate::ops::{Deref, DerefMut};
 #[cfg(not(panic = "abort"))]
 use crate::sync::PoisonError;
 use crate::sync::{LockResult, TryLockError, TryLockResult};
 
+// Non-transparent single-field wrapper so `&self.locked` / `&self.poisoned` stay thin
+// indirect JS object references instead of allocating `{ $b, $o }` field slots.
+struct FlagCell<T> {
+    value: UnsafeCell<T>,
+}
+
+impl<T: Copy> FlagCell<T> {
+    #[inline(always)]
+    const fn new(value: T) -> Self {
+        Self {
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self) -> T {
+        // SAFETY: `mires` targets single-threaded JS (`singlethread = true`), so no
+        // cross-thread data race can occur; `T: Copy` ensures reading does not move out.
+        unsafe { *UnsafeCell::raw_get(&raw const self.value) }
+    }
+
+    #[inline(always)]
+    fn set(&self, val: T) {
+        // SAFETY: `mires` targets single-threaded JS (`singlethread = true`), and no
+        // references into `self.value` are ever handed out.
+        unsafe {
+            *UnsafeCell::raw_get(&raw const self.value) = val;
+        }
+    }
+}
+
 /// A mutual exclusion primitive useful for protecting shared data.
 pub struct Mutex<T: ?Sized> {
-    locked: Cell<bool>,
+    locked: FlagCell<bool>,
     #[cfg(not(panic = "abort"))]
-    poisoned: Cell<bool>,
+    poisoned: FlagCell<bool>,
     data: UnsafeCell<T>,
 }
 
@@ -40,9 +71,9 @@ impl<T> Mutex<T> {
     #[inline]
     pub const fn new(t: T) -> Mutex<T> {
         Mutex {
-            locked: Cell::new(false),
+            locked: FlagCell::new(false),
             #[cfg(not(panic = "abort"))]
-            poisoned: Cell::new(false),
+            poisoned: FlagCell::new(false),
             data: UnsafeCell::new(t),
         }
     }
@@ -198,18 +229,18 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
 impl<T: ?Sized> Deref for MutexGuard<'_, T> {
     type Target = T;
 
-    #[inline]
+    #[inline(always)]
     fn deref(&self) -> &T {
         // SAFETY: Holding `MutexGuard` guarantees exclusive access to `self.lock.data`.
-        unsafe { &*self.lock.data.get() }
+        unsafe { &*UnsafeCell::raw_get(&raw const self.lock.data) }
     }
 }
 
 impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
-    #[inline]
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: Holding `MutexGuard` guarantees exclusive mutable access to `self.lock.data`.
-        unsafe { &mut *self.lock.data.get() }
+        unsafe { &mut *UnsafeCell::raw_get(&raw const self.lock.data) }
     }
 }
 

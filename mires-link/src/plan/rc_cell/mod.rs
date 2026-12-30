@@ -328,6 +328,7 @@ pub(super) enum RcOpKind {
     PtrEq,
     AsPtr,
     StrongCount,
+    WeakCount,
     GetMut,
     MakeMut,
     TryUnwrap,
@@ -351,7 +352,7 @@ impl RcOpKind {
             Self::GetMut => Some(StandardOperation::RcGetMut),
             Self::MakeMut => Some(StandardOperation::RcMakeMut),
             Self::TryUnwrap => Some(StandardOperation::RcTryUnwrap),
-            Self::DropGlue => None,
+            Self::DropGlue | Self::WeakCount => None,
         }
     }
 }
@@ -522,6 +523,10 @@ pub(crate) fn wrap_rc_target(rc_direct: bool, target: jsast::Expr) -> jsast::Exp
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes distinct JS temp identifier names and declaration mode for inline vs standalone slice-copy lowering"
+)]
 pub(crate) fn build_rc_slice_copy_stmts(
     src: jsast::Expr,
     elem_ta: Option<TypedArrayKind>,
@@ -530,12 +535,27 @@ pub(crate) fn build_rc_slice_copy_stmts(
     sb_name: &str,
     so_name: &str,
     i_name: &str,
+    declare_vars: bool,
 ) -> (Vec<jsast::Stmt>, jsast::Expr) {
     let l_id = jsast::id(l_name);
     let dst_id = jsast::id(dst_name);
     let sb_id = jsast::id(sb_name);
     let so_id = jsast::id(so_name);
     let i_id = jsast::id(i_name);
+    let bind_const = |name: &str, rhs: jsast::Expr| {
+        if declare_vars {
+            jsast::const_(name, rhs)
+        } else {
+            jsast::assign_stmt(jsast::AssignTarget::ident(name.to_owned()), rhs)
+        }
+    };
+    let bind_let = |name: &str, rhs: jsast::Expr| {
+        if declare_vars {
+            jsast::let_(name, rhs)
+        } else {
+            jsast::assign_stmt(jsast::AssignTarget::ident(name.to_owned()), rhs)
+        }
+    };
     let (empty_expr, fast_cond, fast_copy, fallback_alloc) = match elem_ta {
         Some(ta) => {
             let ctor = jsast::id(ta.ctor_name());
@@ -589,34 +609,35 @@ pub(crate) fn build_rc_slice_copy_stmts(
             )),
         ],
     );
-    let stmts = vec![
-        jsast::const_(l_name, ptr::slot_len(src.clone())),
-        jsast::let_uninit(dst_name),
-        jsast::if_else(
-            jsast::binary(jsast::BinOp::StrictEq, l_id.clone(), jsast::num(0)),
+    let mut stmts = Vec::with_capacity(3);
+    stmts.push(bind_const(l_name, ptr::slot_len(src.clone())));
+    if declare_vars {
+        stmts.push(jsast::let_uninit(dst_name));
+    }
+    stmts.push(jsast::if_else(
+        jsast::binary(jsast::BinOp::StrictEq, l_id.clone(), jsast::num(0)),
+        vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(dst_name.to_owned()),
+            empty_expr,
+        )],
+        vec![jsast::if_else(
+            fast_cond,
             vec![jsast::assign_stmt(
                 jsast::AssignTarget::ident(dst_name.to_owned()),
-                empty_expr,
+                fast_copy,
             )],
-            vec![jsast::if_else(
-                fast_cond,
-                vec![jsast::assign_stmt(
+            vec![
+                jsast::assign_stmt(
                     jsast::AssignTarget::ident(dst_name.to_owned()),
-                    fast_copy,
-                )],
-                vec![
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident(dst_name.to_owned()),
-                        fallback_alloc,
-                    ),
-                    jsast::const_(sb_name, ptr::slot_buf(src.clone())),
-                    jsast::const_(so_name, ptr::slot_off(src)),
-                    jsast::let_(i_name, jsast::num(0)),
-                    copy_loop,
-                ],
-            )],
-        ),
-    ];
+                    fallback_alloc,
+                ),
+                bind_const(sb_name, ptr::slot_buf(src.clone())),
+                bind_const(so_name, ptr::slot_off(src)),
+                bind_let(i_name, jsast::num(0)),
+                copy_loop,
+            ],
+        )],
+    ));
     let slice_target = ptr::fat_slice(dst_id, jsast::num(0), l_id);
     (stmts, slice_target)
 }
@@ -634,10 +655,45 @@ pub(crate) fn build_rc_same_alloc_expr(
         | RcPayloadKind::Slice {
             elem_utf16_str: true,
             ..
-        }
-        | RcPayloadKind::Slice {
-            elem_zst: false, ..
         } => direct_eq,
+        // Non-ZST, non-UTF-16 `rcfree` fat slices (`{ $b, $o, $l }`):
+        // - Empty slices (`$l === 0`) may share `_nv_ea` as `$b`, so they compare equal ONLY on
+        //   identical wrapper reference (`ta === tb`: cloned empty `Rc::from(vec![])` is `true`,
+        //   while two distinct empty `Rc::from(vec![])` allocations are `false`).
+        // - Non-empty slices (`$l > 0`) own a unique backing JS array `$b` per allocation
+        //   (`FromVec`, `FromSliceCopy`, or `Rc<[T; N]> -> Rc<[T]>` with `N >= 1`), so comparing
+        //   `ta.$l > 0 && ta.$b === tb.$b && ta.$o === tb.$o && ta.$l === tb.$l` keeps separately
+        //   coerced clones of the same `Rc<[T; N]>` equal while keeping distinct allocations
+        //   unequal.
+        RcPayloadKind::Slice {
+            elem_zst: false,
+            elem_utf16_str: false,
+            ..
+        } => jsast::binary(
+            jsast::BinOp::Or,
+            direct_eq,
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(jsast::BinOp::Gt, ptr::slot_len(ta.clone()), jsast::num(0)),
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            ptr::slot_buf(ta.clone()),
+                            ptr::slot_buf(tb.clone()),
+                        ),
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            ptr::slot_off(ta.clone()),
+                            ptr::slot_off(tb.clone()),
+                        ),
+                    ),
+                    jsast::binary(jsast::BinOp::StrictEq, ptr::slot_len(ta), ptr::slot_len(tb)),
+                ),
+            ),
+        ),
         RcPayloadKind::Sized {
             indirect: false, ..
         } => jsast::binary(
@@ -836,6 +892,10 @@ fn build_rc_counted_native_body(
                 statements: vec![jsast::ret(jsast::member(c_expr, "$rc"))],
             }
         }
+        RcOpKind::WeakCount => NativeBody {
+            parameters: vec![p0],
+            statements: vec![jsast::ret(jsast::num(0))],
+        },
         RcOpKind::GetMut => {
             let option_repr = info
                 .option_repr
@@ -1121,8 +1181,9 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                     statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, target))],
                 };
             }
-            let (mut stmts, target) =
-                build_rc_slice_copy_stmts(arg0, elem_ta, "$rl", "$rdst", "$rsb", "$rso", "$ri");
+            let (mut stmts, target) = build_rc_slice_copy_stmts(
+                arg0, elem_ta, "$rl", "$rdst", "$rsb", "$rso", "$ri", true,
+            );
             stmts.push(jsast::ret(wrap_rc_target(cand.rc_direct, target)));
             NativeBody {
                 parameters: vec![p0],
@@ -1185,9 +1246,6 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 | RcPayloadKind::Slice {
                     elem_utf16_str: true,
                     ..
-                }
-                | RcPayloadKind::Slice {
-                    elem_zst: false, ..
                 } => {
                     vec![jsast::ret(build_rc_same_alloc_expr(
                         &cand.payload_kind,
@@ -1199,7 +1257,6 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                     indirect: false, ..
                 }
                 | RcPayloadKind::Slice {
-                    elem_zst: true,
                     elem_utf16_str: false,
                     ..
                 } => vec![
@@ -1217,6 +1274,10 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 statements: stmts,
             }
         }
+        RcOpKind::WeakCount => NativeBody {
+            parameters: vec![p0],
+            statements: vec![jsast::ret(jsast::num(0))],
+        },
         RcOpKind::StrongCount | RcOpKind::GetMut | RcOpKind::MakeMut | RcOpKind::TryUnwrap => {
             unreachable!("invariant: counted-only Rc op must use build_rc_counted_native_body")
         }
@@ -1811,6 +1872,29 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
         }
     }
 
+    // Fail closed for any reachable `Rc::weak_count` / `Arc::weak_count` (`RcOpKind::WeakCount`)
+    // when a `Weak` handle sharing the same allocation could be constructed anywhere in `reachable`.
+    for name in audit_cx.reachable {
+        if let Some(info) = view.discovery.supported_rc_items.get(name) {
+            if info.op == RcOpKind::WeakCount && view.active_rc.contains(&info.rc_ty) {
+                let constructed = audit_cx
+                    .table
+                    .get(name)
+                    .and_then(|it| it.jir.interns())
+                    .is_none_or(|interns| {
+                        audit_cx.constructed_weaks.is_weak_constructed(
+                            &interns.types,
+                            info.rc_ty,
+                            audit_cx.heap.std_crate_ids(),
+                        )
+                    });
+                if constructed {
+                    disq.rc.insert(info.rc_ty);
+                }
+            }
+        }
+    }
+
     disq
 }
 
@@ -1823,7 +1907,9 @@ fn commit_rc_candidates(
     let mut reachable_rc_tys: BTreeSet<TypeId> = BTreeSet::new();
     for name in final_reachable {
         if let Some(info) = discovery.supported_rc_items.get(name) {
-            reachable_rc_tys.insert(info.rc_ty);
+            if info.op != RcOpKind::WeakCount {
+                reachable_rc_tys.insert(info.rc_ty);
+            }
         }
     }
     // Once an `rc_ty` commits to `rcfree` or `rc_counted`, commit EVERY discovered
@@ -1954,7 +2040,8 @@ fn commit_rc_candidates(
                             | RcOpKind::FromBox
                             | RcOpKind::SameAlloc
                             | RcOpKind::PtrEq
-                            | RcOpKind::StrongCount => RcCountedDetail::Basic,
+                            | RcOpKind::StrongCount
+                            | RcOpKind::WeakCount => RcCountedDetail::Basic,
                             RcOpKind::FromVec
                             | RcOpKind::FromSliceCopy
                             | RcOpKind::FromStr
@@ -2298,7 +2385,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         let mut reachable_rc_tys: BTreeSet<TypeId> = BTreeSet::new();
         for name in &reachable {
             if let Some(info) = discovery.supported_rc_items.get(name) {
-                reachable_rc_tys.insert(info.rc_ty);
+                if info.op != RcOpKind::WeakCount {
+                    reachable_rc_tys.insert(info.rc_ty);
+                }
             }
         }
         let mut pruned_empty_rc = false;
@@ -2389,6 +2478,18 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             })
             .cloned()
             .collect();
+        let constructed_weaks = discover::compute_constructed_weaks(
+            &reachable,
+            Some((&active_rc, &discovery.supported_rc_items)),
+            /* ignore_ephemeral_ptr_eq */ false,
+            table,
+            funcs,
+            &outcome.bodies,
+            &outcome.ssa_bodies,
+            cx.heap,
+            cx.heap.std_crate_ids(),
+            default_allocator,
+        );
         let audit_cx = RcCellAuditCx {
             default_allocator,
             table,
@@ -2404,6 +2505,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             has_custom_panic_hook,
             view,
             rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
+            constructed_weaks: &constructed_weaks,
             effects: &effects,
             vtable_idx: &vtable_idx,
             fn_ptr_idx: &fn_ptr_idx,

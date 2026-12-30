@@ -22,6 +22,7 @@
     core_io_internals,
     custom_test_frameworks,
     edition_panic,
+    hasher_prefixfree_extras,
     io_const_error,
     io_const_error_internals,
     io_error_uncategorized,

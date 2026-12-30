@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires_jsast::jsast::{
-    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit,
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, Stmt, UnOp, Visit,
 };
 use mires_object::item::JsName;
 
@@ -3669,53 +3669,357 @@ fn is_fmt_or_error_ident(name: &str) -> bool {
         || name.starts_with("core$str$slice_error_fail")
 }
 
-/// Returns `true` when a Shape C cold arm exhibits a standard-library formatting, error-wrapper,
-/// or panic/unwrap failure indicator alongside at least one function call.
-fn is_cold_error_or_fmt_arm(stmts: &[Stmt]) -> bool {
-    struct SignalScan {
-        has_call: bool,
-        has_indicator: bool,
+fn is_sentinel_err_ident(name: &str) -> bool {
+    name == "$se" || name.starts_with("$se_")
+}
+
+fn expr_is_err_or_sentinel_val(expr: &Expr, err_locals: &BTreeSet<String>) -> bool {
+    if expr_is_result_err_ctor(expr) {
+        return true;
     }
-    impl Visit for SignalScan {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                jsast::walk_stmt(self, stmt);
+    match expr {
+        Expr::Ident(id) => is_sentinel_err_ident(id) || err_locals.contains(id.as_str()),
+        Expr::Cond(_, t, e) => {
+            expr_is_err_or_sentinel_val(t, err_locals) && expr_is_err_or_sentinel_val(e, err_locals)
+        }
+        Expr::Seq(exprs) => exprs
+            .last()
+            .is_some_and(|e| expr_is_err_or_sentinel_val(e, err_locals)),
+        Expr::Assign(_, rhs) => expr_is_err_or_sentinel_val(rhs, err_locals),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ColdPathState {
+    has_call: bool,
+    executed_fmt: bool,
+    err_locals: BTreeSet<String>,
+}
+
+impl ColdPathState {
+    fn meet(&self, other: &Self) -> Self {
+        let err_locals = self
+            .err_locals
+            .intersection(&other.err_locals)
+            .cloned()
+            .collect();
+        Self {
+            has_call: self.has_call && other.has_call,
+            executed_fmt: self.executed_fmt && other.executed_fmt,
+            err_locals,
+        }
+    }
+}
+
+fn meet_cold_states(a: Option<ColdPathState>, b: Option<ColdPathState>) -> Option<ColdPathState> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.meet(&y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Forward all-paths MUST-analysis proving that every non-throwing exit of a loop-free branch
+/// either unconditionally ran formatting/error machinery or yields a `Result::Err` / `$se` value
+/// alongside at least one function call. Rejects hot `Ok` / compute branches that merely contain
+/// nested cold `if (err) { ... }` checks.
+struct ColdMustAnalyzer<'a> {
+    ret_var: Option<&'a str>,
+    exit_label: Option<&'a str>,
+    allow_error_idents: bool,
+    inner_breaks: BTreeMap<String, Option<ColdPathState>>,
+    switch_breaks: Vec<Option<ColdPathState>>,
+    saw_valid_cold_exit: bool,
+    saw_throw_with_call: bool,
+}
+
+impl<'a> ColdMustAnalyzer<'a> {
+    fn new(
+        ret_var: Option<&'a str>,
+        exit_label: Option<&'a str>,
+        allow_error_idents: bool,
+    ) -> Self {
+        Self {
+            ret_var,
+            exit_label,
+            allow_error_idents,
+            inner_breaks: BTreeMap::new(),
+            switch_breaks: Vec::new(),
+            saw_valid_cold_exit: false,
+            saw_throw_with_call: false,
+        }
+    }
+
+    fn is_cold_callee(&self, callee: &Expr) -> bool {
+        match callee {
+            Expr::Ident(id) => {
+                if self.allow_error_idents {
+                    is_fmt_or_error_ident(id)
+                } else {
+                    is_fmt_helper_ident(id)
+                }
+            }
+            Expr::Member(_, prop) => prop.starts_with("fmt_"),
+            _ => false,
+        }
+    }
+
+    fn eval_target_subexprs(&self, target: &AssignTarget, state: &mut ColdPathState) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member { object, .. } => self.eval_expr(object, state),
+            AssignTarget::Index(obj, idx) => {
+                self.eval_expr(obj, state);
+                self.eval_expr(idx, state);
             }
         }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if matches!(expr, Expr::Arrow(..)) {
-                return;
+    }
+
+    fn eval_expr(&self, expr: &Expr, state: &mut ColdPathState) {
+        match expr {
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Ident(_)
+            | Expr::Arrow(..)
+            | Expr::Raw(_) => {}
+            Expr::Member(obj, _) | Expr::Unary(_, obj) => self.eval_expr(obj, state),
+            Expr::Index(obj, idx) => {
+                self.eval_expr(obj, state);
+                self.eval_expr(idx, state);
             }
-            match expr {
-                Expr::Call(callee, _) => {
-                    self.has_call = true;
-                    match callee.as_ref() {
-                        Expr::Ident(id) if is_fmt_or_error_ident(id) => {
-                            self.has_indicator = true;
-                        }
-                        Expr::Member(_, prop) if prop.starts_with("fmt_") => {
-                            self.has_indicator = true;
-                        }
-                        _ => {}
+            Expr::Call(callee, args) => {
+                self.eval_expr(callee, state);
+                for arg in args {
+                    self.eval_expr(arg.expr(), state);
+                }
+                state.has_call = true;
+                if self.is_cold_callee(callee) {
+                    state.executed_fmt = true;
+                }
+            }
+            Expr::New(callee, args) => {
+                self.eval_expr(callee, state);
+                for arg in args {
+                    self.eval_expr(arg.expr(), state);
+                }
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                self.eval_expr(lhs, state);
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let mut rhs_state = state.clone();
+                    self.eval_expr(rhs, &mut rhs_state);
+                    *state = state.meet(&rhs_state);
+                } else {
+                    self.eval_expr(rhs, state);
+                }
+            }
+            Expr::Cond(cond, then_e, else_e) => {
+                self.eval_expr(cond, state);
+                let mut t_state = state.clone();
+                self.eval_expr(then_e, &mut t_state);
+                let mut e_state = state.clone();
+                self.eval_expr(else_e, &mut e_state);
+                *state = t_state.meet(&e_state);
+            }
+            Expr::Assign(target, rhs) => {
+                self.eval_target_subexprs(target, state);
+                self.eval_expr(rhs, state);
+                if let AssignTarget::Ident(lhs) = target {
+                    if expr_is_err_or_sentinel_val(rhs, &state.err_locals) {
+                        state.err_locals.insert(lhs.clone());
+                    } else {
+                        state.err_locals.remove(lhs.as_str());
                     }
                 }
-                Expr::Ident(id) if is_fmt_or_error_ident(id) => {
-                    self.has_indicator = true;
-                }
-                _ if expr_is_result_err_ctor(expr) => {
-                    self.has_indicator = true;
-                }
-                _ => {}
             }
-            jsast::walk_expr(self, expr);
+            Expr::CompoundAssign(op, target, rhs) => {
+                self.eval_target_subexprs(target, state);
+                if matches!(op, CompoundOp::And | CompoundOp::Or) {
+                    let mut rhs_state = state.clone();
+                    self.eval_expr(rhs, &mut rhs_state);
+                    if let AssignTarget::Ident(lhs) = target {
+                        rhs_state.err_locals.remove(lhs.as_str());
+                    }
+                    *state = state.meet(&rhs_state);
+                } else {
+                    self.eval_expr(rhs, state);
+                    if let AssignTarget::Ident(lhs) = target {
+                        state.err_locals.remove(lhs.as_str());
+                    }
+                }
+            }
+            Expr::Object(props) => {
+                for (_, val) in props {
+                    self.eval_expr(val, state);
+                }
+            }
+            Expr::Array(elems) => {
+                for el in elems {
+                    self.eval_expr(el.expr(), state);
+                }
+            }
+            Expr::Seq(exprs) => {
+                for e in exprs {
+                    self.eval_expr(e, state);
+                }
+            }
         }
     }
-    let mut scan = SignalScan {
-        has_call: false,
-        has_indicator: false,
+
+    fn state_satisfies_shape_c_exit(&self, state: &ColdPathState) -> bool {
+        state.has_call
+            && (state.executed_fmt || self.ret_var.is_some_and(|rv| state.err_locals.contains(rv)))
+    }
+
+    fn eval_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        mut state: ColdPathState,
+    ) -> Result<Option<ColdPathState>, ()> {
+        for stmt in stmts {
+            if is_meta_stmt(stmt) {
+                continue;
+            }
+            match self.eval_stmt(stmt, state)? {
+                Some(next) => state = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(state))
+    }
+
+    fn eval_stmt(
+        &mut self,
+        stmt: &Stmt,
+        mut state: ColdPathState,
+    ) -> Result<Option<ColdPathState>, ()> {
+        match stmt {
+            Stmt::Comment(_) | Stmt::Loc(_) => Ok(Some(state)),
+            Stmt::ExprStmt(expr) => {
+                self.eval_expr(expr, &mut state);
+                Ok(Some(state))
+            }
+            Stmt::Throw(expr) => {
+                self.eval_expr(expr, &mut state);
+                if state.has_call {
+                    self.saw_throw_with_call = true;
+                }
+                Ok(None)
+            }
+            Stmt::Break(Some(lbl)) if self.exit_label == Some(lbl.as_str()) => {
+                if !self.state_satisfies_shape_c_exit(&state) {
+                    return Err(());
+                }
+                self.saw_valid_cold_exit = true;
+                Ok(None)
+            }
+            Stmt::Break(Some(lbl)) => {
+                let Some(slot) = self.inner_breaks.get_mut(lbl) else {
+                    return Err(());
+                };
+                *slot = meet_cold_states(slot.take(), Some(state));
+                Ok(None)
+            }
+            Stmt::Break(None) => {
+                let Some(slot) = self.switch_breaks.last_mut() else {
+                    return Err(());
+                };
+                *slot = meet_cold_states(slot.take(), Some(state));
+                Ok(None)
+            }
+            Stmt::Block(inner) => self.eval_stmts(inner, state),
+            Stmt::Labeled(lbl, inner) => {
+                self.inner_breaks.insert(lbl.clone(), None);
+                let fallthrough = self.eval_stmt(inner, state)?;
+                let broken = self.inner_breaks.remove(lbl).flatten();
+                Ok(meet_cold_states(fallthrough, broken))
+            }
+            Stmt::If(cond, tb, eb) => {
+                self.eval_expr(cond, &mut state);
+                let then_out = self.eval_stmts(tb, state.clone())?;
+                let else_out = match eb {
+                    Some(eb) => self.eval_stmts(eb, state)?,
+                    None => Some(state),
+                };
+                Ok(meet_cold_states(then_out, else_out))
+            }
+            Stmt::Switch(disc, cases) => {
+                self.eval_expr(disc, &mut state);
+                let has_call = state.has_call;
+                let executed_fmt = state.executed_fmt;
+                // Case test expressions are evaluated lazily; conservatively drop any local
+                // potentially written inside a case test from `err_locals`.
+                let mut test_state = state;
+                for case in cases {
+                    for test in case.tests() {
+                        let mut scratch = test_state.clone();
+                        self.eval_expr(test, &mut scratch);
+                        test_state = test_state.meet(&scratch);
+                    }
+                }
+                let entry_state = ColdPathState {
+                    has_call,
+                    executed_fmt,
+                    err_locals: test_state.err_locals,
+                };
+                self.switch_breaks.push(None);
+                let mut fallthrough: Option<ColdPathState> = None;
+                let mut has_default = false;
+                for case in cases {
+                    if case.is_default() {
+                        has_default = true;
+                    }
+                    let case_in = meet_cold_states(Some(entry_state.clone()), fallthrough.take())
+                        .expect("entry_state is always Some");
+                    match self.eval_stmts(case.body(), case_in) {
+                        Ok(out) => fallthrough = out,
+                        Err(()) => {
+                            self.switch_breaks.pop();
+                            return Err(());
+                        }
+                    }
+                }
+                let broken = self.switch_breaks.pop().flatten();
+                let mut out = meet_cold_states(broken, fallthrough);
+                if !has_default {
+                    out = meet_cold_states(out, Some(entry_state));
+                }
+                Ok(out)
+            }
+            Stmt::Return(_)
+            | Stmt::Continue(_)
+            | Stmt::While(..)
+            | Stmt::LoopForever(_)
+            | Stmt::TryCatch { .. }
+            | Stmt::FunctionDecl { .. }
+            | Stmt::Let(..)
+            | Stmt::Lets(_)
+            | Stmt::Const(..)
+            | Stmt::Import { .. } => Err(()),
+        }
+    }
+}
+
+/// Returns `true` iff every non-throwing exit of a Shape C arm (`break exit_label` or normal
+/// fallthrough) unconditionally executed formatting/error machinery or assigns a `Result::Err` /
+/// `$se` value to `ret_var` alongside at least one function call (or every path throws after a
+/// call). Prevents hot `Ok` / compute branches with nested error checks from being misclassified
+/// as `$ol_cold_*`.
+fn is_cold_error_or_fmt_arm(stmts: &[Stmt], ret_var: &str, exit_label: Option<&str>) -> bool {
+    let mut analyzer = ColdMustAnalyzer::new(Some(ret_var), exit_label, true);
+    let Ok(fallthrough) = analyzer.eval_stmts(stmts, ColdPathState::default()) else {
+        return false;
     };
-    scan.visit_stmts(stmts);
-    scan.has_call && scan.has_indicator
+    if let Some(end_state) = fallthrough {
+        analyzer.state_satisfies_shape_c_exit(&end_state)
+    } else {
+        analyzer.saw_valid_cold_exit || analyzer.saw_throw_with_call
+    }
 }
 
 fn is_cold_shape_c_fast_arm(stmts: &[Stmt], ret_var: &str, exit_label: Option<&str>) -> bool {
@@ -3726,6 +4030,7 @@ fn is_cold_shape_c_fast_arm(stmts: &[Stmt], ret_var: &str, exit_label: Option<&s
     {
         return false;
     }
+    let no_err_locals = BTreeSet::new();
     let mut has_value_exit = false;
     for stmt in stmts {
         if is_meta_stmt(stmt) {
@@ -3733,11 +4038,15 @@ fn is_cold_shape_c_fast_arm(stmts: &[Stmt], ret_var: &str, exit_label: Option<&s
         }
         match stmt {
             Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
-                if lhs == ret_var && expr_is_outline_safe(rhs) =>
+                if lhs == ret_var
+                    && expr_is_outline_safe(rhs)
+                    && !expr_is_err_or_sentinel_val(rhs, &no_err_locals) =>
             {
                 has_value_exit = true;
             }
-            Stmt::Return(Some(e)) if expr_is_outline_safe(e) => {
+            Stmt::Return(Some(e))
+                if expr_is_outline_safe(e) && !expr_is_err_or_sentinel_val(e, &no_err_locals) =>
+            {
                 has_value_exit = true;
             }
             Stmt::Break(Some(lbl)) if exit_label == Some(lbl.as_str()) => {}
@@ -4045,7 +4354,7 @@ fn try_outline_shape_c_arm(
     if count_non_meta_stmts(cold_arm) < COLD_PANIC_MIN_STMTS
         || !estimate_stmts_bytes_reaches(cold_arm, COLD_ERR_RET_MIN_BYTES)
         || !cold_shape_c_arm_is_safe(cold_arm, exit_label)
-        || !is_cold_error_or_fmt_arm(cold_arm)
+        || !is_cold_error_or_fmt_arm(cold_arm, ret_var, exit_label)
     {
         return false;
     }
@@ -4204,64 +4513,23 @@ fn try_outline_shape_c_stmt(stmt: &mut Stmt, ret_var: &str, ctx: &mut ColdOutlin
     }
 }
 
-/// Returns `true` when `stmts` (ending in `Stmt::Return(Some(ret_expr))`) exhibits an explicit
-/// cold error-construction signature: contains at least one function call AND either constructs a
-/// `Result::Err` JS wrapper (`new $er(...)` or `{ TAG: "Err", ... }`, directly or via the
-/// returned local) or invokes a `core::fmt` / `alloc::fmt` formatting helper.
+/// Returns `true` iff every non-throwing path through `stmts` (ending in
+/// `Stmt::Return(Some(ret_expr))`) executes at least one function call AND either runs a
+/// `core::fmt` / `alloc::fmt` formatting helper or returns a `Result::Err` / `$se` value.
 fn is_cold_error_return_branch(stmts: &[Stmt]) -> bool {
-    let Some(Stmt::Return(Some(ret_expr))) = stmts.last() else {
+    let Some((Stmt::Return(Some(ret_expr)), prefix)) = stmts.split_last() else {
         return false;
     };
-    struct SignalScan<'a> {
-        has_call: bool,
-        has_fmt_call: bool,
-        has_err_ctor: bool,
-        ret_ident: Option<&'a str>,
-    }
-    impl Visit for SignalScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs)) = stmt {
-                if self.ret_ident.is_some_and(|r| r == lhs.as_str()) && expr_is_result_err_ctor(rhs)
-                {
-                    self.has_err_ctor = true;
-                }
-            }
-            jsast::walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Call(callee, _) => {
-                    self.has_call = true;
-                    match callee.as_ref() {
-                        Expr::Ident(id) if is_fmt_helper_ident(id) => {
-                            self.has_fmt_call = true;
-                        }
-                        Expr::Member(_, prop) if prop.starts_with("fmt_") => {
-                            self.has_fmt_call = true;
-                        }
-                        _ => {}
-                    }
-                }
-                _ if expr_is_result_err_ctor(expr) => {
-                    self.has_err_ctor = true;
-                }
-                _ => {}
-            }
-            jsast::walk_expr(self, expr);
-        }
-    }
-    let ret_ident = match ret_expr {
-        Expr::Ident(id) => Some(id.as_str()),
-        _ => None,
+    let mut analyzer = ColdMustAnalyzer::new(None, None, false);
+    let Ok(fallthrough) = analyzer.eval_stmts(prefix, ColdPathState::default()) else {
+        return false;
     };
-    let mut scan = SignalScan {
-        has_call: false,
-        has_fmt_call: false,
-        has_err_ctor: expr_is_result_err_ctor(ret_expr),
-        ret_ident,
+    let Some(mut end_state) = fallthrough else {
+        return analyzer.saw_throw_with_call;
     };
-    scan.visit_stmts(stmts);
-    scan.has_call && (scan.has_err_ctor || scan.has_fmt_call)
+    analyzer.eval_expr(ret_expr, &mut end_state);
+    end_state.has_call
+        && (end_state.executed_fmt || expr_is_err_or_sentinel_val(ret_expr, &end_state.err_locals))
 }
 
 struct ColdOutlineCx<'a> {
@@ -5893,6 +6161,270 @@ for (const [ok, flag, msg] of [
         assert!(
             hoisted_outer.is_empty(),
             "Shape C arm breaking to outer label `outer` MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn cold_outline_must_not_invert_hot_ok_or_compute_branches_with_nested_errors() {
+        let mk_nested_fmt_err = |var: &str, ret_var: &str, exit_lbl: Option<&str>| -> Vec<Stmt> {
+            let mut stmts = vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("e1"),
+                    jsast::call(
+                        jsast::id("core$fmt$rt$Argument$new_display"),
+                        vec![jsast::id(var)],
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("e2"),
+                    jsast::call(
+                        jsast::id("core$fmt$Arguments$new_v1"),
+                        vec![
+                            jsast::array(vec![
+                                jsast::string("unexpected token in parser at offset "),
+                                jsast::string(" while reading identifier"),
+                            ]),
+                            jsast::array(vec![jsast::id("e1")]),
+                        ],
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("e3"),
+                    jsast::call(jsast::id("alloc$fmt$format"), vec![jsast::id("e2")]),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident(ret_var),
+                    Expr::New(
+                        Box::new(jsast::id("$er")),
+                        vec![ArgOrElem::Value(jsast::id("e3"))],
+                    ),
+                ),
+            ];
+            if let Some(lbl) = exit_lbl {
+                stmts.push(Stmt::Break(Some(lbl.to_owned())));
+            }
+            stmts
+        };
+
+        // 1. Hot `Ok` Shape C arm (`if (c !== $se) { ... nested if (bad) { ret = new $er(fmt); break b; } ... ret = build_word(c); } else { ret = $se; }`)
+        //    MUST NOT be misclassified as `$ol_cold_*` (both because `$se` is not a fast Ok arm
+        //    and because the hot arm has a non-error fallthrough exit).
+        let mut hot_ok_arm = vec![
+            Stmt::If(
+                jsast::id("bad"),
+                mk_nested_fmt_err("c", "n", Some("b")),
+                None,
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("w"),
+                jsast::call(jsast::id("build_word"), vec![jsast::id("c")]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("n"), jsast::id("w")),
+        ];
+        assert!(estimate_stmts_bytes_reaches(
+            &hot_ok_arm,
+            COLD_ERR_RET_MIN_BYTES
+        ));
+        let mut acorn_like = Stmt::FunctionDecl {
+            name: "read_word_like".to_owned(),
+            params: vec!["c".to_owned(), "bad".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("e1".to_owned(), None),
+                    ("e2".to_owned(), None),
+                    ("e3".to_owned(), None),
+                    ("w".to_owned(), None),
+                    ("n".to_owned(), None),
+                ]),
+                Stmt::Labeled(
+                    "b".to_owned(),
+                    Box::new(Stmt::Block(vec![Stmt::If(
+                        jsast::binary(BinOp::StrictNe, jsast::id("c"), jsast::id("$se")),
+                        std::mem::take(&mut hot_ok_arm),
+                        Some(vec![jsast::assign_stmt(
+                            AssignTarget::ident("n"),
+                            jsast::id("$se"),
+                        )]),
+                    )])),
+                ),
+                Stmt::Return(Some(jsast::id("n"))),
+            ],
+        };
+        let mut hoisted_acorn = BTreeMap::new();
+        outline_large_switch_arms(&mut acorn_like, "read_word_like", &mut hoisted_acorn);
+        assert!(
+            hoisted_acorn.is_empty(),
+            "hot Ok arm with nested Err exit + `$se` else arm MUST NOT outline as `$ol_cold_*`: {:?}",
+            hoisted_acorn.keys().collect::<Vec<_>>()
+        );
+
+        // 2. Cache-hit fast arm (`if (cached !== null) { n = cached; }`) paired with a hot compute
+        //    arm that contains a nested bounds/panic throw and an error branch, falling through to
+        //    `n = compute(x)` MUST NOT outline as `$ol_cold_*`.
+        let compute_arm = vec![
+            Stmt::If(
+                jsast::id("oob"),
+                vec![Stmt::Throw(jsast::call(
+                    jsast::id("core$panicking$panic_bounds_check"),
+                    vec![jsast::id("x"), jsast::num(16.0)],
+                ))],
+                None,
+            ),
+            Stmt::If(
+                jsast::id("bad"),
+                mk_nested_fmt_err("x", "n", Some("b")),
+                None,
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("w"),
+                jsast::call(jsast::id("compute_recursive"), vec![jsast::id("x")]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("n"), jsast::id("w")),
+        ];
+        assert!(estimate_stmts_bytes_reaches(
+            &compute_arm,
+            COLD_ERR_RET_MIN_BYTES
+        ));
+        let mut memo_like = Stmt::FunctionDecl {
+            name: "memoized_like".to_owned(),
+            params: vec![
+                "cached".to_owned(),
+                "oob".to_owned(),
+                "bad".to_owned(),
+                "x".to_owned(),
+            ],
+            body: vec![
+                jsast::lets(vec![
+                    ("e1".to_owned(), None),
+                    ("e2".to_owned(), None),
+                    ("e3".to_owned(), None),
+                    ("w".to_owned(), None),
+                    ("n".to_owned(), None),
+                ]),
+                Stmt::Labeled(
+                    "b".to_owned(),
+                    Box::new(Stmt::Block(vec![Stmt::If(
+                        jsast::binary(BinOp::StrictNe, jsast::id("cached"), Expr::Null),
+                        vec![jsast::assign_stmt(
+                            AssignTarget::ident("n"),
+                            jsast::id("cached"),
+                        )],
+                        Some(compute_arm),
+                    )])),
+                ),
+                Stmt::Return(Some(jsast::id("n"))),
+            ],
+        };
+        let mut hoisted_memo = BTreeMap::new();
+        outline_large_switch_arms(&mut memo_like, "memoized_like", &mut hoisted_memo);
+        assert!(
+            hoisted_memo.is_empty(),
+            "hot compute arm with nested panic/Err checks MUST NOT outline as `$ol_cold_*`: {:?}",
+            hoisted_memo.keys().collect::<Vec<_>>()
+        );
+
+        // 3. Hot Shape B tail after an early return guard containing a nested `if (oob) { throw panic_fmt(fmt); }`
+        //    and returning a normal computed value MUST NOT outline as `$ol_cold_*`.
+        let mut shape_b_hot_tail = Stmt::FunctionDecl {
+            name: "hot_tail_fn".to_owned(),
+            params: vec!["fast".to_owned(), "oob".to_owned(), "x".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("e1".to_owned(), None),
+                    ("e2".to_owned(), None),
+                    ("e3".to_owned(), None),
+                    ("res".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::id("fast"),
+                    vec![Stmt::Return(Some(jsast::num(0.0)))],
+                    None,
+                ),
+                Stmt::If(
+                    jsast::id("oob"),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("e1"),
+                            jsast::call(
+                                jsast::id("core$fmt$rt$Argument$new_display"),
+                                vec![jsast::id("x")],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("e2"),
+                            jsast::call(
+                                jsast::id("core$fmt$Arguments$new_v1"),
+                                vec![
+                                    jsast::array(vec![
+                                        jsast::string("index out of bounds in hot parser loop: "),
+                                        jsast::string(" exceeds slice length"),
+                                    ]),
+                                    jsast::array(vec![jsast::id("e1")]),
+                                ],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("e3"),
+                            jsast::call(jsast::id("alloc$fmt$format"), vec![jsast::id("e2")]),
+                        ),
+                        Stmt::Throw(jsast::call(
+                            jsast::id("core$panicking$panic_fmt"),
+                            vec![jsast::id("e3")],
+                        )),
+                    ],
+                    None,
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("res"),
+                    jsast::call(jsast::id("hot_work"), vec![jsast::id("x")]),
+                ),
+                Stmt::Return(Some(jsast::id("res"))),
+            ],
+        };
+        let mut hoisted_tail = BTreeMap::new();
+        outline_large_switch_arms(&mut shape_b_hot_tail, "hot_tail_fn", &mut hoisted_tail);
+        let tail_parent_js = jsast::stmt_to_string(&shape_b_hot_tail);
+        assert!(
+            tail_parent_js.contains("hot_work("),
+            "hot Shape B tail (`hot_work`) MUST stay inline in parent:\n{tail_parent_js}"
+        );
+        for (h_name, h_expr) in &hoisted_tail {
+            let h_js = jsast::expr_to_string(h_expr);
+            assert!(
+                !h_js.contains("hot_work("),
+                "hoisted cold helper `{h_name}` must ONLY contain the cold panic arm, never hot tail `hot_work`:\n{h_js}"
+            );
+        }
+
+        // 4. Short-circuit conditional (`n = ok ? hot_work(x) : new $er(alloc$fmt$format(...))`)
+        //    MUST NOT count as unconditionally executing formatting or returning Err.
+        let cond_arm = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("e1"),
+                jsast::call(jsast::id("prep_arg"), vec![jsast::id("x")]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("e2"),
+                jsast::string("padding literal to exceed the minimum byte threshold for cold arm outlining checks"),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("n"),
+                jsast::cond(
+                    jsast::id("ok"),
+                    jsast::call(jsast::id("hot_work"), vec![jsast::id("e1")]),
+                    Expr::New(
+                        Box::new(jsast::id("$er")),
+                        vec![ArgOrElem::Value(jsast::call(
+                            jsast::id("alloc$fmt$format"),
+                            vec![jsast::id("e2")],
+                        ))],
+                    ),
+                ),
+            ),
+        ];
+        assert!(
+            !is_cold_error_or_fmt_arm(&cond_arm, "n", None),
+            "ternary with hot Ok branch and cold Err branch must not satisfy MUST-analysis"
         );
     }
 }

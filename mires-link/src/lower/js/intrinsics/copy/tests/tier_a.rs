@@ -541,3 +541,44 @@ fn tier_a_native_vec_copy_elides_fallback_and_fails_closed() {
 
     assert_tier_a_negative_cases(&fx, &f_subslice_to_vec, &tier_a_heap);
 }
+
+#[test]
+fn tier_a_same_buffer_bulk_copy_uses_copy_within_without_subarray() {
+    let fx = build_tier_a_fixture();
+    let tier_a_heap = HeapPlan::test_unregistered().with_native_string(false);
+    let f_subslice_to_vec = build_subslice_to_vec_func(&fx);
+
+    let js_speed = lower_test_func(
+        &fx.interns,
+        "copy_speed",
+        &f_subslice_to_vec,
+        ByteViewPlan::ProxyFreeElideScalar,
+        &tier_a_heap,
+        Profile::ReleaseSpeed,
+    );
+    assert!(
+        js_speed.contains(".copyWithin(") && js_speed.contains(".subarray("),
+        "ReleaseSpeed bulk TypedArray copy must dispatch same-buffer copies to copyWithin:\n{js_speed}"
+    );
+
+    // Execute same-buffer bulk copy (`src === dst`, `n = 64 > TA_COPY_LOOP_MAX`) in Node with
+    // `subarray` poisoned to throw, proving zero `subarray` allocation and exact shift results.
+    let script = format!(
+        "{shim}\n\
+         function slice_range_to_inclusive(sl, n) {{ return {{ $b: sl.$b, $o: sl.$o + 1, $l: n }}; }}\n\
+         {js_speed}\n\
+         const origSubarray = Int32Array.prototype.subarray;\n\
+         Int32Array.prototype.subarray = function() {{ throw new Error('subarray must not run on same-buffer copy'); }};\n\
+         const vec = {{ buf: new Int32Array(80), len: 80 }};\n\
+         for (let i = 0; i < 80; i++) vec.buf[i] = i * 3 + 1;\n\
+         copy_speed(vec, vec, 64);\n\
+         Int32Array.prototype.subarray = origSubarray;\n\
+         for (let i = 0; i < 64; i++) {{\n\
+           const exp = (i + 1) * 3 + 1;\n\
+           if (vec.buf[i] !== exp) throw new Error('mismatch @' + i + ': ' + vec.buf[i] + ' !== ' + exp);\n\
+         }}\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+    );
+    assert_node_ok(&script);
+}

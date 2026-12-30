@@ -9,7 +9,7 @@ use mires_object::jir::semantic::{
     Body, ConstTree, Constant, Operand, OperandKind, Rvalue, StatementKind, Terminator, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, FieldIdx, FieldKey, JsShape, NominalAbi, PinnedBoundary, PointerForm,
+    AdtKind, BoundaryKind, FieldIdx, FieldKey, JsShape, NominalAbi, PinnedBoundary, PointerForm,
     SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, TypeTable, VariantIdx,
 };
 
@@ -124,6 +124,7 @@ fn rewrite_shared_interns_inner(
                 sentinel_str,
                 err_box_str,
             );
+            pack_positional_keys_on_int_tag_enums(&mut cloned, &plan.decisions);
             split_float_keys_on_int_tag_enums(&mut cloned, &plan.decisions);
             cloned.types.compact_base();
             (idx, Arc::new(cloned))
@@ -888,6 +889,153 @@ fn apply_decisions_to_table(
                 desc.js.shape = JsShape::Pointer(pf);
             } else if matches!(desc.js.shape, JsShape::Pointer(_)) {
                 desc.js.shape = JsShape::Plain;
+            }
+        }
+    }
+}
+
+/// Packs distinct named payload keys on strictly closed internal `IntTag { fieldless: false }`
+/// enums onto canonical positional slot keys (`_0`, `_1`, ..., `_(max_fields - 1)`).
+///
+/// Rewriting `field.key` directly on the shared `Interns` before SSA construction guarantees
+/// every producer and consumer (aggregates, field reads/writes, borrows, clones, overwrites,
+/// constants, `rc_cell`, `abi_flat`, `hoist_consts`, ThinLTO fingerprints) agrees on one layout,
+/// collapsing 20–72+ distinct per-variant V8 hidden classes into a single monomorphic
+/// `{ TAG, _0, _1, ... }` shape with zero `delete`/dictionary-mode overwrites.
+fn pack_positional_keys_on_int_tag_enums(
+    interns: &mut Interns,
+    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
+) {
+    if decisions.is_empty() {
+        return;
+    }
+
+    let candidate_ids: Vec<TypeId> = if interns.types.len() < decisions.len() {
+        interns
+            .types
+            .iter()
+            .filter_map(|desc| {
+                matches!(
+                    decisions.get(&desc.id),
+                    Some(SpecializedEnumRepr::IntTag { fieldless: false })
+                )
+                .then_some(desc.id)
+            })
+            .collect()
+    } else {
+        decisions
+            .iter()
+            .filter_map(|(&id, &repr)| {
+                (repr == SpecializedEnumRepr::IntTag { fieldless: false }
+                    && interns.types.get(id).is_some())
+                .then_some(id)
+            })
+            .collect()
+    };
+
+    for id in candidate_ids {
+        pack_positional_keys_for_enum(interns, id);
+    }
+}
+
+/// Matches `lower::js::value::enum_repr::COMPACT_ENUM_MIN_UNION_KEYS`: two-variant enums with at
+/// most 4 union payload keys stay compact under `Uniform` without renaming fields.
+const POSITIONAL_MIN_TWO_VARIANT_KEYS: usize = 4;
+
+fn pack_positional_keys_for_enum(interns: &mut Interns, id: TypeId) {
+    let Some(desc) = interns.types.get(id) else {
+        return;
+    };
+    if desc.tag_key().is_some()
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.abi() != NominalAbi::Rust
+        || interns.export_schemas.contains_key(&id)
+    {
+        return;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return;
+    };
+    if variants.len() < 2 {
+        return;
+    }
+
+    let mut union_keys: BTreeSet<String> = BTreeSet::new();
+    let mut max_variant_fields = 0usize;
+    let mut max_variant_zst_fields = 0usize;
+    let mut renames: Vec<(VariantIdx, FieldIdx, bool, usize)> = Vec::new();
+    for (vi, variant) in variants.iter_enumerated() {
+        let mut variant_seen: BTreeSet<&str> = BTreeSet::new();
+        let mut non_zst_slot = 0usize;
+        let mut zst_slot = 0usize;
+        for (fi, field) in variant.fields.iter_enumerated() {
+            if matches!(field.key, FieldKey::Transparent) {
+                continue;
+            }
+            if interns.types.get(field.ty).is_none() {
+                return;
+            }
+            if interns.types.is_zst(field.ty) {
+                if let FieldKey::Name(sym) = field.key {
+                    let Some(key) = interns.str(sym) else {
+                        return;
+                    };
+                    if key == "__proto__" || key == value::TAG {
+                        return;
+                    }
+                    renames.push((vi, fi, true, zst_slot));
+                    zst_slot += 1;
+                }
+                continue;
+            }
+            let FieldKey::Name(sym) = field.key else {
+                return;
+            };
+            let Some(key) = interns.str(sym) else {
+                return;
+            };
+            if key == "__proto__" || key == value::TAG || !variant_seen.insert(key) {
+                return;
+            }
+            union_keys.insert(key.to_owned());
+            renames.push((vi, fi, false, non_zst_slot));
+            non_zst_slot += 1;
+        }
+        max_variant_fields = max_variant_fields.max(non_zst_slot);
+        max_variant_zst_fields = max_variant_zst_fields.max(zst_slot);
+    }
+    if max_variant_fields == 0 || union_keys.len() <= max_variant_fields {
+        return;
+    }
+    if variants.len() < 3 && union_keys.len() <= POSITIONAL_MIN_TWO_VARIANT_KEYS {
+        return;
+    }
+
+    let pos_syms: Vec<mires_object::jir::interns::StrId> = (0..max_variant_fields)
+        .map(|slot| interns.intern_str(&format!("_{slot}")))
+        .collect();
+    let zst_syms: Vec<mires_object::jir::interns::StrId> = (0..max_variant_zst_fields)
+        .map(|slot| interns.intern_str(&format!("_z{slot}")))
+        .collect();
+    if let Some(desc) = interns.types.get_mut(id) {
+        if let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &mut desc.kind
+        {
+            for (vi, fi, is_zst, slot) in renames {
+                if let Some(field) = variants.get_mut(vi).and_then(|v| v.fields.get_mut(fi)) {
+                    field.key = FieldKey::Name(if is_zst {
+                        zst_syms[slot]
+                    } else {
+                        pos_syms[slot]
+                    });
+                }
             }
         }
     }

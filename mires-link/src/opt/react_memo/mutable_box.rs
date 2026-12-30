@@ -32,7 +32,10 @@ use crate::jir::repr::{
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, DefinitionId, ItemId, StandardOperation, TypeId,
 };
-use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable, WellKnownAdt};
+use crate::jir::types::{
+    AdtKind, BoundaryKind, FloatWidth, IntWidth, RepresentationCandidate, TypeKind, TypeTable,
+    WellKnownAdt,
+};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
@@ -139,6 +142,223 @@ impl MutableBoxReturnSummary {
     }
 }
 
+/// Cross-`Interns` structural identity for a concrete `HostBox<T>` payload type `T`.
+///
+/// Distinguishes mutations on e.g. `HostBox<u32>` (`use_ref(|| 0_u32)`) from immutable
+/// `HostBox<Board>` (`State<Board>::with`), while failing closed (`None` -> wildcard) on
+/// erased/opaque/dynamic/closure/`JsValue` payloads or deeply nested types.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum HostBoxPayloadKey {
+    Bool,
+    Char,
+    Integer {
+        signed: bool,
+        bits: u8,
+    },
+    Float(u8),
+    Str,
+    Never,
+    Tuple(Vec<Self>),
+    Array {
+        element: Box<Self>,
+        length: u64,
+    },
+    Slice(Box<Self>),
+    Reference {
+        mutable: bool,
+        pointee: Box<Self>,
+    },
+    RawPointer {
+        mutable: bool,
+        pointee: Box<Self>,
+    },
+    Adt {
+        def: DefinitionId,
+        args: Vec<Self>,
+    },
+    Closure {
+        def: DefinitionId,
+        upvars: Vec<Self>,
+    },
+    FnDef(DefinitionId),
+    Dynamic {
+        principal: Option<DefinitionId>,
+        auto: Vec<DefinitionId>,
+    },
+    Pattern(Box<Self>),
+}
+
+/// Per-ADT-definition set of mutated `HostBox<T>` payload types.
+///
+/// `None` for a `DefinitionId` means fail-closed wildcard (an erased, non-generic, or
+/// non-canonical payload type was mutated, so every `HostBox<*>` of that `DefinitionId` is
+/// treated as mutable).
+#[derive(Clone, Debug, Default)]
+pub(super) struct MutatedHostBoxPayloads {
+    by_def: BTreeMap<DefinitionId, Option<BTreeSet<HostBoxPayloadKey>>>,
+}
+
+impl MutatedHostBoxPayloads {
+    fn record_key(&mut self, def: DefinitionId, key: Option<HostBoxPayloadKey>) {
+        match key {
+            Some(k) => match self.by_def.entry(def) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(Some(BTreeSet::from([k])));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if let Some(set) = o.get_mut() {
+                        set.insert(k);
+                    }
+                }
+            },
+            None => {
+                self.by_def.insert(def, None);
+            }
+        }
+    }
+
+    fn record(&mut self, types: &TypeTable, def: DefinitionId, ty: TypeId) {
+        let key = peel_ref_first_adt_arg(types, ty)
+            .and_then(|pt| canonical_host_box_payload_key(types, pt, 16));
+        self.record_key(def, key);
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (def, entry) in other.by_def {
+            match entry {
+                None => {
+                    self.by_def.insert(def, None);
+                }
+                Some(keys) => {
+                    for k in keys {
+                        self.record_key(def, Some(k));
+                    }
+                }
+            }
+        }
+    }
+
+    fn matches(&self, types: &TypeTable, def: DefinitionId, args: &[TypeId]) -> bool {
+        let Some(Some(keys)) = self.by_def.get(&def) else {
+            return true;
+        };
+        let Some(&payload_ty) = args.first() else {
+            return true;
+        };
+        let Some(key) = canonical_host_box_payload_key(types, payload_ty, 16) else {
+            return true;
+        };
+        keys.contains(&key)
+    }
+}
+
+fn canonical_host_box_payload_key(
+    types: &TypeTable,
+    ty: TypeId,
+    depth: u8,
+) -> Option<HostBoxPayloadKey> {
+    if depth == 0 {
+        return None;
+    }
+    let desc = types.get(ty)?;
+    if desc.boundary_kind() == BoundaryKind::HostAny {
+        return None;
+    }
+    match &desc.kind {
+        TypeKind::Bool => Some(HostBoxPayloadKey::Bool),
+        TypeKind::Char => Some(HostBoxPayloadKey::Char),
+        TypeKind::Integer { signed, width } => {
+            let bits = match width {
+                IntWidth::W8 => 8,
+                IntWidth::W16 => 16,
+                IntWidth::W32 => 32,
+                IntWidth::W64 => 64,
+                IntWidth::W128 => 128,
+            };
+            Some(HostBoxPayloadKey::Integer {
+                signed: *signed,
+                bits,
+            })
+        }
+        TypeKind::Float(width) => {
+            let bits = match width {
+                FloatWidth::F16 => 16,
+                FloatWidth::F32 => 32,
+                FloatWidth::F64 => 64,
+                FloatWidth::F128 => 128,
+            };
+            Some(HostBoxPayloadKey::Float(bits))
+        }
+        TypeKind::Str => Some(HostBoxPayloadKey::Str),
+        TypeKind::Never => Some(HostBoxPayloadKey::Never),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .map(|&e| canonical_host_box_payload_key(types, e, depth - 1))
+            .collect::<Option<Vec<_>>>()
+            .map(HostBoxPayloadKey::Tuple),
+        TypeKind::Array { element, length } => {
+            canonical_host_box_payload_key(types, *element, depth - 1).map(|el| {
+                HostBoxPayloadKey::Array {
+                    element: Box::new(el),
+                    length: *length,
+                }
+            })
+        }
+        TypeKind::Slice(element) => canonical_host_box_payload_key(types, *element, depth - 1)
+            .map(|el| HostBoxPayloadKey::Slice(Box::new(el))),
+        TypeKind::Reference { pointee, mutable } => {
+            canonical_host_box_payload_key(types, *pointee, depth - 1).map(|pt| {
+                HostBoxPayloadKey::Reference {
+                    mutable: *mutable,
+                    pointee: Box::new(pt),
+                }
+            })
+        }
+        TypeKind::RawPointer { pointee, mutable } => {
+            canonical_host_box_payload_key(types, *pointee, depth - 1).map(|pt| {
+                HostBoxPayloadKey::RawPointer {
+                    mutable: *mutable,
+                    pointee: Box::new(pt),
+                }
+            })
+        }
+        TypeKind::Pattern(inner) => canonical_host_box_payload_key(types, *inner, depth - 1)
+            .map(|inner| HostBoxPayloadKey::Pattern(Box::new(inner))),
+        TypeKind::Adt { def, args, .. } => args
+            .iter()
+            .map(|&a| canonical_host_box_payload_key(types, a, depth - 1))
+            .collect::<Option<Vec<_>>>()
+            .map(|args| HostBoxPayloadKey::Adt { def: *def, args }),
+        TypeKind::Closure { def, upvars, .. } => upvars
+            .iter()
+            .map(|&u| canonical_host_box_payload_key(types, u, depth - 1))
+            .collect::<Option<Vec<_>>>()
+            .map(|upvars| HostBoxPayloadKey::Closure { def: *def, upvars }),
+        TypeKind::FnDef { def, .. } => Some(HostBoxPayloadKey::FnDef(*def)),
+        TypeKind::Dynamic { principal, auto } => Some(HostBoxPayloadKey::Dynamic {
+            principal: *principal,
+            auto: auto.clone(),
+        }),
+        TypeKind::Opaque
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => None,
+    }
+}
+
+/// Returns `true` iff `callee` is the cold `RCallee::Runtime { member: "box_mut", sysroot: false }`
+/// error-throw call emitted when `opt::inline` SSA-inlines a `HostIntrinsic::BoxMut` borrow.
+fn is_inlined_box_mut_err_call(callee: &RCallee, interns: &Interns) -> bool {
+    matches!(
+        callee,
+        RCallee::Runtime {
+            sysroot: false,
+            member,
+        } if interns.str(*member) == Some(mires_runtime::rt_helper::ShimHelper::BoxMut.js_name())
+    )
+}
+
 /// Whole-program mutable-`HostBox` / `useRef` facts computed once over `live` functions.
 #[derive(Clone, Debug, Default)]
 pub(super) struct MutableBoxProgramFacts {
@@ -152,6 +372,8 @@ pub(super) struct MutableBoxProgramFacts {
     /// `Memo<T>` local `HostBox<T>` conversions are not falsely tainted when `HostBox<T>` is
     /// mutated elsewhere.
     pub(super) host_box_adt_defs: BTreeSet<DefinitionId>,
+    /// Concrete payload types `T` mutated on generic `HostBox<T>` handles (`None` = wildcard).
+    pub(super) mutated_host_box_payloads: MutatedHostBoxPayloads,
     /// Dedicated mutable wrapper ADTs (`mutable_box_adt_defs \ host_box_adt_defs`, e.g. `Ref<T>`,
     /// `NodeRef<T>`).
     pub(super) dedicated_mutable_adt_defs: BTreeSet<DefinitionId>,
@@ -225,14 +447,15 @@ pub(super) fn analyze_mutable_boxes_program(
         &forwards_param_to_return,
         &mutates_host_box_params,
     );
-    let (mutable_box_adt_defs, host_box_adt_defs) = collect_mutable_box_adt_defs(
-        funcs,
-        interns_map,
-        live,
-        &forwards_param_to_return,
-        &returns_mutable_host_box,
-        &mutates_host_box_params,
-    );
+    let (mutable_box_adt_defs, host_box_adt_defs, mutated_host_box_payloads) =
+        collect_mutable_box_adt_defs(
+            funcs,
+            interns_map,
+            live,
+            &forwards_param_to_return,
+            &returns_mutable_host_box,
+            &mutates_host_box_params,
+        );
     let dedicated_mutable_adt_defs: BTreeSet<DefinitionId> = mutable_box_adt_defs
         .difference(&host_box_adt_defs)
         .copied()
@@ -271,6 +494,7 @@ pub(super) fn analyze_mutable_boxes_program(
         returns_mutable_host_box,
         mutable_box_adt_defs,
         host_box_adt_defs,
+        mutated_host_box_payloads,
         dedicated_mutable_adt_defs,
         non_freeze_boxref_closures,
         reads_non_freeze_box,
@@ -1617,6 +1841,13 @@ fn scan_call_box_accesses(
     fn_mut: &mut ParamAccessSummary,
     fn_read: &mut HostReadParamSummary,
 ) {
+    if is_inlined_box_mut_err_call(callee, interns) {
+        if let Some(&a0) = args.first() {
+            fn_mut.record_origins(&orig.val_origins[a0]);
+        }
+        return;
+    }
+
     if let Some(intr) = call_host_intrinsic(op, interns) {
         match intr {
             HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop => {
@@ -1908,6 +2139,21 @@ fn is_host_handle_or_wrapper(types: &TypeTable, mut ty: TypeId) -> bool {
     false
 }
 
+fn peel_ref_boundary_kind(types: &TypeTable, mut ty: TypeId) -> Option<BoundaryKind> {
+    for _ in 0..4 {
+        let desc = types.get(ty)?;
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => return Some(desc.boundary_kind()),
+        }
+    }
+    types
+        .get(ty)
+        .map(crate::jir::types::TypeDescriptor::boundary_kind)
+}
+
 fn peel_ref_adt_def(types: &TypeTable, mut ty: TypeId) -> Option<DefinitionId> {
     for _ in 0..4 {
         let desc = types.get(ty)?;
@@ -1990,7 +2236,11 @@ fn collect_mutable_box_adt_defs(
     forwards: &BTreeMap<JsName, ParamAccessSummary>,
     returns_mutable: &BTreeMap<JsName, MutableBoxReturnSummary>,
     mutates_params: &BTreeMap<JsName, ParamAccessSummary>,
-) -> (BTreeSet<DefinitionId>, BTreeSet<DefinitionId>) {
+) -> (
+    BTreeSet<DefinitionId>,
+    BTreeSet<DefinitionId>,
+    MutatedHostBoxPayloads,
+) {
     let live_fns: Vec<(&Func, &Interns)> = live
         .iter()
         .filter_map(|name| {
@@ -2009,6 +2259,15 @@ fn collect_mutable_box_adt_defs(
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
                 let is_untyped_js = match call_host_intrinsic(op, interns) {
+                    // `unbox_scalar` rewrites `HostBox::new` on scalarized `String`/`Rc` payloads
+                    // into `RawToJs`/`OpaqueToJs` tagged with `UnboxBoxMarker` and result type
+                    // `HostBox<U>`. Never treat that as an untyped `JsValue` carrier, or generic
+                    // `DefinitionId(HostBox)` would poison `mutated_host_box_defs` crate-wide.
+                    Some(HostIntrinsic::RawToJs | HostIntrinsic::OpaqueToJs)
+                        if crate::lower::js::host_box::UnboxBoxMarker::from_op(op).is_some() =>
+                    {
+                        false
+                    }
                     Some(
                         HostIntrinsic::Undefined
                         | HostIntrinsic::Null
@@ -2026,7 +2285,10 @@ fn collect_mutable_box_adt_defs(
                     }
                     _ => false,
                 };
-                if is_untyped_js {
+                if is_untyped_js
+                    && peel_ref_boundary_kind(types, func.values[res].ty)
+                        != Some(BoundaryKind::HostBox)
+                {
                     if let Some(def) = peel_ref_adt_def(types, func.values[res].ty) {
                         local.push(def);
                     }
@@ -2047,6 +2309,7 @@ fn collect_mutable_box_adt_defs(
 
     let mut mutable_defs: BTreeSet<DefinitionId> = BTreeSet::new();
     let mut host_box_defs: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut mutated_payloads = MutatedHostBoxPayloads::default();
 
     // 2. Nominal ADT wrappers returned by `returns_mutable_host_box` (e.g. `Ref<T>`, `NodeRef<T>`).
     for (name, summary) in returns_mutable {
@@ -2060,6 +2323,7 @@ fn collect_mutable_box_adt_defs(
                     typed_host_handle_adt_def(types, func.sig.result, &untyped_js_defs)
                 {
                     mutable_defs.insert(def);
+                    mutated_payloads.record(types, def, func.sig.result);
                 }
             }
             MutableBoxReturnSummary::Fields(fs) => {
@@ -2067,6 +2331,7 @@ fn collect_mutable_box_adt_defs(
                     if let Some(fty) = product_field_ty(types, func.sig.result, fi) {
                         if let Some(def) = typed_host_handle_adt_def(types, fty, &untyped_js_defs) {
                             mutable_defs.insert(def);
+                            mutated_payloads.record(types, def, fty);
                         }
                     }
                 }
@@ -2084,68 +2349,85 @@ fn collect_mutable_box_adt_defs(
         forwards,
         &untyped_js_defs,
         &mut mutable_defs,
+        &mut mutated_payloads,
     );
 
     // 3. Nominal ADT wrappers used directly with `Box*` intrinsics (`HostBox<T>`) and those
     //    mutated via `BoxMut` / `BoxTake` / `BoxDrop` / 2-arg `BoxNew` or `mutates_host_box_params`.
-    let scan_box_adts =
-        |&(func, interns): &(&Func, &Interns)| -> (Vec<DefinitionId>, Vec<DefinitionId>) {
-            let mut local_mut = Vec::new();
-            let mut local_box = Vec::new();
-            let types = &interns.types;
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    let OpKind::Call { args, .. } = &op.kind else {
-                        continue;
-                    };
-                    let Some(intr) = call_host_intrinsic(op, interns) else {
-                        continue;
-                    };
-                    let box_carrier_val = match intr {
-                        HostIntrinsic::BoxRef
-                        | HostIntrinsic::BoxVal
-                        | HostIntrinsic::BoxAlive
-                        | HostIntrinsic::BoxMut
-                        | HostIntrinsic::BoxTake
-                        | HostIntrinsic::BoxDrop => args.first().copied(),
-                        HostIntrinsic::BoxNew => op.result.or_else(|| args.get(1).copied()),
-                        _ => None,
-                    };
-                    if let Some(v) = box_carrier_val {
-                        if let Some(def) =
-                            typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
-                        {
-                            local_box.push(def);
-                        }
-                    }
-                    let target_arg = match intr {
-                        HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop => {
-                            args.first().copied()
-                        }
-                        HostIntrinsic::BoxNew if args.len() >= 2 => Some(args[1]),
-                        _ => None,
-                    };
-                    if let Some(v) = target_arg {
-                        if let Some(def) =
-                            typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
-                        {
+    let scan_box_adts = |&(func, interns): &(&Func, &Interns)| -> (
+        Vec<DefinitionId>,
+        Vec<DefinitionId>,
+        MutatedHostBoxPayloads,
+    ) {
+        let mut local_mut = Vec::new();
+        let mut local_box = Vec::new();
+        let mut local_payloads = MutatedHostBoxPayloads::default();
+        let types = &interns.types;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let OpKind::Call { callee, args, .. } = &op.kind else {
+                    continue;
+                };
+                if is_inlined_box_mut_err_call(callee, interns) {
+                    if let Some(&v) = args.first() {
+                        let vty = func.values[v].ty;
+                        if let Some(def) = typed_host_handle_adt_def(types, vty, &untyped_js_defs) {
                             local_mut.push(def);
                             local_box.push(def);
+                            local_payloads.record(types, def, vty);
                         }
+                    }
+                    continue;
+                }
+                let Some(intr) = call_host_intrinsic(op, interns) else {
+                    continue;
+                };
+                let box_carrier_val = match intr {
+                    HostIntrinsic::BoxRef
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::BoxAlive
+                    | HostIntrinsic::BoxMut
+                    | HostIntrinsic::BoxTake
+                    | HostIntrinsic::BoxDrop => args.first().copied(),
+                    HostIntrinsic::BoxNew => op.result.or_else(|| args.get(1).copied()),
+                    _ => None,
+                };
+                if let Some(v) = box_carrier_val {
+                    if let Some(def) =
+                        typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
+                    {
+                        local_box.push(def);
+                    }
+                }
+                let target_arg = match intr {
+                    HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop => {
+                        args.first().copied()
+                    }
+                    HostIntrinsic::BoxNew if args.len() >= 2 => Some(args[1]),
+                    _ => None,
+                };
+                if let Some(v) = target_arg {
+                    let vty = func.values[v].ty;
+                    if let Some(def) = typed_host_handle_adt_def(types, vty, &untyped_js_defs) {
+                        local_mut.push(def);
+                        local_box.push(def);
+                        local_payloads.record(types, def, vty);
                     }
                 }
             }
-            (local_mut, local_box)
-        };
-    let box_adt_rows: Vec<(Vec<DefinitionId>, Vec<DefinitionId>)> =
+        }
+        (local_mut, local_box, local_payloads)
+    };
+    let box_adt_rows: Vec<(Vec<DefinitionId>, Vec<DefinitionId>, MutatedHostBoxPayloads)> =
         if live_fns.len() >= 16 && crate::par::num_threads() > 1 {
             crate::par::map(&live_fns, scan_box_adts)
         } else {
             live_fns.iter().map(scan_box_adts).collect()
         };
-    for (lm, lb) in box_adt_rows {
+    for (lm, lb, lp) in box_adt_rows {
         mutable_defs.extend(lm);
         host_box_defs.extend(lb);
+        mutated_payloads.merge(lp);
     }
 
     for (name, summary) in mutates_params {
@@ -2159,10 +2441,10 @@ fn collect_mutable_box_adt_defs(
             };
             match acc {
                 ParamFieldAccess::Whole => {
-                    if let Some(def) =
-                        typed_host_handle_adt_def(types, func.values[p].ty, &untyped_js_defs)
-                    {
+                    let pty = func.values[p].ty;
+                    if let Some(def) = typed_host_handle_adt_def(types, pty, &untyped_js_defs) {
                         mutable_defs.insert(def);
+                        mutated_payloads.record(types, def, pty);
                     }
                 }
                 ParamFieldAccess::Fields(fs) => {
@@ -2172,6 +2454,7 @@ fn collect_mutable_box_adt_defs(
                                 typed_host_handle_adt_def(types, fty, &untyped_js_defs)
                             {
                                 mutable_defs.insert(def);
+                                mutated_payloads.record(types, def, fty);
                             }
                         }
                     }
@@ -2180,7 +2463,7 @@ fn collect_mutable_box_adt_defs(
         }
     }
 
-    (mutable_defs, host_box_defs)
+    (mutable_defs, host_box_defs, mutated_payloads)
 }
 
 fn step_handle_root_op(
@@ -2343,6 +2626,7 @@ fn collect_inlined_use_ref_adt_defs(
     forwards: &BTreeMap<JsName, ParamAccessSummary>,
     untyped_js_defs: &BTreeSet<DefinitionId>,
     mutable_defs: &mut BTreeSet<DefinitionId>,
+    mutated_payloads: &mut MutatedHostBoxPayloads,
 ) {
     for name in live {
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
@@ -2511,10 +2795,10 @@ fn collect_inlined_use_ref_adt_defs(
         }
         for (v, &reached) in is_ref.iter_enumerated() {
             if reached {
-                if let Some(def) =
-                    typed_host_handle_adt_def(types, func.values[v].ty, untyped_js_defs)
-                {
+                let vty = func.values[v].ty;
+                if let Some(def) = typed_host_handle_adt_def(types, vty, untyped_js_defs) {
                     mutable_defs.insert(def);
+                    mutated_payloads.record(types, def, vty);
                 }
             }
         }
@@ -2851,6 +3135,42 @@ fn type_contains_adt_def(
     defs: &BTreeSet<DefinitionId>,
     depth: u8,
 ) -> bool {
+    type_contains_adt_def_filtered(types, ty, defs, None, depth)
+}
+
+fn direct_adt_matches_filter(
+    types: &TypeTable,
+    mut ty: TypeId,
+    defs: &BTreeSet<DefinitionId>,
+    payloads: Option<&MutatedHostBoxPayloads>,
+) -> bool {
+    for _ in 0..4 {
+        let Some(desc) = types.get(ty) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => break,
+        }
+    }
+    if !is_host_handle_or_wrapper(types, ty) {
+        return false;
+    }
+    let Some(TypeKind::Adt { def, args, .. }) = types.get(ty).map(|d| &d.kind) else {
+        return false;
+    };
+    defs.contains(def) && payloads.is_none_or(|ps| ps.matches(types, *def, args))
+}
+
+fn type_contains_adt_def_filtered(
+    types: &TypeTable,
+    ty: TypeId,
+    defs: &BTreeSet<DefinitionId>,
+    payloads: Option<&MutatedHostBoxPayloads>,
+    depth: u8,
+) -> bool {
     if depth == 0 {
         return false;
     }
@@ -2867,18 +3187,29 @@ fn type_contains_adt_def(
             element: pointee, ..
         }
         | TypeKind::Slice(pointee)
-        | TypeKind::Pattern(pointee) => type_contains_adt_def(types, *pointee, defs, depth - 1),
+        | TypeKind::Pattern(pointee) => {
+            type_contains_adt_def_filtered(types, *pointee, defs, payloads, depth - 1)
+        }
         TypeKind::Tuple(elems) => elems
             .iter()
-            .any(|&e| type_contains_adt_def(types, e, defs, depth - 1)),
+            .any(|&e| type_contains_adt_def_filtered(types, e, defs, payloads, depth - 1)),
         TypeKind::Closure { upvars, .. } => upvars
             .iter()
-            .any(|&u| type_contains_adt_def(types, u, defs, depth - 1)),
+            .any(|&u| type_contains_adt_def_filtered(types, u, defs, payloads, depth - 1)),
         TypeKind::Adt {
             def, args, kind, ..
         } => {
             if defs.contains(def) {
-                return true;
+                if payloads.is_none_or(|ps| ps.matches(types, *def, args)) {
+                    return true;
+                }
+                // Even when the outer `HostBox<U>` is not itself mutated (e.g. `HostBox<Rc<Cart>>`),
+                // recurse into `U` so nested mutated `HostBox<T>` inside `U` are still detected.
+                if !args.is_empty() {
+                    return args.iter().any(|&a| {
+                        type_contains_adt_def_filtered(types, a, defs, payloads, depth - 1)
+                    });
+                }
             }
             if (matches!(
                 desc.candidate(),
@@ -2892,21 +3223,23 @@ fn type_contains_adt_def(
             {
                 return args
                     .iter()
-                    .any(|&a| type_contains_adt_def(types, a, defs, depth - 1));
+                    .any(|&a| type_contains_adt_def_filtered(types, a, defs, payloads, depth - 1));
             }
             if let Some(tf) = desc.js.transparent {
-                if tf.ty != ty && type_contains_adt_def(types, tf.ty, defs, depth - 1) {
+                if tf.ty != ty
+                    && type_contains_adt_def_filtered(types, tf.ty, defs, payloads, depth - 1)
+                {
                     return true;
                 }
             }
             match kind {
-                AdtKind::Struct { fields, .. } => fields
-                    .iter()
-                    .any(|f| type_contains_adt_def(types, f.ty, defs, depth - 1)),
+                AdtKind::Struct { fields, .. } => fields.iter().any(|f| {
+                    type_contains_adt_def_filtered(types, f.ty, defs, payloads, depth - 1)
+                }),
                 AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
-                    v.fields
-                        .iter()
-                        .any(|f| type_contains_adt_def(types, f.ty, defs, depth - 1))
+                    v.fields.iter().any(|f| {
+                        type_contains_adt_def_filtered(types, f.ty, defs, payloads, depth - 1)
+                    })
                 }),
                 AdtKind::Union { .. } | AdtKind::Opaque => false,
             }
@@ -2920,6 +3253,7 @@ fn seed_value_for_adt_defs(
     ty: TypeId,
     v: ValueId,
     defs: &BTreeSet<DefinitionId>,
+    payloads: Option<&MutatedHostBoxPayloads>,
     prop: &mut MutPropState<'_>,
 ) {
     let mut inner_ty = ty;
@@ -2934,7 +3268,7 @@ fn seed_value_for_adt_defs(
             _ => break,
         }
     }
-    if peel_ref_adt_def(types, inner_ty).is_some_and(|def| defs.contains(&def)) {
+    if direct_adt_matches_filter(types, inner_ty, defs, payloads) {
         prop.vals[v] = true;
         return;
     }
@@ -2946,7 +3280,9 @@ fn seed_value_for_adt_defs(
                     ..
                 } if desc.js.transparent.is_none() => {
                     for (fi, f) in fields.iter().enumerate() {
-                        if !types.is_zst(f.ty) && type_contains_adt_def(types, f.ty, defs, 16) {
+                        if !types.is_zst(f.ty)
+                            && type_contains_adt_def_filtered(types, f.ty, defs, payloads, 16)
+                        {
                             prop.fields.entry(v).or_default().insert(fi as u32);
                         }
                     }
@@ -2954,7 +3290,9 @@ fn seed_value_for_adt_defs(
                 }
                 TypeKind::Tuple(elems) => {
                     for (fi, &ety) in elems.iter().enumerate() {
-                        if !types.is_zst(ety) && type_contains_adt_def(types, ety, defs, 16) {
+                        if !types.is_zst(ety)
+                            && type_contains_adt_def_filtered(types, ety, defs, payloads, 16)
+                        {
                             prop.fields.entry(v).or_default().insert(fi as u32);
                         }
                     }
@@ -2962,7 +3300,9 @@ fn seed_value_for_adt_defs(
                 }
                 TypeKind::Closure { upvars, .. } => {
                     for (fi, &uty) in upvars.iter().enumerate() {
-                        if !types.is_zst(uty) && type_contains_adt_def(types, uty, defs, 16) {
+                        if !types.is_zst(uty)
+                            && type_contains_adt_def_filtered(types, uty, defs, payloads, 16)
+                        {
                             prop.fields.entry(v).or_default().insert(fi as u32);
                         }
                     }
@@ -2972,7 +3312,7 @@ fn seed_value_for_adt_defs(
             }
         }
     }
-    if type_contains_adt_def(types, inner_ty, defs, 16) {
+    if type_contains_adt_def_filtered(types, inner_ty, defs, payloads, 16) {
         prop.vals[v] = true;
     }
 }
@@ -3716,6 +4056,7 @@ struct SeedAnywhereCtx<'a> {
     reads_host_box_params: &'a BTreeMap<JsName, HostReadParamSummary>,
     dedicated_defs: &'a BTreeSet<DefinitionId>,
     mutated_host_box_defs: &'a BTreeSet<DefinitionId>,
+    mutated_host_box_payloads: &'a MutatedHostBoxPayloads,
 }
 
 fn erased_dyn_call_arg_reads_mutated_box(
@@ -3739,10 +4080,11 @@ fn erased_dyn_call_arg_reads_mutated_box(
     (!ctx.dedicated_defs.is_empty()
         && type_contains_adt_def(&callee_interns.types, param_ty, ctx.dedicated_defs, 16))
         || (!ctx.mutated_host_box_defs.is_empty()
-            && type_contains_adt_def(
+            && type_contains_adt_def_filtered(
                 &callee_interns.types,
                 param_ty,
                 ctx.mutated_host_box_defs,
+                Some(ctx.mutated_host_box_payloads),
                 16,
             ))
 }
@@ -3967,6 +4309,7 @@ fn compute_reads_mutable_box_anywhere(
                 reads_host_box_params: &facts.reads_host_box_params,
                 dedicated_defs: &facts.dedicated_mutable_adt_defs,
                 mutated_host_box_defs: &mutated_host_box_defs,
+                mutated_host_box_payloads: &facts.mutated_host_box_payloads,
             };
             for (bi, block) in func.blocks.iter_enumerated() {
                 if !orig.doms.is_reachable(bi) {
@@ -4209,7 +4552,14 @@ impl MutableBoxAnalysis {
 
             if !dedicated_defs.is_empty() {
                 for &p in func.params() {
-                    seed_value_for_adt_defs(types, func.values[p].ty, p, dedicated_defs, &mut prop);
+                    seed_value_for_adt_defs(
+                        types,
+                        func.values[p].ty,
+                        p,
+                        dedicated_defs,
+                        None,
+                        &mut prop,
+                    );
                 }
                 for (bi, block) in func.blocks.iter_enumerated() {
                     if !doms.is_reachable(bi) {
@@ -4221,6 +4571,7 @@ impl MutableBoxAnalysis {
                             func.values[p].ty,
                             p,
                             dedicated_defs,
+                            None,
                             &mut prop,
                         );
                     }
@@ -4231,6 +4582,7 @@ impl MutableBoxAnalysis {
                                 func.values[res].ty,
                                 res,
                                 dedicated_defs,
+                                None,
                                 &mut prop,
                             );
                         }
@@ -4239,6 +4591,7 @@ impl MutableBoxAnalysis {
             }
 
             if !mutated_host_box_defs.is_empty() {
+                let payloads = Some(&mb_facts.mutated_host_box_payloads);
                 if seed_mode == AdtDefSeedMode::Full {
                     let unpacked = collect_entry_param_unpacked(
                         func,
@@ -4254,6 +4607,7 @@ impl MutableBoxAnalysis {
                                 func.values[v].ty,
                                 v,
                                 &mutated_host_box_defs,
+                                payloads,
                                 &mut prop,
                             );
                         }
@@ -4276,6 +4630,7 @@ impl MutableBoxAnalysis {
                                 func.values[res].ty,
                                 res,
                                 &mutated_host_box_defs,
+                                payloads,
                                 &mut prop,
                             );
                         }
@@ -4607,6 +4962,9 @@ fn func_may_seed_mutable_box(
                     if op.result.is_some() && is_direct_use_ref_call(op, interns) {
                         return true;
                     }
+                    if is_inlined_box_mut_err_call(callee, interns) {
+                        return true;
+                    }
                     if let Some(intr) = call_host_intrinsic(op, interns) {
                         match intr {
                             HostIntrinsic::BoxMut
@@ -4729,7 +5087,11 @@ fn seed_mutated_handles(
                     semantic,
                     ..
                 } => {
-                    if let Some(intr) = call_host_intrinsic(op, interns) {
+                    if is_inlined_box_mut_err_call(callee, interns) {
+                        if let Some(&a0) = args.first() {
+                            vals[a0] = true;
+                        }
+                    } else if let Some(intr) = call_host_intrinsic(op, interns) {
                         match intr {
                             HostIntrinsic::BoxMut
                             | HostIntrinsic::BoxTake

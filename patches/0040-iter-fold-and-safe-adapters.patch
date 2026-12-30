@@ -1,0 +1,164 @@
+mires: eliminate next() + fold/for_each duplication in Vec::from_iter, reduce, is_sorted_by, and String::from_iter.
+
+Calling `iterator.next()` before `fold()` / `try_fold()` / `for_each()` duplicates the
+iterator state machine for adapters that override internal iteration (`Filter`, `FilterMap`,
+`FlatMap`, `Chain`, `Map`, `Zip`, slice iterators):
+- `alloc/src/vec/spec_from_iter_nested.rs`: finish 0031 by removing the leading
+  `iterator.next()` in `SpecFromIterNested::from_iter`, pre-sizing with
+  `Vec::with_capacity(lower)` (zero allocation when `lower == 0`) and driving a single
+  `iterator.for_each(|element| vector.push(element))`.
+- `core/src/iter/traits/iterator.rs`: lower `Iterator::reduce` through a single `self.fold`
+  and `Iterator::is_sorted_by` through a single `self.try_fold` (preserving exact `const_iter`
+  bounds, short-circuiting, and 0-/1-element behavior).
+- `alloc/src/string.rs`: drive `FromIterator<String>` and `FromIterator<Cow<'a, str>>`
+  through a single `buf.extend(iter)` (`for_each`) pass matching `FromIterator<&str>`.
+
+--- a/library/alloc/src/string.rs
++++ b/library/alloc/src/string.rs
+@@ -2665,18 +2665,9 @@ impl<'a> FromIterator<&'a str> for String {
+ #[stable(feature = "extend_string", since = "1.4.0")]
+ impl FromIterator<String> for String {
+     fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> String {
+-        let mut iterator = iter.into_iter();
+-
+-        // Because we're iterating over `String`s, we can avoid at least
+-        // one allocation by getting the first string from the iterator
+-        // and appending to it all the subsequent strings.
+-        match iterator.next() {
+-            None => String::new(),
+-            Some(mut buf) => {
+-                buf.extend(iterator);
+-                buf
+-            }
+-        }
++        let mut buf = String::new();
++        buf.extend(iter);
++        buf
+     }
+ }
+ 
+@@ -2694,19 +2685,9 @@ impl<A: Allocator> FromIterator<Box<str, A>> for String {
+ #[stable(feature = "herd_cows", since = "1.19.0")]
+ impl<'a> FromIterator<Cow<'a, str>> for String {
+     fn from_iter<I: IntoIterator<Item = Cow<'a, str>>>(iter: I) -> String {
+-        let mut iterator = iter.into_iter();
+-
+-        // Because we're iterating over CoWs, we can (potentially) avoid at least
+-        // one allocation by getting the first item and appending to it all the
+-        // subsequent items.
+-        match iterator.next() {
+-            None => String::new(),
+-            Some(cow) => {
+-                let mut buf = cow.into_owned();
+-                buf.extend(iterator);
+-                buf
+-            }
+-        }
++        let mut buf = String::new();
++        buf.extend(iter);
++        buf
+     }
+ }
+ 
+--- a/library/alloc/src/vec/spec_from_iter_nested.rs
++++ b/library/alloc/src/vec/spec_from_iter_nested.rs
+@@ -1,8 +1,6 @@
+ use core::iter::TrustedLen;
+-use core::cmp;
+ 
+ use super::{SpecExtend, Vec};
+-use crate::raw_vec::RawVec;
+ 
+ /// Another specialization trait for Vec::from_iter
+ /// necessary to manually prioritize overlapping specializations
+@@ -16,14 +14,12 @@ where
+     I: Iterator<Item = T>,
+ {
+     #[inline]
+-    default fn from_iter(mut iterator: I) -> Self {
+-        let Some(first) = iterator.next() else {
+-            return Vec::new();
+-        };
++    default fn from_iter(iterator: I) -> Self {
+         let (lower, _) = iterator.size_hint();
+-        let initial_capacity = cmp::max(RawVec::<T>::MIN_NON_ZERO_CAP, lower.saturating_add(1));
+-        let mut vector = Vec::with_capacity(initial_capacity);
+-        vector.push(first);
++        let mut vector = Vec::new();
+         iterator.for_each(|element| {
++            if vector.is_empty() && lower > 0 {
++                vector.reserve(lower);
++            }
+             vector.push(element);
+         });
+--- a/library/core/src/iter/traits/iterator.rs
++++ b/library/core/src/iter/traits/iterator.rs
+@@ -2715,13 +2715,25 @@ pub const trait Iterator {
+     #[inline]
+     #[stable(feature = "iterator_fold_self", since = "1.51.0")]
+     #[rustc_diagnostic_item = "iter_reduce"]
+-    fn reduce<F>(mut self, f: F) -> Option<Self::Item>
++    fn reduce<F>(self, f: F) -> Option<Self::Item>
+     where
+         Self: Sized + [const] Destruct,
+         F: [const] FnMut(Self::Item, Self::Item) -> Self::Item + [const] Destruct,
+     {
+-        let first = self.next()?;
+-        Some(self.fold(first, f))
++        #[inline]
++        #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
++        const fn fold<T>(
++            mut f: impl [const] FnMut(T, T) -> T + [const] Destruct,
++        ) -> impl [const] FnMut(Option<T>, T) -> Option<T> + [const] Destruct {
++            const move |acc, item| {
++                Some(match acc {
++                    Some(a) => f(a, item),
++                    None => item,
++                })
++            }
++        }
++
++        self.fold(None, fold(f))
+     }
+ 
+     /// Reduces the elements to a single one by repeatedly applying a reducing operation. If the
+@@ -4144,28 +4156,24 @@ pub const trait Iterator {
+     {
+         #[inline]
+         #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
+-        const fn check<'a, T>(
+-            last: &'a mut T,
+-            mut compare: impl [const] FnMut(&T, &T) -> bool + 'a + [const] Destruct,
+-        ) -> impl [const] FnMut(T) -> bool + 'a + [const] Destruct
++        const fn check<T>(
++            mut compare: impl [const] FnMut(&T, &T) -> bool + [const] Destruct,
++        ) -> impl [const] FnMut(Option<T>, T) -> ControlFlow<(), Option<T>> + [const] Destruct
+         where
+             T: [const] Destruct,
+         {
+-            const move |curr| {
+-                if !compare(last, &curr) {
+-                    return false;
++            const move |prev, curr| match prev {
++                Some(last) => {
++                    if !compare(&last, &curr) {
++                        return ControlFlow::Break(());
++                    }
++                    ControlFlow::Continue(Some(curr))
+                 }
+-                *last = curr;
+-                true
++                None => ControlFlow::Continue(Some(curr)),
+             }
+         }
+ 
+-        let mut last = match self.next() {
+-            Some(e) => e,
+-            None => return true,
+-        };
+-
+-        self.all(check(&mut last, compare))
++        self.try_fold(None, check(compare)).is_continue()
+     }
+ 
+     /// Checks if the elements of this iterator are sorted using the given key extraction

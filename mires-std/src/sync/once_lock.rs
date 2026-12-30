@@ -1,8 +1,40 @@
 //! One-time initialization primitives: `Once`, `OnceState`, `OnceLock`, and `LazyLock`.
 
-use crate::cell::{Cell, UnsafeCell};
+use crate::cell::UnsafeCell;
 use crate::fmt;
 use crate::ops::Deref;
+
+// Non-transparent single-field wrapper so `&self.state` stays a thin indirect JS object
+// reference (`PointerForm::Thin`) instead of allocating a `{ $b, $o }` field slot on every
+// read/write (matching `patches/0029-native-refcell.patch`).
+struct FlagCell<T> {
+    value: UnsafeCell<T>,
+}
+
+impl<T: Copy> FlagCell<T> {
+    #[inline(always)]
+    const fn new(value: T) -> Self {
+        Self {
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self) -> T {
+        // SAFETY: `mires` targets single-threaded JS (`singlethread = true`), so no
+        // cross-thread data race can occur; `T: Copy` ensures reading does not move out.
+        unsafe { *UnsafeCell::raw_get(&raw const self.value) }
+    }
+
+    #[inline(always)]
+    fn set(&self, val: T) {
+        // SAFETY: `mires` targets single-threaded JS (`singlethread = true`), and no
+        // references into `self.value` are ever handed out.
+        unsafe {
+            *UnsafeCell::raw_get(&raw const self.value) = val;
+        }
+    }
+}
 
 /// State yielded to [`Once::call_once_force`].
 #[derive(Debug)]
@@ -29,7 +61,7 @@ enum OncePhase {
 
 /// A synchronization primitive for running a one-time global initialization.
 pub struct Once {
-    state: Cell<OncePhase>,
+    state: FlagCell<OncePhase>,
 }
 
 /// Initialization value for static [`Once`] values.
@@ -47,7 +79,7 @@ impl Once {
     #[inline]
     pub const fn new() -> Once {
         Once {
-            state: Cell::new(OncePhase::Incomplete),
+            state: FlagCell::new(OncePhase::Incomplete),
         }
     }
 
@@ -89,7 +121,7 @@ impl Once {
             OncePhase::Incomplete | OncePhase::Complete => false,
         };
         struct FinishGuard<'a> {
-            state: &'a Cell<OncePhase>,
+            state: &'a FlagCell<OncePhase>,
             done: bool,
         }
         impl Drop for FinishGuard<'_> {
@@ -184,7 +216,7 @@ impl<T> OnceLock<T> {
         // SAFETY: Single-threaded; once initialized the `OnceLockState::Init` payload is never
         // mutated through `&self`, and no mutable reference exists during reads.
         unsafe {
-            match &*self.state.get() {
+            match &*UnsafeCell::raw_get(&raw const self.state) {
                 OnceLockState::Init(val) => Some(val),
                 OnceLockState::Uninit | OnceLockState::Initializing => None,
             }
@@ -273,33 +305,33 @@ impl<T> OnceLock<T> {
         // SAFETY: Single-threaded execution; no live references into `state` exist before
         // `OnceLockState::Init` is entered.
         unsafe {
-            match &*self.state.get() {
+            match &*UnsafeCell::raw_get(&raw const self.state) {
                 OnceLockState::Initializing => {
                     crate::panicking::panic_with_static_str(reentry_msg);
                 }
                 OnceLockState::Init(val) => return val,
                 OnceLockState::Uninit => {}
             }
-            *self.state.get() = OnceLockState::Initializing;
+            *UnsafeCell::raw_get(&raw const self.state) = OnceLockState::Initializing;
         }
-        struct ResetGuard<'a, T>(&'a UnsafeCell<OnceLockState<T>>);
+        struct ResetGuard<'a, T>(&'a OnceLock<T>);
         impl<T> Drop for ResetGuard<'_, T> {
             fn drop(&mut self) {
                 // SAFETY: Single-threaded; only runs if `f()` unwinds before completion, resetting
                 // `Initializing` back to `Uninit` so initialization can be retried.
                 unsafe {
-                    *self.0.get() = OnceLockState::Uninit;
+                    *UnsafeCell::raw_get(&raw const self.0.state) = OnceLockState::Uninit;
                 }
             }
         }
-        let guard = ResetGuard(&self.state);
+        let guard = ResetGuard(self);
         let val = f();
         crate::mem::forget(guard);
         // SAFETY: Single-threaded and guarded against re-entry (`Initializing`); no reference into
         // `state` exists yet.
         unsafe {
-            *self.state.get() = OnceLockState::Init(val);
-            match &*self.state.get() {
+            *UnsafeCell::raw_get(&raw const self.state) = OnceLockState::Init(val);
+            match &*UnsafeCell::raw_get(&raw const self.state) {
                 OnceLockState::Init(val) => val,
                 OnceLockState::Uninit | OnceLockState::Initializing => unreachable!(),
             }
@@ -406,7 +438,7 @@ impl<T, F: FnOnce() -> T> LazyLock<T, F> {
         // SAFETY: Single-threaded execution; we check the tag and only mutate
         // when transitioning from `Uninit` to `Poisoned` to `Init`.
         unsafe {
-            match &*this.state.get() {
+            match &*UnsafeCell::raw_get(&raw const this.state) {
                 LazyState::Init(val) => val,
                 LazyState::Poisoned => {
                     panic!("LazyLock instance has previously been poisoned")
@@ -420,7 +452,10 @@ impl<T, F: FnOnce() -> T> LazyLock<T, F> {
     fn force_slow(this: &LazyLock<T, F>) -> &T {
         // SAFETY: Single-threaded; no live references into `state` exist when `Uninit`.
         let f = unsafe {
-            match crate::mem::replace(&mut *this.state.get(), LazyState::Poisoned) {
+            match crate::mem::replace(
+                &mut *UnsafeCell::raw_get(&raw const this.state),
+                LazyState::Poisoned,
+            ) {
                 LazyState::Uninit(f) => f,
                 LazyState::Poisoned => panic!("LazyLock instance has previously been poisoned"),
                 LazyState::Init(_) => unreachable!(),
@@ -429,8 +464,8 @@ impl<T, F: FnOnce() -> T> LazyLock<T, F> {
         let value = f();
         // SAFETY: Single-threaded; `state` is `Poisoned` with no references into it.
         unsafe {
-            *this.state.get() = LazyState::Init(value);
-            match &*this.state.get() {
+            *UnsafeCell::raw_get(&raw const this.state) = LazyState::Init(value);
+            match &*UnsafeCell::raw_get(&raw const this.state) {
                 LazyState::Init(val) => val,
                 _ => unreachable!(),
             }
@@ -451,7 +486,7 @@ impl<T, F: FnOnce() -> T> LazyLock<T, F> {
 impl<T, F: FnOnce() -> T> Deref for LazyLock<T, F> {
     type Target = T;
 
-    #[inline]
+    #[inline(always)]
     fn deref(&self) -> &T {
         LazyLock::force(self)
     }
@@ -469,7 +504,7 @@ impl<T: fmt::Debug, F> fmt::Debug for LazyLock<T, F> {
         let mut d = f.debug_tuple("LazyLock");
         // SAFETY: Single-threaded read of the state tag.
         let val = unsafe {
-            match &*self.state.get() {
+            match &*UnsafeCell::raw_get(&raw const self.state) {
                 LazyState::Init(v) => Some(v),
                 _ => None,
             }

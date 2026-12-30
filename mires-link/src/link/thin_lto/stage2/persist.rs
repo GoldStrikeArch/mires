@@ -103,7 +103,7 @@ impl PersistB1Plan<'_> {
     ) -> mires_object::jir::hash::Hash128 {
         use crate::analysis::byte_views::ByteViewPlan;
         let mut h = mires_object::jir::hash::Hasher128::new();
-        h.write(b"mires.thin_lto.b1_state.v1\0");
+        h.write(b"mires.thin_lto.b1_state.v2\0");
         h.write(&self.str_region.digest().to_bytes());
         let bv_tag = match self.byte_views {
             ByteViewPlan::ProxyFreeElideScalar => 0u8,

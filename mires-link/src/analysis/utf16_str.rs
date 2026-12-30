@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, ItemId,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, ItemId, Signature,
     StandardOperation, UnaryOp, VtableMethod,
 };
 use mires_object::jir::types::{
@@ -152,8 +152,8 @@ pub(crate) fn repr_needs_utf16_str_upgrade(
                 }
                 if !repr.noop_drop_glues.contains(name)
                     && !utf16_plan.noop_u16_drops.contains(name)
-                    && (ty_contains_u16_container(types, ty)
-                        || ty_contains_encode_utf16(types, interns, ty))
+                    && (ty_contains_u16_container_with_repr(types, ty, repr)
+                        || ty_contains_encode_utf16_with_repr(types, interns, ty, repr))
                 {
                     return true;
                 }
@@ -195,8 +195,8 @@ pub(crate) fn repr_needs_utf16_str_upgrade(
         let Some(&key_ty) = args.first() else {
             return true;
         };
-        if ty_contains_u16_container(types, key_ty)
-            || ty_contains_encode_utf16(types, interns, key_ty)
+        if ty_contains_u16_container_with_repr(types, key_ty, repr)
+            || ty_contains_encode_utf16_with_repr(types, interns, key_ty, repr)
         {
             return true;
         }
@@ -1555,9 +1555,60 @@ fn has_size_hint_tuple_layout(table: &TypeTable, interns: &Interns, ty: TypeId) 
     .is_some()
 }
 
-fn ty_contains_matching(
+/// Whether `ty` (or its peeled form) is a committed native JS collection (`HashMap`/`HashSet`/
+/// `BTreeMap`/`BTreeSet`) whose internal Rust storage struct fields (`keys: Vec<K>`, `values:
+/// Vec<V>`, etc.) are completely replaced at runtime by native JS `Map`/`Set`/dict storage.
+fn is_committed_native_collection(table: &TypeTable, ty: TypeId, repr: &ReprOutcome) -> bool {
+    let peeled = table.peeled(ty);
+    repr.committed_collections().contains_key(&ty)
+        || repr.committed_collections().contains_key(&peeled)
+        || repr.committed_map_configs.contains_key(&ty)
+        || repr.committed_map_configs.contains_key(&peeled)
+}
+
+/// Whether `sig` directly operates on a committed native collection whose key type (`args[0]`)
+/// is `Vec<u16, Global>` or `&[u16]` (used to upgrade `win_signal` on reachable non-inlined
+/// `repr.bodies` collection methods).
+fn fn_sig_uses_u16_key_collection(types: &TypeTable, sig: &Signature, repr: &ReprOutcome) -> bool {
+    sig.arguments
+        .iter()
+        .copied()
+        .chain(std::iter::once(sig.result))
+        .any(|raw_ty| {
+            let mut cur = raw_ty;
+            for _ in 0..4 {
+                if is_committed_native_collection(types, cur, repr) {
+                    if let Some(TypeKind::Adt { args, .. }) =
+                        types.get(types.peeled(cur)).map(|d| &d.kind)
+                    {
+                        if let Some(&key_ty) = args.first() {
+                            if is_u16_vec_ty(types, key_ty)
+                                || is_u16_shared_slice_ref(types, key_ty)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if let Some(pt) = types.pointee(cur) {
+                    cur = pt;
+                } else {
+                    break;
+                }
+            }
+            false
+        })
+}
+
+fn ty_contains_matching(table: &TypeTable, root: TypeId, pred: impl FnMut(TypeId) -> bool) -> bool {
+    ty_contains_matching_with_repr(table, root, None, pred)
+}
+
+fn ty_contains_matching_with_repr(
     table: &TypeTable,
     root: TypeId,
+    repr: Option<&ReprOutcome>,
     mut pred: impl FnMut(TypeId) -> bool,
 ) -> bool {
     let mut visited: BTreeSet<TypeId> = BTreeSet::new();
@@ -1572,6 +1623,15 @@ fn ty_contains_matching(
         let Some(desc) = table.get(ty) else {
             continue;
         };
+        // Committed native JS collections (`HashMap`/`HashSet`/`BTreeMap`/`BTreeSet`) replace
+        // their internal Rust struct fields (`keys: Vec<K>`, `values: Vec<V>`, etc.) with native
+        // JS storage; only their generic arguments (`K`, `V`, ...) remain live at runtime.
+        if repr.is_some_and(|r| is_committed_native_collection(table, ty, r)) {
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                stack.extend(args.iter().copied());
+                continue;
+            }
+        }
         if desc.js.peeled != ty {
             stack.push(desc.js.peeled);
         }
@@ -1645,10 +1705,42 @@ pub fn ty_contains_u16_container(table: &TypeTable, root: TypeId) -> bool {
     })
 }
 
+/// Like [`ty_contains_u16_container`], but for committed native JS collections in `repr`
+/// (`HashMap<u16, u16>`, `HashSet<u16>`, etc.) walks only generic type arguments (`K`, `V`)
+/// instead of replaced internal Rust `Vec<K>`/`Vec<V>` fields.
+fn ty_contains_u16_container_with_repr(
+    table: &TypeTable,
+    root: TypeId,
+    repr: &ReprOutcome,
+) -> bool {
+    ty_contains_matching_with_repr(table, root, Some(repr), |ty| {
+        is_u16_slice_ty(table, ty)
+            || is_u16_vec_ty(table, ty)
+            || is_u16_box_slice_ty(table, ty)
+            || is_u16_rc_slice_ty(table, ty)
+            || is_u16_shared_slice_ref(table, ty)
+            || is_u16_mut_slice_ref(table, ty)
+            || is_u16_raw_ptr_ty(table, ty)
+    })
+}
+
 /// Recursively checks whether `ty` mentions `core::str::iter::EncodeUtf16<'_>` anywhere inside
 /// its type graph.
 fn ty_contains_encode_utf16(table: &TypeTable, interns: &Interns, root: TypeId) -> bool {
     ty_contains_matching(table, root, |ty| {
+        is_encode_utf16_struct_ty(table, interns, ty)
+    })
+}
+
+/// Like [`ty_contains_encode_utf16`], ignoring dead internal fields of committed native JS
+/// collections in `repr`.
+fn ty_contains_encode_utf16_with_repr(
+    table: &TypeTable,
+    interns: &Interns,
+    root: TypeId,
+    repr: &ReprOutcome,
+) -> bool {
+    ty_contains_matching_with_repr(table, root, Some(repr), |ty| {
         is_encode_utf16_struct_ty(table, interns, ty)
     })
 }
@@ -1816,6 +1908,7 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         S::SliceToVec => C::InterceptArg0SharedSlice,
         S::VecTruncate
         | S::VecClear
+        | S::VecShrinkToFit
         | S::VecExtendFromSlice
         | S::VecClone
         | S::VecResize
@@ -1865,7 +1958,7 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         }
         // Unrelated string/map/sync/format ops or ops whose MIR bodies remain reachable and audited.
         S::VecNew | S::VecWithCapacity | S::VecPush | S::VecReserve | S::VecPop => C::Other,
-        S::VecIndex | S::VecDrop | S::VecReserveExact | S::VecShrinkToFit => C::Other,
+        S::VecIndex | S::VecDrop | S::VecReserveExact => C::Other,
         S::VecFromElem | S::VecRangeIndex | S::VecFromBoxArray | S::VecIter => C::Other,
         S::VecReplace | S::VecMemSwap | S::CellSwap | S::BoxNew | S::BoxDrop => C::Other,
         S::RcStrongCount | S::RcGetMut | S::RcMakeMut | S::RcTryUnwrap => C::Other,
@@ -7902,7 +7995,7 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
     fn check_preconditions(&self) -> Result<Vec<JsName>, &'static str> {
         let u16_world_ok = self.heap.ptr_world().map_or(
             !self.heap.non_rc_raw_alloc_reachable() && self.heap.world2_mode() == World2Mode::Off,
-            |pw| pw.u16_component_is_pure_world1(),
+            |pw| pw.u16_component_is_pure_world1() && self.heap.u16_is_free_of_raw_alloc(),
         );
         if !env_enabled()
             || !self.opts.is_optimized()
@@ -7975,8 +8068,13 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                         .copied()
                         .chain(std::iter::once(sig.result))
                         .any(|ty| {
-                            ty_contains_u16_container(&interns.types, ty)
-                                || ty_contains_encode_utf16(&interns.types, interns, ty)
+                            ty_contains_u16_container_with_repr(&interns.types, ty, self.repr)
+                                || ty_contains_encode_utf16_with_repr(
+                                    &interns.types,
+                                    interns,
+                                    ty,
+                                    self.repr,
+                                )
                         })
                     {
                         return Err("exported signature exposes [u16] container");
@@ -7985,15 +8083,22 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
             }
         }
 
-        // 2. Reject if any live static holds a `[u16]` container (except simple `&[u16]` consts).
+        // 2. Reject if any live static holds a `[u16]` container (except simple `&[u16]` consts
+        //    or committed native JS collections like `LazyLock<HashMap<u16, u16>>` whose dead
+        //    internal Rust `Vec<u16>` fields are replaced by native JS storage).
         for name in self.live {
             let Some(item) = self.table.get(name) else {
                 continue;
             };
             if let Some(Body::Static(s)) = item.jir.body() {
                 if let Some(interns) = item.jir.interns() {
-                    if ty_contains_u16_container(&interns.types, s.ty)
-                        || ty_contains_encode_utf16(&interns.types, interns, s.ty)
+                    if ty_contains_u16_container_with_repr(&interns.types, s.ty, self.repr)
+                        || ty_contains_encode_utf16_with_repr(
+                            &interns.types,
+                            interns,
+                            s.ty,
+                            self.repr,
+                        )
                     {
                         return Err("static holds [u16] container");
                     }
@@ -8194,8 +8299,8 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         vt: &mires_object::jir::semantic::VtableBody,
         interns: &Interns,
     ) -> Result<(), &'static str> {
-        if ty_contains_u16_container(&interns.types, vt.concrete)
-            || ty_contains_encode_utf16(&interns.types, interns, vt.concrete)
+        if ty_contains_u16_container_with_repr(&interns.types, vt.concrete, self.repr)
+            || ty_contains_encode_utf16_with_repr(&interns.types, interns, vt.concrete, self.repr)
         {
             return Err("vtable concrete type contains [u16] container");
         }
@@ -8621,6 +8726,11 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                 continue;
             };
             if let Some(body) = self.repr.bodies.get(&name) {
+                if let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+                    if fn_sig_uses_u16_key_collection(&interns.types, sig, self.repr) {
+                        self.win_signal.upgrade(Utf16WinSignal::Strong);
+                    }
+                }
                 for ident in crate::analysis::reach::native_body_idents(body) {
                     self.enqueue_str(ident.as_str());
                 }
@@ -8668,8 +8778,13 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                         .copied()
                         .chain(std::iter::once(sig.result))
                         .any(|ty| {
-                            ty_contains_u16_container(&interns.types, ty)
-                                || ty_contains_encode_utf16(&interns.types, interns, ty)
+                            ty_contains_u16_container_with_repr(&interns.types, ty, self.repr)
+                                || ty_contains_encode_utf16_with_repr(
+                                    &interns.types,
+                                    interns,
+                                    ty,
+                                    self.repr,
+                                )
                         })
                     {
                         return Self::reject("declined function touches [u16] container");
@@ -10717,9 +10832,7 @@ mod tests {
     use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
     use mires_object::index_vec::IndexVec;
     use mires_object::jir::origin::{CallerLocation, OriginId};
-    use mires_object::jir::semantic::{
-        AbiSignature, DefinitionId, DirectItemRef, HostPayload, Signature,
-    };
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, DirectItemRef, HostPayload};
     use mires_object::jir::types::{
         HeapAllocator, IntFacts, JsFacts, JsShape, LayoutFacts, PinnedBoundary, PointerForm,
         StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
@@ -19558,6 +19671,449 @@ mod tests {
         assert!(
             !plan_bad.enabled,
             "illegal &mut [u16] inside FnDef predicate passed to intercepted StandardOperation MUST fail closed"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies committed native HashMap<u16, u16> statics, repr.bodies HashMap<Vec<u16>, usize> win_signal, and component-scoped raw-alloc isolation"
+    )]
+    fn committed_native_u16_map_in_static_and_repr_body_u16_vec_key_signal() {
+        use crate::analysis::byte_views::ByteViewMode;
+        use crate::analysis::ptr_world::{
+            ComponentByteView, ComponentSummary, PtrComponentId, PtrWorldKind, PtrWorldPlan,
+            PtrWorldSolveConfig,
+        };
+        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage};
+        use crate::lower::semantic_ops::map::{JsMapIterMode, JsMapValueMode, MapStorage};
+        use crate::lower::semantic_ops::MapLowerConfig;
+        use crate::plan::native_types::NativeBody;
+        use mires_object::item::{AllocatorProvider, OptimizationInfo};
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::semantic::{FnBody, StaticBody};
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::FieldDescriptor;
+        use std::sync::Arc;
+
+        let mut interns = Interns::default();
+        let (u16_ty, usize_ty, bool_ty, slice_u16, ref_slice_u16, _ptr_u16) =
+            make_u16_types(&mut interns);
+        let unit_ty = TypeId(40);
+        let vec_u16 = TypeId(41);
+        let map_u16_u16 = TypeId(42);
+        let lazy_map_u16 = TypeId(43);
+        let map_vec_u16 = TypeId(44);
+        let ref_map_vec_u16 = TypeId(45);
+        let ref_vec_u16 = TypeId(46);
+
+        let s_vec = interns.intern_str("Vec");
+        let s_map = interns.intern_str("HashMap");
+        let s_lazy = interns.intern_str("LazyLock");
+        let s_keys = interns.intern_str("keys");
+        let s_values = interns.intern_str("values");
+        let s_inner = interns.intern_str("inner");
+        let sym_contains = interns.intern_str("hashmap_vec_u16_contains_key");
+        let sym_shrink = interns.intern_str("vec_u16_shrink_to_fit");
+
+        interns.types.insert(mk_desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            vec_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: vec![u16_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+            None,
+        ));
+        // `HashMap<u16, u16>` carries dead Rust storage fields `keys: Vec<u16>` and
+        // `values: Vec<u16>` (matching `mires-std/src/collections/hash_map.rs`).
+        interns.types.insert(mk_desc(
+            map_u16_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 200,
+                },
+                args: vec![u16_ty, u16_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_map,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_keys),
+                            ty: vec_u16,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_values),
+                            ty: vec_u16,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            lazy_map_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 201,
+                },
+                args: vec![map_u16_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_lazy,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: map_u16_u16,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            24,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            map_vec_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 202,
+                },
+                args: vec![vec_u16, usize_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_map,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            ref_map_vec_u16,
+            TypeKind::Reference {
+                pointee: map_vec_u16,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            ref_vec_u16,
+            TypeKind::Reference {
+                pointee: vec_u16,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        let _ = slice_u16;
+
+        let map_item_id = test_item(901);
+        let root_item_id = test_item(902);
+        let static_item_id = test_item(903);
+        let shrink_item_id = test_item(904);
+
+        // Root calls `hashmap_vec_u16_contains_key(&map, key)` (a `repr.bodies` item — no
+        // `OpKind::NativeMap`!) and `VecShrinkToFit(&mut v)`.
+        let f_root = {
+            let mut fb = FuncBuilder::new(
+                root_item_id,
+                test_sig(vec![ref_map_vec_u16, ref_slice_u16, ref_vec_u16], bool_ty),
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_map = fb.param(ref_map_vec_u16, OriginId(0));
+            let p_key = fb.param(ref_slice_u16, OriginId(0));
+            let p_vec = fb.param(ref_vec_u16, OriginId(0));
+            let _ = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: shrink_item_id,
+                        link_name: sym_shrink,
+                    },
+                    args: vec![p_vec],
+                    semantic: CallSemantic::Standard(StandardOperation::VecShrinkToFit),
+                    track_caller: CallerLocation::None,
+                },
+                unit_ty,
+                OriginId(0),
+            );
+            let hit = fb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: map_item_id,
+                        link_name: sym_contains,
+                    },
+                    args: vec![p_map, p_key],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                bool_ty,
+                OriginId(0),
+            );
+            fb.terminate(e, RTerm::Return(Some(hit)));
+            fb.finish()
+        };
+
+        let f_map_contains = {
+            let mut fb = FuncBuilder::new(
+                map_item_id,
+                test_sig(vec![ref_map_vec_u16, ref_slice_u16], bool_ty),
+            );
+            let e = FuncBuilder::ENTRY;
+            let _ = fb.param(ref_map_vec_u16, OriginId(0));
+            let _ = fb.param(ref_slice_u16, OriginId(0));
+            let c = fb.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                bool_ty,
+                OriginId(0),
+            );
+            fb.terminate(e, RTerm::Return(Some(c)));
+            fb.finish()
+        };
+
+        let interns_arc = Arc::new(interns);
+        let mk_fn_item = |name: &str, func: &Func, linkage: Linkage| -> LinkItem {
+            let fb = FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                semantic: BodySemantic::Ordinary,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            };
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(func.item))
+                .with_linkage(linkage.clone());
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Default,
+                synthesized: None,
+                jir: LinkJir::from_decoded(
+                    summary,
+                    Body::Function(fb),
+                    mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                    Arc::clone(&interns_arc),
+                ),
+            }
+        };
+        let mk_static_item = |name: &str, ty: TypeId| -> LinkItem {
+            let sb = StaticBody {
+                item: static_item_id,
+                ty,
+                init: ConstTree::Unit,
+                mutable: false,
+            };
+            let summary =
+                ItemSummary::synthetic_available(JsName::from(name), Some(static_item_id));
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Static,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Default,
+                synthesized: None,
+                jir: LinkJir::from_decoded(
+                    summary,
+                    Body::Static(sb),
+                    mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                    Arc::clone(&interns_arc),
+                ),
+            }
+        };
+
+        let root_name = JsName::from("root_fn");
+        let map_name = JsName::from("hashmap_vec_u16_contains_key");
+        let static_name = JsName::from("BASE64_VALUES");
+        let table = BTreeMap::from([
+            (
+                root_name.clone(),
+                mk_fn_item("root_fn", &f_root, Linkage::rooted(root_name.clone())),
+            ),
+            (
+                map_name.clone(),
+                mk_fn_item(
+                    "hashmap_vec_u16_contains_key",
+                    &f_map_contains,
+                    Linkage::internal(),
+                ),
+            ),
+            (
+                static_name.clone(),
+                mk_static_item("BASE64_VALUES", lazy_map_u16),
+            ),
+        ]);
+        let funcs: BTreeMap<JsName, Result<&Func, Decline>> = BTreeMap::from([
+            (root_name, Ok(&f_root)),
+            (map_name.clone(), Ok(&f_map_contains)),
+        ]);
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+        let storage = MapStorage::JsMap {
+            values: JsMapValueMode::BoxedSlot,
+            iter: JsMapIterMode::Live,
+        };
+        let mut repr = ReprOutcome::default();
+        repr.committed_map_configs
+            .insert(map_u16_u16, (storage, MapLowerConfig::default()));
+        repr.committed_map_configs
+            .insert(map_vec_u16, (storage, MapLowerConfig::default()));
+        repr.bodies.insert(
+            map_name,
+            NativeBody {
+                parameters: vec!["m".to_owned(), "k".to_owned()],
+                statements: Vec::new(),
+            },
+        );
+        let opts = Opts::default().with_optimized();
+
+        // 1. Committed `LazyLock<HashMap<u16, u16>>` static + `repr.bodies` `HashMap<Vec<u16>, usize>`
+        //    + unrelated raw-alloc component (`u16_pure_world1 == true`) MUST commit!
+        let mk_heap = |u16_pure_world1: bool| -> HeapPlan {
+            let mut heap = HeapPlan::default()
+                .with_native_vec(true)
+                .with_native_string(true)
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
+            heap.set_ptr_world(PtrWorldPlan {
+                components: IndexVec::from(vec![ComponentSummary {
+                    world: PtrWorldKind::MixedStraddling {
+                        needs_w2_guard: false,
+                        needs_blk_check: true,
+                    },
+                    byte_view: ComponentByteView::ProxyFreeElideScalar,
+                    may_be_raw_alloc: true,
+                    has_int_to_ptr: false,
+                    touches_raw_bytes: true,
+                    scalar_only_raw_alloc: false,
+                }]),
+                node_to_component: BTreeMap::new(),
+                item_summaries: BTreeMap::new(),
+                escaped_raw_byte_structs: BTreeSet::new(),
+                u16_pure_world1,
+                any_world2_linear: false,
+                opaque_component: PtrComponentId(0),
+                config: PtrWorldSolveConfig::from_modes(
+                    true,
+                    true,
+                    World2Mode::Off,
+                    ByteViewMode::ProxyFreeElideScalar,
+                    true,
+                    false,
+                ),
+            });
+            heap
+        };
+
+        let plan_ok =
+            compute_utf16_str_plan(&table, &funcs, &repr, &live, &mk_heap(true), false, &opts);
+        assert!(
+            plan_ok.enabled,
+            "committed native HashMap<u16, u16> static + repr.bodies HashMap<Vec<u16>, usize> + isolated raw alloc MUST commit to Utf16StrPlan"
+        );
+
+        // 2. Fail-closed: if `u16_pure_world1 == false` (connected raw alloc on u16), MUST decline.
+        let plan_raw_u16 =
+            compute_utf16_str_plan(&table, &funcs, &repr, &live, &mk_heap(false), false, &opts);
+        assert!(
+            !plan_raw_u16.enabled,
+            "connected raw alloc on u16 component MUST decline Utf16StrPlan"
+        );
+
+        // 3. Fail-closed: uncommitted fallback `HashMap<u16, u16>` in a static STILL holds dead
+        //    Rust `Vec<u16>` fields and MUST decline.
+        let mut repr_uncommitted = repr.clone();
+        repr_uncommitted.committed_map_configs.remove(&map_u16_u16);
+        let plan_uncommitted = compute_utf16_str_plan(
+            &table,
+            &funcs,
+            &repr_uncommitted,
+            &live,
+            &mk_heap(true),
+            false,
+            &opts,
+        );
+        assert!(
+            !plan_uncommitted.enabled,
+            "uncommitted fallback HashMap<u16, u16> static holding Vec<u16> fields MUST decline"
+        );
+
+        // 4. Fail-closed: committed `HashMap<Vec<u16>, usize>` directly in a static MUST decline.
+        let mut table_vec_static = table;
+        table_vec_static.insert(static_name, mk_static_item("BASE64_VALUES", map_vec_u16));
+        let plan_vec_static = compute_utf16_str_plan(
+            &table_vec_static,
+            &funcs,
+            &repr,
+            &live,
+            &mk_heap(true),
+            false,
+            &opts,
+        );
+        assert!(
+            !plan_vec_static.enabled,
+            "committed HashMap<Vec<u16>, usize> in a static MUST still fail closed"
         );
     }
 }

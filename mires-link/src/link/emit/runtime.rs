@@ -370,8 +370,10 @@ fn is_opaque_host_handle_desc(desc: &mires_object::jir::types::TypeDescriptor) -
 }
 
 /// Walks transparent wrappers step-by-step and returns `true` iff `ty` resolves to an opaque
-/// host handle without crossing `is_indirect`, a transparent union, or a non-opaque boundary kind
-/// such as `HostBox`, `HostHashMap`, or `HostHashSet` (whose `js.peeled` points to `HostHandle`).
+/// host handle (either one of the known opaque host `BoundaryKind`s or a direct non-indirect,
+/// non-transparent `PinnedBoundary::Host` handle) without crossing `is_indirect`, a transparent
+/// union, or a non-opaque boundary kind such as `HostBox`, `HostHashMap`, or `HostHashSet` (whose
+/// `js.peeled` points to `HostHandle`).
 fn is_opaque_host_handle(table: &TypeTable, mut ty: TypeId) -> bool {
     let mut seen = BTreeSet::new();
     while seen.insert(ty) {
@@ -386,6 +388,11 @@ fn is_opaque_host_handle(table: &TypeTable, mut ty: TypeId) -> bool {
         }
         if desc.boundary_kind() != BoundaryKind::None {
             return false;
+        }
+        if desc.boundary() == mires_object::jir::types::PinnedBoundary::Host
+            && desc.js.transparent.is_none()
+        {
+            return true;
         }
         if let TypeKind::Pattern(inner) = desc.kind {
             ty = inner;
@@ -420,13 +427,6 @@ fn is_box_sym_safe_scalar(table: &TypeTable, ty: TypeId) -> bool {
 
 fn is_pinned_host_error(table: &TypeTable, ty: TypeId) -> bool {
     is_opaque_host_handle(table, ty)
-        || table.get(ty).is_some_and(|d| {
-            !d.js.is_indirect
-                && !d.js.crosses_transparent_union
-                && d.boundary() == mires_object::jir::types::PinnedBoundary::Host
-                && d.boundary_kind() == BoundaryKind::None
-                && d.js.transparent.is_none()
-        })
 }
 
 fn option_non_zst_payload(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
@@ -995,20 +995,25 @@ fn checked_export_in_boundary_kind(
                 return Some(false);
             }
             let mut saw_none = false;
+            let mut saw_some = false;
             let mut some_ty = None;
             for variant in variants {
                 match interns.str(variant.name) {
                     Some("None") if variant.fields.is_empty() => saw_none = true,
+                    Some("Some") if variant.fields.is_empty() => saw_some = true,
                     Some("Some") if variant.fields.len() == 1 => {
+                        saw_some = true;
                         some_ty = Some(variant.fields[FieldIdx(0)].ty);
                     }
                     _ => return Some(false),
                 }
             }
-            let (true, Some(inner)) = (saw_none, some_ty) else {
+            if !saw_none || !saw_some {
                 return Some(false);
-            };
-            worklist.push(inner);
+            }
+            if let Some(inner) = some_ty {
+                worklist.push(inner);
+            }
             Some(true)
         }
         BoundaryKind::HostAny
@@ -1262,6 +1267,11 @@ fn is_box_sym_safe_wrapped_export_arg(
 /// primitive, opaque host handle, unwrapped `Result<safe, safe>`, or freshly marshaled JS value
 /// (never an internal Rust aggregate returned by identity).
 fn is_box_sym_safe_wrapped_export_return(interns: &crate::jir::Interns, ret_ty: TypeId) -> bool {
+    if is_box_sym_safe_scalar(&interns.types, ret_ty)
+        || is_opaque_host_handle(&interns.types, ret_ty)
+    {
+        return true;
+    }
     let sig = mires_object::jir::semantic::Signature {
         arguments: vec![ret_ty],
         result: ret_ty,
@@ -1316,7 +1326,11 @@ fn resolve_entry_boundary<'a>(
         let mut inner_matches = item
             .refs
             .iter()
-            .filter(|r| r.as_str().starts_with(&prefix))
+            .filter(|r| {
+                r.as_str()
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
+            })
             .filter_map(|r| lookup.get(r.as_str()).copied());
         let Some(inner) = inner_matches.next() else {
             box_sym_trace("missing_js_export_inner", item.name.as_str());
@@ -1356,7 +1370,11 @@ fn resolve_entry_boundary<'a>(
         let mut inner_matches = item
             .refs
             .iter()
-            .filter(|r| r.as_str().starts_with(&prefix))
+            .filter(|r| {
+                r.as_str()
+                    .strip_prefix(&prefix)
+                    .is_some_and(|suffix| matches!(suffix, "bstr" | "fstr" | "hstr"))
+            })
             .filter_map(|r| lookup.get(r.as_str()).copied())
             .filter(|cand| cand.kind == ItemKind::Fn);
         let Some(inner) = inner_matches.next() else {
@@ -1520,6 +1538,7 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                         is_box_sym_safe_scalar(types, ty)
                             || is_opaque_host_handle(types, ty)
                             || is_shared_str_ref_ty(types, ty)
+                            || is_box_sym_safe_host_ty(types, ty, HostTyPosition::PlainReturn, 0)
                     })
             }
             EntryBoundaryKind::Direct => {
@@ -2747,6 +2766,270 @@ mod box_sym_import_tests {
             ),
             BoxSymMode::NonEnumerable,
             "unsynthesized opaque JS import must stay fail-closed to NonEnumerable"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers pinned host handles, Option<()>, StrFacade, and wrapper prefix disambiguation in one unit test"
+    )]
+    fn direct_pinned_host_handle_and_wrapper_prefix_disambiguation_allow_fast_direct() {
+        let mut interns = Interns::new();
+        let t_u32 = TypeId(1);
+        let t_pinned_handle = TypeId(2);
+        let t_host_box = TypeId(3);
+        let t_opt_unit = TypeId(4);
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let handle_name = interns.intern_str("DomHandle");
+        let hb_name = interns.intern_str("HostBox");
+        let none_name = interns.intern_str("None");
+        let some_name = interns.intern_str("Some");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_pinned_handle,
+            name: Some(handle_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: handle_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_pinned_handle),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_host_box,
+            name: Some(hb_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: vec![t_u32],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                kind: AdtKind::Struct {
+                    name: hb_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostBox,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_host_box),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_opt_unit,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: none_name,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: some_name,
+                            fields: IndexVec::new(),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                shape: mires_object::jir::types::JsShape::Enum(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: true },
+                ),
+                ..JsFacts::plain(t_opt_unit)
+            },
+        });
+
+        let ext_sym = interns.intern_str("dom_op");
+        let mk_block_call = |arg_ty: TypeId, ret_ty: TypeId| mires_object::jir::semantic::Call {
+            callee: mires_object::jir::semantic::Callee::Runtime {
+                member: ext_sym,
+                sysroot: false,
+            },
+            arguments: vec![mires_object::jir::semantic::Operand {
+                kind: mires_object::jir::semantic::OperandKind::Copy(
+                    mires_object::jir::semantic::Place {
+                        local: mires_object::jir::semantic::LocalId(1),
+                        projection: Vec::new(),
+                        ty: arg_ty,
+                    },
+                ),
+                ty: arg_ty,
+            }],
+            destination: mires_object::jir::semantic::Place {
+                local: mires_object::jir::semantic::LocalId(0),
+                projection: Vec::new(),
+                ty: ret_ty,
+            },
+            target: None,
+            unwind: mires_object::jir::semantic::Unwind::Continue,
+            semantic: CallSemantic::Host(HostPayload::Block(mires_object::jir::interns::BytesId(
+                0,
+            ))),
+            track_caller: mires_object::jir::origin::CallerLocation::None,
+        };
+
+        assert!(
+            !host_call_may_expose_box_sym(
+                Some(&interns),
+                &mk_block_call(t_pinned_handle, t_pinned_handle),
+            ),
+            "direct opaque PinnedBoundary::Host handle must not expose _box_sym"
+        );
+        assert!(
+            host_call_may_expose_box_sym(Some(&interns), &mk_block_call(t_host_box, t_u32)),
+            "HostBox with PinnedBoundary::Host must still fail closed"
+        );
+        assert!(
+            is_box_sym_safe_checked_export_arg(&interns, t_opt_unit),
+            "checked #[js_export] Option<()> with 0-field Some must allow FastDirect"
+        );
+
+        let interns_arc = std::sync::Arc::new(interns);
+        let mk_fn = |name: &str, args: Vec<TypeId>, result: TypeId, semantic: BodySemantic| {
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 200,
+                    },
+                    instantiation: 0,
+                },
+                signature: Signature {
+                    arguments: args,
+                    result,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic,
+            });
+            let mut item = LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: crate::item::LinkJir::Synthesized,
+            };
+            item.jir = crate::item::LinkJir::from_decoded(
+                crate::jir::ItemSummary::synthetic_available(JsName::new(name.to_owned()), None),
+                body,
+                crate::jir::OriginTable::empty(handle_name),
+                std::sync::Arc::clone(&interns_arc),
+            );
+            item
+        };
+
+        let inner = mk_fn(
+            "api$rs",
+            vec![t_opt_unit],
+            t_pinned_handle,
+            BodySemantic::JsExport,
+        );
+        let sibling = mk_fn("api$rs_helper", vec![t_u32], t_u32, BodySemantic::Ordinary);
+        let wrapper = LinkItem {
+            name: JsName::new("api".to_owned()),
+            kind: ItemKind::Fn,
+            js: "function api(a){return api$rs(api$rs_helper(a));}\n".to_owned(),
+            refs: BTreeSet::from([
+                JsName::new("api$rs".to_owned()),
+                JsName::new("api$rs_helper".to_owned()),
+            ]),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(JsName::new("api".to_owned())),
+            debug_path: "api (js_export wrapper)".to_owned(),
+            crate_name: "generated".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::Synthesized,
+        };
+        let opts = Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+        let mut direct_entry = mk_fn(
+            "dom_entry",
+            vec![t_pinned_handle],
+            t_pinned_handle,
+            BodySemantic::Ordinary,
+        );
+        direct_entry.linkage = Linkage::exported(JsName::new("dom_entry".to_owned()));
+        assert_eq!(
+            select_box_sym_mode_with_prescan(
+                &opts,
+                1,
+                &[&direct_entry],
+                false,
+                None,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
+            BoxSymMode::FastDirect,
+            "direct entry taking/returning opaque PinnedBoundary::Host handle must allow FastDirect"
+        );
+        assert_eq!(
+            select_box_sym_mode_with_prescan(
+                &opts,
+                1,
+                &[&wrapper, &inner, &sibling],
+                false,
+                None,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
+            BoxSymMode::FastDirect,
+            "js_export wrapper referencing sibling `api$rs_helper` must resolve `api$rs` unambiguously and allow FastDirect"
         );
     }
 }

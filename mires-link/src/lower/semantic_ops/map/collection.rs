@@ -602,6 +602,42 @@ impl CollectionEmitter<'_, '_> {
         }
     }
 
+    fn values_reuse_slot(&self) -> bool {
+        self.proofs.tier2_values_reuse_slot
+            && !self.cfg.preserve_key
+            && self
+                .validated
+                .val
+                .is_some_and(|(_, v_desc)| !v_desc.js.is_indirect && !v_desc.layout.is_zst())
+    }
+
+    fn values_reuse_slot_init(&self) -> Expr {
+        if self.values.is_unboxed() {
+            ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
+        } else {
+            ptr::slot(jsast::null(), jsast::num(0))
+        }
+    }
+
+    fn emit_values_reuse_none_return(&self, e: &Expr, none: Expr) -> Vec<Stmt> {
+        let s = jsast::member(e.clone(), "$s");
+        let clear_stmt = if self.values.is_unboxed() {
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(ptr::slot_buf(s.clone()), jsast::num(0)),
+                jsast::undefined(),
+            )
+        } else {
+            jsast::assign_stmt(jsast::AssignTarget::member(s.clone(), "$b"), jsast::null())
+        };
+        vec![
+            jsast::if_(
+                jsast::binary(BinOp::StrictNe, s, jsast::null()),
+                vec![clear_stmt],
+            ),
+            jsast::ret(none),
+        ]
+    }
+
     fn validate_tier2_config(&self, op: MapOp) -> Result<(), SemanticDecline> {
         if matches!(self.validated.k_kind, KeyKind::IntPair64(_)) {
             return Err(SemanticDecline::WrongArgumentType(1));
@@ -615,11 +651,16 @@ impl CollectionEmitter<'_, '_> {
                         | KeyKind::OwnedU8Vec
                         | KeyKind::RcStr
                         | KeyKind::CowStr
+                        | KeyKind::SimpleTaggedEnum
                         | KeyKind::ThinRawPtr { .. }
                         | KeyKind::ObjIdRawPtr(_)
                 ),
                 NativeCollectionKind::StdHashSet => {
-                    !self.adaptive_str && self.validated.k_kind == KeyKind::OwnedString
+                    !self.adaptive_str
+                        && matches!(
+                            self.validated.k_kind,
+                            KeyKind::OwnedString | KeyKind::SimpleTaggedEnum
+                        )
                 }
                 NativeCollectionKind::HostHashMap => false,
             };
@@ -846,6 +887,14 @@ impl CollectionEmitter<'_, '_> {
         reason = "handles Set, JsMap, and AdaptiveStrMap cloning with optional preserve_key and unwind drop guards"
     )]
     fn emit_clone(&mut self, op: MapOp) -> Result<Vec<Stmt>, SemanticDecline> {
+        // User-defined enum keys (`StructuralEqEnum`) may still carry a custom `impl Clone` with
+        // observable side effects; fail closed until `K::clone` is proven bitwise-copy.
+        if matches!(
+            self.validated.k_kind,
+            KeyKind::FieldlessEnum | KeyKind::SimpleTaggedEnum
+        ) {
+            return Err(SemanticDecline::WrongArgumentType(0));
+        }
         let cx = self.cx;
         let (recv, recv_is_ident) = receiver_access(cx)?;
         let (map_ty, _) = collection_ty_from_sig(cx, op)?;
@@ -894,6 +943,14 @@ impl CollectionEmitter<'_, '_> {
             if self.adaptive_str {
                 let mut stmts = Vec::new();
                 let m = bind_receiver(recv, recv_is_ident, &mut stmts);
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(m.clone(), "size"),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::ret(emit_adaptive_new(true))],
+                ));
                 stmts.push(jsast::const_(
                     "$nd",
                     jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
@@ -1065,6 +1122,14 @@ impl CollectionEmitter<'_, '_> {
         if self.adaptive_str {
             let mut stmts = Vec::new();
             let m = bind_receiver(recv, recv_is_ident, &mut stmts);
+            stmts.push(jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(m.clone(), "size"),
+                    jsast::num(0),
+                ),
+                vec![jsast::ret(emit_adaptive_new(false))],
+            ));
             stmts.push(jsast::const_(
                 "$nd",
                 jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]),
@@ -1894,6 +1959,18 @@ impl CollectionEmitter<'_, '_> {
             }
         };
         let is_snapshot = self.iter.is_snapshot_for_op(self.kind, op);
+        let attach_reuse_slot = op == MapOp::Values && self.values_reuse_slot();
+        let reuse_slot_field = |map_ref: Expr| -> Expr {
+            jsast::cond(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(map_ref, "size"),
+                    jsast::num(0),
+                ),
+                jsast::null(),
+                self.values_reuse_slot_init(),
+            )
+        };
         if self.adaptive_str {
             let obj_fn = if self.is_set() {
                 "keys"
@@ -1913,16 +1990,17 @@ impl CollectionEmitter<'_, '_> {
                 let arr = jsast::cond(
                     jsast::binary(
                         BinOp::StrictEq,
-                        jsast::member(map_expr, "size"),
+                        jsast::member(map_expr.clone(), "size"),
                         jsast::num(0),
                     ),
                     jsast::array(vec![]),
                     dict_arr,
                 );
-                stmts.push(jsast::ret(jsast::object_of(vec![
-                    ("a", arr),
-                    ("i", jsast::num(0)),
-                ])));
+                let mut fields = vec![("a", arr), ("i", jsast::num(0))];
+                if attach_reuse_slot {
+                    fields.push(("$s", reuse_slot_field(map_expr)));
+                }
+                stmts.push(jsast::ret(jsast::object_of(fields)));
             } else {
                 let it = jsast::cond(
                     jsast::binary(
@@ -1933,10 +2011,11 @@ impl CollectionEmitter<'_, '_> {
                     jsast::null(),
                     jsast::method_call(dict_arr, "values", vec![]),
                 );
-                stmts.push(jsast::ret(jsast::object_of(vec![
-                    ("it", it),
-                    ("n", jsast::member(map_expr, "size")),
-                ])));
+                let mut fields = vec![("it", it), ("n", jsast::member(map_expr.clone(), "size"))];
+                if attach_reuse_slot {
+                    fields.push(("$s", reuse_slot_field(map_expr)));
+                }
+                stmts.push(jsast::ret(jsast::object_of(fields)));
             }
             return Ok(stmts);
         }
@@ -1951,13 +2030,14 @@ impl CollectionEmitter<'_, '_> {
                 jsast::method_call(
                     jsast::id("Array"),
                     "from",
-                    vec![jsast::method_call(map_expr, method, vec![])],
+                    vec![jsast::method_call(map_expr.clone(), method, vec![])],
                 ),
             );
-            stmts.push(jsast::ret(jsast::object_of(vec![
-                ("a", arr),
-                ("i", jsast::num(0)),
-            ])));
+            let mut fields = vec![("a", arr), ("i", jsast::num(0))];
+            if attach_reuse_slot {
+                fields.push(("$s", reuse_slot_field(map_expr)));
+            }
+            stmts.push(jsast::ret(jsast::object_of(fields)));
         } else {
             let it = jsast::cond(
                 jsast::binary(
@@ -1968,10 +2048,11 @@ impl CollectionEmitter<'_, '_> {
                 jsast::null(),
                 jsast::method_call(map_expr.clone(), method, vec![]),
             );
-            stmts.push(jsast::ret(jsast::object_of(vec![
-                ("it", it),
-                ("n", jsast::member(map_expr, "size")),
-            ])));
+            let mut fields = vec![("it", it), ("n", jsast::member(map_expr.clone(), "size"))];
+            if attach_reuse_slot {
+                fields.push(("$s", reuse_slot_field(map_expr)));
+            }
+            stmts.push(jsast::ret(jsast::object_of(fields)));
         }
         Ok(stmts)
     }
@@ -2541,22 +2622,36 @@ impl CollectionEmitter<'_, '_> {
                 if !self.iter.is_snapshot_for(family) {
                     return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
                 }
-                Ok(vec![jsast::ret(jsast::object_of(vec![
+                let mut fields = vec![
                     ("a", jsast::member(e.clone(), "a")),
-                    ("i", jsast::member(e, "i")),
-                ]))])
+                    ("i", jsast::member(e.clone(), "i")),
+                ];
+                if family == HashIterFamily::MapValues && self.values_reuse_slot() {
+                    fields.push((
+                        "$s",
+                        jsast::cond(
+                            jsast::binary(BinOp::StrictEq, jsast::member(e, "$s"), jsast::null()),
+                            jsast::null(),
+                            self.values_reuse_slot_init(),
+                        ),
+                    ));
+                }
+                Ok(vec![jsast::ret(jsast::object_of(fields))])
             }
             HashAuxOp::IterDefault(family) => {
+                let attach_reuse = family == HashIterFamily::MapValues && self.values_reuse_slot();
                 if self.iter.is_snapshot_for(family) {
-                    Ok(vec![jsast::ret(jsast::object_of(vec![
-                        ("a", jsast::array(vec![])),
-                        ("i", jsast::num(0)),
-                    ]))])
+                    let mut fields = vec![("a", jsast::array(vec![])), ("i", jsast::num(0))];
+                    if attach_reuse {
+                        fields.push(("$s", jsast::null()));
+                    }
+                    Ok(vec![jsast::ret(jsast::object_of(fields))])
                 } else {
-                    Ok(vec![jsast::ret(jsast::object_of(vec![
-                        ("it", jsast::null()),
-                        ("n", jsast::num(0)),
-                    ]))])
+                    let mut fields = vec![("it", jsast::null()), ("n", jsast::num(0))];
+                    if attach_reuse {
+                        fields.push(("$s", jsast::null()));
+                    }
+                    Ok(vec![jsast::ret(jsast::object_of(fields))])
                 }
             }
             _ => unreachable!("dispatched by emit_tier2_aux"),
@@ -2680,6 +2775,15 @@ impl CollectionEmitter<'_, '_> {
                 family,
                 HashIterFamily::HostKeys | HashIterFamily::MapKeys | HashIterFamily::SetIter
             );
+        let reuse_val_slot = family == HashIterFamily::MapValues && self.values_reuse_slot();
+        let none_branch = |e_ref: &Expr| -> Result<Vec<Stmt>, SemanticDecline> {
+            let none = none_expr(cx, none_idx)?;
+            if reuse_val_slot {
+                Ok(self.emit_values_reuse_none_return(e_ref, none))
+            } else {
+                Ok(vec![jsast::ret(none)])
+            }
+        };
         let raw_item = if is_snapshot {
             stmts.push(jsast::const_("$ni", jsast::member(e.clone(), "i")));
             stmts.push(jsast::const_("$na", jsast::member(e.clone(), "a")));
@@ -2689,7 +2793,7 @@ impl CollectionEmitter<'_, '_> {
                     jsast::id("$ni"),
                     jsast::member(jsast::id("$na"), "length"),
                 ),
-                vec![jsast::ret(none_expr(cx, none_idx)?)],
+                none_branch(&e)?,
             ));
             stmts.push(jsast::assign_stmt(
                 jsast::AssignTarget::member(e, "i"),
@@ -2711,7 +2815,7 @@ impl CollectionEmitter<'_, '_> {
                     jsast::member(e.clone(), "n"),
                     jsast::num(0),
                 ),
-                vec![jsast::ret(none_expr(cx, none_idx)?)],
+                none_branch(&e)?,
             ));
             stmts.push(jsast::const_(
                 "$nr",
@@ -2719,7 +2823,7 @@ impl CollectionEmitter<'_, '_> {
             ));
             stmts.push(jsast::if_(
                 jsast::member(jsast::id("$nr"), "done"),
-                vec![jsast::ret(none_expr(cx, none_idx)?)],
+                none_branch(&e)?,
             ));
             stmts.push(jsast::expr_stmt(jsast::compound_assign(
                 CompoundOp::Sub,
@@ -2930,7 +3034,30 @@ impl CollectionEmitter<'_, '_> {
                     tier2_key_ref(cx, raw_item, jsast::undefined(), validated, cfg)?
                 }
             }
-            HashIterFamily::MapValues | HashIterFamily::MapValuesMut => {
+            HashIterFamily::MapValues => {
+                let (_, v_desc) = validated.val.expect("checked above");
+                if self.values_reuse_slot() {
+                    stmts.push(jsast::const_("$ns", jsast::member(receiver(), "$s")));
+                    if values.is_unboxed() {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(
+                                ptr::slot_buf(jsast::id("$ns")),
+                                jsast::num(0),
+                            ),
+                            raw_item,
+                        ));
+                    } else {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member(jsast::id("$ns"), "$b"),
+                            raw_item,
+                        ));
+                    }
+                    jsast::id("$ns")
+                } else {
+                    tier2_val_ref(raw_item, v_desc, values, cfg)
+                }
+            }
+            HashIterFamily::MapValuesMut => {
                 let (_, v_desc) = validated.val.expect("checked above");
                 tier2_val_ref(raw_item, v_desc, values, cfg)
             }

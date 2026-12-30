@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires_jir_ssa::repr::{
-    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
@@ -58,6 +58,73 @@ pub(in super::super) enum FusedBeBytesRole {
     },
 }
 
+/// Proven inclusive two's-complement value interval `[min, max]` for a 64-bit SSA value,
+/// represented in `i128` so both full `i64` and full `u64` ranges fit without overflow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct I64Range {
+    pub(super) min: i128,
+    pub(super) max: i128,
+}
+
+/// Maximum exact consecutive IEEE-754 `f64` integer (`2^53 - 1`).
+pub(super) const MAX_SAFE_INT53: i128 = 9_007_199_254_740_991;
+
+impl I64Range {
+    #[inline]
+    pub(super) const fn exact(v: i128) -> Self {
+        Self { min: v, max: v }
+    }
+
+    #[inline]
+    pub(super) fn join(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// True iff every value in `[min, max]` fits in `0..=u32::MAX` (so `hi === 0`).
+    #[inline]
+    pub(super) const fn is_u32(self) -> bool {
+        self.min >= 0 && self.max <= u32::MAX as i128
+    }
+
+    /// True iff every value in `[min, max]` fits in `i32::MIN..=i32::MAX` (`hi === lo >> 31`).
+    #[inline]
+    pub(super) const fn is_i32(self) -> bool {
+        self.min >= i32::MIN as i128 && self.max <= i32::MAX as i128
+    }
+}
+
+/// Per-SSA-value cross-signedness 64-bit cast/transmute taint.
+///
+/// Tracks which specific 64-bit SSA values may hold a `BigInt` whose runtime sign differs from
+/// its Rust type's signedness (e.g. `(-1i64) as u64` producing `-1n` instead of `u64::MAX`), so
+/// unrelated `BigIntNative` comparisons in the same function keep direct `BigInt` comparisons.
+#[derive(Clone, Debug, Default)]
+pub(in super::super) struct CrossSignI64Taint {
+    pub values: IndexVec<ValueId, bool>,
+    pub any_tainted: bool,
+    /// When `any_tainted` is true, JS local/parameter names whose bound SSA values are ALL
+    /// untainted `BigIntNative` values and therefore safe for direct `BigInt` comparisons.
+    pub safe_bigint_names: BTreeSet<String>,
+}
+
+impl CrossSignI64Taint {
+    #[inline]
+    pub(super) fn is_tainted(&self, v: ValueId) -> bool {
+        self.any_tainted && self.values.get(v).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(super) fn is_safe_bigint_expr(&self, expr: &mires_jsast::jsast::Expr) -> bool {
+        if !self.any_tainted {
+            return true;
+        }
+        matches!(expr, mires_jsast::jsast::Expr::Ident(name) if self.safe_bigint_names.contains(name))
+    }
+}
+
 /// Consolidated per-function `i64`/`u64` SSA analyses built once when constructing [`super::super::JsCx`].
 #[derive(Clone, Debug, Default)]
 pub(in super::super) struct I64FuncAnalysis {
@@ -67,10 +134,19 @@ pub(in super::super) struct I64FuncAnalysis {
     pub fused_divrem: BTreeMap<ValueId, FusedDivRemRole>,
     pub fused_be_bytes: BTreeMap<ValueId, FusedBeBytesRole>,
     pub setfield_bases: BTreeSet<ValueId>,
-    /// True when the function contains a cross-signedness 64-bit cast/transmute/pointer-cast or
-    /// transparent union around `i64`/`u64`, so a `BigInt` value's runtime sign may differ from
-    /// its comparison type and direct `BigInt` comparisons must stay disabled.
-    pub has_cross_sign_i64_cast: bool,
+    /// Per-SSA-value cross-signedness 64-bit cast/transmute taint replacing the former
+    /// function-wide boolean gate on direct `BigInt` comparisons.
+    pub cross_sign_i64: CrossSignI64Taint,
+    /// Proven inclusive value ranges for 64-bit SSA values (used for 31-bit Smi and 53-bit
+    /// safe-int `f64` fast paths).
+    pub(super) value_ranges: IndexVec<ValueId, Option<I64Range>>,
+}
+
+impl I64FuncAnalysis {
+    #[inline]
+    pub(super) fn value_range(&self, v: ValueId) -> Option<I64Range> {
+        self.value_ranges.get(v).copied().flatten()
+    }
 }
 
 /// Precomputed per-function SSA use/def tables shared by the `i64_pair` analyses.
@@ -199,8 +275,12 @@ pub(in super::super) fn analyze_i64_function(inputs: &I64AnalysisInputs<'_>) -> 
         return I64FuncAnalysis::default();
     }
     let uses = FuncUseIndex::build(func);
-    let has_cross_sign_i64_cast = has_i64 && func_has_cross_sign_i64_cast(func, table);
-    let (pair_arrays, null_niche_i64, bigint_native, fused_divrem) = if has_i64 {
+    let mut cross_sign_i64 = if has_i64 {
+        compute_cross_sign_i64_taint(func, table, interns)
+    } else {
+        CrossSignI64Taint::default()
+    };
+    let (pair_arrays, null_niche_i64, bigint_native, fused_divrem, value_ranges) = if has_i64 {
         let pair_arrays = analyze_pair_arrays(func, plan, table, interns, defs, &uses);
         let null_niche_i64 = compute_null_niche_i64(func, plan, table, defs, &uses, &pair_arrays);
         let bigint_native = compute_bigint_native(&BigIntNativeCx {
@@ -216,16 +296,27 @@ pub(in super::super) fn analyze_i64_function(inputs: &I64AnalysisInputs<'_>) -> 
             null_niche_i64: &null_niche_i64,
             i128_limb_values,
             split_i64_fields,
-            has_cross_sign_i64_cast,
+            cross_sign_i64: &cross_sign_i64,
         });
+        if cross_sign_i64.any_tainted {
+            populate_safe_bigint_names(plan, &bigint_native, &mut cross_sign_i64);
+        }
         let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
-        (pair_arrays, null_niche_i64, bigint_native, fused_divrem)
+        let value_ranges = compute_i64_value_ranges(func, table);
+        (
+            pair_arrays,
+            null_niche_i64,
+            bigint_native,
+            fused_divrem,
+            value_ranges,
+        )
     } else {
         (
             PairArrayAnalysis::default(),
             NullNicheI64Analysis::default(),
             IndexVec::new(),
             BTreeMap::new(),
+            IndexVec::new(),
         )
     };
     let fused_be_bytes = if has_bswap {
@@ -240,31 +331,90 @@ pub(in super::super) fn analyze_i64_function(inputs: &I64AnalysisInputs<'_>) -> 
         fused_divrem,
         fused_be_bytes,
         setfield_bases: uses.setfield_bases,
-        has_cross_sign_i64_cast,
+        cross_sign_i64,
+        value_ranges,
     }
 }
 
-fn func_has_cross_sign_i64_cast(func: &Func, table: &TypeTable) -> bool {
-    if func
-        .values
-        .iter()
-        .any(|v| is_i64(table, v.ty) && table.crosses_transparent_union(v.ty))
-        || func
-            .cells
-            .iter()
-            .any(|c| is_i64(table, c.ty) && table.crosses_transparent_union(c.ty))
-    {
-        return true;
+fn populate_safe_bigint_names(
+    plan: &Plan,
+    bigint_native: &IndexVec<ValueId, bool>,
+    taint: &mut CrossSignI64Taint,
+) {
+    let mut poisoned_names: BTreeSet<&str> = BTreeSet::new();
+    let mut candidate_names: BTreeSet<&str> = BTreeSet::new();
+    for (&v, name) in &plan.names {
+        if taint.values.get(v).copied().unwrap_or(false)
+            || !bigint_native.get(v).copied().unwrap_or(false)
+        {
+            poisoned_names.insert(name.as_str());
+        } else {
+            candidate_names.insert(name.as_str());
+        }
     }
+    for name in candidate_names {
+        if !poisoned_names.contains(name) {
+            taint.safe_bigint_names.insert(name.to_owned());
+        }
+    }
+}
+
+struct CrossSignTaintSeeds {
+    values: IndexVec<ValueId, bool>,
+    cells: IndexVec<CellId, bool>,
+    cell_addr_taken: IndexVec<CellId, bool>,
+    any_tainted: bool,
+    heap_tainted: bool,
+}
+
+fn seed_cross_sign_i64_taint(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> CrossSignTaintSeeds {
+    let mut values: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+    let mut cells: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
+    let mut cell_addr_taken: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
+    let mut any_tainted = false;
+    let mut heap_tainted = false;
+
+    for (vid, v) in func.values.iter_enumerated() {
+        if is_i64(table, v.ty) && table.crosses_transparent_union(v.ty) {
+            values[vid] = true;
+            any_tainted = true;
+            heap_tainted = true;
+        }
+    }
+    for (cid, c) in func.cells.iter_enumerated() {
+        if is_i64(table, c.ty) && table.crosses_transparent_union(c.ty) {
+            cells[cid] = true;
+            any_tainted = true;
+            heap_tainted = true;
+        }
+    }
+
     for block in &func.blocks {
         for op in block.all_ops() {
-            if let OpKind::Cast { kind, from, to, .. } = &op.kind {
-                match kind {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    cell_addr_taken[*c] = true;
+                }
+                OpKind::Cast { kind, from, to, .. } => match kind {
                     CastKind::IntToInt | CastKind::Transmute => {
                         if is_i64(table, *to)
                             && i64_signedness(table, *from) != i64_signedness(table, *to)
                         {
-                            return true;
+                            if let Some(res) = op.result {
+                                values[res] = true;
+                            }
+                            any_tainted = true;
                         }
                         if let Some(to_pt) = value::pointee_of(table, *to) {
                             if is_i64(table, to_pt)
@@ -272,7 +422,11 @@ fn func_has_cross_sign_i64_cast(func: &Func, table: &TypeTable) -> bool {
                                     .and_then(|p| i64_signedness(table, p))
                                     != i64_signedness(table, to_pt)
                             {
-                                return true;
+                                if let Some(res) = op.result {
+                                    values[res] = true;
+                                }
+                                any_tainted = true;
+                                heap_tainted = true;
                             }
                         }
                     }
@@ -283,16 +437,442 @@ fn func_has_cross_sign_i64_cast(func: &Func, table: &TypeTable) -> bool {
                                     .and_then(|p| i64_signedness(table, p))
                                     != i64_signedness(table, to_pt)
                             {
-                                return true;
+                                if let Some(res) = op.result {
+                                    values[res] = true;
+                                }
+                                any_tainted = true;
+                                heap_tainted = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 1
+                        && matches!(
+                            interns.str(*name),
+                            Some("transmute" | "transmute_unchecked")
+                        ) =>
+                {
+                    if let Some(res) = op.result {
+                        let from = func.values[args[0]].ty;
+                        let to = func.values[res].ty;
+                        if is_i64(table, to)
+                            && i64_signedness(table, from) != i64_signedness(table, to)
+                        {
+                            values[res] = true;
+                            any_tainted = true;
+                        }
+                        if let Some(to_pt) = value::pointee_of(table, to) {
+                            if is_i64(table, to_pt)
+                                && value::pointee_of(table, from)
+                                    .and_then(|p| i64_signedness(table, p))
+                                    != i64_signedness(table, to_pt)
+                            {
+                                values[res] = true;
+                                any_tainted = true;
+                                heap_tainted = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    CrossSignTaintSeeds {
+        values,
+        cells,
+        cell_addr_taken,
+        any_tainted,
+        heap_tainted,
+    }
+}
+
+/// Computes per-SSA-value cross-signedness 64-bit taint across casts, transmutes, pointer casts,
+/// transparent unions, cells, heap writes, and CFG block parameters.
+fn compute_cross_sign_i64_taint(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> CrossSignI64Taint {
+    if func.values.is_empty() {
+        return CrossSignI64Taint::default();
+    }
+
+    let CrossSignTaintSeeds {
+        mut values,
+        mut cells,
+        cell_addr_taken,
+        any_tainted,
+        mut heap_tainted,
+    } = seed_cross_sign_i64_taint(func, table, interns);
+
+    if !any_tainted {
+        return CrossSignI64Taint::default();
+    }
+
+    // Propagate taint forward across SSA def-use, cells, heap writes, and CFG block params.
+    loop {
+        let mut changed = false;
+        if heap_tainted {
+            for cid in func.cells.indices() {
+                if cell_addr_taken[cid] && !cells[cid] {
+                    cells[cid] = true;
+                    changed = true;
+                }
+            }
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    }
+                    | OpKind::Field { base: src, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Value(src),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(src),
+                        ..
+                    } => {
+                        if values[*src] {
+                            if let Some(res) = op.result {
+                                if !values[res] {
+                                    values[res] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Aggregate { fields, .. } => {
+                        if fields.iter().any(|&f| values[f]) {
+                            if let Some(res) = op.result {
+                                if !values[res] {
+                                    values[res] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Repeat { v, .. } => {
+                        if values[*v] {
+                            if let Some(res) = op.result {
+                                if !values[res] {
+                                    values[res] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::CellStore { cell, v } => {
+                        if values[*v] && !cells[*cell] {
+                            cells[*cell] = true;
+                            changed = true;
+                        }
+                    }
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        if cells[*c] {
+                            if let Some(res) = op.result {
+                                if !values[res] {
+                                    values[res] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::StoreThrough { v, .. } | OpKind::SetField { v, .. } => {
+                        if values[*v] && !heap_tainted {
+                            heap_tainted = true;
+                            changed = true;
+                        }
+                    }
+                    OpKind::Deref(ptr) => {
+                        if let Some(res) = op.result {
+                            if (values[*ptr]
+                                || (heap_tainted && is_i64(table, func.values[res].ty)))
+                                && !values[res]
+                            {
+                                values[res] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                    OpKind::Call { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::SpillRead(_)
+                        if heap_tainted =>
+                    {
+                        if let Some(res) = op.result {
+                            if is_i64(table, func.values[res].ty) && !values[res] {
+                                values[res] = true;
+                                changed = true;
                             }
                         }
                     }
                     _ => {}
                 }
             }
+            for (target, args) in block.term.edges() {
+                let target_params = &func.blocks[target].params;
+                for (pos, &arg) in args.iter().enumerate() {
+                    if values[arg] {
+                        if let Some(&param) = target_params.get(pos) {
+                            if !values[param] {
+                                values[param] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
-    false
+
+    CrossSignI64Taint {
+        values,
+        any_tainted,
+        safe_bigint_names: BTreeSet::new(),
+    }
+}
+
+/// Computes sound inclusive value intervals `[min, max]` for 64-bit SSA values from constants,
+/// widening integer casts (`u8/u16/u32/i8/i16/i32/bool -> i64/u64`), non-negative bitmasks,
+/// constant right shifts, unsigned remainders, and non-overflowing arithmetic.
+///
+/// Fails closed (`None`) on unknown inputs, loop-carried backedges, or potential 64-bit wraparound.
+fn compute_i64_value_ranges(func: &Func, table: &TypeTable) -> IndexVec<ValueId, Option<I64Range>> {
+    let n = func.values.len();
+    if n == 0 {
+        return IndexVec::new();
+    }
+    let mut ranges: IndexVec<ValueId, Option<I64Range>> = IndexVec::from_elem(None, n);
+    let mut incoming: Vec<Vec<&[ValueId]>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            if let Some(slot) = incoming.get_mut(target.0 as usize) {
+                slot.push(args);
+            }
+        }
+    }
+
+    let type_bounds = |signed: bool| -> (i128, i128) {
+        if signed {
+            (i128::from(i64::MIN), i128::from(i64::MAX))
+        } else {
+            (0, i128::from(u64::MAX))
+        }
+    };
+
+    // Single forward pass over blocks (plus one follow-up pass for non-loop merge joins in
+    // non-topological block order). Because `ranges` only fills `None -> Some` when ALL
+    // predecessors of a `BlockParam` already have `Some`, loop-carried phis with an unknown
+    // backedge remain `None` (strictly sound without optimistic narrowing).
+    for _pass in 0..2 {
+        let mut changed = false;
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if bi.0 > 0 {
+                let preds = &incoming[bi.0 as usize];
+                if !preds.is_empty() {
+                    for (pos, &param) in block.params.iter().enumerate() {
+                        if ranges[param].is_some() || !is_i64(table, func.values[param].ty) {
+                            continue;
+                        }
+                        let mut joined: Option<I64Range> = None;
+                        let mut all_known = true;
+                        for args in preds {
+                            let Some(r) = args.get(pos).and_then(|&a| ranges[a]) else {
+                                all_known = false;
+                                break;
+                            };
+                            joined = Some(match joined {
+                                Some(cur) => cur.join(r),
+                                None => r,
+                            });
+                        }
+                        if all_known {
+                            if let Some(r) = joined {
+                                ranges[param] = Some(r);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if ranges[res].is_some() {
+                    continue;
+                }
+                let res_ty = func.values[res].ty;
+                let Some(res_signed) = i64_signedness(table, res_ty) else {
+                    continue;
+                };
+                let (ty_min, ty_max) = type_bounds(res_signed);
+                let computed = match &op.kind {
+                    OpKind::Const(ConstTree::Scalar {
+                        bits,
+                        width: mires_object::jir::types::IntWidth::W64,
+                    }) => {
+                        let v = if res_signed {
+                            i128::from(*bits as i64)
+                        } else {
+                            i128::from(*bits as u64)
+                        };
+                        Some(I64Range::exact(v))
+                    }
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } if i64_signedness(table, func.values[*src].ty) == Some(res_signed) => {
+                        ranges[*src]
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        from,
+                        ..
+                    } => {
+                        let from_peeled = table.peeled(*from);
+                        if matches!(
+                            table.get(from_peeled).map(|d| &d.kind),
+                            Some(TypeKind::Bool)
+                        ) {
+                            Some(I64Range { min: 0, max: 1 })
+                        } else if let Some((from_signed, from_bits)) = table.int_info(*from) {
+                            if from_bits <= 32 {
+                                if !from_signed {
+                                    Some(I64Range {
+                                        min: 0,
+                                        max: (1i128 << from_bits) - 1,
+                                    })
+                                } else if res_signed {
+                                    let half = 1i128 << (from_bits - 1);
+                                    Some(I64Range {
+                                        min: -half,
+                                        max: half - 1,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    OpKind::Binary {
+                        op: bin, l, r, ty, ..
+                    } if i64_signedness(table, *ty) == Some(res_signed) => {
+                        let lr = ranges[*l];
+                        let rr = ranges[*r];
+                        match bin {
+                            BinaryOp::BitAnd => {
+                                let nonneg_max = |opt: Option<I64Range>| {
+                                    opt.filter(|x| x.min >= 0).map(|x| x.max)
+                                };
+                                match (nonneg_max(lr), nonneg_max(rr)) {
+                                    (Some(a), Some(b)) => Some(I64Range {
+                                        min: 0,
+                                        max: a.min(b),
+                                    }),
+                                    (Some(m), None) | (None, Some(m)) => {
+                                        Some(I64Range { min: 0, max: m })
+                                    }
+                                    (None, None) => None,
+                                }
+                            }
+                            BinaryOp::Shr if !res_signed => {
+                                if let Some(rr_exact) =
+                                    rr.filter(|x| x.min == x.max && (0..64).contains(&x.min))
+                                {
+                                    let sh = rr_exact.min as u32;
+                                    let hi = lr
+                                        .filter(|x| x.min >= 0)
+                                        .map_or(u64::MAX as i128, |x| x.max)
+                                        >> sh;
+                                    let lo = lr.filter(|x| x.min >= 0).map_or(0, |x| x.min >> sh);
+                                    Some(I64Range { min: lo, max: hi })
+                                } else {
+                                    None
+                                }
+                            }
+                            BinaryOp::Rem if !res_signed => rr
+                                .filter(|x| x.min == x.max && x.min >= 1)
+                                .map(|c| I64Range {
+                                    min: 0,
+                                    max: c.max - 1,
+                                }),
+                            BinaryOp::Div if !res_signed => {
+                                rr.filter(|x| x.min == x.max && x.min >= 1).map(|c| {
+                                    let l_min = lr.map_or(0, |x| x.min.max(0));
+                                    let l_max = lr.map_or(u64::MAX as i128, |x| x.max);
+                                    I64Range {
+                                        min: l_min / c.max,
+                                        max: l_max / c.max,
+                                    }
+                                })
+                            }
+                            BinaryOp::Add => lr.zip(rr).and_then(|(a, b)| {
+                                let lo = a.min.checked_add(b.min)?;
+                                let hi = a.max.checked_add(b.max)?;
+                                (lo >= ty_min && hi <= ty_max)
+                                    .then_some(I64Range { min: lo, max: hi })
+                            }),
+                            BinaryOp::Sub => lr.zip(rr).and_then(|(a, b)| {
+                                let lo = a.min.checked_sub(b.max)?;
+                                let hi = a.max.checked_sub(b.min)?;
+                                (lo >= ty_min && hi <= ty_max)
+                                    .then_some(I64Range { min: lo, max: hi })
+                            }),
+                            BinaryOp::Mul => lr.zip(rr).and_then(|(a, b)| {
+                                let c0 = a.min.checked_mul(b.min)?;
+                                let c1 = a.min.checked_mul(b.max)?;
+                                let c2 = a.max.checked_mul(b.min)?;
+                                let c3 = a.max.checked_mul(b.max)?;
+                                let lo = c0.min(c1).min(c2).min(c3);
+                                let hi = c0.max(c1).max(c2).max(c3);
+                                (lo >= ty_min && hi <= ty_max)
+                                    .then_some(I64Range { min: lo, max: hi })
+                            }),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(r) = computed {
+                    ranges[res] = Some(r);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ranges
 }
 
 fn is_scalar_i64_const(
@@ -340,7 +920,7 @@ struct BigIntNativeCx<'a> {
     null_niche_i64: &'a NullNicheI64Analysis,
     i128_limb_values: Option<&'a IndexVec<ValueId, bool>>,
     split_i64_fields: &'a BTreeSet<(TypeId, u32)>,
-    has_cross_sign_i64_cast: bool,
+    cross_sign_i64: &'a CrossSignI64Taint,
 }
 
 fn is_split_i64_view_ptr(
@@ -715,7 +1295,8 @@ fn bigint_native_op_consumer_ok(
             ty,
             l,
             r,
-        } if !cx.has_cross_sign_i64_cast
+        } if !cx.cross_sign_i64.is_tainted(*l)
+            && !cx.cross_sign_i64.is_tainted(*r)
             && i64_signedness(table, *ty).is_some()
             && !cx.plan.inline.contains(&u) =>
         {

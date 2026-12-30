@@ -599,6 +599,36 @@ impl<'a> JsCx<'a> {
         result_ty: TypeId,
     ) -> Res<Expr> {
         let table = self.table;
+        if variant.is_none() && self.state.has_special_values() {
+            if let Some((pair, ovf)) = self.state.i64_overflow(base) {
+                return match field {
+                    0 => {
+                        let signed = super::super::i64_pair::i64_signedness(table, result_ty)
+                            .unwrap_or(false);
+                        Ok(pair.clone().into_bigint(signed).into_expr())
+                    }
+                    1 => Ok(ovf.clone()),
+                    _ => Err(decline(
+                        OpClass::Place,
+                        format!("field {field} of an i64 overflow pair"),
+                    )),
+                };
+            }
+            if let Some((limbs, ovf)) = self.state.i128_overflow(base) {
+                return match field {
+                    0 => {
+                        let signed = super::super::i128_limbs::i128_signedness(table, result_ty)
+                            .unwrap_or(false);
+                        Ok(limbs.clone().into_bigint(signed).into_expr())
+                    }
+                    1 => Ok(ovf.clone()),
+                    _ => Err(decline(
+                        OpClass::Place,
+                        format!("field {field} of an i128 overflow pair"),
+                    )),
+                };
+            }
+        }
         if !self.carried_pairs.is_empty() {
             if let Some(&pair) = self.carried_pairs.get(&base) {
                 return self.carried_pair_field(pair, base, field);

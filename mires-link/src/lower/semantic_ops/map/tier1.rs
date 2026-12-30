@@ -372,6 +372,9 @@ pub(super) fn emit_tier1_op(
             Ok(stmts)
         }
         MapOp::Clone => {
+            if matches!(validated.k_kind, KeyKind::FieldlessEnum) {
+                return Err(SemanticDecline::WrongArgumentType(0));
+            }
             let (recv, recv_is_ident) = receiver_access(cx)?;
             let (map_ty, _) = collection_ty_from_sig(cx, op)?;
             if cx.table.peeled(cx.sig.result) != cx.table.peeled(map_ty) {
@@ -2340,6 +2343,9 @@ pub(super) fn emit_tier1_i64_op(
             Ok(stmts)
         }
         MapOp::Clone => {
+            if matches!(validated.k_kind, KeyKind::FieldlessEnum) {
+                return Err(SemanticDecline::WrongArgumentType(0));
+            }
             let (recv, recv_is_ident) = receiver_access(cx)?;
             let (map_ty, _) = collection_ty_from_sig(cx, op)?;
             if cx.table.peeled(cx.sig.result) != cx.table.peeled(map_ty) {
@@ -3186,7 +3192,7 @@ pub(super) fn emit_tier1_i64_aux_op(
             ("n", jsast::member(e, "n")),
         ]))]),
         HashAuxOp::IterDefault(_) => Ok(vec![jsast::ret(jsast::object_of(vec![
-            ("m", emit_i64_table_object(val, jsast::num(8))),
+            ("m", jsast::null()),
             ("i", jsast::num(0)),
             ("n", jsast::num(0)),
         ]))]),

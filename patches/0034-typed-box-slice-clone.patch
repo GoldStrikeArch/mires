@@ -1,0 +1,109 @@
+mires: specialize Global Box<[T]>/Box<str> clone and route Box drop guard through ManagedDealloc.
+
+Patch 0018 already routed `From<&[T]> for Box<[T]>`, `From<&str> for Box<str>`,
+`Box::new_uninit_slice`, `Box::new_zeroed_slice`, and `Box::try_new_*_slice` through
+`Vec`/`String`/`RawVec`/`ManagedAlloc`, but:
+- `Clone for Box<[T], A>` and `Clone for Box<str, A>` still called `slice::to_vec_in`
+  even when `A = Global`, bypassing `StandardOperation::SliceToVec` / `mires_str_from_str`
+  and falling into `v.as_mut_ptr()` + `copy_nonoverlapping`. Specialize both for `Global`
+  using private `ManagedBoxSliceClone` / `ManagedBoxStrClone` helper traits (matching
+  `ManagedBoxClone` from 0018) while keeping custom allocators on `to_vec_in`.
+- `From<&[T]> for Box<[T]>` calls `slice.to_vec().into_boxed_slice()` directly.
+- `Box::try_clone_from_ref_in`'s unwind `DeallocDropGuard` routes deallocation through
+  `ManagedDealloc::deallocate_managed`.
+
+--- a/library/alloc/src/boxed.rs
++++ b/library/alloc/src/boxed.rs
+@@ -975,7 +975,7 @@ impl<T: ?Sized + CloneToUninit, A: Allocator> Box<T, A> {
+                 let &mut DeallocDropGuard(layout, alloc, ptr) = self;
+                 // SAFETY: `ptr` was allocated by `*alloc` with layout `layout`
+                 unsafe {
+-                    alloc.deallocate(ptr, layout);
++                    crate::alloc::ManagedDealloc::deallocate_managed(alloc, ptr, layout);
+                 }
+             }
+         }
+@@ -2323,12 +2323,57 @@ impl<T: Clone, A: Allocator + Clone> Clone for Box<T, A> {
+     }
+ }
+ 
++#[cfg(not(no_global_oom_handling))]
++trait ManagedBoxSliceClone<T: Clone>: Allocator + Clone + Sized {
++    fn clone_box_slice(slf: &Box<[T], Self>) -> Box<[T], Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: Clone, A: Allocator + Clone> ManagedBoxSliceClone<T> for A {
++    #[inline]
++    default fn clone_box_slice(slf: &Box<[T], Self>) -> Box<[T], Self> {
++        let alloc = Box::allocator(slf).clone();
++        slf.to_vec_in(alloc).into_boxed_slice()
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<T: Clone> ManagedBoxSliceClone<T> for Global {
++    #[inline]
++    fn clone_box_slice(slf: &Box<[T], Self>) -> Box<[T], Self> {
++        (**slf).to_vec().into_boxed_slice()
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++trait ManagedBoxStrClone: Allocator + Clone + Sized {
++    fn clone_box_str(slf: &Box<str, Self>) -> Box<str, Self>;
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl<A: Allocator + Clone> ManagedBoxStrClone for A {
++    #[inline]
++    default fn clone_box_str(slf: &Box<str, Self>) -> Box<str, Self> {
++        let buf = slf.as_bytes().to_vec_in(slf.1.clone()).into_boxed_slice();
++        // SAFETY: We know the [u8] is a valid str.
++        unsafe { from_boxed_utf8_unchecked_in(buf) }
++    }
++}
++
++#[cfg(not(no_global_oom_handling))]
++impl ManagedBoxStrClone for Global {
++    #[inline]
++    fn clone_box_str(slf: &Box<str, Self>) -> Box<str, Self> {
++        crate::string::String::from(&**slf).into_boxed_str()
++    }
++}
++
+ #[cfg(not(no_global_oom_handling))]
+ #[stable(feature = "box_slice_clone", since = "1.3.0")]
+ impl<T: Clone, A: Allocator + Clone> Clone for Box<[T], A> {
++    #[inline]
+     fn clone(&self) -> Self {
+-        let alloc = Box::allocator(self).clone();
+-        self.to_vec_in(alloc).into_boxed_slice()
++        <A as ManagedBoxSliceClone<T>>::clone_box_slice(self)
+     }
+ 
+     /// Copies `source`'s contents into `self` without creating a new allocation,
+@@ -2361,10 +2406,9 @@ impl<T: Clone, A: Allocator + Clone> Clone for Box<[T], A> {
+ #[cfg(not(no_global_oom_handling))]
+ #[stable(feature = "box_slice_clone", since = "1.3.0")]
+ impl<A: Allocator + Clone> Clone for Box<str, A> {
++    #[inline]
+     fn clone(&self) -> Self {
+-        let buf = self.as_bytes().to_vec_in(self.1.clone()).into_boxed_slice();
+-        // SAFETY: We know the [u8] is a valid str.
+-        unsafe { from_boxed_utf8_unchecked_in(buf) }
++        <A as ManagedBoxStrClone>::clone_box_str(self)
+     }
+ }
+ 
+--- a/library/alloc/src/boxed/convert.rs
++++ b/library/alloc/src/boxed/convert.rs
+@@ -73,7 +73,7 @@ impl<T: Clone> From<&[T]> for Box<[T]> {
+     /// ```
+     #[inline]
+     fn from(slice: &[T]) -> Box<[T]> {
+-        Vec::from(slice).into_boxed_slice()
++        slice.to_vec().into_boxed_slice()
+     }
+ }
+ 

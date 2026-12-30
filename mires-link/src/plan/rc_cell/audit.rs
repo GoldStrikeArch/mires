@@ -8853,7 +8853,7 @@ pub(crate) fn func_returns_never(func: &Func, types: &TypeTable) -> bool {
 
 /// Computes blocks reachable from `RBlockId(0)` along CFG terminator edges so dead/unreachable
 /// post-inlining blocks do not contribute phantom references or false disqualifications.
-fn cfg_reachable_blocks(func: &Func) -> Vec<bool> {
+pub(super) fn cfg_reachable_blocks(func: &Func) -> Vec<bool> {
     let n = func.blocks.len();
     let mut live = vec![false; n];
     if n == 0 {
@@ -12928,6 +12928,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                     | RcOpKind::PtrEq
                     | RcOpKind::AsPtr
                     | RcOpKind::StrongCount
+                    | RcOpKind::WeakCount
                     | RcOpKind::GetMut
                     | RcOpKind::MakeMut
                     | RcOpKind::TryUnwrap => {}
@@ -13610,6 +13611,7 @@ pub(super) struct RcCellAuditCx<'a> {
     pub(super) has_custom_panic_hook: bool,
     pub(super) view: ActivePlanView<'a>,
     pub(super) rc_counted_drop_is_noop: &'a BTreeSet<TypeId>,
+    pub(super) constructed_weaks: &'a super::discover::ConstructedWeaks,
     pub(super) effects: &'a CallEffects,
     pub(super) vtable_idx: &'a CellVtableIndex,
     pub(super) fn_ptr_idx: &'a CellFnPtrIndex,
@@ -14458,21 +14460,22 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 {
                     // Coupled `rcfree` `Rc<[T; N]> -> Rc<[T]>` (`Arc` likewise): allow ONLY when
                     // BOTH `from` and `to` are active `RcTier::Free` (never `Counted`), share the
-                    // same `Rc`/`Arc` container, neither side observes `Rc::ptr_eq`/`RcSameAlloc`
-                    // (since coercing two clones of `Rc<[T; N]>` allocates two distinct `{ $b, $o,
-                    // $l }` fat-slice wrappers while `Rc<[T]>::ptr_eq` uses strict `===`), `from`
-                    // is a non-empty non-ZST indirect array (`Sized { indirect: true, zst: false }`,
-                    // so `RcNew` stores the backing JS array directly), and `to` is a non-ZST,
-                    // non-`utf16_str` fat slice (`{ $b, $o, $l }`). If EITHER side is not active
-                    // `RcTier::Free` (or drops out on any fixpoint iteration), disqualify BOTH
-                    // outer `Rc`s while keeping inner `Rc<str>` / `RefCell` fields inside `T`
-                    // eligible (`a == b` identically).
-                    let array_slice_has_ptr_eq =
+                    // same `Rc`/`Arc` container, `from` does not observe `Rc::ptr_eq`/`RcSameAlloc`
+                    // (`to`'s `Rc<[T]>::ptr_eq` compares `ta === tb || (ta.$l > 0 && ta.$b === tb.$b
+                    // && ta.$o === tb.$o && ta.$l === tb.$l)` so separately coerced clones of the
+                    // same non-empty `Rc<[T; N]>` compare equal while distinct empty/non-empty
+                    // allocations compare unequal), `from` is a non-empty non-ZST indirect array
+                    // (`Sized { indirect: true, zst: false }`, so `RcNew` stores a unique backing
+                    // JS array directly), and `to` is a non-ZST, non-`utf16_str` fat slice
+                    // (`{ $b, $o, $l }`). If EITHER side is not active `RcTier::Free` (or drops
+                    // out on any fixpoint iteration), disqualify BOTH outer `Rc`s while keeping
+                    // inner `Rc<str>` / `RefCell` fields inside `T` eligible (`a == b` identically).
+                    let from_array_has_ptr_eq =
                         view.discovery.supported_rc_items.values().any(|info| {
-                            (info.rc_ty == from || info.rc_ty == to)
+                            info.rc_ty == from
                                 && matches!(info.op, RcOpKind::PtrEq | RcOpKind::SameAlloc)
                         });
-                    let coupled_rcfree_array_slice = !array_slice_has_ptr_eq
+                    let coupled_rcfree_array_slice = !from_array_has_ptr_eq
                         && view.active_rc.contains(&from)
                         && view.active_rc.contains(&to)
                         && view
@@ -15055,6 +15058,18 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     self.disq.rc.insert(h);
                 }
                 if crate::analysis::heap::is_global_weak_ty(types, h) {
+                    // When no `Weak<T, Global>` (or coerced subtype) can ever be constructed in
+                    // `reachable`, any dead `NativeWeakDrop` call is unreachable at runtime and
+                    // must not disqualify `Rc<T>` / `Arc<T>` from `rcfree`.
+                    if std_op == StandardOperation::NativeWeakDrop
+                        && !self.cx.constructed_weaks.is_weak_constructed(
+                            types,
+                            h,
+                            self.cx.heap.std_crate_ids(),
+                        )
+                    {
+                        return;
+                    }
                     if let Some((pt, _)) =
                         crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
                             types,

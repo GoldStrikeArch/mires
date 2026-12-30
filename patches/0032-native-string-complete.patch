@@ -1,0 +1,369 @@
+mires: eliminate remaining safe String::vec internal-field cliffs in alloc::string.
+
+Several safe `String` methods still touched `self.vec`, `self.as_mut_vec()`, or
+`String { vec: ... }` directly, triggering `func_uses_string_internals` and disabling
+native `String` lowering program-wide:
+- `String::Drain::drop`: route through `mires_str_replace_slice(s, start, end, "")`
+  (preserving `mem::forget(drain)` leak safety).
+- `String::retain`: safe `String` rebuild with `CommitOnDrop` guard (zero allocation
+  when all chars are retained or only a suffix is removed; exact unwind truncation).
+- `String::remove_matches`: single-pass `Searcher::next_match` rebuild into `String`.
+- `String::extend_from_escape_default`: format `\u{...}` into a 10-byte stack buffer
+  and `push_str` instead of `with_spare(self.as_mut_vec(), ...)`.
+- `String::try_with_capacity` and `String::leak`: route via `mires_str_from_vec_unchecked`
+  and `self.into_bytes().leak()`.
+
+`try_reserve` / `try_reserve_exact` remain untouched until dedicated fallible hooks exist
+so custom-allocator `Err(TryReserveError)` semantics are preserved fail-closed.
+
+--- a/library/alloc/src/string.rs
++++ b/library/alloc/src/string.rs
+@@ -47,8 +47,6 @@ use core::ascii;
+ use core::error::Error;
+ use core::iter::FusedIterator;
+ #[cfg(not(no_global_oom_handling))]
+-use core::iter::from_fn;
+-#[cfg(not(no_global_oom_handling))]
+ use core::mem::MaybeUninit;
+ #[cfg(not(no_global_oom_handling))]
+ use core::num::Saturating;
+@@ -58,7 +56,7 @@ use core::ops::Add;
+ use core::ops::AddAssign;
+ use core::ops::{self, Range, RangeBounds};
+ use core::str::pattern::{Pattern, Utf8Pattern};
+-use core::{fmt, hash, ptr, slice};
++use core::{fmt, hash, slice};
+ 
+ #[cfg(not(no_global_oom_handling))]
+ use crate::alloc::Allocator;
+@@ -705,7 +703,7 @@ impl String {
+     #[inline]
+     #[unstable(feature = "try_with_capacity", issue = "91913")]
+     pub fn try_with_capacity(capacity: usize) -> Result<String, TryReserveError> {
+-        Ok(String { vec: Vec::try_with_capacity(capacity)? })
++        Ok(mires_str_from_vec_unchecked(Vec::try_with_capacity(capacity)?))
+     }
+ 
+     /// Converts a vector of bytes to a `String`.
+@@ -1804,51 +1802,25 @@ impl String {
+     pub fn remove_matches<P: Pattern>(&mut self, pat: P) {
+         use core::str::pattern::Searcher;
+ 
+-        let rejections = {
+-            let mut searcher = pat.into_searcher(self);
+-            // Per Searcher::next:
+-            //
+-            // A Match result needs to contain the whole matched pattern,
+-            // however Reject results may be split up into arbitrary many
+-            // adjacent fragments. Both ranges may have zero length.
+-            //
+-            // In practice the implementation of Searcher::next_match tends to
+-            // be more efficient, so we use it here and do some work to invert
+-            // matches into rejections since that's what we want to copy below.
+-            let mut front = 0;
+-            let rejections: Vec<_> = from_fn(|| {
+-                let (start, end) = searcher.next_match()?;
+-                let prev_front = front;
+-                front = end;
+-                Some((prev_front, start))
+-            })
+-            .collect();
+-            rejections.into_iter().chain(core::iter::once((front, self.len())))
++        let mut searcher = pat.into_searcher(self.as_str());
++        let Some((first_start, first_end)) = searcher.next_match() else {
++            return;
+         };
+ 
+-        let mut len = 0;
+-        let ptr = self.vec.as_mut_ptr();
+-
+-        for (start, end) in rejections {
+-            let count = end - start;
+-            if start != len {
+-                // SAFETY: per Searcher::next:
+-                //
+-                // The stream of Match and Reject values up to a Done will
+-                // contain index ranges that are adjacent, non-overlapping,
+-                // covering the whole haystack, and laying on utf8
+-                // boundaries.
+-                unsafe {
+-                    ptr::copy(ptr.add(start), ptr.add(len), count);
+-                }
+-            }
+-            len += count;
+-        }
+-
+-        // SAFETY: `len` is less than or equal to the original length of the string.
+-        unsafe {
+-            self.vec.set_len(len);
++        let mut out = String::with_capacity(self.len() - (first_end - first_start));
++        // SAFETY: per `Searcher::next_match`, match bounds lie on valid UTF-8
++        // boundaries within `self` and advance monotonically.
++        out.push_str(unsafe { self.as_str().get_unchecked(..first_start) });
++        let mut front = first_end;
++        while let Some((start, end)) = searcher.next_match() {
++            // SAFETY: `front <= start <= self.len()`, both on UTF-8 boundaries.
++            out.push_str(unsafe { self.as_str().get_unchecked(front..start) });
++            front = end;
+         }
++        // SAFETY: `front <= self.len()`, on a UTF-8 boundary.
++        out.push_str(unsafe { self.as_str().get_unchecked(front..) });
++        drop(searcher);
++        *self = out;
+     }
+ 
+     /// Retains only the characters specified by the predicate.
+@@ -1883,54 +1855,115 @@ impl String {
+     where
+         F: FnMut(char) -> bool,
+     {
+-        struct SetLenOnDrop<'a> {
+-            s: &'a mut String,
+-            idx: usize,
+-            del_bytes: usize,
+-        }
++        #[cfg(not(no_global_oom_handling))]
++        {
++            struct CommitOnDrop<'a> {
++                dst: &'a mut String,
++                out: String,
++                kept_prefix: usize,
++                copied: bool,
++            }
+ 
+-        impl<'a> Drop for SetLenOnDrop<'a> {
+-            fn drop(&mut self) {
+-                let new_len = self.idx - self.del_bytes;
+-                debug_assert!(new_len <= self.s.len());
+-                // SAFETY: Restore the string length to the number of bytes written so far.
+-                unsafe { self.s.vec.set_len(new_len) };
++            impl Drop for CommitOnDrop<'_> {
++                fn drop(&mut self) {
++                    if self.copied {
++                        *self.dst = core::mem::take(&mut self.out);
++                    } else if self.kept_prefix < self.dst.len() {
++                        mires_str_truncate_unchecked(self.dst, self.kept_prefix);
++                    }
++                }
+             }
+-        }
+ 
+-        let len = self.len();
+-        let mut guard = SetLenOnDrop { s: self, idx: 0, del_bytes: 0 };
+-
+-        while guard.idx < len {
+-            let ch =
+-                // SAFETY: `guard.idx` is positive-or-zero and less that len so the `get_unchecked`
+-                // is in bound. `self` is valid UTF-8 like string and the returned slice starts at
+-                // a unicode code point so the `Chars` always return one character.
+-                unsafe { str::from_utf8_unchecked(guard.s.vec.get_unchecked(guard.idx..len)).chars().next().unwrap_unchecked() };
+-            let ch_len = ch.len_utf8();
+-
+-            if !f(ch) {
+-                guard.del_bytes += ch_len;
+-            } else if guard.del_bytes > 0 {
+-                // SAFETY: `guard.idx` is in bound and `guard.del_bytes` represent the number of
+-                // bytes that are erased from the string so the resulting `guard.idx -
+-                // guard.del_bytes` always represent a valid unicode code point.
+-                //
+-                // `guard.del_bytes` >= `ch.len_utf8()`, so taking a slice with `ch.len_utf8()` len
+-                // is safe.
+-                ch.encode_utf8(unsafe {
+-                    crate::slice::from_raw_parts_mut(
+-                        guard.s.as_mut_ptr().add(guard.idx - guard.del_bytes),
+-                        ch.len_utf8(),
+-                    )
+-                });
++            let len = self.len();
++            let mut guard =
++                CommitOnDrop { dst: self, out: String::new(), kept_prefix: 0, copied: false };
++            let mut idx = 0;
++            let mut deleted = false;
++
++            while idx < len {
++                // SAFETY: `idx < len` lies on a UTF-8 char boundary of `guard.dst`,
++                // which is not mutated until `guard` drops.
++                let ch = unsafe {
++                    guard.dst.as_str().get_unchecked(idx..len).chars().next().unwrap_unchecked()
++                };
++                let ch_len = ch.len_utf8();
++
++                if f(ch) {
++                    if guard.copied {
++                        guard.out.push(ch);
++                    } else if deleted {
++                        let mut out = String::with_capacity(len - (idx - guard.kept_prefix));
++                        // SAFETY: `guard.kept_prefix <= idx < len` lies on a UTF-8 char boundary.
++                        out.push_str(unsafe {
++                            guard.dst.as_str().get_unchecked(..guard.kept_prefix)
++                        });
++                        out.push(ch);
++                        guard.out = out;
++                        guard.copied = true;
++                    } else {
++                        guard.kept_prefix = idx + ch_len;
++                    }
++                } else {
++                    deleted = true;
++                }
++
++                idx += ch_len;
+             }
+ 
+-            // Point idx to the next char
+-            guard.idx += ch_len;
++            drop(guard);
+         }
+ 
+-        drop(guard);
++        #[cfg(no_global_oom_handling)]
++        {
++            struct SetLenOnDrop<'a> {
++                s: &'a mut String,
++                idx: usize,
++                del_bytes: usize,
++            }
++
++            impl<'a> Drop for SetLenOnDrop<'a> {
++                fn drop(&mut self) {
++                    let new_len = self.idx - self.del_bytes;
++                    debug_assert!(new_len <= self.s.len());
++                    // SAFETY: Restore the string length to the number of bytes written so far.
++                    unsafe { self.s.vec.set_len(new_len) };
++                }
++            }
++
++            let len = self.len();
++            let mut guard = SetLenOnDrop { s: self, idx: 0, del_bytes: 0 };
++
++            while guard.idx < len {
++                let ch =
++                    // SAFETY: `guard.idx` is positive-or-zero and less that len so the `get_unchecked`
++                    // is in bound. `self` is valid UTF-8 like string and the returned slice starts at
++                    // a unicode code point so the `Chars` always return one character.
++                    unsafe { str::from_utf8_unchecked(guard.s.vec.get_unchecked(guard.idx..len)).chars().next().unwrap_unchecked() };
++                let ch_len = ch.len_utf8();
++
++                if !f(ch) {
++                    guard.del_bytes += ch_len;
++                } else if guard.del_bytes > 0 {
++                    // SAFETY: `guard.idx` is in bound and `guard.del_bytes` represent the number of
++                    // bytes that are erased from the string so the resulting `guard.idx -
++                    // guard.del_bytes` always represent a valid unicode code point.
++                    //
++                    // `guard.del_bytes` >= `ch.len_utf8()`, so taking a slice with `ch.len_utf8()` len
++                    // is safe.
++                    ch.encode_utf8(unsafe {
++                        crate::slice::from_raw_parts_mut(
++                            guard.s.as_mut_ptr().add(guard.idx - guard.del_bytes),
++                            ch.len_utf8(),
++                        )
++                    });
++                }
++
++                // Point idx to the next char
++                guard.idx += ch_len;
++            }
++
++            drop(guard);
++        }
+     }
+ 
+     /// Inserts a character into this `String` at byte position `idx`.
+@@ -2395,7 +2428,7 @@ impl String {
+     #[stable(feature = "string_leak", since = "1.72.0")]
+     #[inline]
+     pub fn leak<'a>(self) -> &'a mut str {
+-        let slice = self.vec.leak();
++        let slice = self.into_bytes().leak();
+         // SAFETY: `slice` contains only valid UTF-8 because `String` is guaranteed to be valid UTF-8.
+         unsafe { from_utf8_unchecked_mut(slice) }
+     }
+@@ -3359,37 +3392,6 @@ impl String {
+             self.extend(front);
+         }
+         if let Some(middle) = middle {
+-            /// Ensures a spare capacity of N bytes and then passes that as MaybeUninit
+-            /// slice to a closure that returns the bytes written, then
+-            /// updates the length.
+-            ///
+-            /// # Safety:
+-            ///
+-            /// The caller must initialize the number of bytes returned by the closure.
+-            #[inline]
+-            unsafe fn with_spare<const N: usize, T>(
+-                bytes: &mut Vec<u8>,
+-                then: impl FnOnce(&mut [MaybeUninit<T>; N]) -> usize,
+-            ) {
+-                const {
+-                    assert!(core::mem::size_of::<T>() == 1);
+-                }
+-                bytes.reserve(N);
+-                let old_len = bytes.len();
+-                // SAFETY: We reserved enough space for the requested number of bytes.
+-                unsafe {
+-                    let spare: &mut [MaybeUninit<T>; N] = bytes
+-                        .spare_capacity_mut()
+-                        .as_mut_ptr()
+-                        .cast::<T>()
+-                        .cast_uninit()
+-                        .cast_array::<N>()
+-                        .as_mut_unchecked();
+-                    let written = then(spare);
+-                    bytes.set_len(old_len + written);
+-                }
+-            }
+-
+             for c in middle {
+                 match c {
+                     '\'' | '\"' | '\\' => {
+@@ -3410,13 +3412,11 @@ impl String {
+                         self.push('n');
+                     }
+                     c => {
+-                        // SAFETY: We only let the function write ascii chars, so it remains valid utf8.
+-                        // and it returns the number of bytes written, so so with_spare ensures the rest for us.
+-                        unsafe {
+-                            with_spare::<10, ascii::Char>(self.as_mut_vec(), |spare| {
+-                                escape_unicode_into(spare, c)
+-                            });
+-                        }
++                        let mut buf = [MaybeUninit::<ascii::Char>::uninit(); 10];
++                        let written = escape_unicode_into(&mut buf, c);
++                        // SAFETY: `escape_unicode_into` initialized `written <= 10` ASCII chars.
++                        let escaped = unsafe { buf.get_unchecked(..written).assume_init_ref() };
++                        self.push_str(escaped.as_str());
+                     }
+                 }
+             }
+@@ -3891,12 +3891,24 @@ unsafe impl Send for Drain<'_> {}
+ #[stable(feature = "drain", since = "1.6.0")]
+ impl Drop for Drain<'_> {
+     fn drop(&mut self) {
+-        // Use Vec::drain. "Reaffirm" the bounds checks to avoid
+-        // panic code being inserted again.
+-        // SAFETY: We only use the returned Vec to call drain.
+-        let self_vec = unsafe { &mut *(*self.string).as_mut_vec() };
+-        if self.start <= self.end && self.end <= self_vec.len() {
+-            self_vec.drain(self.start..self.end);
++        #[cfg(not(no_global_oom_handling))]
++        {
++            // SAFETY: `self.string` is valid for the lifetime of `Drain`, and `self.iter`
++            // is no longer accessed in `Drop`.
++            let s = unsafe { &mut *self.string };
++            if self.start <= self.end && self.end <= s.len() {
++                mires_str_replace_slice(s, self.start, self.end, "");
++            }
++        }
++        #[cfg(no_global_oom_handling)]
++        {
++            // Use Vec::drain. "Reaffirm" the bounds checks to avoid
++            // panic code being inserted again.
++            // SAFETY: We only use the returned Vec to call drain.
++            let self_vec = unsafe { &mut *(*self.string).as_mut_vec() };
++            if self.start <= self.end && self.end <= self_vec.len() {
++                self_vec.drain(self.start..self.end);
++            }
+         }
+     }
+ }

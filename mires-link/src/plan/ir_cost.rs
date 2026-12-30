@@ -16,8 +16,9 @@ use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, TypeId, UnaryOp,
 };
 use crate::jir::types::{
-    AdtKind, EnumRepr, FieldIdx, FieldKey, IntRepr, IntWidth, PointerForm, SpecializedEnumRepr,
-    TypeKind, TypeTable, VariantIdx, WireEnumRepr,
+    AdtKind, BoundaryKind, EnumRepr, FieldIdx, FieldKey, IntRepr, IntWidth, NominalAbi,
+    PinnedBoundary, PointerForm, SpecializedEnumRepr, TypeKind, TypeTable, VariantIdx,
+    WireEnumRepr,
 };
 use crate::jir::Interns;
 use crate::lower::fuse::{op_purity, Purity};
@@ -793,180 +794,785 @@ impl ValueUseSummary {
 
 /// Linear-time local non-escape summary for `estimate_abi_cost`.
 ///
-/// `abi_flat::rewrite` rebuilds flat aggregate parameters at callee entry, unpacks flat returns
-/// through `Field` + `SpillWrite`, rebuilds flat call results after `SpillRead`, and wraps
-/// `ScalarRef` parameters in local `CellAlloc` + `BorrowView` boxes; partial escape analysis
-/// removes those non-escaping allocations before JS lowering. Tracking non-escaping aggregates
-/// and views directly in O(|values| + |ops|) lets `estimate_abi_cost` report accurate `PreAbi`
-/// vs `AbiRewritten` allocation and byte deltas both before and after probe optimization.
+/// `abi_flat::rewrite` rebuilds flat aggregate and closure parameters at callee entry, unpacks
+/// flat returns through `Field` + `SpillWrite`, rebuilds flat call results after `SpillRead`, and
+/// wraps `ScalarRef` parameters in local `CellAlloc` + `BorrowView` boxes; partial escape analysis
+/// removes those non-escaping allocations before JS lowering. Tracking non-escaping aggregates,
+/// closures, field-projection chains, and views directly lets `estimate_abi_cost` report accurate
+/// `PreAbi` vs `AbiRewritten` allocation and byte deltas both before and after probe optimization.
 struct LocalEscapeSummary {
     eliminated: Vec<bool>,
     eliminated_sites: Vec<RBlockId>,
 }
 
-impl LocalEscapeSummary {
-    fn analyze(func: &Func, table: &TypeTable, reachable: &[bool]) -> Self {
-        let n = func.values.len();
-        let mut alias_source: Vec<Option<ValueId>> = vec![None; n];
-        let mut is_spill_read = vec![false; n];
-        let mut escaped = vec![false; n];
-        let mut has_decomposing_use = vec![false; n];
+struct AggSite {
+    res: ValueId,
+    variant: u32,
+    fields: Vec<ValueId>,
+    scalarizable: bool,
+    from_spill: bool,
+}
 
-        let mark_escaped = |escaped: &mut [bool], v: ValueId| {
-            if let Some(slot) = escaped.get_mut(v.0 as usize) {
-                *slot = true;
-            }
-        };
-        let mark_decomp = |decomp: &mut [bool], v: ValueId| {
-            if let Some(slot) = decomp.get_mut(v.0 as usize) {
-                *slot = true;
-            }
-        };
+#[derive(Clone, Copy)]
+struct FieldStep {
+    variant: Option<u32>,
+    field: u32,
+}
 
+#[derive(Clone)]
+enum ValueLink {
+    /// Whole-value alias (`Move`, non-cloning `Copy`, empty-path `BorrowView`/`RawView`,
+    /// same-form `[Proj::Deref]` reborrow, or indirect `Deref`).
+    Direct(ValueId),
+    /// Address of a field inside `base` (`BorrowView(Value(base), path)` ending in `Field`).
+    FieldBorrow {
+        base: ValueId,
+        steps: Vec<FieldStep>,
+    },
+    /// Value read from a field of `base` (`OpKind::Field`, or `OpKind::Deref` of a `FieldBorrow`).
+    FieldRead {
+        base: ValueId,
+        steps: Vec<FieldStep>,
+    },
+    /// Same-form reborrow of a pointer field (`BorrowView(Value(base), path)` ending in
+    /// `Field, Deref`).
+    FieldReborrow {
+        base: ValueId,
+        steps: Vec<FieldStep>,
+    },
+}
+
+fn is_pea_scalarizable_aggregate(table: &TypeTable, ty: TypeId, variant: u32) -> bool {
+    if crate::opt::candidates::scalar_shape(table, ty).is_some()
+        || crate::opt::candidates::variant_shape_allow_drop(table, ty, variant).is_some()
+    {
+        return true;
+    }
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    let layout = desc.layout;
+    if !layout.is_sized()
+        || layout.is_zst()
+        || desc.abi() == NominalAbi::C
+        || desc.boundary() != PinnedBoundary::None
+        || desc.candidate().is_special_repr()
+        || desc.js.unsized_tail().is_some()
+    {
+        return false;
+    }
+    // Transparent 1-non-ZST-field closures/structs lower directly to their single non-ZST field
+    // without allocating, and PEA scalarizes them to expose captured closures and cell borrows.
+    if desc.js.transparent.is_some() {
+        return !desc.js.crosses_transparent_union
+            && desc.boundary_kind() == BoundaryKind::None
+            && matches!(
+                desc.kind,
+                TypeKind::Closure { .. }
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }
+            );
+    }
+    // Mirror `partial_escape::pea_variant_shape_allow_drop` / `pea_enum_shape` for internal
+    // `Option`/`Result` enums and 0-field variants of PEA-eligible enums.
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    if !matches!(
+        desc.boundary_kind(),
+        BoundaryKind::None | BoundaryKind::Option | BoundaryKind::Result
+    ) {
+        return false;
+    }
+    let repr_ok = match table.enum_repr(ty) {
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+            | EnumRepr::Specialized(
+                SpecializedEnumRepr::IntTag { fieldless: false }
+                | SpecializedEnumRepr::NullNiche { .. }
+                | SpecializedEnumRepr::SentinelNiche { .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { .. },
+            ),
+        ) => true,
+        Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. })) => {
+            desc.boundary_kind() == BoundaryKind::Result
+        }
+        _ => false,
+    };
+    repr_ok
+        && variants.get(VariantIdx(variant)).is_some()
+        && variants.iter().all(|v| v.fields.len() <= 12)
+}
+
+#[inline]
+fn same_ptr_form(func: &Func, table: &TypeTable, a: ValueId, b: ValueId) -> bool {
+    let a_form = func.values.get(a).and_then(|d| table.pointer_form(d.ty));
+    let b_form = func.values.get(b).and_then(|d| table.pointer_form(d.ty));
+    a_form.is_some() && a_form == b_form
+}
+
+/// Parses a non-empty `BorrowView` projection path composed solely of `Deref`/`Downcast`/`Field`
+/// (with at least one `Field`, no dangling `Downcast`, and at most one trailing `Deref` after the
+/// final `Field`). Returns `(steps, ends_with_deref)` or `None` to fail closed.
+fn parse_borrow_field_path(path: &[Proj]) -> Option<(Vec<FieldStep>, bool)> {
+    let mut steps = Vec::new();
+    let mut pending_variant: Option<u32> = None;
+    let mut trailing_derefs: u8 = 0;
+    for proj in path {
+        match proj {
+            Proj::Deref => {
+                if pending_variant.is_some() {
+                    return None;
+                }
+                if !steps.is_empty() {
+                    trailing_derefs = trailing_derefs.saturating_add(1);
+                    if trailing_derefs > 1 {
+                        return None;
+                    }
+                }
+            }
+            Proj::Downcast { variant } => {
+                if pending_variant.is_some() {
+                    return None;
+                }
+                trailing_derefs = 0;
+                pending_variant = Some(*variant);
+            }
+            Proj::Field { field, .. } => {
+                trailing_derefs = 0;
+                steps.push(FieldStep {
+                    variant: pending_variant.take(),
+                    field: *field,
+                });
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
+                return None;
+            }
+        }
+    }
+    if pending_variant.is_some() || steps.is_empty() {
+        return None;
+    }
+    Some((steps, trailing_derefs == 1))
+}
+
+fn follow_direct(links: &[Option<ValueLink>], mut cur: ValueId) -> Option<ValueId> {
+    for _ in 0..32 {
+        match links.get(cur.0 as usize).and_then(Option::as_ref) {
+            Some(ValueLink::Direct(next)) if *next != cur => cur = *next,
+            Some(ValueLink::Direct(_)) => return None,
+            _ => return Some(cur),
+        }
+    }
+    None
+}
+
+/// Walks `start` through `Direct` and chained `FieldBorrow` links.
+/// Returns `None` on cycle/depth overflow (fail closed), `Some(None)` if no `FieldBorrow` is
+/// reached, or `Some(Some((root_base, combined_steps)))` when one or more `FieldBorrow`s compose.
+fn collect_field_borrow_chain(
+    links: &[Option<ValueLink>],
+    start: ValueId,
+) -> Option<Option<(ValueId, Vec<FieldStep>)>> {
+    let mut cur = start;
+    let mut chunks_rev: Vec<&[FieldStep]> = Vec::new();
+    for _ in 0..16 {
+        let root = follow_direct(links, cur)?;
+        if let Some(ValueLink::FieldBorrow { base, steps }) =
+            links.get(root.0 as usize).and_then(Option::as_ref)
+        {
+            chunks_rev.push(steps.as_slice());
+            cur = *base;
+        } else {
+            if chunks_rev.is_empty() {
+                return Some(None);
+            }
+            let mut combined = Vec::new();
+            for chunk in chunks_rev.into_iter().rev() {
+                combined.extend_from_slice(chunk);
+            }
+            return Some(Some((root, combined)));
+        }
+    }
+    None
+}
+
+fn follow_whole_value_borrow(
+    links: &[Option<ValueLink>],
+    whole_value_borrow: &[Option<ValueId>],
+    mut cur: ValueId,
+) -> Option<ValueId> {
+    for _ in 0..32 {
+        if let Some(target) = whole_value_borrow.get(cur.0 as usize).copied().flatten() {
+            return Some(target);
+        }
+        match links.get(cur.0 as usize).and_then(Option::as_ref) {
+            Some(ValueLink::Direct(next)) if *next != cur => cur = *next,
+            _ => return None,
+        }
+    }
+    None
+}
+
+struct EscapeWorkState {
+    n: usize,
+    escaped: Vec<bool>,
+    has_decomposing_use: Vec<bool>,
+    links: Vec<Option<ValueLink>>,
+    resolved_alias: Vec<Option<ValueId>>,
+    agg_sites: Vec<AggSite>,
+    agg_index: Vec<Option<u32>>,
+    escape_work: Vec<ValueId>,
+    decomp_work: Vec<ValueId>,
+}
+
+struct ScanScratch {
+    is_spill_read: Vec<bool>,
+    whole_value_borrow: Vec<Option<ValueId>>,
+    derefs: Vec<(ValueId, ValueId)>,
+}
+
+impl EscapeWorkState {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            escaped: vec![false; n],
+            has_decomposing_use: vec![false; n],
+            links: vec![None; n],
+            resolved_alias: vec![None; n],
+            agg_sites: Vec::new(),
+            agg_index: vec![None; n],
+            escape_work: Vec::new(),
+            decomp_work: Vec::new(),
+        }
+    }
+
+    fn scan_reachable_ops(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        reachable: &[bool],
+    ) -> ScanScratch {
+        let mut scratch = ScanScratch {
+            is_spill_read: vec![false; self.n],
+            whole_value_borrow: vec![None; self.n],
+            derefs: Vec::new(),
+        };
         for (block_id, block) in func.blocks.iter_enumerated() {
             if !reachable.get(block_id.0 as usize).copied().unwrap_or(false) {
                 continue;
             }
             for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::SpillRead(_) => {
-                        if let Some(res) = op.result {
-                            if let Some(slot) = is_spill_read.get_mut(res.0 as usize) {
-                                *slot = true;
+                self.record_op(func, table, op, &mut scratch);
+            }
+            block.term.for_each_use(|u| {
+                self.mark_escaped(u);
+            });
+        }
+        scratch
+    }
+
+    fn record_op(&mut self, func: &Func, table: &TypeTable, op: &Op, scratch: &mut ScanScratch) {
+        match &op.kind {
+            OpKind::SpillRead(_) => {
+                if let Some(res) = op.result {
+                    if let Some(slot) = scratch.is_spill_read.get_mut(res.0 as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            OpKind::Aggregate {
+                ty,
+                variant,
+                fields,
+                ..
+            } => {
+                if let Some(res) = op.result {
+                    let ridx = res.0 as usize;
+                    if ridx < self.n {
+                        let scalarizable = is_pea_scalarizable_aggregate(table, *ty, *variant);
+                        let aidx = self.agg_sites.len() as u32;
+                        self.agg_sites.push(AggSite {
+                            res,
+                            variant: *variant,
+                            fields: fields.clone(),
+                            scalarizable,
+                            from_spill: false,
+                        });
+                        self.agg_index[ridx] = Some(aidx);
+                        if !scalarizable {
+                            for &f in fields {
+                                self.mark_escaped(f);
                             }
                         }
+                        return;
                     }
-                    OpKind::Move(src) => {
-                        if let Some(res) = op.result {
-                            if let Some(slot) = alias_source.get_mut(res.0 as usize) {
+                }
+                for &f in fields {
+                    self.mark_escaped(f);
+                }
+            }
+            OpKind::Move(src) => {
+                if let Some(res) = op.result {
+                    if let Some(slot) = self.links.get_mut(res.0 as usize) {
+                        *slot = Some(ValueLink::Direct(*src));
+                    }
+                } else {
+                    self.mark_escaped(*src);
+                }
+            }
+            OpKind::Copy(src) => {
+                let non_cloning = func
+                    .values
+                    .get(*src)
+                    .is_some_and(|def| !table.needs_clone(def.ty));
+                if non_cloning {
+                    if let Some(res) = op.result {
+                        if let Some(slot) = self.links.get_mut(res.0 as usize) {
+                            *slot = Some(ValueLink::Direct(*src));
+                        }
+                        return;
+                    }
+                }
+                self.mark_escaped(*src);
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                self.mark_decomp(*base);
+                if let Some(res) = op.result {
+                    if let Some(slot) = self.links.get_mut(res.0 as usize) {
+                        *slot = Some(ValueLink::FieldRead {
+                            base: *base,
+                            steps: vec![FieldStep {
+                                variant: *variant,
+                                field: *field,
+                            }],
+                        });
+                    }
+                }
+            }
+            OpKind::Discriminant(base) | OpKind::SetDiscriminant { base, .. } => {
+                self.mark_decomp(*base);
+            }
+            OpKind::SetField { base, v, .. } => {
+                self.mark_decomp(*base);
+                self.mark_escaped(*v);
+            }
+            OpKind::Deref(ptr) => {
+                self.mark_decomp(*ptr);
+                if let Some(res) = op.result {
+                    scratch.derefs.push((res, *ptr));
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                self.mark_decomp(*ptr);
+                self.mark_escaped(*v);
+            }
+            OpKind::BorrowView { root, path, .. } => {
+                if let Root::Value(src) = root {
+                    if let Some(res) = op.result {
+                        let ridx = res.0 as usize;
+                        if path.is_empty() {
+                            if let Some(slot) = self.links.get_mut(ridx) {
+                                *slot = Some(ValueLink::Direct(*src));
+                            }
+                            if let Some(slot) = scratch.whole_value_borrow.get_mut(ridx) {
                                 *slot = Some(*src);
                             }
+                        } else if matches!(path.as_slice(), [Proj::Deref])
+                            && same_ptr_form(func, table, *src, res)
+                        {
+                            if let Some(slot) = self.links.get_mut(ridx) {
+                                *slot = Some(ValueLink::Direct(*src));
+                            }
+                        } else if let Some((steps, ends_with_deref)) = parse_borrow_field_path(path)
+                        {
+                            if ends_with_deref {
+                                self.mark_decomp(*src);
+                            }
+                            if let Some(slot) = self.links.get_mut(ridx) {
+                                *slot = Some(if ends_with_deref {
+                                    ValueLink::FieldReborrow { base: *src, steps }
+                                } else {
+                                    ValueLink::FieldBorrow { base: *src, steps }
+                                });
+                            }
                         } else {
-                            mark_escaped(&mut escaped, *src);
+                            self.mark_escaped(*src);
+                        }
+                    } else {
+                        self.mark_escaped(*src);
+                    }
+                }
+                for proj in path {
+                    if let Proj::Index(idx) = proj {
+                        self.mark_escaped(*idx);
+                    }
+                }
+            }
+            OpKind::RawView { root, path, .. } => {
+                if let Root::Value(src) = root {
+                    if path.is_empty() {
+                        if let Some(res) = op.result {
+                            if let Some(slot) = self.links.get_mut(res.0 as usize) {
+                                *slot = Some(ValueLink::Direct(*src));
+                            }
+                        } else {
+                            self.mark_escaped(*src);
+                        }
+                    } else {
+                        self.mark_escaped(*src);
+                    }
+                }
+                for proj in path {
+                    if let Proj::Index(idx) = proj {
+                        self.mark_escaped(*idx);
+                    }
+                }
+            }
+            OpKind::Drop {
+                root, path, glue, ..
+            } => {
+                if !matches!(glue, DropGlue::None) {
+                    if let Root::Value(src) = root {
+                        self.mark_escaped(*src);
+                    }
+                    for proj in path {
+                        if let Proj::Index(idx) = proj {
+                            self.mark_escaped(*idx);
                         }
                     }
-                    OpKind::Field { base, .. }
-                    | OpKind::Discriminant(base)
-                    | OpKind::SetDiscriminant { base, .. } => {
-                        mark_decomp(&mut has_decomposing_use, *base);
-                    }
-                    OpKind::SetField { base, v, .. } => {
-                        mark_decomp(&mut has_decomposing_use, *base);
-                        mark_escaped(&mut escaped, *v);
-                    }
-                    OpKind::Deref(ptr) => {
-                        mark_decomp(&mut has_decomposing_use, *ptr);
-                        if let Some(res) = op.result {
-                            let res_indirect = func
+                }
+            }
+            other => {
+                other.for_each_use(|u| {
+                    self.mark_escaped(u);
+                });
+            }
+        }
+    }
+
+    fn resolve_derefs_and_seed_links(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        scratch: ScanScratch,
+    ) -> Vec<ValueId> {
+        for (res, ptr) in scratch.derefs {
+            let ridx = res.0 as usize;
+            if ridx >= self.n {
+                continue;
+            }
+            match collect_field_borrow_chain(&self.links, ptr) {
+                None => {
+                    self.mark_escaped(ptr);
+                    self.mark_escaped(res);
+                }
+                Some(Some((base, steps))) => {
+                    self.links[ridx] = Some(ValueLink::FieldRead { base, steps });
+                }
+                Some(None) => {
+                    let res_indirect = func
+                        .values
+                        .get(res)
+                        .is_some_and(|def| table.is_indirect(def.ty));
+                    if res_indirect {
+                        self.links[ridx] = Some(ValueLink::Direct(ptr));
+                    } else if let Some(target) =
+                        follow_whole_value_borrow(&self.links, &scratch.whole_value_borrow, ptr)
+                    {
+                        let carries_ref_or_agg = self
+                            .agg_index
+                            .get(target.0 as usize)
+                            .copied()
+                            .flatten()
+                            .is_some()
+                            || func
                                 .values
                                 .get(res)
-                                .is_some_and(|def| table.is_indirect(def.ty));
-                            if res_indirect {
-                                if let Some(slot) = alias_source.get_mut(res.0 as usize) {
-                                    *slot = Some(*ptr);
-                                }
-                            }
+                                .is_some_and(|def| table.pointer_form(def.ty).is_some());
+                        if carries_ref_or_agg {
+                            self.links[ridx] = Some(ValueLink::Direct(target));
                         }
                     }
-                    OpKind::StoreThrough { ptr, v } => {
-                        mark_decomp(&mut has_decomposing_use, *ptr);
-                        mark_escaped(&mut escaped, *v);
-                    }
-                    OpKind::BorrowView { root, path, .. } => {
-                        let field_only = path
-                            .iter()
-                            .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. }));
-                        if let Root::Value(src) = root {
-                            if field_only {
-                                if let Some(res) = op.result {
-                                    if let Some(slot) = alias_source.get_mut(res.0 as usize) {
-                                        *slot = Some(*src);
-                                    }
-                                } else {
-                                    mark_escaped(&mut escaped, *src);
-                                }
-                            } else {
-                                mark_escaped(&mut escaped, *src);
-                            }
-                        }
-                        for proj in path {
-                            if let Proj::Index(idx) = proj {
-                                mark_escaped(&mut escaped, *idx);
-                            }
-                        }
-                    }
-                    OpKind::RawView { root, path, .. } => {
-                        if let Root::Value(src) = root {
-                            if path.is_empty() {
-                                if let Some(res) = op.result {
-                                    if let Some(slot) = alias_source.get_mut(res.0 as usize) {
-                                        *slot = Some(*src);
-                                    }
-                                } else {
-                                    mark_escaped(&mut escaped, *src);
-                                }
-                            } else {
-                                mark_escaped(&mut escaped, *src);
-                            }
-                        }
-                        for proj in path {
-                            if let Proj::Index(idx) = proj {
-                                mark_escaped(&mut escaped, *idx);
-                            }
-                        }
-                    }
-                    OpKind::Drop {
-                        root, path, glue, ..
-                    } => {
-                        if !matches!(glue, DropGlue::None) {
-                            if let Root::Value(src) = root {
-                                mark_escaped(&mut escaped, *src);
-                            }
-                            for proj in path {
-                                if let Proj::Index(idx) = proj {
-                                    mark_escaped(&mut escaped, *idx);
-                                }
-                            }
-                        }
-                    }
-                    other => {
-                        other.for_each_use(|u| mark_escaped(&mut escaped, u));
-                    }
-                }
-            }
-            block.term.for_each_use(|u| mark_escaped(&mut escaped, u));
-        }
-
-        // Propagate escape and decomposing-use flags upward along single-parent alias chains.
-        let mut escape_work: Vec<ValueId> = escaped
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &is_esc)| is_esc.then_some(ValueId(idx as u32)))
-            .collect();
-        while let Some(v) = escape_work.pop() {
-            if let Some(src) = alias_source.get(v.0 as usize).copied().flatten() {
-                let sidx = src.0 as usize;
-                if sidx < n && !escaped[sidx] {
-                    escaped[sidx] = true;
-                    escape_work.push(src);
                 }
             }
         }
 
-        let mut decomp_work: Vec<ValueId> = has_decomposing_use
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &is_dec)| is_dec.then_some(ValueId(idx as u32)))
-            .collect();
-        while let Some(v) = decomp_work.pop() {
-            if let Some(src) = alias_source.get(v.0 as usize).copied().flatten() {
-                let sidx = src.0 as usize;
-                if sidx < n && !has_decomposing_use[sidx] {
-                    has_decomposing_use[sidx] = true;
-                    decomp_work.push(src);
+        let mut field_link_vals: Vec<ValueId> = Vec::new();
+        for vidx in 0..self.n {
+            if let Some(ValueLink::FieldReborrow { base, .. }) = self.links[vidx].as_ref() {
+                let base = *base;
+                match collect_field_borrow_chain(&self.links, base) {
+                    None => {
+                        self.mark_escaped(ValueId(vidx as u32));
+                        self.mark_escaped(base);
+                        continue;
+                    }
+                    Some(Some((root_base, mut combined))) => {
+                        if let Some(ValueLink::FieldReborrow { steps, .. }) =
+                            self.links[vidx].as_ref()
+                        {
+                            combined.extend_from_slice(steps);
+                        }
+                        self.links[vidx] = Some(ValueLink::FieldReborrow {
+                            base: root_base,
+                            steps: combined,
+                        });
+                    }
+                    Some(None) => {}
+                }
+            }
+            match self.links[vidx].as_ref() {
+                Some(ValueLink::Direct(src)) => {
+                    self.resolved_alias[vidx] = Some(*src);
+                }
+                Some(ValueLink::FieldRead { .. } | ValueLink::FieldReborrow { .. }) => {
+                    field_link_vals.push(ValueId(vidx as u32));
+                }
+                Some(ValueLink::FieldBorrow { .. }) | None => {}
+            }
+        }
+
+        for agg in &mut self.agg_sites {
+            agg.from_spill = agg.fields.iter().any(|f| {
+                scratch
+                    .is_spill_read
+                    .get(f.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            });
+        }
+
+        field_link_vals
+    }
+
+    #[inline]
+    fn mark_escaped(&mut self, v: ValueId) -> bool {
+        let idx = v.0 as usize;
+        if idx < self.n && !self.escaped[idx] {
+            self.escaped[idx] = true;
+            self.escape_work.push(v);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_decomp(&mut self, v: ValueId) -> bool {
+        let idx = v.0 as usize;
+        if idx < self.n && !self.has_decomposing_use[idx] {
+            self.has_decomposing_use[idx] = true;
+            self.decomp_work.push(v);
+            return true;
+        }
+        false
+    }
+
+    fn follow_resolved(&self, mut cur: ValueId) -> Option<ValueId> {
+        for _ in 0..32 {
+            let Some(next) = self.resolved_alias.get(cur.0 as usize).copied().flatten() else {
+                return Some(cur);
+            };
+            if next == cur {
+                return None;
+            }
+            cur = next;
+        }
+        None
+    }
+
+    fn drain_worklists(&mut self) -> bool {
+        let mut any = false;
+        while let Some(v) = self.escape_work.pop() {
+            let vidx = v.0 as usize;
+            if let Some(next) = self.resolved_alias.get(vidx).copied().flatten() {
+                any |= self.mark_escaped(next);
+            } else if let Some(ValueLink::FieldBorrow { base, .. }) =
+                self.links.get(vidx).and_then(Option::as_ref)
+            {
+                let base = *base;
+                any |= self.mark_escaped(base);
+            }
+            if let Some(aidx) = self.agg_index.get(vidx).copied().flatten() {
+                let field_len = self.agg_sites[aidx as usize].fields.len();
+                for fi in 0..field_len {
+                    let f = self.agg_sites[aidx as usize].fields[fi];
+                    any |= self.mark_escaped(f);
                 }
             }
         }
+        while let Some(v) = self.decomp_work.pop() {
+            let vidx = v.0 as usize;
+            if let Some(next) = self.resolved_alias.get(vidx).copied().flatten() {
+                any |= self.mark_decomp(next);
+            } else if let Some(ValueLink::FieldBorrow { base, .. }) =
+                self.links.get(vidx).and_then(Option::as_ref)
+            {
+                let base = *base;
+                any |= self.mark_decomp(base);
+            }
+        }
+        any
+    }
+
+    fn resolve_field_links(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        field_link_vals: &[ValueId],
+    ) -> bool {
+        let mut changed = false;
+        let mut traversed = Vec::new();
+        for &v in field_link_vals {
+            let vidx = v.0 as usize;
+            if self.resolved_alias[vidx].is_some() {
+                continue;
+            }
+            let (base, is_reborrow, step_len) = match self.links[vidx].as_ref() {
+                Some(ValueLink::FieldRead { base, steps }) => (*base, false, steps.len()),
+                Some(ValueLink::FieldReborrow { base, steps }) => (*base, true, steps.len()),
+                _ => continue,
+            };
+            let Some(mut cur) = self.follow_resolved(base) else {
+                changed |= self.mark_escaped(base);
+                continue;
+            };
+            traversed.clear();
+            let mut resolved_leaf = true;
+            for si in 0..step_len {
+                let step = match self.links[vidx].as_ref() {
+                    Some(
+                        ValueLink::FieldRead { steps, .. } | ValueLink::FieldReborrow { steps, .. },
+                    ) => steps[si],
+                    _ => {
+                        resolved_leaf = false;
+                        break;
+                    }
+                };
+                let Some(root) = self.follow_resolved(cur) else {
+                    changed |= self.mark_escaped(cur);
+                    resolved_leaf = false;
+                    break;
+                };
+                cur = root;
+                let cidx = cur.0 as usize;
+                if let Some(aidx) = self.agg_index.get(cidx).copied().flatten() {
+                    let agg = &self.agg_sites[aidx as usize];
+                    let agg_res = agg.res;
+                    let bad_access = step.variant.is_some_and(|var| var != agg.variant)
+                        || (step.field as usize) >= agg.fields.len();
+                    if bad_access {
+                        changed |= self.mark_escaped(agg_res);
+                        resolved_leaf = false;
+                        break;
+                    }
+                    if !agg.scalarizable || self.escaped[agg_res.0 as usize] {
+                        resolved_leaf = false;
+                        break;
+                    }
+                    traversed.push(agg_res);
+                    cur = agg.fields[step.field as usize];
+                } else {
+                    if matches!(
+                        self.links.get(cidx).and_then(Option::as_ref),
+                        Some(ValueLink::FieldBorrow { .. })
+                    ) {
+                        changed |= self.mark_escaped(cur);
+                    }
+                    resolved_leaf = false;
+                    break;
+                }
+            }
+            if !resolved_leaf {
+                continue;
+            }
+            if is_reborrow && !same_ptr_form(func, table, cur, v) {
+                changed |= self.mark_escaped(cur);
+                changed |= self.mark_escaped(base);
+                continue;
+            }
+            self.resolved_alias[vidx] = Some(cur);
+            changed = true;
+            for &agg_res in &traversed {
+                changed |= self.mark_decomp(agg_res);
+            }
+            if self.escaped[vidx] {
+                changed |= self.mark_escaped(cur);
+            }
+            if self.has_decomposing_use[vidx] {
+                changed |= self.mark_decomp(cur);
+            }
+        }
+        changed
+    }
+
+    fn prune_non_eliminable_aggregates(&mut self) {
+        loop {
+            let mut pruned = false;
+            for idx in 0..self.agg_sites.len() {
+                let (eliminable, field_len) = {
+                    let agg = &self.agg_sites[idx];
+                    let ridx = agg.res.0 as usize;
+                    (
+                        agg.scalarizable
+                            && !self.escaped[ridx]
+                            && (self.has_decomposing_use[ridx] || agg.from_spill),
+                        agg.fields.len(),
+                    )
+                };
+                if !eliminable {
+                    for fi in 0..field_len {
+                        let f = self.agg_sites[idx].fields[fi];
+                        pruned |= self.mark_escaped(f);
+                    }
+                }
+            }
+            pruned |= self.drain_worklists();
+            if !pruned {
+                break;
+            }
+        }
+    }
+}
+
+impl LocalEscapeSummary {
+    fn analyze(func: &Func, table: &TypeTable, reachable: &[bool]) -> Self {
+        let n = func.values.len();
+        let mut state = EscapeWorkState::new(n);
+        let scratch = state.scan_reachable_ops(func, table, reachable);
+        let field_link_vals = state.resolve_derefs_and_seed_links(func, table, scratch);
+
+        // Phase 1: propagate escape, decomposing-use, and field-projection chains to fixed point.
+        let mut converged = false;
+        for _ in 0..32 {
+            let mut progress = state.drain_worklists();
+            progress |= state.resolve_field_links(func, table, &field_link_vals);
+            if !progress {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            for idx in 0..state.agg_sites.len() {
+                let res = state.agg_sites[idx].res;
+                state.mark_escaped(res);
+            }
+            state.drain_worklists();
+        }
+
+        // Phase 2: any aggregate that still cannot be scalarized (escaped, non-scalarizable, or
+        // neither decomposed nor rebuilt from a spill) escapes all of its field operands.
+        state.prune_non_eliminable_aggregates();
 
         let mut eliminated = vec![false; n];
         let mut eliminated_sites = Vec::new();
@@ -979,21 +1585,22 @@ impl LocalEscapeSummary {
                     continue;
                 };
                 let ridx = res.0 as usize;
-                if ridx >= n || escaped[ridx] {
+                if ridx >= n || state.escaped[ridx] {
                     continue;
                 }
                 let candidate = match &op.kind {
-                    OpKind::Aggregate { ty, fields, .. } => {
-                        let is_closure = matches!(
-                            table.get(*ty).map(|d| &d.kind),
-                            Some(TypeKind::Closure { .. })
-                        );
-                        let from_spill = fields
-                            .iter()
-                            .any(|f| is_spill_read.get(f.0 as usize).copied().unwrap_or(false));
-                        !is_closure && (has_decomposing_use[ridx] || from_spill)
+                    OpKind::Aggregate { .. } => state
+                        .agg_index
+                        .get(ridx)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|aidx| {
+                            let agg = &state.agg_sites[aidx as usize];
+                            agg.scalarizable && (state.has_decomposing_use[ridx] || agg.from_spill)
+                        }),
+                    OpKind::BorrowView { .. } | OpKind::RawView { .. } => {
+                        state.has_decomposing_use[ridx]
                     }
-                    OpKind::BorrowView { .. } | OpKind::RawView { .. } => has_decomposing_use[ridx],
                     _ => false,
                 };
                 if candidate {
@@ -2157,6 +2764,20 @@ mod tests {
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
+                shape: mires_object::jir::types::JsShape::PositionalFields(
+                    mires_object::index_vec::IndexVec::from(vec![
+                        mires_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        mires_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                ),
                 ..JsFacts::plain(PAIR)
             },
         });
@@ -2996,5 +3617,414 @@ mod tests {
             "hoistable pure nested constant tables must have O(1) hoisted inline cost"
         );
         assert!(b_2048 < 128, "hoisted table cost must stay tiny: {b_2048}");
+    }
+
+    const CLOSURE_TY: TypeId = TypeId(20);
+    const REF_CLOSURE_TY: TypeId = TypeId(21);
+    const OUTER_CLOSURE_TY: TypeId = TypeId(22);
+    const CLOSURE2_TY: TypeId = TypeId(23);
+
+    fn closure_test_interns() -> (Interns, StrId) {
+        let (mut interns, opaque_callee, _, _, _) = test_interns();
+        let mk_closure = |id: TypeId, hash: u64, upvars: Vec<TypeId>| -> TypeDescriptor {
+            let fields: Vec<mires_object::jir::types::FieldDescriptor> = upvars
+                .iter()
+                .enumerate()
+                .map(|(i, &ty)| mires_object::jir::types::FieldDescriptor {
+                    key: FieldKey::Index(i as u32),
+                    ty,
+                    offset: (i * 4) as u64,
+                })
+                .collect();
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: item(hash).definition,
+                    upvars,
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::unknown(true),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    shape: mires_object::jir::types::JsShape::PositionalFields(
+                        mires_object::index_vec::IndexVec::from(fields),
+                    ),
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+        interns
+            .types
+            .insert(mk_closure(CLOSURE_TY, 200, vec![SLOT_REF]));
+        let mut ref_closure_desc = int_desc(REF_CLOSURE_TY);
+        ref_closure_desc.kind = TypeKind::Reference {
+            pointee: CLOSURE_TY,
+            mutable: true,
+        };
+        ref_closure_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(ref_closure_desc);
+        interns
+            .types
+            .insert(mk_closure(OUTER_CLOSURE_TY, 201, vec![CLOSURE_TY]));
+        interns
+            .types
+            .insert(mk_closure(CLOSURE2_TY, 202, vec![SLOT_REF, SLOT_REF]));
+        (interns, opaque_callee)
+    }
+
+    #[test]
+    fn abi_cost_eliminates_non_escaping_closure_and_captured_borrow_views() {
+        let (interns, _) = closure_test_interns();
+        let opts = Opts::default();
+        let weight = 24;
+
+        // 1. Non-escaping `Closure` aggregate holding a `BorrowView(Cell)` whose sole use is
+        //    `Field(closure, 0) -> Deref`: BOTH the closure and the `BorrowView` are eliminated.
+        let mut b_ok = fn_builder(vec![U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let p0 = b_ok.param(U32, NO_ORIGIN);
+        let c0 = b_ok.cell(U32, true, NO_ORIGIN);
+        b_ok.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+        b_ok.effect(e, OpKind::CellStore { cell: c0, v: p0 }, NO_ORIGIN);
+        let r0 = b_ok.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let cl = b_ok.op(
+            e,
+            OpKind::Aggregate {
+                ty: CLOSURE_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![r0],
+            },
+            CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let f0 = b_ok.op(
+            e,
+            OpKind::Field {
+                base: cl,
+                variant: None,
+                field: 0,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let v0 = b_ok.op(e, OpKind::Deref(f0), U32, NO_ORIGIN);
+        b_ok.terminate(e, RTerm::Return(Some(v0)));
+        let est_ok = estimate_abi_cost(&b_ok.finish(), &interns, &opts, weight);
+        assert_eq!(
+            est_ok.alloc,
+            (0, 0, 0),
+            "non-escaping closure + BorrowView(Cell) must report 0 net allocs"
+        );
+
+        // 2. Non-escaping `&mut Closure` rebuilt from `ClosureFlat` accessed via
+        //    `BorrowView(ref_cl, [Deref, Field(0)]) -> Deref -> Deref`: 0 net allocs.
+        let mut b_ref = fn_builder(vec![U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let p0 = b_ref.param(U32, NO_ORIGIN);
+        let c0 = b_ref.cell(U32, true, NO_ORIGIN);
+        b_ref.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+        b_ref.effect(e, OpKind::CellStore { cell: c0, v: p0 }, NO_ORIGIN);
+        let r0 = b_ref.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let cl = b_ref.op(
+            e,
+            OpKind::Aggregate {
+                ty: CLOSURE_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![r0],
+            },
+            CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let ref_cl = b_ref.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(cl),
+                path: Vec::new(),
+                mutable: true,
+            },
+            REF_CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let field_ptr = b_ref.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(ref_cl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: SLOT_REF,
+                    },
+                ],
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let f0 = b_ref.op(e, OpKind::Deref(field_ptr), SLOT_REF, NO_ORIGIN);
+        let v0 = b_ref.op(e, OpKind::Deref(f0), U32, NO_ORIGIN);
+        b_ref.terminate(e, RTerm::Return(Some(v0)));
+        let est_ref = estimate_abi_cost(&b_ref.finish(), &interns, &opts, weight);
+        assert_eq!(
+            est_ref.alloc,
+            (0, 0, 0),
+            "by-ref ClosureFlat accessed through [Deref, Field(0)] must report 0 net allocs"
+        );
+
+        // 3. Nested 2-level non-escaping `OuterClosure(InnerClosure(BorrowView(Cell)))`: 0 allocs.
+        let mut b_nest = fn_builder(vec![U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let p0 = b_nest.param(U32, NO_ORIGIN);
+        let c0 = b_nest.cell(U32, true, NO_ORIGIN);
+        b_nest.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+        b_nest.effect(e, OpKind::CellStore { cell: c0, v: p0 }, NO_ORIGIN);
+        let r0 = b_nest.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let inner = b_nest.op(
+            e,
+            OpKind::Aggregate {
+                ty: CLOSURE_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![r0],
+            },
+            CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let outer = b_nest.op(
+            e,
+            OpKind::Aggregate {
+                ty: OUTER_CLOSURE_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![inner],
+            },
+            OUTER_CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let f_inner = b_nest.op(
+            e,
+            OpKind::Field {
+                base: outer,
+                variant: None,
+                field: 0,
+            },
+            CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let f_r0 = b_nest.op(
+            e,
+            OpKind::Field {
+                base: f_inner,
+                variant: None,
+                field: 0,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let v0 = b_nest.op(e, OpKind::Deref(f_r0), U32, NO_ORIGIN);
+        b_nest.terminate(e, RTerm::Return(Some(v0)));
+        let est_nest = estimate_abi_cost(&b_nest.finish(), &interns, &opts, weight);
+        assert_eq!(
+            est_nest.alloc,
+            (0, 0, 0),
+            "nested non-escaping closures + BorrowView must report 0 net allocs"
+        );
+    }
+
+    #[test]
+    fn abi_cost_fails_closed_on_escaping_closure_or_extracted_borrow_view() {
+        let (interns, opaque_callee) = closure_test_interns();
+        let opts = Opts::default();
+        let weight = 24;
+
+        // 1. Escaping `Closure` (passed to opaque call) must fail closed: BOTH the closure
+        //    `Aggregate` AND its `BorrowView` operand stay counted as escaped (2 allocs).
+        let mut b_esc = fn_builder(vec![U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let p0 = b_esc.param(U32, NO_ORIGIN);
+        let c0 = b_esc.cell(U32, true, NO_ORIGIN);
+        b_esc.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+        b_esc.effect(e, OpKind::CellStore { cell: c0, v: p0 }, NO_ORIGIN);
+        let r0 = b_esc.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let cl = b_esc.op(
+            e,
+            OpKind::Aggregate {
+                ty: CLOSURE_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![r0],
+            },
+            CLOSURE_TY,
+            NO_ORIGIN,
+        );
+        let f0 = b_esc.op(
+            e,
+            OpKind::Field {
+                base: cl,
+                variant: None,
+                field: 0,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let _v0 = b_esc.op(e, OpKind::Deref(f0), U32, NO_ORIGIN);
+        let res = b_esc.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(205),
+                    link_name: opaque_callee,
+                },
+                args: vec![cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b_esc.terminate(e, RTerm::Return(Some(res)));
+        let est_esc = estimate_abi_cost(&b_esc.finish(), &interns, &opts, weight);
+        assert_eq!(
+            est_esc.alloc,
+            (2, 0, 2 * weight),
+            "escaping closure must keep both Closure and BorrowView allocs counted"
+        );
+
+        // 2. Non-escaping 2-field closure where field 0 is only dereferenced while field 1
+        //    escapes via `Field(cl, 1)` into a call: closure + field 0 eliminated, field 1 kept.
+        let mut b_partial = fn_builder(vec![U32], U32);
+        let e = FuncBuilder::ENTRY;
+        let p0 = b_partial.param(U32, NO_ORIGIN);
+        let c0 = b_partial.cell(U32, true, NO_ORIGIN);
+        let c1 = b_partial.cell(U32, true, NO_ORIGIN);
+        b_partial.effect(e, OpKind::CellAlloc(c0), NO_ORIGIN);
+        b_partial.effect(e, OpKind::CellStore { cell: c0, v: p0 }, NO_ORIGIN);
+        b_partial.effect(e, OpKind::CellAlloc(c1), NO_ORIGIN);
+        b_partial.effect(e, OpKind::CellStore { cell: c1, v: p0 }, NO_ORIGIN);
+        let r0 = b_partial.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c0),
+                path: Vec::new(),
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let r1 = b_partial.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: Vec::new(),
+                mutable: false,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let cl = b_partial.op(
+            e,
+            OpKind::Aggregate {
+                ty: CLOSURE2_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![r0, r1],
+            },
+            CLOSURE2_TY,
+            NO_ORIGIN,
+        );
+        let f0 = b_partial.op(
+            e,
+            OpKind::Field {
+                base: cl,
+                variant: None,
+                field: 0,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let v0 = b_partial.op(e, OpKind::Deref(f0), U32, NO_ORIGIN);
+        let f1 = b_partial.op(
+            e,
+            OpKind::Field {
+                base: cl,
+                variant: None,
+                field: 1,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        let call_r = b_partial.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(206),
+                    link_name: opaque_callee,
+                },
+                args: vec![f1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let sum = b_partial.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v0,
+                r: call_r,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b_partial.terminate(e, RTerm::Return(Some(sum)));
+        let est_partial = estimate_abi_cost(&b_partial.finish(), &interns, &opts, weight);
+        assert_eq!(
+            est_partial.alloc,
+            (1, 0, weight),
+            "escaping extracted field must keep its BorrowView counted while non-escaping peer and closure eliminate"
+        );
     }
 }

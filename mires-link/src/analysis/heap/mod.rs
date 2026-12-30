@@ -130,9 +130,11 @@ use native_rc::{
     scan_const_tree_for_native_rc, scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc,
     NativeRcPlan,
 };
+pub(crate) use unboxed_box::is_global_box_ty;
 use unboxed_box::{
-    collect_embedded_global_boxes, is_global_box_ty, scan_func_for_unboxed_boxes_cached,
-    solve_unboxed_box_types, EmbeddedGlobalBoxCache, UnboxedBoxMeta, UnboxedBoxScanOut,
+    collect_embedded_global_boxes, scan_func_for_unboxed_boxes_cached, solve_unboxed_box_types,
+    solve_unboxed_box_types_with_ptr_world, EmbeddedGlobalBoxCache, UnboxedBoxMeta,
+    UnboxedBoxScanOut,
 };
 
 pub(super) fn debug_enabled() -> bool {
@@ -704,6 +706,11 @@ pub struct HeapPlan {
     /// Non-ADT structural shapes (tuples, closures, coroutines) whose fields/elements have raw
     /// pointers taken, requiring in-place overwrite via `_put` without `_boxes` tracking.
     pub(in crate::analysis::heap) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    /// ADT `DefinitionId`s boxed via `__rt.box(obj)` or written through raw pointers that are also
+    /// mutated via slot/reference writes (e.g. `Cell<Vec<T>>::set`, `Cell<String>::replace`),
+    /// requiring in-place overwrite via [`HeapPlan::needs_in_place_overwrite`] without enabling
+    /// WeakMap `_boxes` or `_track_field`/`_track_elem` tracking.
+    pub(in crate::analysis::heap) slot_mutated_boxed_defs: BTreeSet<DefinitionId>,
     /// Internal multi-field struct `(peeled_struct_ty, field_idx)` `u32` fields stored as
     /// signed `Int32` (V8 Smi) under `ReleaseSpeed`.
     pub(in crate::analysis::heap) smi_u32_fields: BTreeSet<(TypeId, u32)>,
@@ -899,6 +906,7 @@ pub struct HeapFacadeKey<'a> {
     pub boxed_non_adt_keys: &'a TrackedSet<NonAdtBoxKey>,
     pub raw_field_projected_defs: &'a BTreeSet<DefinitionId>,
     pub raw_field_projected_non_adt_keys: &'a BTreeSet<NonAdtBoxKey>,
+    pub slot_mutated_boxed_defs: &'a BTreeSet<DefinitionId>,
     pub observed_zst_fields: &'a TrackedSet<ZstKey>,
     pub packed_arr_vec_types: &'a BTreeSet<TypeId>,
     pub smi_arr_vec_types: &'a BTreeSet<TypeId>,
@@ -931,6 +939,7 @@ impl HeapFacadeKey<'_> {
             observed_zst_fields,
             raw_field_projected_defs: _,
             raw_field_projected_non_adt_keys: _,
+            slot_mutated_boxed_defs: _,
             packed_arr_vec_types: _,
             smi_arr_vec_types: _,
             bare_arr_vec_types: _,
@@ -1098,6 +1107,7 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     boxed_non_adt_keys: TrackedSet::all(),
     raw_field_projected_defs: BTreeSet::new(),
     raw_field_projected_non_adt_keys: BTreeSet::new(),
+    slot_mutated_boxed_defs: BTreeSet::new(),
     smi_u32_fields: BTreeSet::new(),
     split_i64_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
@@ -1247,6 +1257,7 @@ impl HeapPlan {
             boxed_non_adt_keys,
             raw_field_projected_defs,
             raw_field_projected_non_adt_keys,
+            slot_mutated_boxed_defs,
             smi_u32_fields,
             split_i64_fields,
             packed_arr_vec_types,
@@ -1272,6 +1283,7 @@ impl HeapPlan {
             boxed_non_adt_keys,
             raw_field_projected_defs,
             raw_field_projected_non_adt_keys,
+            slot_mutated_boxed_defs,
             observed_zst_fields,
             packed_arr_vec_types,
             smi_arr_vec_types,
@@ -1362,6 +1374,11 @@ impl HeapPlan {
         h.write(&(obs.raw_field_projected_non_adt_keys.len() as u64).to_le_bytes());
         for k in obs.raw_field_projected_non_adt_keys {
             hash_non_adt_box_key(k, &mut h);
+        }
+        h.write(&(obs.slot_mutated_boxed_defs.len() as u64).to_le_bytes());
+        for def in obs.slot_mutated_boxed_defs {
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
         }
         match obs.observed_zst_fields {
             TrackedSet::All => h.write(&[1]),
@@ -2186,16 +2203,21 @@ impl HeapPlan {
     }
 
     /// Whether whole-element slot writes to `ty` must overwrite the existing JS object in place
-    /// via `_put` because a raw pointer to one of its non-transparent fields/elements was taken.
+    /// via `_put` because a raw pointer to one of its non-transparent fields/elements was taken
+    /// or a boxed wrapper for `ty` may be overwritten via a slot/reference write.
     pub fn needs_in_place_overwrite(&self, table: &TypeTable, ty: TypeId) -> bool {
         if self.raw_field_projected_defs.is_empty()
+            && self.slot_mutated_boxed_defs.is_empty()
             && self.raw_field_projected_non_adt_keys.is_empty()
         {
             return false;
         }
         let peeled = table.peeled(ty);
         match table.get(peeled).map(|d| &d.kind) {
-            Some(TypeKind::Adt { def, .. }) => self.raw_field_projected_defs.contains(def),
+            Some(TypeKind::Adt { def, .. }) => {
+                self.raw_field_projected_defs.contains(def)
+                    || self.slot_mutated_boxed_defs.contains(def)
+            }
             Some(TypeKind::Array { .. }) => false,
             _ => non_adt_box_key(table, peeled)
                 .is_none_or(|key| self.raw_field_projected_non_adt_keys.contains(&key)),
@@ -2297,6 +2319,29 @@ impl HeapPlan {
     #[inline]
     pub fn ptr_world(&self) -> Option<&PtrWorldPlan> {
         self.ext().and_then(|e| e.ptr_world.as_ref())
+    }
+
+    /// Component-scoped non-RC raw-allocation isolation query for `ty`: returns `true` when
+    /// either no non-RC raw allocations are reachable globally OR [`PtrWorldPlan`] proves `ty`
+    /// is isolated from all raw-alloc, World-2, raw-byte, and opaque components.
+    pub fn type_is_free_of_non_rc_raw_alloc(&self, table: &TypeTable, ty: TypeId) -> bool {
+        if !self.non_rc_raw_alloc_reachable() {
+            return true;
+        }
+        self.ptr_world()
+            .is_some_and(|pw| pw.type_is_free_of_raw_alloc(table, ty))
+    }
+
+    /// Component-scoped raw-allocation isolation query for `u16` / `[u16]` / `Vec<u16>`: returns
+    /// `true` when either no raw allocations are reachable globally OR [`PtrWorldPlan`] proves
+    /// every `u16`-touching component is pure `World1Managed` + `ProxyFreeElideScalar`.
+    #[inline]
+    pub fn u16_is_free_of_raw_alloc(&self) -> bool {
+        if !self.raw_alloc_reachable() {
+            return true;
+        }
+        self.ptr_world()
+            .is_some_and(PtrWorldPlan::u16_component_is_pure_world1)
     }
 
     /// Per-type `_boxes` tracking predicate covering ADTs, non-ADT aggregates, arrays, and
@@ -2523,6 +2568,7 @@ impl HeapPlan {
             boxed_non_adt_keys: TrackedSet::empty(),
             raw_field_projected_defs: BTreeSet::new(),
             raw_field_projected_non_adt_keys: BTreeSet::new(),
+            slot_mutated_boxed_defs: BTreeSet::new(),
             smi_u32_fields: BTreeSet::new(),
             split_i64_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
@@ -2665,6 +2711,11 @@ impl HeapPlan {
 
     pub fn with_raw_field_projected_defs(mut self, defs: BTreeSet<DefinitionId>) -> Self {
         self.raw_field_projected_defs = defs;
+        self
+    }
+
+    pub fn with_slot_mutated_boxed_defs(mut self, defs: BTreeSet<DefinitionId>) -> Self {
+        self.slot_mutated_boxed_defs = defs;
         self
     }
 
@@ -3282,6 +3333,20 @@ pub(crate) fn analyze_reachable_with_str_prov_and_pod_flat_cached<
                 digests,
             });
             let reachable_all = reach.reachable_all.clone();
+            let component_scoped_unboxed_inputs = if typed_heap_mode.is_unregistered()
+                && reach.flags.raw_alloc_reach == RawAllocReach::RcSyncOnly
+                && !eff_non_rc_raw_alloc
+                && !reach.flags.has(HeapReachFlags::HAS_FALLBACK_FN)
+                && !reach.flags.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS)
+                && isolation.vec_from_raw_disqualified.is_empty()
+            {
+                Some((
+                    reach.unboxed_box_candidates.clone(),
+                    reach.unboxed_box_disqualified.clone(),
+                ))
+            } else {
+                None
+            };
             let mut analysis = reach.finalize_plan(FinalizePlanInput {
                 flags: FinalizePlanFlags::empty()
                     .with(FinalizePlanFlags::DEFAULT_ALLOCATOR, default_allocator)
@@ -3330,6 +3395,30 @@ pub(crate) fn analyze_reachable_with_str_prov_and_pod_flat_cached<
             if analysis.plan.world2_mode == World2Mode::Off && ptr_world.should_auto_enable_world2()
             {
                 analysis.plan.world2_mode = World2Mode::Active { all_raw: false };
+            }
+            if let Some((cands, disq)) = component_scoped_unboxed_inputs {
+                let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
+                let mut type_tables: Vec<&TypeTable> = Vec::new();
+                for name in &reachable_all {
+                    if let Some(types) = table
+                        .get(name)
+                        .and_then(|it| it.jir.interns())
+                        .map(|i| &i.types)
+                    {
+                        if seen_tables.insert(TypeTableKey::of(types)) {
+                            type_tables.push(types);
+                        }
+                    }
+                }
+                analysis.plan.unboxed_box_types = solve_unboxed_box_types_with_ptr_world(
+                    &cands,
+                    &disq,
+                    &analysis.plan.boxed_defs,
+                    &analysis.plan.raw_field_projected_defs,
+                    &analysis.plan.slot_mutated_boxed_defs,
+                    &ptr_world,
+                    &type_tables,
+                );
             }
             analysis.plan.set_ptr_world(ptr_world);
             if debug_enabled() {
@@ -3733,6 +3822,7 @@ impl ReachOutcome {
                 &self.unboxed_box_disqualified,
                 &boxes.boxed_defs,
                 &boxes.raw_field_projected_defs,
+                &boxes.slot_mutated_boxed_defs,
             )
         } else {
             BTreeSet::new()
@@ -3814,6 +3904,7 @@ impl ReachOutcome {
             boxed_non_adt_keys: boxes.boxed_non_adt_keys,
             raw_field_projected_defs: boxes.raw_field_projected_defs,
             raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
+            slot_mutated_boxed_defs: boxes.slot_mutated_boxed_defs,
             smi_u32_fields: BTreeSet::new(),
             split_i64_fields: BTreeSet::new(),
             packed_arr_vec_types,
@@ -7389,6 +7480,147 @@ mod w9_heap_tests {
         assert!(
             plan.ty_needs_field_box_tracking(&interns.types, t_parent_custom_box),
             "FAIL-CLOSED: Box<T, BoxedCustomAlloc> MUST still track embedded custom allocator arg"
+        );
+    }
+
+    #[test]
+    fn slot_mutated_identity_free_vec_requires_in_place_overwrite_without_field_box_tracking() {
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let vec_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 700,
+        };
+        let parent_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 701,
+        };
+        let other_boxed_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 702,
+        };
+        let t_u32 = TypeId(1);
+        let t_vec = TypeId(2);
+        let t_parent = TypeId(3);
+        let s_vec = interns.intern_str("Vec");
+        let s_parent = interns.intern_str("Parent");
+        let f_items = interns.intern_str("items");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_vec,
+            name: None,
+            kind: TypeKind::Adt {
+                def: vec_def,
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_vec)
+            },
+        });
+        let mut parent_fields = IndexVec::new();
+        parent_fields.push(FieldDescriptor {
+            key: FieldKey::Name(f_items),
+            ty: t_vec,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_parent,
+            name: None,
+            kind: TypeKind::Adt {
+                def: parent_def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_parent,
+                    fields: parent_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_parent)
+            },
+        });
+
+        let mut acc = boxes::BoxScanAcc::default();
+        acc.boxed.boxed_defs.insert(vec_def);
+        acc.boxed.boxed_defs.insert(other_boxed_def);
+        acc.needs_weakmap_box.insert(other_boxed_def);
+        acc.slot_mutated.boxed_defs.insert(vec_def);
+        acc.adt_inline_embeds.known.insert(vec_def, BTreeSet::new());
+        acc.adt_inline_embeds
+            .known
+            .insert(other_boxed_def, BTreeSet::new());
+        let fin = acc.finalize(boxes::BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(!fin.plain_box_only);
+        assert!(!fin.boxed_defs.contains(&vec_def));
+        assert!(!fin.raw_field_projected_defs.contains(&vec_def));
+        assert!(fin.slot_mutated_boxed_defs.contains(&vec_def));
+
+        let plan = HeapPlan::test_unregistered()
+            .with_boxed_defs(fin.boxed_defs)
+            .with_raw_field_projected_defs(fin.raw_field_projected_defs)
+            .with_slot_mutated_boxed_defs(fin.slot_mutated_boxed_defs);
+        assert!(
+            plan.any_boxed(),
+            "unrelated boxed def keeps any_boxed() == true so ty_needs_field_box_tracking exercises full walk"
+        );
+        assert!(
+            plan.needs_in_place_overwrite(&interns.types, t_vec),
+            "identity-free slot_mutated Vec MUST require in-place overwrite"
+        );
+        assert!(
+            !plan.needs_box_tracking(&interns.types, t_vec),
+            "identity-free slot_mutated Vec must NOT require WeakMap _boxes tracking"
+        );
+        assert!(
+            !plan.ty_needs_field_box_tracking(&interns.types, t_vec),
+            "identity-free slot_mutated Vec must NOT enable _track_field/_track_elem"
+        );
+        assert!(
+            !plan.ty_needs_field_box_tracking(&interns.types, t_parent),
+            "struct holding identity-free slot_mutated Vec must NOT enable _track_field/_track_elem"
+        );
+        let without_slot_mut = plan.clone().with_slot_mutated_boxed_defs(BTreeSet::new());
+        assert_ne!(
+            plan.content_digest(),
+            without_slot_mut.content_digest(),
+            "content_digest must reflect slot_mutated_boxed_defs"
+        );
+        assert_ne!(
+            plan.cache_observable(),
+            without_slot_mut.cache_observable(),
+            "cache_observable must reflect slot_mutated_boxed_defs"
         );
     }
 }

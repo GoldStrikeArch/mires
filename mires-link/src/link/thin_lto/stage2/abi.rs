@@ -2148,7 +2148,7 @@ fn try_incremental_partition_abi_reuse(
             };
             let types = &interns.types;
             let (cur_scan_hash, cur_callees) =
-                scan_single_item_abi_facts(name, item, vf.as_func(), Some(types), &by_name);
+                scan_single_item_abi_facts(name, item, vf.as_func(), Some(interns), &by_name);
             if cur_scan_hash != prev_fact.scan_facts_hash {
                 crate::daemon::record_daemon_profile_hit("daemon.part_abi_inc_miss.scan_facts");
                 return IncrementalAbiOutcome::Miss {
@@ -2762,15 +2762,103 @@ fn run_pending_partition_abi(
     (pos, screened)
 }
 
+fn is_plain_scalar_abi_ty(ty: TypeId, interns: &Interns) -> bool {
+    let Some(desc) = interns.types.get(ty) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) | TypeKind::Never => true,
+        TypeKind::Integer { width, .. } => {
+            matches!(width, IntWidth::W8 | IntWidth::W16 | IntWidth::W32)
+        }
+        TypeKind::Tuple(elems) => elems.is_empty(),
+        _ => false,
+    }
+}
+
+/// Conservative check for whether a function signature has any non-scalar parameter, return, or
+/// spread ABI that `abi_flat` could flatten across a partition boundary.
+fn func_may_benefit_from_abi_flat(func: &Func, interns: Option<&Interns>) -> bool {
+    let Some(interns) = interns else {
+        return true;
+    };
+    if func.sig.abi.spread.is_some() {
+        return true;
+    }
+    if !is_plain_scalar_abi_ty(func.sig.result, interns) {
+        return true;
+    }
+    func.sig
+        .arguments
+        .iter()
+        .any(|&arg_ty| !is_plain_scalar_abi_ty(arg_ty, interns))
+}
+
+/// Returns true iff at least one item in some miss partition directly references a decoded
+/// ABI-flattenable function owned by a different miss partition.
+///
+/// When false, whole-program `abi_flat` is mathematically identical to per-partition `abi_flat`,
+/// letting self-contained multi-crate links keep full [`PartitionAbiMemCache`] warm/incremental
+/// hits while cross-partition aggregate/ref call graphs run whole-program cross-partition
+/// flattening.
+fn has_cross_partition_abi_flattenable_edge(
+    table: &BTreeMap<JsName, LinkItem>,
+    partitions: &IndexVec<PartIdx, PartitionWork>,
+    part_pre_abi: &[PartitionPreAbi],
+) -> bool {
+    if part_pre_abi.len() < 2 {
+        return false;
+    }
+    let mut callee_owner: LookupMap<&str, usize> = LookupMap::default();
+    for (pos, entry) in part_pre_abi.iter().enumerate() {
+        for (name, res) in &entry.funcs {
+            if let Ok(vf) = res {
+                let interns = table.get(name).and_then(|item| item.jir.interns());
+                if func_may_benefit_from_abi_flat(vf.as_func(), interns) {
+                    callee_owner.insert(name.as_str(), pos);
+                }
+            }
+        }
+    }
+    if callee_owner.is_empty() {
+        return false;
+    }
+    for (pos, entry) in part_pre_abi.iter().enumerate() {
+        let work = &partitions[entry.part_idx];
+        for item_name in &work.slice.items {
+            let Some(item) = table.get(item_name) else {
+                continue;
+            };
+            for dep in &item.refs {
+                if callee_owner
+                    .get(dep.as_str())
+                    .is_some_and(|&owner_pos| owner_pos != pos)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Result of Phase B2 ABI planning across miss partitions: either disjoint per-partition
+/// plans (incremental / single-partition mode) or one whole-program cross-partition plan
+/// under all-or-nothing `WholeProgramB1`.
+pub(super) enum PlannedMissAbis {
+    PerPartition(Vec<AbiPlan>),
+    WholeProgram(Box<AbiPlan>),
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "orchestrates parallel partition ABI planning, cache lookup, whole-program effect hashing, and screening"
+    reason = "orchestrates parallel partition ABI planning, whole-program cross-partition ABI planning under WholeProgramB1, cache lookup, effect hashing, and screening"
 )]
 pub(super) fn plan_and_screen_miss_partitions(
     ctx: &PartitionAbiPlanCtx<'_>,
     part_pre_abi: &[PartitionPreAbi],
     runner: &dyn ThinLtoLowerer,
-) -> Vec<AbiPlan> {
+) -> PlannedMissAbis {
     let PartitionAbiPlanCtx {
         table,
         live,
@@ -2860,6 +2948,106 @@ pub(super) fn plan_and_screen_miss_partitions(
         part_pre_abi,
         has_custom_allocator,
     );
+
+    // Under multi-partition all-or-nothing `WholeProgramB1` (every offered partition present,
+    // zero hit partitions spliced, every `.part` cache entry keyed atomically on
+    // `(program_b1_key, b1_state_digest)`), run one whole-program cross-partition `AbiPlan`
+    // whenever any cross-partition call targets an ABI-flattenable function so hot cross-partition
+    // callees retain flat ABI clones and in-place flattening parity with monolithic builds.
+    // Self-contained partitions (or scalar-only cross-crate calls) stay on the per-partition
+    // `PartitionAbiMemCache` path.
+    if whole_effects.is_some()
+        && part_pre_abi.len() > 1
+        && has_cross_partition_abi_flattenable_edge(table, partitions, part_pre_abi)
+    {
+        let mut all_owned: BTreeSet<JsName> = BTreeSet::new();
+        let mut all_offered: BTreeSet<JsName> = BTreeSet::new();
+        let mut all_func_refs: BTreeMap<JsName, Result<&Func, crate::jir::decline::Decline>> =
+            BTreeMap::new();
+        let mut all_excluded: BTreeSet<ItemId> = base_abi_excluded.clone();
+        all_excluded.extend(str_join_excluded.iter().copied());
+        let mut any_ok = false;
+
+        for (pos, entry) in part_pre_abi.iter().enumerate() {
+            let work = &partitions[entry.part_idx];
+            all_owned.extend(work.slice.items.iter().cloned());
+            all_offered.extend(work.offered_items.iter().cloned());
+            if let Some((_, windowed)) = part_array_params.get(pos) {
+                for name in windowed.keys() {
+                    if let Some(Ok(func)) = entry.funcs.get(name) {
+                        all_excluded.insert(func.item);
+                    }
+                }
+            }
+            for (name, res) in &entry.funcs {
+                match res {
+                    Ok(vf) => {
+                        any_ok = true;
+                        all_func_refs.insert(name.clone(), Ok(vf.as_func()));
+                    }
+                    Err(d) => {
+                        all_func_refs.insert(name.clone(), Err(d.clone()));
+                    }
+                }
+            }
+        }
+        if !any_ok {
+            return PlannedMissAbis::WholeProgram(Box::default());
+        }
+
+        let extra_roots: BTreeSet<&str> = env.opts.roots().iter().map(String::as_str).collect();
+        let mut externally_referenced: BTreeSet<&str> = BTreeSet::new();
+        for name in live {
+            if all_owned.contains(name) {
+                continue;
+            }
+            if let Some(item) = table.get(name) {
+                for dep in &item.refs {
+                    externally_referenced.insert(dep.as_str());
+                }
+            }
+        }
+        let mut all_local_only: BTreeSet<JsName> = BTreeSet::new();
+        if !plan.any_missing_summary() {
+            for name in &all_offered {
+                if let Some(item) = table.get(name) {
+                    if item.kind == ItemKind::Fn
+                        && item.linkage.is_internal()
+                        && item.synthesized.is_none()
+                        && !extra_roots.contains(name.as_str())
+                        && !externally_referenced.contains(name.as_str())
+                        && all_func_refs.get(name).is_some_and(Result::is_ok)
+                    {
+                        all_local_only.insert(name.clone());
+                    }
+                }
+            }
+        }
+
+        let plan_input = AbiPlan::input(table, &all_func_refs, env.opts, &all_excluded, op_policy)
+            .with_opaque_types(opaque_types.as_ref())
+            .with_precomputed_effects(whole_effects.as_ref())
+            .with_host_str(host_str);
+        let plan_scope = AbiPlan::partition_scope(
+            &all_owned,
+            &all_local_only,
+            &plan.spill_prefix,
+            &plan.sentinel_err,
+        );
+        let candidate = AbiPlan::plan_partition_local(plan_input, plan_scope);
+        let screened = if candidate.is_empty() {
+            candidate
+        } else {
+            let mut all_verified: PreAbiFuncMap = BTreeMap::new();
+            for entry in part_pre_abi {
+                for (name, res) in &entry.funcs {
+                    all_verified.insert(name.clone(), res.clone());
+                }
+            }
+            runner.screen_partition_abi(table, &all_verified, env, &candidate)
+        };
+        return PlannedMissAbis::WholeProgram(Box::new(screened));
+    }
 
     let opaque_hash = hash_opaque_types_key(opaque_types.as_ref());
 
@@ -3010,10 +3198,12 @@ pub(super) fn plan_and_screen_miss_partitions(
     }
 
     if pending_items.is_empty() {
-        return final_plans
-            .into_iter()
-            .map(|p| p.expect("invariant: every partition slot resolved"))
-            .collect();
+        return PlannedMissAbis::PerPartition(
+            final_plans
+                .into_iter()
+                .map(|p| p.expect("invariant: every partition slot resolved"))
+                .collect(),
+        );
     }
 
     // Step 2: Compute TypeId Merkle closure digests ONCE per unique `InternsKey` across ALL
@@ -3064,10 +3254,12 @@ pub(super) fn plan_and_screen_miss_partitions(
         final_plans[pos] = Some(abi_plan);
     }
 
-    final_plans
-        .into_iter()
-        .map(|p| p.expect("invariant: every partition slot resolved"))
-        .collect()
+    PlannedMissAbis::PerPartition(
+        final_plans
+            .into_iter()
+            .map(|p| p.expect("invariant: every partition slot resolved"))
+            .collect(),
+    )
 }
 
 /// Computes a shared whole-program [`crate::analysis::effects::Summaries`] across all decoded
@@ -3324,14 +3516,18 @@ pub(super) struct PartitionAbiInstallCtx<'a> {
 
 pub(super) struct PartitionAbiInstallWork {
     pub(super) part_pre_abi: Vec<PartitionPreAbi>,
-    pub(super) part_abis: Vec<AbiPlan>,
+    pub(super) part_abis: PlannedMissAbis,
     pub(super) part_array_params: Vec<ArrayParamMaps>,
     pub(super) extra_miss_offered: Vec<JsName>,
     pub(super) extra_pre_abi: PreAbiFuncMap,
 }
 
-/// Installs disjoint per-partition ABI clones on the main thread, saves PreAbi backups of
-/// rewritten items for fail-closed fallback, and advances `PreAbi -> AbiRewritten`.
+/// Installs per-partition or whole-program cross-partition ABI clones on the main thread, saves
+/// PreAbi backups of rewritten items for fail-closed fallback, and advances `PreAbi -> AbiRewritten`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles both disjoint per-partition ABI install and whole-program cross-partition ABI install with atomic rollback backups"
+)]
 pub(super) fn install_and_rewrite_partition_abis(
     table: &mut BTreeMap<JsName, LinkItem>,
     defined: &mut BTreeSet<JsName>,
@@ -3352,122 +3548,257 @@ pub(super) fn install_and_rewrite_partition_abis(
     let mut miss_groups: IndexVec<GroupIdx, ThinLtoMissGroup> =
         IndexVec::with_capacity(part_pre_abi.len() + usize::from(!extra_miss_offered.is_empty()));
     let mut array_params_iter = part_array_params.drain(..);
-    for (
-        PartitionPreAbi {
-            part_idx,
-            funcs: mut part_funcs,
-        },
-        part_abi,
-    ) in part_pre_abi.into_iter().zip(part_abis)
-    {
-        let (id_free_array_params, mut windowed_chunk_slice_params) =
-            array_params_iter.next().unwrap_or_default();
-        let work = &partitions[part_idx];
-        if !part_abi.is_empty() {
+    match part_abis {
+        PlannedMissAbis::WholeProgram(whole_abi) if !whole_abi.is_empty() => {
+            let n_parts = part_pre_abi.len();
+            let mut part_indices: Vec<PartIdx> = Vec::with_capacity(n_parts);
+            let mut owner_pos: BTreeMap<JsName, usize> = BTreeMap::new();
+            let mut all_funcs: PreAbiFuncMap = BTreeMap::new();
+            for (pos, PartitionPreAbi { part_idx, funcs }) in part_pre_abi.into_iter().enumerate() {
+                part_indices.push(part_idx);
+                for (name, res) in funcs {
+                    owner_pos.insert(name.clone(), pos);
+                    all_funcs.insert(name, res);
+                }
+            }
             let mut pre_abi_touched: PreAbiFuncMap = BTreeMap::new();
-            for (name, res) in &part_funcs {
-                let needs_backup = part_abi.touches(name)
-                    || part_abi.target_names().any(|t| t == name)
-                    || part_abi.site_retargeted_callers().any(|c| c == name);
+            for (name, res) in &all_funcs {
+                let needs_backup = whole_abi.touches(name)
+                    || whole_abi.target_names().any(|t| t == name)
+                    || whole_abi.site_retargeted_callers().any(|c| c == name);
                 if needs_backup {
                     pre_abi_touched.insert(name.clone(), res.clone());
                 }
             }
-            let abi_clones = part_abi.clone_items(table);
-            part_abi.install_clones(table, &mut part_funcs);
-            let ok_before: Vec<JsName> = part_funcs
+            let abi_clones = whole_abi.clone_items(table);
+            whole_abi.install_clones(table, &mut all_funcs);
+            let ok_before: Vec<JsName> = all_funcs
                 .iter()
                 .filter(|(_, res)| res.is_ok())
                 .map(|(name, _)| name.clone())
                 .collect();
-            let mut part_rewritten = part_abi.rewrite_verified(part_funcs, table);
+            let mut all_rewritten = whole_abi.rewrite_verified(all_funcs, table);
             let rewrite_failed = ok_before
                 .iter()
-                .any(|name| part_rewritten.get(name).is_some_and(Result::is_err));
-            let group_abi = if rewrite_failed {
-                // Fail closed immediately: undo clones and restore untouched baseline IR for P.
+                .any(|name| all_rewritten.get(name).is_some_and(Result::is_err));
+            if rewrite_failed {
                 let noop = AbiPlan::default()
                     .noop_witness()
                     .expect("invariant: default AbiPlan is a no-op");
                 for clone in &abi_clones {
                     table.remove(clone);
-                    part_rewritten.remove(clone);
+                    all_rewritten.remove(clone);
                 }
                 for (name, pre_res) in pre_abi_touched {
-                    part_rewritten.insert(name, pre_res.map(|f| noop.advance_unchanged(f)));
+                    all_rewritten.insert(name, pre_res.map(|f| noop.advance_unchanged(f)));
                 }
-                GroupAbi::Baseline
+                rewritten_funcs.extend(all_rewritten);
+                for part_idx in part_indices {
+                    let (id_free_array_params, windowed_chunk_slice_params) =
+                        array_params_iter.next().unwrap_or_default();
+                    let work = &partitions[part_idx];
+                    miss_groups.push(ThinLtoMissGroup {
+                        kind: MissGroupKind::CachedPartition(part_idx),
+                        offered_items: work.offered_items.clone(),
+                        abi: GroupAbi::Baseline,
+                        id_free_array_params,
+                        windowed_chunk_slice_params,
+                    });
+                }
             } else {
                 for clone in &abi_clones {
                     defined.insert(clone.clone());
                     live.insert(clone.clone());
                 }
-                for spill in part_abi.spill_names() {
+                for spill in whole_abi.spill_names() {
                     defined.insert(spill.clone());
                     live.insert(spill.clone());
                 }
-                if let Some(se) = part_abi.sentinel_err_name() {
+                if let Some(se) = whole_abi.sentinel_err_name() {
                     defined.insert(se.clone());
                     live.insert(se.clone());
                 }
-                let mut pre_abi_windowed_chunk_slice_params = BTreeMap::new();
-                let mut windowed_fallback_touched = BTreeMap::new();
-                if !win_cfg.miss_mode.is_whole_program()
-                    && win_cfg.opts.is_optimized()
-                    && !win_cfg.raw_byte_derefs
-                {
-                    let part_scope: BTreeSet<JsName> = part_rewritten.keys().cloned().collect();
-                    let post_abi_windowed =
-                        crate::analysis::heap::compute_windowed_chunk_slice_params_post_abi(
-                            table,
-                            &part_rewritten,
-                            &part_scope,
-                            Some(win_cfg.pod_flat),
-                            &part_abi,
-                            |caller| Cow::Borrowed(part_abi.call_retargets(caller)),
-                        );
-                    let changed = collect_changed_windowed_targets(
-                        &windowed_chunk_slice_params,
-                        &post_abi_windowed,
-                    );
-                    if !changed.is_empty() {
-                        let clone_set: BTreeSet<&JsName> = abi_clones.iter().collect();
-                        windowed_fallback_touched = collect_windowed_fallback_funcs(
-                            table,
-                            &part_rewritten,
-                            &changed,
-                            |name| pre_abi_touched.contains_key(name) || clone_set.contains(name),
-                            |caller| Cow::Borrowed(part_abi.call_retargets(caller)),
-                        );
-                    }
-                    pre_abi_windowed_chunk_slice_params = windowed_chunk_slice_params;
-                    windowed_chunk_slice_params = post_abi_windowed;
+                let mut group_clones: Vec<Vec<JsName>> = vec![Vec::new(); n_parts];
+                for clone in abi_clones {
+                    let pos = whole_abi
+                        .clones()
+                        .get(&clone)
+                        .and_then(|src| owner_pos.get(src))
+                        .copied()
+                        .unwrap_or(0);
+                    group_clones[pos].push(clone);
                 }
-                GroupAbi::Speculative(Box::new(SpeculativeGroupAbi {
-                    plan: part_abi,
-                    clones: abi_clones,
-                    pre_abi_touched,
-                    pre_abi_windowed_chunk_slice_params,
-                    windowed_fallback_touched,
-                }))
-            };
-            rewritten_funcs.extend(part_rewritten);
-            miss_groups.push(ThinLtoMissGroup {
-                kind: MissGroupKind::CachedPartition(part_idx),
-                offered_items: work.offered_items.clone(),
-                abi: group_abi,
-                id_free_array_params,
-                windowed_chunk_slice_params,
-            });
-        } else {
-            rewritten_funcs.extend(AbiPlan::default().rewrite_verified(part_funcs, table));
-            miss_groups.push(ThinLtoMissGroup {
-                kind: MissGroupKind::CachedPartition(part_idx),
-                offered_items: work.offered_items.clone(),
-                abi: GroupAbi::Baseline,
-                id_free_array_params,
-                windowed_chunk_slice_params,
-            });
+                let mut group_pre_abi_touched: Vec<PreAbiFuncMap> =
+                    (0..n_parts).map(|_| BTreeMap::new()).collect();
+                for (name, res) in pre_abi_touched {
+                    let pos = owner_pos.get(&name).copied().unwrap_or(0);
+                    group_pre_abi_touched[pos].insert(name, res);
+                }
+                rewritten_funcs.extend(all_rewritten);
+                for (pos, part_idx) in part_indices.into_iter().enumerate() {
+                    let (id_free_array_params, windowed_chunk_slice_params) =
+                        array_params_iter.next().unwrap_or_default();
+                    let work = &partitions[part_idx];
+                    miss_groups.push(ThinLtoMissGroup {
+                        kind: MissGroupKind::CachedPartition(part_idx),
+                        offered_items: work.offered_items.clone(),
+                        abi: GroupAbi::Speculative(Box::new(SpeculativeGroupAbi {
+                            plan: (*whole_abi).clone(),
+                            clones: std::mem::take(&mut group_clones[pos]),
+                            pre_abi_touched: std::mem::take(&mut group_pre_abi_touched[pos]),
+                            pre_abi_windowed_chunk_slice_params: BTreeMap::new(),
+                            windowed_fallback_touched: BTreeMap::new(),
+                            cross_partition: true,
+                        })),
+                        id_free_array_params,
+                        windowed_chunk_slice_params,
+                    });
+                }
+            }
+        }
+        PlannedMissAbis::WholeProgram(_) => {
+            for PartitionPreAbi {
+                part_idx,
+                funcs: part_funcs,
+            } in part_pre_abi
+            {
+                let (id_free_array_params, windowed_chunk_slice_params) =
+                    array_params_iter.next().unwrap_or_default();
+                let work = &partitions[part_idx];
+                rewritten_funcs.extend(AbiPlan::default().rewrite_verified(part_funcs, table));
+                miss_groups.push(ThinLtoMissGroup {
+                    kind: MissGroupKind::CachedPartition(part_idx),
+                    offered_items: work.offered_items.clone(),
+                    abi: GroupAbi::Baseline,
+                    id_free_array_params,
+                    windowed_chunk_slice_params,
+                });
+            }
+        }
+        PlannedMissAbis::PerPartition(per_part_abis) => {
+            for (
+                PartitionPreAbi {
+                    part_idx,
+                    funcs: mut part_funcs,
+                },
+                part_abi,
+            ) in part_pre_abi.into_iter().zip(per_part_abis)
+            {
+                let (id_free_array_params, mut windowed_chunk_slice_params) =
+                    array_params_iter.next().unwrap_or_default();
+                let work = &partitions[part_idx];
+                if !part_abi.is_empty() {
+                    let mut pre_abi_touched: PreAbiFuncMap = BTreeMap::new();
+                    for (name, res) in &part_funcs {
+                        let needs_backup = part_abi.touches(name)
+                            || part_abi.target_names().any(|t| t == name)
+                            || part_abi.site_retargeted_callers().any(|c| c == name);
+                        if needs_backup {
+                            pre_abi_touched.insert(name.clone(), res.clone());
+                        }
+                    }
+                    let abi_clones = part_abi.clone_items(table);
+                    part_abi.install_clones(table, &mut part_funcs);
+                    let ok_before: Vec<JsName> = part_funcs
+                        .iter()
+                        .filter(|(_, res)| res.is_ok())
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    let mut part_rewritten = part_abi.rewrite_verified(part_funcs, table);
+                    let rewrite_failed = ok_before
+                        .iter()
+                        .any(|name| part_rewritten.get(name).is_some_and(Result::is_err));
+                    let group_abi = if rewrite_failed {
+                        // Fail closed immediately: undo clones and restore untouched baseline IR for P.
+                        let noop = AbiPlan::default()
+                            .noop_witness()
+                            .expect("invariant: default AbiPlan is a no-op");
+                        for clone in &abi_clones {
+                            table.remove(clone);
+                            part_rewritten.remove(clone);
+                        }
+                        for (name, pre_res) in pre_abi_touched {
+                            part_rewritten.insert(name, pre_res.map(|f| noop.advance_unchanged(f)));
+                        }
+                        GroupAbi::Baseline
+                    } else {
+                        for clone in &abi_clones {
+                            defined.insert(clone.clone());
+                            live.insert(clone.clone());
+                        }
+                        for spill in part_abi.spill_names() {
+                            defined.insert(spill.clone());
+                            live.insert(spill.clone());
+                        }
+                        if let Some(se) = part_abi.sentinel_err_name() {
+                            defined.insert(se.clone());
+                            live.insert(se.clone());
+                        }
+                        let mut pre_abi_windowed_chunk_slice_params = BTreeMap::new();
+                        let mut windowed_fallback_touched = BTreeMap::new();
+                        if !win_cfg.miss_mode.is_whole_program()
+                            && win_cfg.opts.is_optimized()
+                            && !win_cfg.raw_byte_derefs
+                        {
+                            let part_scope: BTreeSet<JsName> =
+                                part_rewritten.keys().cloned().collect();
+                            let post_abi_windowed =
+                                crate::analysis::heap::compute_windowed_chunk_slice_params_post_abi(
+                                    table,
+                                    &part_rewritten,
+                                    &part_scope,
+                                    Some(win_cfg.pod_flat),
+                                    &part_abi,
+                                    |caller| Cow::Borrowed(part_abi.call_retargets(caller)),
+                                );
+                            let changed = collect_changed_windowed_targets(
+                                &windowed_chunk_slice_params,
+                                &post_abi_windowed,
+                            );
+                            if !changed.is_empty() {
+                                let clone_set: BTreeSet<&JsName> = abi_clones.iter().collect();
+                                windowed_fallback_touched = collect_windowed_fallback_funcs(
+                                    table,
+                                    &part_rewritten,
+                                    &changed,
+                                    |name| {
+                                        pre_abi_touched.contains_key(name)
+                                            || clone_set.contains(name)
+                                    },
+                                    |caller| Cow::Borrowed(part_abi.call_retargets(caller)),
+                                );
+                            }
+                            pre_abi_windowed_chunk_slice_params = windowed_chunk_slice_params;
+                            windowed_chunk_slice_params = post_abi_windowed;
+                        }
+                        GroupAbi::Speculative(Box::new(SpeculativeGroupAbi {
+                            plan: part_abi,
+                            clones: abi_clones,
+                            pre_abi_touched,
+                            pre_abi_windowed_chunk_slice_params,
+                            windowed_fallback_touched,
+                            cross_partition: false,
+                        }))
+                    };
+                    rewritten_funcs.extend(part_rewritten);
+                    miss_groups.push(ThinLtoMissGroup {
+                        kind: MissGroupKind::CachedPartition(part_idx),
+                        offered_items: work.offered_items.clone(),
+                        abi: group_abi,
+                        id_free_array_params,
+                        windowed_chunk_slice_params,
+                    });
+                } else {
+                    rewritten_funcs.extend(AbiPlan::default().rewrite_verified(part_funcs, table));
+                    miss_groups.push(ThinLtoMissGroup {
+                        kind: MissGroupKind::CachedPartition(part_idx),
+                        offered_items: work.offered_items.clone(),
+                        abi: GroupAbi::Baseline,
+                        id_free_array_params,
+                        windowed_chunk_slice_params,
+                    });
+                }
+            }
         }
     }
     if !extra_miss_offered.is_empty() {
@@ -5052,5 +5383,81 @@ mod tests {
                 "adding a $n1-colliding ref MUST invalidate meta_sig"
             );
         }
+    }
+
+    #[test]
+    fn func_may_benefit_from_abi_flat_distinguishes_scalar_and_aggregate_signatures() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let pair_ty = TypeId(2);
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: pair_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty, u32_ty]),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts::plain(pair_ty),
+        });
+
+        use super::func_may_benefit_from_abi_flat;
+        use crate::jir::repr::{FuncBuilder, OpKind, RTerm};
+        use mires_object::jir::semantic::ConstTree;
+
+        let mk_fn = |local_hash: u64, args: Vec<TypeId>, res: TypeId| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: args.clone(),
+                    result: res,
+                    abi: AbiSignature::default(),
+                },
+            );
+            for ty in args {
+                b.param(ty, OriginId(0));
+            }
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            b.finish()
+        };
+
+        let scalar_fn = mk_fn(1, vec![u32_ty], u32_ty);
+        let agg_fn = mk_fn(2, vec![pair_ty], u32_ty);
+        assert!(
+            !func_may_benefit_from_abi_flat(&scalar_fn, Some(&interns)),
+            "scalar (u32) -> u32 callee must not force cross-partition ABI coupling"
+        );
+        assert!(
+            func_may_benefit_from_abi_flat(&agg_fn, Some(&interns)),
+            "aggregate ((u32, u32)) -> u32 callee must activate cross-partition WholeProgramB1 abi_flat"
+        );
     }
 }

@@ -822,7 +822,7 @@ fn watch_workspace_member_globs(
                     continue;
                 }
                 let child = entry.path();
-                if name_str == "target" && child.join("CACHEDIR.TAG").is_file() {
+                if dir == ws_root && name_str == "target" && child.join("CACHEDIR.TAG").is_file() {
                     continue;
                 }
                 if fs::metadata(&child).is_ok_and(|m| m.is_dir()) {

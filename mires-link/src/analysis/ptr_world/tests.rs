@@ -8017,3 +8017,305 @@ fn int_to_ptr_component_and_local_class_require_w2_guard_when_world2_active() {
     verify_ptr_world_plan(&plan, &items, &funcs, &reach, &heap)
         .expect("World2Linear + guarded PointerWithExposedProvenance plan must verify");
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies component-scoped raw-alloc isolation across structs, enums, tuples, and u16 with both isolated and connected raw allocations"
+)]
+fn component_scoped_raw_alloc_isolation_keeps_unrelated_types_free_and_fails_closed_on_connected() {
+    let mut tt = build_test_types();
+    let alloc_sym = tt.interns.intern_str("__rust_alloc");
+    let clean_enum_def = DefinitionId {
+        crate_id: 1,
+        local_hash: 301,
+    };
+    let dirty_enum_def = DefinitionId {
+        crate_id: 1,
+        local_hash: 302,
+    };
+    let clean_struct_ty = TypeId(10);
+    let clean_enum_ty = TypeId(50);
+    let dirty_enum_ty = TypeId(51);
+    let ptr_dirty_enum = TypeId(52);
+    let clean_tuple_ty = TypeId(53);
+    let dirty_tuple_ty = TypeId(54);
+    let ptr_dirty_tuple = TypeId(55);
+    let ref_clean_struct = TypeId(56);
+    let ref_clean_enum = TypeId(57);
+    let ref_clean_tuple = TypeId(58);
+    let ref_u16 = TypeId(59);
+
+    let make_enum_desc = |id: TypeId, def: DefinitionId, interns: &mut Interns, name: &str| {
+        let v0 = interns.intern_str(name);
+        let f0 = FieldKey::Index(0);
+        make_desc(
+            id.0,
+            TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![VariantDescriptor {
+                        name: v0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: f0,
+                            ty: tt.u32_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 0,
+                    }]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            8,
+            true,
+        )
+    };
+    let ce_desc = make_enum_desc(clean_enum_ty, clean_enum_def, &mut tt.interns, "CleanA");
+    let de_desc = make_enum_desc(dirty_enum_ty, dirty_enum_def, &mut tt.interns, "DirtyA");
+    tt.interns.types.insert(ce_desc);
+    tt.interns.types.insert(de_desc);
+    tt.interns
+        .types
+        .insert(ptr_desc(ptr_dirty_enum.0, dirty_enum_ty));
+    tt.interns.types.insert(make_desc(
+        clean_tuple_ty.0,
+        TypeKind::Tuple(vec![tt.u16_ty, tt.u32_ty]),
+        8,
+        true,
+    ));
+    tt.interns.types.insert(make_desc(
+        dirty_tuple_ty.0,
+        TypeKind::Tuple(vec![tt.u32_ty, tt.u32_ty]),
+        8,
+        true,
+    ));
+    tt.interns
+        .types
+        .insert(ptr_desc(ptr_dirty_tuple.0, dirty_tuple_ty));
+    tt.interns
+        .types
+        .insert(ref_desc(ref_clean_struct.0, clean_struct_ty));
+    tt.interns
+        .types
+        .insert(ref_desc(ref_clean_enum.0, clean_enum_ty));
+    tt.interns
+        .types
+        .insert(ref_desc(ref_clean_tuple.0, clean_tuple_ty));
+    tt.interns.types.insert(ref_desc(ref_u16.0, tt.u16_ty));
+    let interns = Arc::new(tt.interns);
+
+    // Function A: purely World-1 references to `CleanStruct`, `CleanEnum`, `(u16, u32)`, and `u16`.
+    let fn_a_id = mk_item_id(950);
+    let fn_a = mk_func(
+        fn_a_id,
+        vec![ref_clean_struct, ref_clean_enum, ref_clean_tuple, ref_u16],
+        tt.u16_ty,
+        vec![
+            val_def(ref_clean_struct),
+            val_def(ref_clean_enum),
+            val_def(ref_clean_tuple),
+            val_def(ref_u16),
+            val_def(tt.u16_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![mk_op(OpKind::Deref(ValueId::new(3)), Some(ValueId::new(4)))],
+            term: RTerm::Return(Some(ValueId::new(4))),
+        }],
+    );
+
+    // Function B: calls `__rust_alloc` and casts it into `*mut DirtyStruct`, `*mut DirtyEnum`,
+    // and `*mut (u32, u32)` (leaving `CleanStruct`, `CleanEnum`, `(u16, u32)`, and `u16` untouched).
+    let fn_b_id = mk_item_id(951);
+    let fn_b = mk_func(
+        fn_b_id,
+        vec![tt.usize_ty, tt.usize_ty],
+        tt.u8_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.ptr_dirty_struct),
+            val_def(ptr_dirty_enum),
+            val_def(ptr_dirty_tuple),
+            val_def(tt.u8_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 99,
+                            },
+                            symbol: alloc_sym,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::GlobalAllocator,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: tt.ptr_dirty_struct,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: ptr_dirty_enum,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: ptr_dirty_tuple,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(2)), Some(ValueId::new(6))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(6))),
+        }],
+    );
+
+    let mut items = BTreeMap::new();
+    items.insert(JsName::from("fn_a"), make_item("fn_a", &fn_a, &interns));
+    items.insert(JsName::from("fn_b"), make_item("fn_b", &fn_b, &interns));
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("fn_a"), Ok(fn_a));
+    funcs.insert(JsName::from("fn_b"), Ok(fn_b));
+
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Off,
+        ByteViewMode::ProxyFreeElideScalar,
+        true,
+        false,
+    );
+    let plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    let table = &interns.types;
+
+    // Isolated types in `fn_a` stay free of raw-alloc taint despite `__rust_alloc` in `fn_b`.
+    assert!(
+        plan.type_is_free_of_raw_alloc(table, clean_struct_ty),
+        "unrelated raw alloc in fn_b must not disqualify isolated CleanStruct"
+    );
+    assert!(
+        plan.type_is_free_of_raw_alloc(table, clean_enum_ty),
+        "unrelated raw alloc in fn_b must not disqualify isolated CleanEnum"
+    );
+    assert!(
+        plan.type_is_free_of_raw_alloc(table, clean_tuple_ty),
+        "unrelated raw alloc in fn_b must not disqualify isolated (u16, u32) tuple"
+    );
+    assert!(
+        plan.u16_component_is_pure_world1() && plan.type_is_free_of_raw_alloc(table, tt.u16_ty),
+        "unrelated raw alloc in fn_b must keep u16 pure World-1"
+    );
+
+    // Connected types in `fn_b` and opaque/bare non-u16 primitives MUST fail closed.
+    assert!(
+        !plan.type_is_free_of_raw_alloc(table, tt.dirty_struct_ty),
+        "raw-alloc-connected DirtyStruct must fail closed"
+    );
+    assert!(
+        !plan.type_is_free_of_raw_alloc(table, dirty_enum_ty),
+        "raw-alloc-connected DirtyEnum must fail closed"
+    );
+    assert!(
+        !plan.type_is_free_of_raw_alloc(table, dirty_tuple_ty),
+        "raw-alloc-connected (u32, u32) tuple must fail closed"
+    );
+    assert!(
+        !plan.type_is_free_of_raw_alloc(table, tt.u8_ty),
+        "bare non-u16 primitive must fail closed when raw allocations exist"
+    );
+    assert!(
+        plan.component_has_raw_alloc(plan.opaque_component),
+        "opaque component must report raw-alloc taint when global raw alloc is reachable"
+    );
+
+    // Adding a connected raw alloc to `*mut u16` MUST fail closed on `u16`.
+    let fn_c_id = mk_item_id(952);
+    let fn_c = mk_func(
+        fn_c_id,
+        vec![tt.usize_ty, tt.usize_ty],
+        tt.u16_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.ptr_u16),
+            val_def(tt.u16_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 99,
+                            },
+                            symbol: alloc_sym,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::GlobalAllocator,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: tt.ptr_u16,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(3)), Some(ValueId::new(4))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(4))),
+        }],
+    );
+    items.insert(JsName::from("fn_c"), make_item("fn_c", &fn_c, &interns));
+    funcs.insert(JsName::from("fn_c"), Ok(fn_c));
+    let reach_c: BTreeSet<JsName> = items.keys().cloned().collect();
+    let plan_c = analyze_ptr_world(&items, &funcs, &reach_c, &BTreeSet::new(), &skip, config);
+    assert!(
+        !plan_c.u16_component_is_pure_world1()
+            && !plan_c.type_is_free_of_raw_alloc(table, tt.u16_ty),
+        "raw-alloc cast to *mut u16 must fail closed on u16 isolation"
+    );
+    assert!(
+        plan_c.type_is_free_of_raw_alloc(table, clean_struct_ty),
+        "raw-alloc cast to *mut u16 must still leave unrelated CleanStruct isolated"
+    );
+}

@@ -328,13 +328,16 @@ impl JsCx<'_> {
                     else {
                         return None;
                     };
+                    // Note: `to_ty` (`Rc<[T]>`) may carry `Rc::ptr_eq` / `RcSameAlloc` because
+                    // `build_rc_same_alloc_expr` compares `ta === tb || (ta.$l > 0 && ta.$b === tb.$b
+                    // && ta.$o === tb.$o && ta.$l === tb.$l)` for non-ZST/non-UTF-16 fat slices,
+                    // keeping separately coerced clones of the same non-empty `Rc<[T; N]>` equal.
                     if *length == 0
                         || table.peeled(*element) != table.peeled(*slice_elem)
                         || table.is_zst(*element)
                         || table.is_zst(from_parts.pointee_ty)
                         || !table.is_indirect(table.peeled(from_parts.pointee_ty))
                         || self.rcfree_ty_has_identity_op(from_ty)
-                        || self.rcfree_ty_has_identity_op(to_ty)
                         || self.soa_layout(*element).is_some()
                         || (self.utf16_str_enabled()
                             && crate::analysis::utf16_str::is_u16_ty(table, *slice_elem))

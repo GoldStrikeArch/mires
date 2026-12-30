@@ -193,7 +193,14 @@ impl<'a> JsCx<'a> {
             else {
                 return Err(Box::new((base, key, value)));
             };
-            if desc.candidate().is_special_repr() {
+            if desc.candidate().is_special_repr()
+                || matches!(
+                    desc.boundary_kind(),
+                    mires_object::jir::types::BoundaryKind::StdHashMap
+                        | mires_object::jir::types::BoundaryKind::StdHashSet
+                        | mires_object::jir::types::BoundaryKind::HostHashMap
+                )
+            {
                 return Err(Box::new((base, key, value)));
             }
             if fields.is_empty() || fields.len() > 12 {
@@ -413,32 +420,39 @@ impl<'a> JsCx<'a> {
             self.emit_overwrite_struct_keys(target, value, keys, &mut stmts);
             return Ok(stmts);
         }
-        let candidate_safe = !matches!(
-            desc.boundary_kind(),
-            mires_object::jir::types::BoundaryKind::StdHashMap
-                | mires_object::jir::types::BoundaryKind::StdHashSet
-                if self.nested_clone.map || !self.all_baseline_carriers()
-        ) && match desc.candidate() {
-            RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => true,
-            RepresentationCandidate::Vec
-            | RepresentationCandidate::String
-            | RepresentationCandidate::Box => self.all_baseline_carriers(),
-            RepresentationCandidate::BTreeMap => {
-                !self.nested_clone.map && self.all_baseline_carriers()
-            }
-            RepresentationCandidate::Rc
-            | RepresentationCandidate::Arc
-            | RepresentationCandidate::RefCell
-            | RepresentationCandidate::RefCellRef
-            | RepresentationCandidate::RefCellRefMut
-            | RepresentationCandidate::Mutex
-            | RepresentationCandidate::MutexGuard
-            | RepresentationCandidate::RwLock
-            | RepresentationCandidate::RwLockReadGuard
-            | RepresentationCandidate::RwLockWriteGuard => {
-                !self.nested_clone.rc_cell && self.all_baseline_carriers()
-            }
-        };
+        let candidate_safe = !self
+            .plans
+            .repr
+            .native_map_iters
+            .is_some_and(|iters| iters.contains(&peeled))
+            && !matches!(
+                desc.boundary_kind(),
+                mires_object::jir::types::BoundaryKind::StdHashMap
+                    | mires_object::jir::types::BoundaryKind::StdHashSet
+                    | mires_object::jir::types::BoundaryKind::HostHashMap
+                    if self.nested_clone.map || !self.all_baseline_carriers()
+            )
+            && match desc.candidate() {
+                RepresentationCandidate::None | RepresentationCandidate::StructuralEqEnum => true,
+                RepresentationCandidate::Vec
+                | RepresentationCandidate::String
+                | RepresentationCandidate::Box => self.all_baseline_carriers(),
+                RepresentationCandidate::BTreeMap => {
+                    !self.nested_clone.map && self.all_baseline_carriers()
+                }
+                RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::RefCell
+                | RepresentationCandidate::RefCellRef
+                | RepresentationCandidate::RefCellRefMut
+                | RepresentationCandidate::Mutex
+                | RepresentationCandidate::MutexGuard
+                | RepresentationCandidate::RwLock
+                | RepresentationCandidate::RwLockReadGuard
+                | RepresentationCandidate::RwLockWriteGuard => {
+                    !self.nested_clone.rc_cell && self.all_baseline_carriers()
+                }
+            };
         if !candidate_safe || fields.is_empty() || fields.len() > 12 {
             return Err((target, value));
         }

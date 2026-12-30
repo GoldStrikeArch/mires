@@ -648,12 +648,277 @@ fn is_react_server_specifier(spec: &str) -> bool {
         || spec.starts_with("react-dom/server/")
 }
 
+fn is_react_dom_server_export(name: &str) -> bool {
+    matches!(
+        name,
+        "preconnect" | "preload" | "preloadModule" | "preinit" | "preinitModule" | "prefetchDNS"
+    )
+}
+
 fn is_react_client_specifier(spec: &str) -> bool {
     !is_react_server_specifier(spec)
         && (spec == "react"
             || spec.starts_with("react/")
             || spec == "react-dom"
             || spec == "react-dom/client")
+}
+
+/// Returns `true` when `js_text` contains any static import/re-export from `"react-dom"` other
+/// than pure named imports of React 19 server resource hints (`preconnect`, `preload`, etc.).
+fn js_has_non_server_react_dom_import(js_text: &str) -> bool {
+    if !js_text.contains("react-dom") {
+        return false;
+    }
+    let bytes = js_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut prev_non_trivia = b'\0';
+
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let is_ident_part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+
+    let skip_trivia = |i: &mut usize| {
+        while *i < len {
+            let b = bytes[*i];
+            if b.is_ascii_whitespace() {
+                *i += 1;
+                continue;
+            }
+            if *i + 3 <= len && &bytes[*i..*i + 3] == b"\xef\xbb\xbf" {
+                *i += 3;
+                continue;
+            }
+            if b == b'/' && *i + 1 < len && bytes[*i + 1] == b'/' {
+                *i += 2;
+                while *i < len && bytes[*i] != b'\n' && bytes[*i] != b'\r' {
+                    *i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && *i + 1 < len && bytes[*i + 1] == b'*' {
+                *i += 2;
+                while *i + 1 < len && !(bytes[*i] == b'*' && bytes[*i + 1] == b'/') {
+                    *i += 1;
+                }
+                *i = (*i + 2).min(len);
+                continue;
+            }
+            break;
+        }
+    };
+
+    let read_string = |i: &mut usize| -> Option<String> {
+        if *i >= len || (bytes[*i] != b'"' && bytes[*i] != b'\'') {
+            return None;
+        }
+        let quote = bytes[*i];
+        *i += 1;
+        let mut out = String::new();
+        while *i < len {
+            let b = bytes[*i];
+            if b == b'\\' {
+                if *i + 1 < len {
+                    out.push(bytes[*i + 1] as char);
+                    *i += 2;
+                } else {
+                    *i = len;
+                }
+                continue;
+            }
+            if b == quote {
+                *i += 1;
+                return Some(out);
+            }
+            out.push(b as char);
+            *i += 1;
+        }
+        None
+    };
+
+    let read_ident = |i: &mut usize| -> Option<&str> {
+        if *i >= len || !is_ident_start(bytes[*i]) {
+            return None;
+        }
+        let start = *i;
+        *i += 1;
+        while *i < len && is_ident_part(bytes[*i]) {
+            *i += 1;
+        }
+        std::str::from_utf8(&bytes[start..*i]).ok()
+    };
+
+    while i < len {
+        skip_trivia(&mut i);
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let _ = read_string(&mut i);
+            prev_non_trivia = b'"';
+            continue;
+        }
+        if b == b'`' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_non_trivia = b'`';
+            continue;
+        }
+        if is_ident_start(b) {
+            let Some(word) = read_ident(&mut i) else {
+                i += 1;
+                continue;
+            };
+            if (word == "import" || word == "export") && prev_non_trivia != b'.' {
+                skip_trivia(&mut i);
+                if word == "import" && i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    if read_string(&mut i).as_deref() == Some("react-dom") {
+                        return true;
+                    }
+                    prev_non_trivia = b'"';
+                    continue;
+                }
+                if word == "import" && i < len && bytes[i] == b'{' {
+                    i += 1;
+                    let mut names: Vec<String> = Vec::new();
+                    let mut valid_named = true;
+                    while i < len {
+                        skip_trivia(&mut i);
+                        if i >= len {
+                            valid_named = false;
+                            break;
+                        }
+                        if bytes[i] == b'}' {
+                            i += 1;
+                            break;
+                        }
+                        let Some(exported) = read_ident(&mut i) else {
+                            valid_named = false;
+                            break;
+                        };
+                        names.push(exported.to_owned());
+                        skip_trivia(&mut i);
+                        if i < len && is_ident_start(bytes[i]) {
+                            if read_ident(&mut i) == Some("as") {
+                                skip_trivia(&mut i);
+                                if read_ident(&mut i).is_none() {
+                                    valid_named = false;
+                                    break;
+                                }
+                                skip_trivia(&mut i);
+                            } else {
+                                valid_named = false;
+                                break;
+                            }
+                        }
+                        if i < len && bytes[i] == b',' {
+                            i += 1;
+                        } else if i < len && bytes[i] == b'}' {
+                            i += 1;
+                            break;
+                        } else {
+                            valid_named = false;
+                            break;
+                        }
+                    }
+                    skip_trivia(&mut i);
+                    if valid_named && read_ident(&mut i) == Some("from") {
+                        skip_trivia(&mut i);
+                        if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                            if read_string(&mut i).as_deref() == Some("react-dom")
+                                && (names.is_empty()
+                                    || names.iter().any(|n| !is_react_dom_server_export(n)))
+                            {
+                                return true;
+                            }
+                            prev_non_trivia = b'"';
+                            continue;
+                        }
+                    }
+                }
+                let mut stmt_braces = 0usize;
+                let mut seen_from = false;
+                while i < len {
+                    skip_trivia(&mut i);
+                    if i >= len {
+                        break;
+                    }
+                    let sc = bytes[i];
+                    if sc == b';' || sc == b'\n' {
+                        i += 1;
+                        break;
+                    }
+                    if sc == b'{' {
+                        stmt_braces += 1;
+                        seen_from = false;
+                        i += 1;
+                        continue;
+                    }
+                    if sc == b'}' {
+                        stmt_braces = stmt_braces.saturating_sub(1);
+                        seen_from = false;
+                        i += 1;
+                        continue;
+                    }
+                    if sc == b'"' || sc == b'\'' {
+                        if read_string(&mut i).as_deref() == Some("react-dom")
+                            && seen_from
+                            && stmt_braces == 0
+                        {
+                            return true;
+                        }
+                        seen_from = false;
+                        continue;
+                    }
+                    if is_ident_start(sc) {
+                        let sw = read_ident(&mut i).unwrap_or("");
+                        if stmt_braces == 0 && sw == "from" {
+                            seen_from = true;
+                            continue;
+                        }
+                        if word == "export"
+                            && stmt_braces == 0
+                            && matches!(
+                                sw,
+                                "function"
+                                    | "class"
+                                    | "const"
+                                    | "let"
+                                    | "var"
+                                    | "default"
+                                    | "async"
+                            )
+                        {
+                            break;
+                        }
+                        seen_from = false;
+                        continue;
+                    }
+                    if sc == b'(' || sc == b'=' {
+                        break;
+                    }
+                    i += 1;
+                }
+                prev_non_trivia = b'a';
+                continue;
+            }
+            prev_non_trivia = b'a';
+            continue;
+        }
+        prev_non_trivia = b;
+        i += 1;
+    }
+    false
 }
 
 /// Returns `true` when `js_text` begins with a leading directive prologue containing `directive`
@@ -889,6 +1154,7 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
         .collect();
     primary_should_emit_use_client_with_direct(
         use_client_mode,
+        js_text,
         &direct,
         src_parts_dir,
         out_parts_name,
@@ -898,12 +1164,17 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
 
 fn primary_should_emit_use_client_with_direct(
     use_client_mode: crate::cli::UseClientMode,
+    js_text: &str,
     direct: &[String],
     src_parts_dir: Option<&Path>,
     out_parts_name: &str,
     has_separate_client_chunks: bool,
 ) -> bool {
     let mut all_specs: BTreeSet<String> = direct.iter().cloned().collect();
+    let mut has_client_import = direct
+        .iter()
+        .any(|spec| spec != "react-dom" && is_react_client_specifier(spec))
+        || (all_specs.contains("react-dom") && js_has_non_server_react_dom_import(js_text));
 
     if let Some(parts_dir) = src_parts_dir {
         let parts_prefix = format!("./{out_parts_name}/");
@@ -923,6 +1194,7 @@ fn primary_should_emit_use_client_with_direct(
             let Ok(part_text) = fs::read_to_string(&part_path) else {
                 continue;
             };
+            let mut part_imports_react_dom = false;
             for_each_static_esm_specifier(&part_text, |spec| {
                 if let Some(next_file) = spec.strip_prefix("./") {
                     if is_safe_single_part_filename(next_file)
@@ -931,8 +1203,16 @@ fn primary_should_emit_use_client_with_direct(
                         queue.push_back(next_file.to_owned());
                     }
                 }
+                if spec == "react-dom" {
+                    part_imports_react_dom = true;
+                } else if is_react_client_specifier(&spec) {
+                    has_client_import = true;
+                }
                 all_specs.insert(spec);
             });
+            if part_imports_react_dom && js_has_non_server_react_dom_import(&part_text) {
+                has_client_import = true;
+            }
         }
     }
 
@@ -941,12 +1221,10 @@ fn primary_should_emit_use_client_with_direct(
     }
     match use_client_mode {
         crate::cli::UseClientMode::Off => false,
-        crate::cli::UseClientMode::Auto => {
-            all_specs.iter().any(|spec| is_react_client_specifier(spec))
-        }
+        crate::cli::UseClientMode::Auto => has_client_import,
         crate::cli::UseClientMode::Always => {
             if has_separate_client_chunks {
-                all_specs.iter().any(|spec| is_react_client_specifier(spec))
+                has_client_import
             } else {
                 true
             }
@@ -984,7 +1262,8 @@ pub(crate) fn chunk_should_emit_use_client(
     let mut saw_client = artifact_doc
         .imports
         .keys()
-        .any(|spec| is_react_client_specifier(spec));
+        .any(|spec| spec != "react-dom" && is_react_client_specifier(spec));
+    let mut saw_react_dom = artifact_doc.imports.contains_key("react-dom");
     let saw_server = any_esm_specifier(js_text, |span| {
         if !matches!(
             span.kind,
@@ -995,11 +1274,16 @@ pub(crate) fn chunk_should_emit_use_client(
         if is_react_server_specifier(&span.specifier) {
             return true;
         }
-        if is_react_client_specifier(&span.specifier) {
+        if span.specifier == "react-dom" {
+            saw_react_dom = true;
+        } else if is_react_client_specifier(&span.specifier) {
             saw_client = true;
         }
         false
     });
+    if !saw_client && saw_react_dom && js_has_non_server_react_dom_import(js_text) {
+        saw_client = true;
+    }
     !saw_server && saw_client
 }
 

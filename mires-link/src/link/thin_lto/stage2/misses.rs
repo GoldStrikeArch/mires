@@ -45,7 +45,8 @@ use super::super::stage1::{B1StrRegionPlan, ThinLtoPlan, WholeProgramB1Passes};
 use super::abi::{
     compute_post_abi_erased_cast_facts, compute_whole_program_post_abi_windowed,
     install_and_rewrite_partition_abis, plan_and_screen_miss_partitions, PartitionAbiInstallCtx,
-    PartitionAbiInstallWork, PartitionAbiPlanCtx, PostAbiWindowedCfg, WholeProgramWindowedInput,
+    PartitionAbiInstallWork, PartitionAbiPlanCtx, PlannedMissAbis, PostAbiWindowedCfg,
+    WholeProgramWindowedInput,
 };
 use super::decode::{decode_for_miss_partitions, MissDecodeCtx, MissDecodeSet};
 use super::persist::{persist_clean_miss_partitions, persist_gate, PersistB1Plan, PersistMissCtx};
@@ -2524,9 +2525,10 @@ impl<'a> ThinLtoMissRunner<'a> {
         let passes = PassConfig::from_opts(self.opts);
         let strategy = self.miss_mode.strategy();
 
-        // Step 3b-2: Parallel partition-local `AbiPlan` + `LocalAbiScreener` over immutable `table`.
+        // Step 3b-2: Parallel partition-local (or whole-program cross-partition under
+        // `WholeProgramB1`) `AbiPlan` + `LocalAbiScreener` over immutable `table`.
         let run_abi_flat = passes.flat_abi() && !crate::link::is_chunked(self.opts, self.table);
-        let part_abis: Vec<AbiPlan> = if run_abi_flat && !collected.part_pre_abi.is_empty() {
+        let part_abis: PlannedMissAbis = if run_abi_flat && !collected.part_pre_abi.is_empty() {
             let base_abi_excluded = collect_base_abi_excluded(
                 &collected.part_pre_abi,
                 &collected.extra_pre_abi,
@@ -2572,9 +2574,11 @@ impl<'a> ThinLtoMissRunner<'a> {
                 )
             })
         } else {
-            (0..collected.part_pre_abi.len())
-                .map(|_| AbiPlan::default())
-                .collect()
+            PlannedMissAbis::PerPartition(
+                (0..collected.part_pre_abi.len())
+                    .map(|_| AbiPlan::default())
+                    .collect(),
+            )
         };
 
         let extra_miss_offered_for_persist = if self.miss_mode.is_whole_program() {

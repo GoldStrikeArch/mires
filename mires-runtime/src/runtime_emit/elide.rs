@@ -54,8 +54,12 @@ impl ElidedMember {
         match self {
             Self::Null => format!("const $rt_{name} = null;"),
             Self::Bool(value) => format!("const $rt_{name} = {value};"),
-            Self::BlockFn { params, body } => format!("function $rt_{name}{params} {{ {body} }}"),
+            Self::BlockFn { params, body } => {
+                let body = super::bundle::rewrite_rt_refs(body);
+                format!("function $rt_{name}{params} {{ {body} }}")
+            }
             Self::ExprFn { params, expr, .. } => {
+                let expr = super::bundle::rewrite_rt_refs(expr);
                 format!("function $rt_{name}{params} {{ return {expr}; }}")
             }
         }
@@ -70,6 +74,7 @@ enum SpecializationGuard {
     Boxes,
     ResolveAddrIdentity,
     ResolveFnAddrIdentity,
+    BstrSrcEmpty,
 }
 
 pub(super) struct ElidedSpecialization {
@@ -94,14 +99,6 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
             params: "(record, key, len)",
             expr: "{ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }",
             paren_in_arrow: true,
-        },
-    },
-    ElidedSpecialization {
-        member: ShimHelper::TailSliceRaw,
-        guard: SpecializationGuard::Rc,
-        replacement: ElidedMember::BlockFn {
-            params: "(p, key)",
-            body: "const s = p.$p, r = s !== null && typeof s === \"object\" ? s.$b[s.$o] : s; return { $b: r !== null && typeof r === \"object\" ? r[key] : r, $o: 0, $l: p.$m };",
         },
     },
     ElidedSpecialization {
@@ -175,6 +172,15 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
             paren_in_arrow: false,
         },
     },
+    ElidedSpecialization {
+        member: ShimHelper::BstrOf,
+        guard: SpecializationGuard::BstrSrcEmpty,
+        replacement: ElidedMember::ExprFn {
+            params: "(buf, off, len)",
+            expr: "len === 0 ? \"\" : globalThis.__rt._bstr_units(buf, off, len)",
+            paren_in_arrow: false,
+        },
+    },
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -189,6 +195,7 @@ impl ElisionGuards {
             SpecializationGuard::Boxes => 1 << 3,
             SpecializationGuard::ResolveAddrIdentity => 1 << 4,
             SpecializationGuard::ResolveFnAddrIdentity => 1 << 5,
+            SpecializationGuard::BstrSrcEmpty => 1 << 6,
         }
     }
 
@@ -324,6 +331,10 @@ impl ElisionPlan {
             })
             .collect();
 
+        let elide_bstr_src = !has(ShimHelper::BstrBytes)
+            && !has(ShimHelper::BstrBytesConst)
+            && !has(ShimHelper::BstrUtf8Bytes);
+
         let mut guards = ElisionGuards::default();
         guards.set(SpecializationGuard::Rc, elide_rc);
         guards.set(SpecializationGuard::TailRefBoxes, elide_tail_ref_boxes);
@@ -334,6 +345,7 @@ impl ElisionPlan {
             !has_addr_mint && elide_w2,
         );
         guards.set(SpecializationGuard::ResolveFnAddrIdentity, !has_addr_mint);
+        guards.set(SpecializationGuard::BstrSrcEmpty, elide_bstr_src);
 
         Self {
             guards,
@@ -576,10 +588,21 @@ pub(super) fn prune_elided_branches_with_knobs(
 }
 
 #[derive(Clone, Copy)]
+struct ConstUndefScope<'a> {
+    name: &'a str,
+    decl_start_idx: usize,
+    decl_end_idx: usize,
+    scope_start_byte: usize,
+    scope_end_byte: usize,
+    has_live_use: bool,
+}
+
+#[derive(Clone, Copy)]
 struct PruneFacts<'a> {
     elided: &'a BTreeSet<ShimHelper>,
     false_flags: &'a BTreeSet<String>,
     bool_knobs: &'a BTreeMap<RuntimeKnob, bool>,
+    const_undefs: &'a [ConstUndefScope<'a>],
 }
 
 fn try_prune_if_stmt(
@@ -590,11 +613,6 @@ fn try_prune_if_stmt(
     edits: &mut Vec<(usize, usize, String)>,
     facts: PruneFacts<'_>,
 ) -> Option<usize> {
-    let PruneFacts {
-        elided,
-        false_flags,
-        bool_knobs,
-    } = facts;
     if tokens[i].kind != TokenKind::Ident
         || tokens[i].text(source) != "if"
         || i + 1 >= tokens.len()
@@ -614,7 +632,7 @@ fn try_prune_if_stmt(
     }
     let close_paren = find_matching_delim(source, tokens, i + 1, "(", ")")?;
     let cond_slice = &tokens[i + 2..close_paren];
-    if cond_is_provably_false(source, cond_slice, elided, false_flags, bool_knobs) {
+    if cond_is_provably_false(source, cond_slice, facts) {
         let body_end = find_if_then_end(source, tokens, close_paren + 1)?;
         let prev_is_else = i > 0
             && tokens[i - 1].start >= *last_edit_end
@@ -644,7 +662,7 @@ fn try_prune_if_stmt(
         *last_edit_end = end;
         return Some(body_end + 1);
     }
-    if cond_is_provably_true(source, cond_slice, elided, false_flags, bool_knobs)
+    if cond_is_provably_true(source, cond_slice, facts)
         && i > 0
         && matches!(tokens[i - 1].text(source), "{" | ";" | "}" | "else")
     {
@@ -692,6 +710,13 @@ fn try_prune_if_stmt(
             return Some(close_paren + 1);
         }
     }
+    if let Some(simplified) = try_simplify_boolean_cond(source, cond_slice, facts) {
+        let start = cond_slice[0].start;
+        let end = cond_slice[cond_slice.len() - 1].end;
+        edits.push((start, end, simplified));
+        *last_edit_end = end;
+        return Some(close_paren + 1);
+    }
     None
 }
 
@@ -703,11 +728,6 @@ fn try_prune_ternary(
     edits: &mut Vec<(usize, usize, String)>,
     facts: PruneFacts<'_>,
 ) -> Option<usize> {
-    let PruneFacts {
-        elided,
-        false_flags,
-        bool_knobs,
-    } = facts;
     if i == 0
         || !matches!(
             tokens[i - 1].text(source),
@@ -718,7 +738,7 @@ fn try_prune_ternary(
     }
     let q_idx = find_top_level_question(source, tokens, i)?;
     let cond = &tokens[i..q_idx];
-    if cond_is_provably_false(source, cond, elided, false_flags, bool_knobs) {
+    if cond_is_provably_false(source, cond, facts) {
         let colon_idx = find_matching_ternary_colon(source, tokens, q_idx + 1)?;
         let end = tokens
             .get(colon_idx + 1)
@@ -727,7 +747,7 @@ fn try_prune_ternary(
         *last_edit_end = end;
         return Some(colon_idx + 1);
     }
-    if cond_is_provably_true(source, cond, elided, false_flags, bool_knobs) {
+    if cond_is_provably_true(source, cond, facts) {
         let colon_idx = find_matching_ternary_colon(source, tokens, q_idx + 1)?;
         let false_end = find_ternary_false_end(source, tokens, colon_idx + 1)?;
         let arrow_before_brace = tokens[i - 1].text(source) == "=>"
@@ -741,6 +761,137 @@ fn try_prune_ternary(
             return Some(false_end);
         }
     }
+    // Fold `<pure_ident_or_not> ? undefined : undefined` -> `undefined` (arises after folding
+    // `isArr ? globalThis.__rt._blk_get(srcBuf) : undefined` when `_blocks` is elided).
+    if is_pure_single_ident_or_not(source, cond) {
+        if let Some(colon_idx) = find_matching_ternary_colon(source, tokens, q_idx + 1) {
+            if let Some(false_end) = find_ternary_false_end(source, tokens, colon_idx + 1) {
+                let then_arm = &tokens[q_idx + 1..colon_idx];
+                let else_arm = &tokens[colon_idx + 1..false_end];
+                if then_arm.len() == 1
+                    && else_arm.len() == 1
+                    && then_arm[0].kind == TokenKind::Ident
+                    && else_arm[0].kind == TokenKind::Ident
+                    && then_arm[0].text(source) == "undefined"
+                    && else_arm[0].text(source) == "undefined"
+                {
+                    let needs_space =
+                        matches!(tokens[i - 1].kind, TokenKind::Ident | TokenKind::Number);
+                    let rep = if needs_space {
+                        " undefined".to_owned()
+                    } else {
+                        "undefined".to_owned()
+                    };
+                    let end = tokens[false_end - 1].end;
+                    edits.push((tokens[i].start, end, rep));
+                    *last_edit_end = end;
+                    return Some(false_end);
+                }
+            }
+        }
+    }
+    if let Some(simplified) = try_simplify_boolean_cond(source, cond, facts) {
+        let needs_space = matches!(tokens[i - 1].kind, TokenKind::Ident | TokenKind::Number);
+        let rep = if needs_space {
+            format!(" {simplified}")
+        } else {
+            simplified
+        };
+        let end = cond[cond.len() - 1].end;
+        edits.push((cond[0].start, end, rep));
+        *last_edit_end = end;
+        return Some(q_idx);
+    }
+    None
+}
+
+fn try_fold_elided_call(
+    source: &str,
+    tokens: &[jslex::Token],
+    i: usize,
+    last_edit_end: &mut usize,
+    edits: &mut Vec<(usize, usize, String)>,
+    facts: PruneFacts<'_>,
+) -> Option<usize> {
+    let blocks_elided = facts.elided.contains(&ShimHelper::Blocks);
+    let boxes_elided = facts.elided.contains(&ShimHelper::Boxes);
+    if !blocks_elided && !boxes_elided {
+        return None;
+    }
+    if i > 0 && matches!(tokens[i - 1].text(source), "." | "?.") {
+        return None;
+    }
+    let (member_idx, open_paren) = if i + 5 < tokens.len()
+        && tokens[i].text(source) == "globalThis"
+        && tokens[i + 1].text(source) == "."
+        && tokens[i + 2].text(source) == "__rt"
+        && tokens[i + 3].text(source) == "."
+        && tokens[i + 4].kind == TokenKind::Ident
+        && tokens[i + 5].kind == TokenKind::Punct
+        && tokens[i + 5].text(source) == "("
+    {
+        (i + 4, i + 5)
+    } else if i + 3 < tokens.len()
+        && tokens[i].text(source) == "__rt"
+        && tokens[i + 1].text(source) == "."
+        && tokens[i + 2].kind == TokenKind::Ident
+        && tokens[i + 3].kind == TokenKind::Punct
+        && tokens[i + 3].text(source) == "("
+    {
+        (i + 2, i + 3)
+    } else {
+        return None;
+    };
+
+    let helper = ShimHelper::from_name(tokens[member_idx].text(source))?;
+    let close_paren = find_matching_delim(source, tokens, open_paren, "(", ")")?;
+    let args = &tokens[open_paren + 1..close_paren];
+
+    // 1. Fold `_blk_get(<ident>)` / `_heap_block(<ident>)` -> `undefined` when `_blocks` is elided.
+    if blocks_elided && matches!(helper, ShimHelper::BlkGet | ShimHelper::HeapBlock) {
+        let pure_arg = args.is_empty()
+            || (args.len() == 1
+                && args[0].kind == TokenKind::Ident
+                && !matches!(
+                    args[0].text(source),
+                    "new" | "delete" | "typeof" | "void" | "await" | "yield"
+                ));
+        if pure_arg {
+            let needs_space =
+                i > 0 && matches!(tokens[i - 1].kind, TokenKind::Ident | TokenKind::Number);
+            let rep = if needs_space {
+                " undefined".to_owned()
+            } else {
+                "undefined".to_owned()
+            };
+            let end = tokens[close_paren].end;
+            edits.push((tokens[i].start, end, rep));
+            *last_edit_end = end;
+            return Some(close_paren + 1);
+        }
+    }
+
+    // 2. Drop standalone `sync_boxes(<simple_args>);` statement when `_boxes` is elided.
+    if boxes_elided
+        && helper == ShimHelper::SyncBoxes
+        && i > 0
+        && matches!(
+            tokens[i - 1].text(source),
+            "{" | ";" | "}" | ")" | "else" | "do" | ":"
+        )
+        && close_paren + 1 < tokens.len()
+        && tokens[close_paren + 1].kind == TokenKind::Punct
+        && tokens[close_paren + 1].text(source) == ";"
+        && args_are_simple_idents_or_numbers(source, args)
+    {
+        let needs_semi = matches!(tokens[i - 1].text(source), ")" | "else" | "do" | ":");
+        let rep = if needs_semi { ";" } else { "" };
+        let end = tokens[close_paren + 1].end;
+        edits.push((tokens[i].start, end, rep.to_owned()));
+        *last_edit_end = end;
+        return Some(close_paren + 2);
+    }
+
     None
 }
 
@@ -751,15 +902,37 @@ fn collect_pruned_branch_edits(
     false_flags: &BTreeSet<String>,
     bool_knobs: &BTreeMap<RuntimeKnob, bool>,
 ) -> Vec<(usize, usize, String)> {
+    let const_undefs = collect_const_undefined_scopes(source, tokens);
     let facts = PruneFacts {
         elided,
         false_flags,
         bool_knobs,
+        const_undefs: &const_undefs,
     };
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut last_edit_end = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
+        // Delete dead `const <id> = undefined;` whose remaining uses inside its block have all
+        // been folded away.
+        if let Some(scope) = const_undefs
+            .iter()
+            .find(|s| s.decl_start_idx == i && !s.has_live_use)
+        {
+            let end = tokens[scope.decl_end_idx].end;
+            edits.push((tokens[i].start, end, String::new()));
+            last_edit_end = end;
+            i = scope.decl_end_idx + 1;
+            continue;
+        }
+
+        if let Some(next_i) =
+            try_fold_elided_call(source, tokens, i, &mut last_edit_end, &mut edits, facts)
+        {
+            i = next_i;
+            continue;
+        }
+
         if let Some(next_i) =
             try_prune_if_stmt(source, tokens, i, &mut last_edit_end, &mut edits, facts)
         {
@@ -783,20 +956,13 @@ fn collect_pruned_branch_edits(
                 });
                 if !followed_by_postfix {
                     let inner = &tokens[i + 2..close_paren];
-                    let replacement =
-                        if cond_is_provably_false(source, inner, elided, false_flags, bool_knobs) {
-                            Some("true")
-                        } else if cond_is_provably_true(
-                            source,
-                            inner,
-                            elided,
-                            false_flags,
-                            bool_knobs,
-                        ) {
-                            Some("false")
-                        } else {
-                            None
-                        };
+                    let replacement = if cond_is_provably_false(source, inner, facts) {
+                        Some("true")
+                    } else if cond_is_provably_true(source, inner, facts) {
+                        Some("false")
+                    } else {
+                        None
+                    };
                     if let Some(val) = replacement {
                         let needs_space = i > 0
                             && matches!(tokens[i - 1].kind, TokenKind::Ident | TokenKind::Number);
@@ -826,13 +992,7 @@ fn collect_pruned_branch_edits(
                 if semi > i + 1
                     && tokens[semi].kind == TokenKind::Punct
                     && tokens[semi].text(source) == ";"
-                    && cond_is_provably_boolean_false(
-                        source,
-                        &tokens[i + 1..semi],
-                        elided,
-                        false_flags,
-                        bool_knobs,
-                    )
+                    && cond_is_provably_boolean_false(source, &tokens[i + 1..semi], facts)
                 {
                     let end = tokens[semi].start;
                     edits.push((tokens[i + 1].start, end, "false".to_owned()));
@@ -868,21 +1028,9 @@ fn collect_pruned_branch_edits(
                 });
                 if !followed_by_postfix {
                     let inner = &tokens[i + 1..close_paren];
-                    let folded = if cond_is_provably_boolean_false(
-                        source,
-                        inner,
-                        elided,
-                        false_flags,
-                        bool_knobs,
-                    ) {
+                    let folded = if cond_is_provably_boolean_false(source, inner, facts) {
                         Some("false")
-                    } else if cond_is_provably_boolean_true(
-                        source,
-                        inner,
-                        elided,
-                        false_flags,
-                        bool_knobs,
-                    ) {
+                    } else if cond_is_provably_boolean_true(source, inner, facts) {
                         Some("true")
                     } else {
                         None
@@ -908,6 +1056,255 @@ fn collect_pruned_branch_edits(
         i += 1;
     }
     edits
+}
+
+/// Identifies block-scoped `const <id> = undefined;` declarations inside a shim statement whose
+/// binding is never shadowed, redeclared, assigned, or referenced before its initializer within
+/// its enclosing `{ ... }` block.
+fn collect_const_undefined_scopes<'a>(
+    source: &'a str,
+    tokens: &[jslex::Token],
+) -> Vec<ConstUndefScope<'a>> {
+    if !source.contains("const") || !source.contains("undefined") {
+        return Vec::new();
+    }
+    let mut brace_pairs: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut enclosing_block: Vec<Option<(usize, usize)>> = vec![None; tokens.len()];
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let text = tok.text(source);
+        match (tok.kind, text) {
+            (TokenKind::TemplateHead, _) => stack.push((b'T', idx)),
+            (TokenKind::TemplateTail, _) => {
+                if stack.last().is_some_and(|&(k, _)| k == b'T') {
+                    stack.pop();
+                }
+            }
+            (TokenKind::Punct, "{") => stack.push((b'{', idx)),
+            (TokenKind::Punct, "}") if stack.last().is_some_and(|&(k, _)| k == b'{') => {
+                if let Some((_, open)) = stack.pop() {
+                    brace_pairs.insert(open, idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut active_blocks: Vec<(usize, usize)> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let text = tok.text(source);
+        if tok.kind == TokenKind::Punct
+            && text == "}"
+            && active_blocks.last().is_some_and(|&(_, close)| close == idx)
+        {
+            active_blocks.pop();
+        }
+        enclosing_block[idx] = active_blocks.last().copied();
+        if tok.kind == TokenKind::Punct && text == "{" {
+            if let Some(&close) = brace_pairs.get(&idx) {
+                active_blocks.push((idx, close));
+            }
+        }
+    }
+
+    let mut scopes = Vec::new();
+    for i in 1..tokens.len().saturating_sub(4) {
+        if tokens[i].kind != TokenKind::Ident
+            || tokens[i].text(source) != "const"
+            || !matches!(tokens[i - 1].text(source), "{" | ";" | "}")
+            || tokens[i + 1].kind != TokenKind::Ident
+            || tokens[i + 2].kind != TokenKind::Punct
+            || tokens[i + 2].text(source) != "="
+            || tokens[i + 3].kind != TokenKind::Ident
+            || tokens[i + 3].text(source) != "undefined"
+            || tokens[i + 4].kind != TokenKind::Punct
+            || tokens[i + 4].text(source) != ";"
+        {
+            continue;
+        }
+        let name = tokens[i + 1].text(source);
+        if matches!(
+            name,
+            "undefined" | "null" | "true" | "false" | "eval" | "with"
+        ) {
+            continue;
+        }
+        let Some((block_open, block_close)) = enclosing_block[i] else {
+            continue;
+        };
+        let mut safe = true;
+        let mut has_live_use = false;
+        for idx in (block_open + 1)..block_close {
+            if idx == i + 1 {
+                continue;
+            }
+            if tokens[idx].kind != TokenKind::Ident {
+                continue;
+            }
+            let word = tokens[idx].text(source);
+            if matches!(word, "eval" | "with") {
+                safe = false;
+                break;
+            }
+            if word != name {
+                continue;
+            }
+            let prev = idx.checked_sub(1).map(|p| tokens[p].text(source));
+            let next = tokens.get(idx + 1).map(|n| n.text(source));
+            if matches!(prev, Some("." | "?.")) {
+                continue;
+            }
+            if matches!(prev, Some("{" | ",")) && next == Some(":") {
+                continue;
+            }
+            if idx < i
+                || matches!(
+                    prev,
+                    Some("const" | "let" | "var" | "function" | "catch" | "++" | "--")
+                )
+                || next == Some("=>")
+                || next.is_some_and(is_assign_or_update_punct)
+            {
+                safe = false;
+                break;
+            }
+            // Conservatively reject if `name` could be a nested parameter, destructuring target,
+            // or shorthand property inside this block.
+            if matches!(prev, Some("(" | "[" | "{" | "," | "..."))
+                && matches!(next, Some("," | ")" | "]" | "}" | "="))
+            {
+                safe = false;
+                break;
+            }
+            has_live_use = true;
+        }
+        if safe {
+            scopes.push(ConstUndefScope {
+                name,
+                decl_start_idx: i,
+                decl_end_idx: i + 4,
+                scope_start_byte: tokens[i + 4].end,
+                scope_end_byte: tokens[block_close].start,
+                has_live_use,
+            });
+        }
+    }
+    scopes
+}
+
+fn is_pure_single_ident_or_not(source: &str, slice: &[jslex::Token]) -> bool {
+    let slice = strip_enclosing_parens(source, slice);
+    let tok = match slice {
+        [t] => t,
+        [bang, t] if bang.kind == TokenKind::Punct && bang.text(source) == "!" => t,
+        _ => return false,
+    };
+    tok.kind == TokenKind::Ident
+        && !matches!(
+            tok.text(source),
+            "new" | "delete" | "typeof" | "void" | "await" | "yield"
+        )
+}
+
+fn args_are_simple_idents_or_numbers(source: &str, args: &[jslex::Token]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let mut expect_arg = true;
+    for tok in args {
+        if expect_arg {
+            let ok = tok.kind == TokenKind::Number
+                || (tok.kind == TokenKind::Ident
+                    && !matches!(
+                        tok.text(source),
+                        "new" | "delete" | "typeof" | "void" | "await" | "yield"
+                    ));
+            if !ok {
+                return false;
+            }
+            expect_arg = false;
+        } else {
+            if tok.kind != TokenKind::Punct || tok.text(source) != "," {
+                return false;
+            }
+            expect_arg = true;
+        }
+    }
+    !expect_arg
+}
+
+/// Simplifies a boolean-coerced condition (`if (cond)` or `cond ? t : f`) by dropping provably
+/// false side-effect-free `||` disjuncts or provably true side-effect-free `&&` conjuncts.
+fn try_simplify_boolean_cond(
+    source: &str,
+    cond: &[jslex::Token],
+    facts: PruneFacts<'_>,
+) -> Option<String> {
+    let cond = strip_enclosing_parens(source, cond);
+    if cond.is_empty() {
+        return None;
+    }
+    let mut depth = DelimDepth::default();
+    let mut or_splits = Vec::new();
+    let mut and_splits = Vec::new();
+    for (idx, tok) in cond.iter().enumerate() {
+        let text = tok.text(source);
+        if depth.is_zero() && tok.kind == TokenKind::Punct {
+            match text {
+                "||" => or_splits.push(idx),
+                "&&" => and_splits.push(idx),
+                "??" | "?" | ":" | "," | ";" => return None,
+                _ if is_assign_or_update_punct(text) && !matches!(text, "++" | "--") => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        depth.step(tok.kind, text);
+    }
+
+    if !or_splits.is_empty() && and_splits.is_empty() {
+        let mut surviving = Vec::new();
+        let mut dropped = false;
+        let mut start = 0usize;
+        or_splits.push(cond.len());
+        for end in or_splits {
+            let part = &cond[start..end];
+            start = end + 1;
+            if !part.is_empty()
+                && cond_is_provably_false(source, part, facts)
+                && conjunct_is_side_effect_free(source, part)
+            {
+                dropped = true;
+            } else if !part.is_empty() {
+                surviving.push(&source[part[0].start..part[part.len() - 1].end]);
+            }
+        }
+        if dropped && !surviving.is_empty() {
+            return Some(surviving.join(" || "));
+        }
+    } else if !and_splits.is_empty() && or_splits.is_empty() {
+        let mut surviving = Vec::new();
+        let mut dropped = false;
+        let mut start = 0usize;
+        and_splits.push(cond.len());
+        for end in and_splits {
+            let part = &cond[start..end];
+            start = end + 1;
+            if !part.is_empty()
+                && cond_is_provably_true(source, part, facts)
+                && conjunct_is_side_effect_free(source, part)
+            {
+                dropped = true;
+            } else if !part.is_empty() {
+                surviving.push(&source[part[0].start..part[part.len() - 1].end]);
+            }
+        }
+        if dropped && !surviving.is_empty() {
+            return Some(surviving.join(" && "));
+        }
+    }
+
+    None
 }
 
 fn find_enclosing_block_close(
@@ -1042,65 +1439,108 @@ fn match_bool_knob(
     false
 }
 
-fn is_single_provably_true(
+fn is_provably_undefined_atom(
     source: &str,
-    disj: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
+    tok: jslex::Token,
+    const_undefs: &[ConstUndefScope<'_>],
 ) -> bool {
-    let slice = strip_enclosing_parens(source, disj);
-    if !slice.is_empty()
-        && slice[0].kind == TokenKind::Punct
-        && slice[0].text(source) == "!"
-        && is_false_flag_ident(source, &slice[1..], false_flags)
-    {
+    if tok.kind != TokenKind::Ident {
+        return false;
+    }
+    let text = tok.text(source);
+    if text == "undefined" {
         return true;
     }
-    match_elided_null_cmp(source, slice, "===", elided)
-        || match_bool_knob(source, slice, true, bool_knobs)
+    const_undefs
+        .iter()
+        .any(|s| s.name == text && tok.start >= s.scope_start_byte && tok.end <= s.scope_end_byte)
 }
 
-fn cond_is_provably_true(
+fn match_undefined_cmp(
     source: &str,
-    cond: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
+    slice: &[jslex::Token],
+    op: &str,
+    const_undefs: &[ConstUndefScope<'_>],
 ) -> bool {
-    cond_is_provably_true_inner(source, cond, elided, false_flags, bool_knobs, false)
+    slice.len() == 3
+        && slice[1].kind == TokenKind::Punct
+        && slice[1].text(source) == op
+        && is_provably_undefined_atom(source, slice[0], const_undefs)
+        && is_provably_undefined_atom(source, slice[2], const_undefs)
+}
+
+fn is_single_provably_true(source: &str, disj: &[jslex::Token], facts: PruneFacts<'_>) -> bool {
+    let slice = strip_enclosing_parens(source, disj);
+    if slice.len() == 1 && slice[0].kind == TokenKind::Ident && slice[0].text(source) == "true" {
+        return true;
+    }
+    if !slice.is_empty() && slice[0].kind == TokenKind::Punct && slice[0].text(source) == "!" {
+        let rest = strip_enclosing_parens(source, &slice[1..]);
+        if (rest.len() == 1 && rest[0].kind == TokenKind::Ident && rest[0].text(source) == "false")
+            || is_false_flag_ident(source, rest, facts.false_flags)
+        {
+            return true;
+        }
+    }
+    match_elided_null_cmp(source, slice, "===", facts.elided)
+        || match_bool_knob(source, slice, true, facts.bool_knobs)
+        || match_undefined_cmp(source, slice, "===", facts.const_undefs)
+}
+
+fn is_single_provably_false(source: &str, conj: &[jslex::Token], facts: PruneFacts<'_>) -> bool {
+    let slice = strip_enclosing_parens(source, conj);
+    if slice.len() == 1 && slice[0].kind == TokenKind::Ident && slice[0].text(source) == "false" {
+        return true;
+    }
+    if !slice.is_empty() && slice[0].kind == TokenKind::Punct && slice[0].text(source) == "!" {
+        let rest = strip_enclosing_parens(source, &slice[1..]);
+        if rest.len() == 1 && rest[0].kind == TokenKind::Ident && rest[0].text(source) == "true" {
+            return true;
+        }
+    }
+    is_false_flag_ident(source, slice, facts.false_flags)
+        || is_elided_not_null_check(source, slice, facts.elided)
+        || match_bool_knob(source, slice, false, facts.bool_knobs)
+        || match_undefined_cmp(source, slice, "!==", facts.const_undefs)
+}
+
+fn cond_is_provably_true(source: &str, cond: &[jslex::Token], facts: PruneFacts<'_>) -> bool {
+    cond_is_provably_true_inner(source, cond, facts, false, 0)
 }
 
 fn cond_is_provably_boolean_true(
     source: &str,
     cond: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
+    facts: PruneFacts<'_>,
 ) -> bool {
-    cond_is_provably_true_inner(source, cond, elided, false_flags, bool_knobs, true)
+    cond_is_provably_true_inner(source, cond, facts, true, 0)
 }
 
 fn cond_is_provably_true_inner(
     source: &str,
     cond: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
+    facts: PruneFacts<'_>,
     require_boolean_result: bool,
+    rec_depth: u8,
 ) -> bool {
+    if rec_depth >= 12 {
+        return false;
+    }
     let cond = strip_enclosing_parens(source, cond);
     if cond.is_empty() {
         return false;
     }
     let mut depth = DelimDepth::default();
-    let mut splits = Vec::new();
+    let mut or_splits = Vec::new();
+    let mut and_splits = Vec::new();
     for (idx, tok) in cond.iter().enumerate() {
         let text = tok.text(source);
         if depth.is_zero() && tok.kind == TokenKind::Punct {
             if text == "||" {
-                splits.push(idx);
-            } else if matches!(text, "&&" | "??" | "?" | ":" | "," | ";")
+                or_splits.push(idx);
+            } else if text == "&&" {
+                and_splits.push(idx);
+            } else if matches!(text, "??" | "?" | ":" | "," | ";")
                 || (is_assign_or_update_punct(text) && !matches!(text, "++" | "--"))
             {
                 return false;
@@ -1109,13 +1549,43 @@ fn cond_is_provably_true_inner(
         depth.step(tok.kind, text);
     }
 
+    if !and_splits.is_empty() && or_splits.is_empty() {
+        let mut start = 0usize;
+        let last_idx = and_splits.len();
+        and_splits.push(cond.len());
+        for (part_i, end) in and_splits.into_iter().enumerate() {
+            let part = &cond[start..end];
+            start = end + 1;
+            let need_bool = require_boolean_result && part_i == last_idx;
+            if !cond_is_provably_true_inner(source, part, facts, need_bool, rec_depth + 1)
+                || !conjunct_is_side_effect_free(source, part)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !and_splits.is_empty() {
+        return false;
+    }
+
     let mut start = 0usize;
-    let mut end_indices = splits;
+    let mut end_indices = or_splits;
+    let had_or = !end_indices.is_empty();
     end_indices.push(cond.len());
     for end in end_indices {
         let disj = &cond[start..end];
         start = end + 1;
-        if is_single_provably_true(source, disj, elided, false_flags, bool_knobs) {
+        if is_single_provably_true(source, disj, facts)
+            || (had_or
+                && cond_is_provably_true_inner(
+                    source,
+                    disj,
+                    facts,
+                    require_boolean_result,
+                    rec_depth + 1,
+                ))
+        {
             return true;
         }
         if !conjunct_is_side_effect_free(source, disj) {
@@ -1255,14 +1725,8 @@ fn find_matching_ternary_colon(
     None
 }
 
-fn cond_is_provably_false(
-    source: &str,
-    cond: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
-) -> bool {
-    cond_is_provably_false_inner(source, cond, elided, false_flags, bool_knobs, false)
+fn cond_is_provably_false(source: &str, cond: &[jslex::Token], facts: PruneFacts<'_>) -> bool {
+    cond_is_provably_false_inner(source, cond, facts, false, 0)
 }
 
 /// Like [`cond_is_provably_false`], but additionally guarantees the JS expression evaluates to
@@ -1271,33 +1735,36 @@ fn cond_is_provably_false(
 fn cond_is_provably_boolean_false(
     source: &str,
     cond: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
+    facts: PruneFacts<'_>,
 ) -> bool {
-    cond_is_provably_false_inner(source, cond, elided, false_flags, bool_knobs, true)
+    cond_is_provably_false_inner(source, cond, facts, true, 0)
 }
 
 fn cond_is_provably_false_inner(
     source: &str,
     cond: &[jslex::Token],
-    elided: &BTreeSet<ShimHelper>,
-    false_flags: &BTreeSet<String>,
-    bool_knobs: &BTreeMap<RuntimeKnob, bool>,
+    facts: PruneFacts<'_>,
     require_boolean_result: bool,
+    rec_depth: u8,
 ) -> bool {
+    if rec_depth >= 12 {
+        return false;
+    }
     let cond = strip_enclosing_parens(source, cond);
     if cond.is_empty() {
         return false;
     }
     let mut depth = DelimDepth::default();
-    let mut splits = Vec::new();
+    let mut and_splits = Vec::new();
+    let mut or_splits = Vec::new();
     for (idx, tok) in cond.iter().enumerate() {
         let text = tok.text(source);
         if depth.is_zero() && tok.kind == TokenKind::Punct {
             if text == "&&" {
-                splits.push(idx);
-            } else if matches!(text, "||" | "??" | "?" | ":" | "," | ";")
+                and_splits.push(idx);
+            } else if text == "||" {
+                or_splits.push(idx);
+            } else if matches!(text, "??" | "?" | ":" | "," | ";")
                 || (is_assign_or_update_punct(text) && !matches!(text, "++" | "--"))
             {
                 return false;
@@ -1306,15 +1773,42 @@ fn cond_is_provably_false_inner(
         depth.step(tok.kind, text);
     }
 
+    if !or_splits.is_empty() && and_splits.is_empty() {
+        let mut start = 0usize;
+        let last_idx = or_splits.len();
+        or_splits.push(cond.len());
+        for (part_i, end) in or_splits.into_iter().enumerate() {
+            let part = &cond[start..end];
+            start = end + 1;
+            let need_bool = require_boolean_result && part_i == last_idx;
+            if !cond_is_provably_false_inner(source, part, facts, need_bool, rec_depth + 1)
+                || !conjunct_is_side_effect_free(source, part)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !or_splits.is_empty() {
+        return false;
+    }
+
     let mut start = 0usize;
-    let mut end_indices = splits;
+    let mut end_indices = and_splits;
+    let had_and = !end_indices.is_empty();
     end_indices.push(cond.len());
     for end in end_indices {
         let conj = &cond[start..end];
         start = end + 1;
-        if is_false_flag_ident(source, conj, false_flags)
-            || is_elided_not_null_check(source, conj, elided)
-            || match_bool_knob(source, conj, false, bool_knobs)
+        if is_single_provably_false(source, conj, facts)
+            || (had_and
+                && cond_is_provably_false_inner(
+                    source,
+                    conj,
+                    facts,
+                    require_boolean_result,
+                    rec_depth + 1,
+                ))
         {
             return true;
         }
@@ -1390,12 +1884,26 @@ fn conjunct_is_side_effect_free(source: &str, conj: &[jslex::Token]) -> bool {
     if conj.is_empty() {
         return false;
     }
-    for tok in conj {
+    for (idx, tok) in conj.iter().enumerate() {
         let text = tok.text(source);
-        if tok.kind == TokenKind::Punct
-            && (matches!(text, "(" | "=>") || is_assign_or_update_punct(text))
-        {
-            return false;
+        if tok.kind == TokenKind::Punct {
+            if text == "=>" || is_assign_or_update_punct(text) {
+                return false;
+            }
+            if text == "(" {
+                // Allow grouping parentheses `(...)`, while rejecting call expressions `f(...)` /
+                // `a[i](...)` / `(...)()`.
+                let is_grouping = idx == 0 || {
+                    let prev = conj[idx - 1];
+                    let prev_text = prev.text(source);
+                    (prev.kind == TokenKind::Punct && !matches!(prev_text, ")" | "]"))
+                        || (prev.kind == TokenKind::Ident
+                            && matches!(prev_text, "typeof" | "void" | "in" | "instanceof"))
+                };
+                if !is_grouping {
+                    return false;
+                }
+            }
         }
         if tok.kind == TokenKind::Ident && matches!(text, "new" | "delete" | "await" | "yield") {
             return false;

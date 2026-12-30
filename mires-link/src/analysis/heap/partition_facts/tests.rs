@@ -432,13 +432,13 @@ fn wire_round_trip_and_fail_closed_corruption() {
             ZstKey::Array0,
             ZstKey::Other,
         ])),
-        dyn_unsized_by_principal: BTreeMap::from([(def_a, boxed_set.clone())]),
+        dyn_unsized_by_principal: BTreeMap::from([(TypeId(901), boxed_set.clone())]),
         dyn_unsized_zsts_by_principal: BTreeMap::from([(
-            def_a,
+            TypeId(901),
             TrackedSet::Exact(BTreeSet::from([ZstKey::Unit, ZstKey::Adt(def_b)])),
         )]),
-        dyn_unref_principals: BTreeSet::from([def_b]),
-        dyn_upcast_edges: BTreeSet::from([(def_a, def_b)]),
+        dyn_unref_principals: BTreeSet::from([TypeId(902)]),
+        dyn_upcast_edges: BTreeSet::from([(TypeId(901), TypeId(902))]),
         any_opaque_dyn_unref: true,
         has_identity_only_raw_ptrs: true,
         identity_map_key_ptrs: BoxedSet {

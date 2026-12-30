@@ -2832,95 +2832,96 @@ impl<'a> JsCx<'a> {
         let element = table.peeled(to_element);
         let element_size = size_of(table, element);
         let same_elem = same_array_repr(table, self.plans.pod_flat, element, from, 0);
-        let keyed: Option<SlotExpr> = if same_elem {
-            Some(SlotExpr::from_expr(value.clone()))
-        } else if Some(from_size) == element_size
-            && !table.is_indirect(from)
-            && !table.is_indirect(element)
-            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
-        {
-            if let Some(converted) = self.cast_same_width_direct_ptr_at(SameWidthDirectCast {
-                to_pointee: to_element,
-                from,
-                to: element,
-                size: from_size,
-                value,
-                depth,
-            }) {
-                Some(SlotExpr::from_expr(converted?))
-            } else if from_size == 1 {
+        let keyed: Option<SlotExpr> =
+            if same_elem && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee)) {
                 Some(SlotExpr::from_expr(value.clone()))
-            } else {
-                None
-            }
-        } else if Some(from_size) == element_size
-            && from_size > 0
-            && (table.is_indirect(from) || table.is_indirect(element))
-            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
-        {
-            let z_len = self.state.zombies.len();
-            let casted = self.cast_pointer_at(
-                from_pointee,
-                to_element,
-                value.clone(),
-                depth + 1,
-                materialization.nested(),
-            )?;
-            if self.state.zombies.len() > z_len {
-                self.state.zombies.truncate(z_len);
-                None
-            } else {
-                Some(SlotExpr::from_expr(casted))
-            }
-        } else if from_size == 1
-            && !table.is_indirect(from)
-            && element_size.is_some()
-            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
-        {
-            // Nested POD arrays (e.g. `[[u8; 3]; 3]`, `[[u32; 2]; 2]` in `CloneToUninit`) are
-            // flattened across all dimensions on the forward `*mut [[T; N]; M] -> *mut u8` cast,
-            // so defer to `cast_pointer_aggregate_or_uninit` -> `PodUnbyteView` instead of
-            // emitting a single-layer `unscale(row_size)` over `_flatten_view`.
-            if matches!(value::kind(table, element), Some(TypeKind::Array { .. }))
-                && self.classify_pod_byte_dag(to).is_some()
+            } else if Some(from_size) == element_size
+                && !table.is_indirect(from)
+                && !table.is_indirect(element)
+                && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
             {
-                return Ok(None);
-            }
-            let scaled = ScaledSlotExpr::from_expr(value.clone());
-            let target_size = element_size.unwrap_or(1);
-            let mk = self.zero_factory(element);
-            if table.crosses_transparent_union(from_pointee) {
-                let clone_arg = self.non_scalar_clone_arg(to_element);
-                Some(scaled.unscale_uninit(target_size, mk, clone_arg))
-            } else if let Some(kind) = self.scalar_view_kind(element) {
-                Some(scaled.unscale_scalar(target_size, mk, kind, None))
-            } else {
-                let clone_arg = self.non_scalar_clone_arg(to_element);
-                Some(scaled.unscale(target_size, mk, clone_arg, None))
-            }
-        } else if !self.ptr_byte_view_of_expr(value).elide_scale_scalar()
-            && element_size == Some(1)
-            && !table.is_indirect(element)
-            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
-        {
-            if let Some(TypeKind::Integer {
-                signed,
-                width: IntWidth::W8,
-            }) = value::kind(table, element)
+                if let Some(converted) = self.cast_same_width_direct_ptr_at(SameWidthDirectCast {
+                    to_pointee: to_element,
+                    from,
+                    to: element,
+                    size: from_size,
+                    value,
+                    depth,
+                }) {
+                    Some(SlotExpr::from_expr(converted?))
+                } else if from_size == 1 {
+                    Some(SlotExpr::from_expr(value.clone()))
+                } else {
+                    None
+                }
+            } else if Some(from_size) == element_size
+                && from_size > 0
+                && (table.is_indirect(from) || table.is_indirect(element))
+                && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
             {
-                self.scalar_view_kind(from_pointee).map(|kind| {
-                    SlotExpr::from_expr(
-                        SlotExpr::from_expr(value.clone())
-                            .scale_scalar(from_size, kind, *signed)
-                            .into_expr(),
-                    )
-                })
+                let z_len = self.state.zombies.len();
+                let casted = self.cast_pointer_at(
+                    from_pointee,
+                    to_element,
+                    value.clone(),
+                    depth + 1,
+                    materialization.nested(),
+                )?;
+                if self.state.zombies.len() > z_len {
+                    self.state.zombies.truncate(z_len);
+                    None
+                } else {
+                    Some(SlotExpr::from_expr(casted))
+                }
+            } else if from_size == 1
+                && !table.is_indirect(from)
+                && element_size.is_some()
+                && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
+            {
+                // Nested POD arrays (e.g. `[[u8; 3]; 3]`, `[[u32; 2]; 2]` in `CloneToUninit`) are
+                // flattened across all dimensions on the forward `*mut [[T; N]; M] -> *mut u8` cast,
+                // so defer to `cast_pointer_aggregate_or_uninit` -> `PodUnbyteView` instead of
+                // emitting a single-layer `unscale(row_size)` over `_flatten_view`.
+                if matches!(value::kind(table, element), Some(TypeKind::Array { .. }))
+                    && self.classify_pod_byte_dag(to).is_some()
+                {
+                    return Ok(None);
+                }
+                let scaled = ScaledSlotExpr::from_expr(value.clone());
+                let target_size = element_size.unwrap_or(1);
+                let mk = self.zero_factory(element);
+                if table.crosses_transparent_union(from_pointee) {
+                    let clone_arg = self.non_scalar_clone_arg(to_element);
+                    Some(scaled.unscale_uninit(target_size, mk, clone_arg))
+                } else if let Some(kind) = self.scalar_view_kind(element) {
+                    Some(scaled.unscale_scalar(target_size, mk, kind, None))
+                } else {
+                    let clone_arg = self.non_scalar_clone_arg(to_element);
+                    Some(scaled.unscale(target_size, mk, clone_arg, None))
+                }
+            } else if !self.ptr_byte_view_of_expr(value).elide_scale_scalar()
+                && element_size == Some(1)
+                && !table.is_indirect(element)
+                && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
+            {
+                if let Some(TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W8,
+                }) = value::kind(table, element)
+                {
+                    self.scalar_view_kind(from_pointee).map(|kind| {
+                        SlotExpr::from_expr(
+                            SlotExpr::from_expr(value.clone())
+                                .scale_scalar(from_size, kind, *signed)
+                                .into_expr(),
+                        )
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         let Some(keyed) = keyed else {
             return Ok(None);
         };

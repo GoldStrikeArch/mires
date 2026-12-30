@@ -246,6 +246,7 @@ fn is_provably_ascii_js_str_call(
             ),
             ShimHelper::BstrIn
             | ShimHelper::BstrOut
+            | ShimHelper::HstrIn
             | ShimHelper::BstrSlice
             | ShimHelper::BstrTrim
             | ShimHelper::BstrTrimStart
@@ -360,10 +361,29 @@ pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
                 .collect::<Option<_>>()?;
             Some(ByteStrExpr::from_encoded_literal(out).into_expr())
         }
-        (ShimHelper::BstrIn | ShimHelper::BstrOut, [jsast::ArgOrElem::Value(s)])
-            if is_provably_ascii_js_str(s) =>
+        (
+            ShimHelper::BstrIn | ShimHelper::BstrOut | ShimHelper::HstrIn,
+            [jsast::ArgOrElem::Value(s)],
+        ) if is_provably_ascii_js_str(s) => Some(s.clone()),
+        (ShimHelper::HstrIn, [jsast::ArgOrElem::Value(s)])
+            if unwrap_rt_unary(s, ShimHelper::HstrIn).is_some()
+                || unwrap_rt_unary(s, ShimHelper::BstrOut).is_some() =>
         {
             Some(s.clone())
+        }
+        (ShimHelper::BstrIn, [jsast::ArgOrElem::Value(s)]) => {
+            let inner = unwrap_rt_unary(s, ShimHelper::HstrIn)?;
+            Some(jsast::call(
+                super::rt_member_expr(ShimHelper::BstrIn),
+                vec![inner.clone()],
+            ))
+        }
+        (ShimHelper::BstrOut, [jsast::ArgOrElem::Value(s)]) => {
+            let inner = unwrap_rt_unary(s, ShimHelper::BstrIn)?;
+            Some(jsast::call(
+                super::rt_member_expr(ShimHelper::HstrIn),
+                vec![inner.clone()],
+            ))
         }
         (ShimHelper::BstrSlice, [jsast::ArgOrElem::Value(s), jsast::ArgOrElem::Value(start)]) => {
             if is_zero_num(start) {
@@ -933,5 +953,33 @@ mod tests {
         assert!(try_fold_bstr_const_expr(&wrap_out(non_ascii)).is_none());
         let nstr_obj = call_rt(ShimHelper::NstrAsciiLower, vec![jsast::string("ABC")]);
         assert!(try_fold_bstr_const_expr(&wrap_out(nstr_obj)).is_none());
+
+        // `__rt.hstr_in` ASCII elision, idempotence, and UTF-8 round-trip folding.
+        let wrap_hstr = |arg: Expr| call_rt(ShimHelper::HstrIn, vec![arg]);
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_hstr(jsast::string("hello")))
+                .map(|e| jsast::expr_to_string(&e)),
+            Some("\"hello\"".to_owned())
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_hstr(wrap_hstr(jsast::id("s"))))
+                .map(|e| jsast::expr_to_string(&e)),
+            Some("__rt.hstr_in(s)".to_owned())
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_hstr(wrap_out(jsast::id("s"))))
+                .map(|e| jsast::expr_to_string(&e)),
+            Some("__rt.bstr_out(s)".to_owned())
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_in(wrap_hstr(jsast::id("s"))))
+                .map(|e| jsast::expr_to_string(&e)),
+            Some("__rt.bstr_in(s)".to_owned())
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_out(wrap_in(jsast::id("s"))))
+                .map(|e| jsast::expr_to_string(&e)),
+            Some("__rt.hstr_in(s)".to_owned())
+        );
     }
 }

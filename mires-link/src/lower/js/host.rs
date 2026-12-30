@@ -2832,6 +2832,11 @@ fn emit_capture_identity_eq(cx: &mut JsCx<'_>, ty: TypeId, a: Expr, b: Expr, dep
         ) {
             return emit_rc_capture_identity_eq(cx, ty, a, b);
         }
+        if desc.candidate() == mires_object::jir::types::RepresentationCandidate::String
+            || desc.boundary_kind() == mires_object::jir::types::BoundaryKind::String
+        {
+            return emit_string_capture_identity_eq(cx, ty, a, b);
+        }
         if desc.boundary_kind() != mires_object::jir::types::BoundaryKind::None {
             return emit_object_is(a, b);
         }
@@ -2899,6 +2904,25 @@ fn emit_capture_identity_eq(cx: &mut JsCx<'_>, ty: TypeId, a: Expr, b: Expr, dep
     }
     let result = acc.unwrap_or_else(|| jsast::boolean(true));
     super::ptr::sequenced_vec(seq, result)
+}
+
+fn emit_string_capture_identity_eq(cx: &JsCx<'_>, str_ty: TypeId, a: Expr, b: Expr) -> Expr {
+    if cx.heap().native_string_enabled() {
+        return jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(a, "s"),
+            jsast::member(b, "s"),
+        );
+    }
+    let boundary = super::export_boundary::BoundaryCx {
+        table: cx.table,
+        interns: cx.interns,
+        heap: cx.heap(),
+        str_repr: cx.str_repr,
+    };
+    let sa = super::export_boundary::string_rust_to_js_expr(&boundary, a, str_ty);
+    let sb = super::export_boundary::string_rust_to_js_expr(&boundary, b, str_ty);
+    jsast::binary(BinOp::StrictEq, sa, sb)
 }
 
 fn emit_rc_capture_identity_eq(cx: &mut JsCx<'_>, rc_ty: TypeId, a: Expr, b: Expr) -> Expr {

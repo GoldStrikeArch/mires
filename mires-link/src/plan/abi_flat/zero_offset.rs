@@ -1312,6 +1312,15 @@ struct RankedZeroClone {
     matched_sites: Vec<(usize, usize)>,
 }
 
+/// Dedicated synthetic `crate_id` for mixed zero-offset ABI clones.
+/// Reserved synthetic `crate_id` namespaces:
+/// - `u64::MAX`: tuple-box / fn_cache sentinels
+/// - `u64::MAX - 1`: `bstr_abi` / `ptr_world` synthetic items
+/// - `u64::MAX - 2`: `fat_region::FAT_CLONE_CRATE_ID` (`$fstr` / `$f2b` clones)
+/// - `u64::MAX - 3`: ThinLTO `phase_o` synthetic items
+/// - `u64::MAX - 4`: `abi_flat::zero_offset` mixed zero-offset clones (this constant)
+const ZERO_OFFSET_CLONE_CRATE_ID: u64 = u64::MAX - 4;
+
 /// Phase 2 (ReleaseSpeed): two-pass top-down cloning of mixed-caller flat slice callees.
 ///
 /// When a flat slice callee is called with `off === 0` at some call sites and non-zero offsets at
@@ -1342,6 +1351,10 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
         .values()
         .filter_map(|r| r.as_ref().ok().map(|f| f.borrow().item))
         .chain(plan.flat_map().keys().copied())
+        .chain(ctx.excluded.iter().copied())
+        .chain(ctx.non_call_named.iter().copied())
+        .chain(ctx.ineligible.iter().copied())
+        .chain(ctx.pinned_by_tracked_caller.iter().copied())
         .collect();
     let mut next_synth_hash: u64 = 1;
     let mut clones_created: usize = 0;
@@ -1599,7 +1612,7 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
             let synth_id = loop {
                 let id = ItemId {
                     definition: DefinitionId {
-                        crate_id: u64::MAX - 2,
+                        crate_id: ZERO_OFFSET_CLONE_CRATE_ID,
                         local_hash: next_synth_hash,
                     },
                     instantiation: 0,

@@ -35,18 +35,28 @@ use super::{
 /// Precision mode for [`Analysis::effect_between`].
 #[derive(Clone, Copy, Debug)]
 enum EffectCheck {
-    /// Re-read of an arbitrary scalar/memory value (`lhs_reread`, non-`Vec` `rhs_reread`,
-    /// intermediate guard): only provably memory-read-only ops are safe.
+    /// Fail-closed fallback for an unclassified memory/scalar re-read: only provably
+    /// memory-read-only ops are safe.
     AnyWrite,
+    /// Re-read of a local cell (`CellLoad(cell)`) that has zero `BorrowView`/`RawView` in `func`:
+    /// only `CellStore { cell: c }` or non-noop `Drop { root: Root::Cell(c) }` with `c == cell`
+    /// can mutate it; all disjoint cell writes, `SetField`, `StoreThrough`, and calls preserve it.
+    NonEscapedCell(CellId),
+    /// Re-read of a tracked non-indexed place (`Deref(ptr)` with `PlaceInfo::Place { key }`):
+    /// preserved across provably disjoint `Place` / `ElemPtr { vec_key: Some(vk) }` / non-escaped
+    /// `CellStore` / `SetField` writes; fails closed on raw views, untracked stores, and calls.
+    DisjointPlace { key: VecRootKey },
     /// Re-read of a non-`Vec` slice fat pointer's `PtrMetadata(s)`: safe across non-`Vec`/non-ref
     /// typed memory stores, fails closed on opaque calls and pointer-bearing writes.
     SliceMetadata,
-    /// Re-read of a `Vec` length: preserves `Vec` length across provably non-resizing / disjoint
-    /// writes (and monotone `Vec::push` when `allow_monotone_push` is true); fails closed on
-    /// memory writes when `target_rk` is `None`.
+    /// Re-read of a `Vec`/slice length: preserves length across provably non-resizing / disjoint
+    /// writes, non-`Vec`-containing slice/Vec element writes (`arr[i] = val` through `ElemPtr`),
+    /// non-`Vec` non-escaped cell stores, non-`Vec` `SetField` writes (when `is_length_read`),
+    /// and monotone `Vec::push` (when `allow_monotone_push` is true).
     VecLen {
         target_rk: Option<VecRootKey>,
         allow_monotone_push: bool,
+        is_length_read: bool,
     },
 }
 
@@ -352,20 +362,15 @@ impl Analysis {
                 let Some(vx) = same_base_vx else {
                     continue;
                 };
-                if self.reread_value_invalidated(
-                    ctx,
-                    fact.site,
-                    vx,
-                    block,
-                    index,
-                    EffectCheck::AnyWrite,
-                ) {
+                let lhs_check = self.scalar_reread_effect_check(func, table, ctx.interns, vx);
+                if self.reread_value_invalidated(ctx, fact.site, vx, block, index, lhs_check) {
                     continue;
                 }
             }
             if rhs_reread {
                 let target_rk = matched_root.or(len_rk);
-                let check = self.rhs_len_effect_check(func, table, fact_y, raw_len, target_rk);
+                let check =
+                    self.rhs_len_effect_check(func, table, ctx.interns, fact_y, raw_len, target_rk);
                 if self.reread_value_invalidated(ctx, fact.site, fact_y, block, index, check) {
                     continue;
                 }
@@ -457,6 +462,7 @@ impl Analysis {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "internal downward/invariant loop-bound prover threading site, length root, and active facts"
     )]
     fn prove_downward_loop(
@@ -537,6 +543,7 @@ impl Analysis {
                         let check = self.rhs_len_effect_check(
                             func,
                             table,
+                            ctx.interns,
                             fy,
                             raw_len,
                             f_matched_root.or(len_rk),
@@ -575,8 +582,14 @@ impl Analysis {
                                 target: min_blk,
                                 cond: min_rhs,
                             };
-                            let check =
-                                self.rhs_len_effect_check(func, table, min_rhs, raw_len, len_rk);
+                            let check = self.rhs_len_effect_check(
+                                func,
+                                table,
+                                ctx.interns,
+                                min_rhs,
+                                raw_len,
+                                len_rk,
+                            );
                             !self.reread_value_invalidated(ctx, ms, min_rhs, block, index, check)
                         } else {
                             true
@@ -608,6 +621,7 @@ impl Analysis {
                     let check = self.rhs_len_effect_check(
                         func,
                         table,
+                        ctx.interns,
                         db.len_val,
                         raw_len,
                         matched_root.or(len_rk),
@@ -844,6 +858,7 @@ impl Analysis {
                         let check = self.rhs_len_effect_check(
                             func,
                             table,
+                            ctx.interns,
                             fy,
                             raw_len,
                             f_matched_root.or(len_rk),
@@ -1973,10 +1988,183 @@ impl Analysis {
         }
     }
 
+    fn is_plain_slice_metadata_expr(&self, func: &Func, table: &TypeTable, val: ValueId) -> bool {
+        let v = self.peel_identity(func, table, val);
+        let Some(OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: ptr,
+            ..
+        }) = self.def_kind(func, v)
+        else {
+            return false;
+        };
+        let ptr = self.peel_identity(func, table, *ptr);
+        !self.vec_len_root.contains_key(&v)
+            && !matches!(
+                self.def_kind(func, ptr),
+                Some(OpKind::Call {
+                    semantic: CallSemantic::Standard(
+                        StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                            | StandardOperation::VecAsMutSlice
+                            | StandardOperation::NativeVecAsMutSlice
+                    ),
+                    ..
+                })
+            )
+    }
+
+    fn is_length_read_expr(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        val: ValueId,
+    ) -> bool {
+        let v = self.peel_identity(func, table, val);
+        if self.vec_len_root.contains_key(&v) {
+            return true;
+        }
+        match self.def_kind(func, v) {
+            Some(OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ..
+            }) => is_slice_pointer(table, func.values[*slice].ty),
+            Some(OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::VecLen
+                        | StandardOperation::StrLen
+                        | StandardOperation::StringLen
+                        | StandardOperation::NativeStrLen,
+                    ),
+                ..
+            }) => true,
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field,
+            }) => {
+                let bty = func.values[*base].ty;
+                is_global_vec_ty(table, bty)
+                    && interns.is_some_and(|i| {
+                        crate::analysis::heap::is_vec_len_field(table, i, bty, *field)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when `ptr` is provably a safe indexed element pointer (`ElemPtr`) into an
+    /// array/slice/Vec element buffer (never a `RawView`, never a `Vec.len` header), consulting
+    /// precomputed `self.val_place` and falling back to direct `BorrowView`/`slice_get_unchecked`
+    /// inspection for slice-only functions where `val_place` is not populated.
+    fn ptr_is_safe_elem_ptr(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        ptr: ValueId,
+    ) -> bool {
+        if matches!(self.val_place.get(&ptr), Some(PlaceInfo::ElemPtr { .. })) {
+            return true;
+        }
+        let p = self.peel_identity(func, table, ptr);
+        if matches!(self.val_place.get(&p), Some(PlaceInfo::ElemPtr { .. })) {
+            return true;
+        }
+        match self.def_kind(func, p) {
+            Some(OpKind::BorrowView { root, path, .. }) => {
+                if matches!(path.first(), Some(Proj::Deref)) {
+                    let root_ty = match *root {
+                        Root::Value(v) => func.values.get(v).map(|d| d.ty),
+                        Root::Cell(c) => func.cells.get(c).map(|d| d.ty),
+                    };
+                    let root_is_safe_ref = root_ty.is_some_and(|t| {
+                        matches!(
+                            table.get(table.peeled(t)).map(|td| &td.kind),
+                            Some(TypeKind::Reference { .. })
+                        )
+                    });
+                    if !root_is_safe_ref {
+                        return false;
+                    }
+                }
+                let mut saw_index = false;
+                for step in path {
+                    match step {
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => saw_index = true,
+                        Proj::Deref if saw_index => return false,
+                        Proj::Deref
+                        | Proj::Field { .. }
+                        | Proj::Downcast { .. }
+                        | Proj::Subslice { .. } => {}
+                    }
+                }
+                saw_index
+            }
+            Some(OpKind::Intrinsic { name, args, .. })
+                if interns.and_then(|i| i.str(*name)) == Some("slice_get_unchecked") =>
+            {
+                args.first()
+                    .and_then(|&a| func.values.get(a))
+                    .is_some_and(|d| {
+                        matches!(
+                            table.get(table.peeled(d.ty)).map(|td| &td.kind),
+                            Some(TypeKind::Reference { .. })
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Selects the most precise sound [`EffectCheck`] for preserving exact equality of a re-read
+    /// scalar/length value `val` (`allow_monotone_push: false` so LHS/equality re-reads fail
+    /// closed on length-growing `Vec::push`).
+    fn scalar_reread_effect_check(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        val: ValueId,
+    ) -> EffectCheck {
+        let origin = self.peel_identity_affine(func, table, val);
+        if let Some(&rk) = self.vec_len_root.get(&origin) {
+            return EffectCheck::VecLen {
+                target_rk: Some(rk),
+                allow_monotone_push: false,
+                is_length_read: true,
+            };
+        }
+        if self.is_plain_slice_metadata_expr(func, table, origin) {
+            return EffectCheck::SliceMetadata;
+        }
+        if self.is_length_read_expr(func, table, interns, origin) {
+            return EffectCheck::VecLen {
+                target_rk: None,
+                allow_monotone_push: false,
+                is_length_read: true,
+            };
+        }
+        match self.def_kind(func, origin) {
+            Some(OpKind::CellLoad(cell)) if self.is_non_escaped_cell(*cell) => {
+                EffectCheck::NonEscapedCell(*cell)
+            }
+            Some(OpKind::Deref(ptr)) => match self.val_place.get(ptr).copied() {
+                Some(PlaceInfo::Place { key, by_ref: true }) => EffectCheck::DisjointPlace { key },
+                _ => EffectCheck::AnyWrite,
+            },
+            _ => EffectCheck::AnyWrite,
+        }
+    }
+
     fn rhs_len_effect_check(
         &self,
         func: &Func,
         table: &TypeTable,
+        interns: Option<&Interns>,
         fact_y: ValueId,
         raw_len: Option<ValueId>,
         target_rk: Option<VecRootKey>,
@@ -1985,39 +2173,21 @@ impl Analysis {
             return EffectCheck::VecLen {
                 target_rk,
                 allow_monotone_push: true,
+                is_length_read: true,
             };
         }
-        let is_plain_slice_meta = |v: ValueId| -> bool {
-            let v = self.peel_identity(func, table, v);
-            let Some(OpKind::Unary {
-                op: UnaryOp::PtrMetadata,
-                v: ptr,
-                ..
-            }) = self.def_kind(func, v)
-            else {
-                return false;
-            };
-            let ptr = self.peel_identity(func, table, *ptr);
-            !self.vec_len_root.contains_key(&v)
-                && !matches!(
-                    self.def_kind(func, ptr),
-                    Some(OpKind::Call {
-                        semantic: CallSemantic::Standard(
-                            StandardOperation::VecAsSlice
-                                | StandardOperation::NativeVecAsSlice
-                                | StandardOperation::VecAsMutSlice
-                                | StandardOperation::NativeVecAsMutSlice
-                        ),
-                        ..
-                    })
-                )
-        };
-        if raw_len.is_some_and(|rl| is_plain_slice_meta(fact_y) && is_plain_slice_meta(rl)) {
+        if raw_len.is_some_and(|rl| {
+            self.is_plain_slice_metadata_expr(func, table, fact_y)
+                && self.is_plain_slice_metadata_expr(func, table, rl)
+        }) {
             EffectCheck::SliceMetadata
         } else {
+            let is_length_read = self.is_length_read_expr(func, table, interns, fact_y)
+                && raw_len.is_none_or(|rl| self.is_length_read_expr(func, table, interns, rl));
             EffectCheck::VecLen {
                 target_rk: None,
                 allow_monotone_push: true,
+                is_length_read,
             }
         }
     }
@@ -2107,14 +2277,82 @@ impl Analysis {
         }
     }
 
+    fn op_is_non_escaped_cell_safe(op: &Op, rc: CellId) -> bool {
+        match &op.kind {
+            OpKind::CellStore { cell, .. } => *cell != rc,
+            OpKind::Drop {
+                root: Root::Cell(c),
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            } => *c != rc,
+            _ => true,
+        }
+    }
+
+    fn op_is_disjoint_place_safe(&self, ctx: RangeInputs<'_>, op: &Op, rk: VecRootKey) -> bool {
+        let func = ctx.func;
+        let table = ctx.table;
+        match &op.kind {
+            OpKind::Assert { .. }
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+            | OpKind::CellAlloc(_)
+            | OpKind::SetDiscriminant { .. } => true,
+            OpKind::CellStore { cell, .. } => {
+                let ck = VecRootKey::cell(*cell);
+                if self.is_non_escaped_cell(*cell) {
+                    !ck.is_prefix_of(&rk)
+                } else {
+                    ck.provably_disjoint(&rk)
+                }
+            }
+            OpKind::SetField { base, field, .. } => match self.val_place.get(base).copied() {
+                Some(PlaceInfo::Place { key, .. }) => key
+                    .push_step(PlaceStep::Field(*field))
+                    .is_some_and(|wk| wk.provably_disjoint(&rk)),
+                Some(PlaceInfo::ElemPtr { vec_key: Some(vk) }) => vk.provably_disjoint(&rk),
+                _ => false,
+            },
+            OpKind::StoreThrough { ptr, v } => {
+                if matches!(self.def_kind(func, *ptr), Some(OpKind::RawView { .. })) {
+                    return false;
+                }
+                let place = self.val_place.get(ptr).copied();
+                if super::gvn::safe_store_pointee(
+                    table,
+                    func.values[*ptr].ty,
+                    func.values[*v].ty,
+                    place.is_some(),
+                )
+                .is_none()
+                {
+                    return false;
+                }
+                match place {
+                    Some(PlaceInfo::Place { key: wk, .. }) => wk.provably_disjoint(&rk),
+                    Some(PlaceInfo::ElemPtr { vec_key: Some(vk) }) => vk.provably_disjoint(&rk),
+                    _ => false,
+                }
+            }
+            _ => Self::op_has_no_memory_write(ctx, op),
+        }
+    }
+
     fn op_is_len_safe(&self, ctx: RangeInputs<'_>, op: &Op, check: EffectCheck) -> bool {
-        let (target_rk, allow_monotone_push, is_slice_metadata) = match check {
+        let (target_rk, allow_monotone_push, is_slice_metadata, is_length_read) = match check {
             EffectCheck::AnyWrite => return Self::op_has_no_memory_write(ctx, op),
-            EffectCheck::SliceMetadata => (None, false, true),
+            EffectCheck::NonEscapedCell(rc) => return Self::op_is_non_escaped_cell_safe(op, rc),
+            EffectCheck::DisjointPlace { key } => {
+                return self.op_is_disjoint_place_safe(ctx, op, key);
+            }
+            EffectCheck::SliceMetadata => (None, false, true, true),
             EffectCheck::VecLen {
                 target_rk,
                 allow_monotone_push,
-            } => (target_rk, allow_monotone_push, false),
+                is_length_read,
+            } => (target_rk, allow_monotone_push, false, is_length_read),
         };
         let func = ctx.func;
         let table = ctx.table;
@@ -2203,7 +2441,10 @@ impl Analysis {
                             true
                         }
                     }
-                    None => is_slice_metadata && !type_may_contain_vec(table, cty, true),
+                    None => {
+                        (is_slice_metadata || (is_length_read && self.is_non_escaped_cell(*cell)))
+                            && !type_may_contain_vec(table, cty, true)
+                    }
                 }
             }
             OpKind::SetField { base, field, .. } => {
@@ -2218,7 +2459,7 @@ impl Analysis {
                 }
                 let fty = table.field(base_ty, None, FieldIdx(*field)).map(|f| f.ty);
                 let Some(trk) = target_rk else {
-                    return is_slice_metadata
+                    return (is_slice_metadata || is_length_read)
                         && fty.is_some_and(|t| !type_may_contain_vec(table, t, true));
                 };
                 if fty.is_some_and(|t| !type_may_contain_vec(table, t, trk.has_inner_deref())) {
@@ -2239,11 +2480,13 @@ impl Analysis {
                     return false;
                 }
                 let place = self.val_place.get(ptr).copied();
+                let is_elem_ptr = matches!(place, Some(PlaceInfo::ElemPtr { .. }))
+                    || self.ptr_is_safe_elem_ptr(func, table, interns, *ptr);
                 let Some(pointee_ty) = super::gvn::safe_store_pointee(
                     table,
                     func.values[*ptr].ty,
                     func.values[*v].ty,
-                    place.is_some(),
+                    place.is_some() || is_elem_ptr,
                 ) else {
                     return false;
                 };
@@ -2270,11 +2513,18 @@ impl Analysis {
                             || op_is_fe_vec_resize_free(op))
                             && !self.vec_internal_mutated.contains(&trk)
                     }
-                    // When `target_rk` is unknown for a `Vec`, a `usize` store could be an inlined
-                    // `Vec::set_len`/`pop`/`truncate` write into `v.len`! Only allow for plain
-                    // non-`Vec` slice metadata across non-`Vec`/non-ref stores.
+                    // When `target_rk` is unknown for a `Vec`, an arbitrary non-indexed `usize`
+                    // store could be an inlined `Vec::set_len`/`pop`/`truncate` write into `v.len`!
+                    // However, writing a non-`Vec`-containing element through a verified safe
+                    // `ElemPtr` (`arr[i] = val`, never `RawView`) cannot mutate any `Vec.len` or
+                    // slice length header.
                     (None, _) => {
-                        is_slice_metadata && !type_may_contain_vec(table, pointee_ty, true)
+                        let non_vec = !type_may_contain_vec(table, pointee_ty, true);
+                        if is_slice_metadata {
+                            non_vec
+                        } else {
+                            is_length_read && non_vec && is_elem_ptr
+                        }
                     }
                 }
             }
@@ -2719,17 +2969,20 @@ impl LenChainProver<'_> {
                 .target_len
                 .is_none_or(|tl| !self.analysis.same_ssa_scalar(func, table, fy, tl));
             let lhs_reread = self.has_lhs_reread(cur, fx);
-            if lhs_reread
-                && self.analysis.reread_value_invalidated(
+            if lhs_reread {
+                let lhs_check =
+                    self.analysis
+                        .scalar_reread_effect_check(func, table, self.ctx.interns, fx);
+                if self.analysis.reread_value_invalidated(
                     self.ctx,
                     fact.site,
                     fx,
                     self.site.block,
                     self.site.index,
-                    EffectCheck::AnyWrite,
-                )
-            {
-                continue;
+                    lhs_check,
+                ) {
+                    continue;
+                }
             }
             if rhs_reread {
                 let target_rk = self
@@ -2745,9 +2998,14 @@ impl LenChainProver<'_> {
                 {
                     continue;
                 }
-                let check =
-                    self.analysis
-                        .rhs_len_effect_check(func, table, fy, self.target_len, target_rk);
+                let check = self.analysis.rhs_len_effect_check(
+                    func,
+                    table,
+                    self.ctx.interns,
+                    fy,
+                    self.target_len,
+                    target_rk,
+                );
                 if self.analysis.reread_value_invalidated(
                     self.ctx,
                     fact.site,
@@ -2795,17 +3053,20 @@ impl LenChainProver<'_> {
             if !self.shifted_guard_ok(peeled, fx_base, fx_k) {
                 continue;
             }
-            if self.has_lhs_reread(cur, fx)
-                && self.analysis.reread_value_invalidated(
+            if self.has_lhs_reread(cur, fx) {
+                let lhs_check =
+                    self.analysis
+                        .scalar_reread_effect_check(func, table, self.ctx.interns, fx);
+                if self.analysis.reread_value_invalidated(
                     self.ctx,
                     fact.site,
                     fx,
                     self.site.block,
                     self.site.index,
-                    EffectCheck::AnyWrite,
-                )
-            {
-                continue;
+                    lhs_check,
+                ) {
+                    continue;
+                }
             }
             self.visited.push(fyc);
             let tail = self.prove_to_len(fy, 0, any_strict || fact.rel == Rel::Lt, depth + 1);
@@ -3031,17 +3292,20 @@ impl LenChainProver<'_> {
                 if x_base != fx_base || x_k > fx_k {
                     continue;
                 }
-                if self.has_lhs_reread(x, fx)
-                    && self.analysis.reread_value_invalidated(
+                if self.has_lhs_reread(x, fx) {
+                    let lhs_check =
+                        self.analysis
+                            .scalar_reread_effect_check(func, table, self.ctx.interns, fx);
+                    if self.analysis.reread_value_invalidated(
                         self.ctx,
                         fact.site,
                         fx,
                         self.site.block,
                         self.site.index,
-                        EffectCheck::AnyWrite,
-                    )
-                {
-                    continue;
+                        lhs_check,
+                    ) {
+                        continue;
+                    }
                 }
                 for (diff, bridge_min) in self.collect_min_diffs(fy) {
                     let match_rhs = match bridge_min {
@@ -3049,17 +3313,23 @@ impl LenChainProver<'_> {
                         Some(MinBridge::Param { mid, .. } | MinBridge::Intrinsic { mid }) => mid,
                     };
                     let rhs_reread = !self.analysis.same_ssa_scalar(func, table, fy, match_rhs);
-                    if rhs_reread
-                        && self.analysis.reread_value_invalidated(
+                    if rhs_reread {
+                        let rhs_check = self.analysis.scalar_reread_effect_check(
+                            func,
+                            table,
+                            self.ctx.interns,
+                            fy,
+                        );
+                        if self.analysis.reread_value_invalidated(
                             self.ctx,
                             fact.site,
                             fy,
                             self.site.block,
                             self.site.index,
-                            EffectCheck::AnyWrite,
-                        )
-                    {
-                        continue;
+                            rhs_check,
+                        ) {
+                            continue;
+                        }
                     }
                     let diff_p = self.analysis.peel_identity(func, table, diff);
                     let Some((hi, sub_base, sty)) =
@@ -3248,29 +3518,35 @@ impl LenChainProver<'_> {
             }
             let rhs_reread = !self.analysis.same_ssa_scalar(func, table, fy, hi);
             let lhs_reread = self.has_lhs_reread(lo, fx);
-            if lhs_reread
-                && self.analysis.reread_value_invalidated(
+            if lhs_reread {
+                let lhs_check =
+                    self.analysis
+                        .scalar_reread_effect_check(func, table, self.ctx.interns, fx);
+                if self.analysis.reread_value_invalidated(
                     self.ctx,
                     fact.site,
                     fx,
                     self.site.block,
                     self.site.index,
-                    EffectCheck::AnyWrite,
-                )
-            {
-                continue;
+                    lhs_check,
+                ) {
+                    continue;
+                }
             }
-            if rhs_reread
-                && self.analysis.reread_value_invalidated(
+            if rhs_reread {
+                let rhs_check =
+                    self.analysis
+                        .scalar_reread_effect_check(func, table, self.ctx.interns, fy);
+                if self.analysis.reread_value_invalidated(
                     self.ctx,
                     fact.site,
                     fy,
                     self.site.block,
                     self.site.index,
-                    EffectCheck::AnyWrite,
-                )
-            {
-                continue;
+                    rhs_check,
+                ) {
+                    continue;
+                }
             }
             return Some(fact.site.guard());
         }

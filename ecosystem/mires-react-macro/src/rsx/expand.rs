@@ -409,8 +409,14 @@ fn emit_html_jsx_call(
 
 fn expand_fragment<E: NodeExpander>(frag: &Fragment, expander: &mut E) -> TokenStream {
     match expand_html_children(&frag.children, expander) {
+        // An empty unkeyed `<></>` renders nothing in React; returning `null` directly avoids
+        // allocating a Fragment element object and React Fiber while preserving identical DOM
+        // output. Keyed `<Fragment key={k}></Fragment>` parses as `RsxNode::Component` and keeps
+        // its Fragment element intact.
         None => quote! {
-            ::mires_react::__private::jsx_fragment_unkeyed(::mires_react::__private::obj0())
+            ::mires_react::__private::Element::from_value_unchecked(
+                ::mires_react::__private::mires::JsValue::null()
+            )
         },
         Some(val) if frag.children.len() == 1 => quote! {
             ::mires_react::__private::jsx_fragment_unkeyed(

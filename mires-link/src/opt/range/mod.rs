@@ -1807,8 +1807,22 @@ struct Analysis {
     /// `VecRootKey`s whose internal fields were mutably borrowed or raw-viewed in `func` (so
     /// untracked scalar `StoreThrough` ops must conservatively invalidate them).
     vec_internal_mutated: BTreeSet<VecRootKey>,
+    /// Per-cell flag: `true` iff `CellId` ever appears as `Root::Cell(c)` in any `BorrowView` or
+    /// `RawView` in `func`. Any cell with `escaped_cells[c] == false` has zero pointers/references
+    /// anywhere in the program and can only be mutated by `CellStore { cell: c }` or non-noop
+    /// `Drop { root: Root::Cell(c) }`.
+    escaped_cells: IndexVec<CellId, bool>,
     /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
     mode: RangeMode,
+}
+
+impl Analysis {
+    #[inline]
+    pub(super) fn is_non_escaped_cell(&self, cell: CellId) -> bool {
+        self.escaped_cells
+            .get(cell)
+            .is_some_and(|&escaped| !escaped)
+    }
 }
 
 #[cfg(test)]

@@ -266,6 +266,10 @@ impl<'a> ArtifactPublisher<'a> {
         }
 
         let package_json = if let Some(npm_config) = &self.ctx.config.npm {
+            let pkg_target = self.out_dir().join("package.json");
+            let prior_package_json = fs::read(&pkg_target).ok();
+            let out_is_manifest_dir = fs::canonicalize(self.out_dir()).ok()
+                == fs::canonicalize(&self.ctx.package.manifest_dir).ok();
             let pkg_path = self.publish_npm_package_json(
                 npm_config,
                 &primary.out_js_name,
@@ -273,6 +277,16 @@ impl<'a> ArtifactPublisher<'a> {
                 published_manifest.as_ref(),
                 &css_files,
             )?;
+            if out_is_manifest_dir {
+                if let Some(ref prior) = prior_package_json {
+                    if fs::read(&pkg_path).ok().as_deref() != Some(prior.as_slice()) {
+                        eprintln!(
+                            "warning: `--npm` with `--out-dir {}` overwrote an existing `package.json`; use a dedicated `--out-dir` (e.g. `dist`) to keep your project manifest intact",
+                            self.out_dir().display()
+                        );
+                    }
+                }
+            }
             let user_declared_deps: BTreeSet<String> = npm_config
                 .dependencies
                 .keys()
@@ -285,7 +299,14 @@ impl<'a> ArtifactPublisher<'a> {
                 &bundled_alias_pkgs,
                 &user_declared_deps,
             ) {
-                if pkg_path.is_file() {
+                if let Some(prior) = prior_package_json {
+                    if let Err(restore_err) = fs::write(&pkg_path, prior) {
+                        eprintln!(
+                            "warning: failed to restore prior `{}`: {restore_err}",
+                            pkg_path.display()
+                        );
+                    }
+                } else if pkg_path.is_file() {
                     if let Err(rm_err) = fs::remove_file(&pkg_path) {
                         eprintln!(
                             "warning: failed to remove invalid `{}`: {rm_err}",

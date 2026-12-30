@@ -390,32 +390,30 @@ pub(crate) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
 
 /// Extracts `Some(principal)` when `ty` targets a trait object (either directly as `&dyn Tr` /
 /// `Box<dyn Tr>` / `Rc<dyn Tr>` / `*const dyn Tr` or via an unsized DST tail `Struct<dyn Tr>`),
-/// where inner `Some(def)` is the principal trait's [`DefinitionId`] and inner `None` represents
-/// a principal-less/auto-trait-only `dyn Send` (fail-closed opaque). Returns `None` when `ty`
-/// does not target a trait object.
-pub(super) fn dyn_principal_of_target(
-    table: &TypeTable,
-    ty: TypeId,
-) -> Option<Option<DefinitionId>> {
+/// where inner `Some(dyn_ty)` is the peeled region-erased `TypeKind::Dynamic` [`TypeId`] (so
+/// distinct trait instantiations like `dyn Fn(Event)` vs `dyn Fn()` remain isolated) and inner
+/// `None` represents a principal-less/auto-trait-only `dyn Send` (fail-closed opaque). Returns
+/// `None` when `ty` does not target a trait object.
+pub(super) fn dyn_principal_of_target(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
     let (pointee, _) = peel_unsize_pointee(table, ty)?;
     dyn_principal_of_pointee(table, pointee)
 }
 
 /// Extracts `Some(principal)` when pointee `ty` is a `TypeKind::Dynamic` or has a `Dynamic`
 /// unsized tail; `None` if `ty` is not dynamic.
-pub(super) fn dyn_principal_of_pointee(
-    table: &TypeTable,
-    ty: TypeId,
-) -> Option<Option<DefinitionId>> {
+///
+/// Inner `Some(dyn_ty)` is the peeled `TypeKind::Dynamic` [`TypeId`] whenever the trait object
+/// carries a principal trait (`principal.is_some()`), and `None` for principal-less `dyn`
+/// (fail-closed opaque).
+pub(super) fn dyn_principal_of_pointee(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
     let peeled = table.peeled(ty);
     if let Some(TypeKind::Dynamic { principal, .. }) = table.get(peeled).map(|d| &d.kind) {
-        return Some(*principal);
+        return Some(principal.map(|_| peeled));
     }
     table.unsized_tail(peeled).and_then(|tail| {
-        if let Some(TypeKind::Dynamic { principal, .. }) =
-            table.get(table.peeled(tail.ty)).map(|d| &d.kind)
-        {
-            Some(*principal)
+        let tail_peeled = table.peeled(tail.ty);
+        if let Some(TypeKind::Dynamic { principal, .. }) = table.get(tail_peeled).map(|d| &d.kind) {
+            Some(principal.map(|_| tail_peeled))
         } else {
             None
         }
@@ -475,15 +473,17 @@ pub(crate) struct BoxScanAcc {
     /// Concrete types unsized to principal-less/opaque `dyn` (merged when `any_opaque_dyn_unref`).
     pub(super) dyn_unsized: BoxedSet,
     pub(super) dyn_unsized_zsts: TrackedSet<ZstKey>,
-    /// Concrete types unsized to a specific principal trait `DefinitionId`, isolated per principal
-    /// so `unref` on e.g. `dyn Any` does not box types unsized to `dyn Fn` / `dyn Display`.
-    pub(super) dyn_unsized_by_principal: BTreeMap<DefinitionId, BoxedSet>,
-    pub(super) dyn_unsized_zsts_by_principal: BTreeMap<DefinitionId, TrackedSet<ZstKey>>,
-    /// Principal traits observed in a reachable `dyn` `unref` / raw-cast hazard.
-    pub(super) dyn_unref_principals: BTreeSet<DefinitionId>,
-    /// Trait-object supertrait upcast edges `(from_principal, to_principal)`: `unref` on `to`
-    /// propagates backward to `from`.
-    pub(super) dyn_upcast_edges: BTreeSet<(DefinitionId, DefinitionId)>,
+    /// Concrete types unsized to a specific normalized `TypeKind::Dynamic` `TypeId`, isolated per
+    /// trait instantiation so `unref` on e.g. `dyn Fn(Event)` or `dyn Any` does not box types
+    /// unsized to `dyn Fn()` or `dyn Display`.
+    pub(super) dyn_unsized_by_principal: BTreeMap<TypeId, BoxedSet>,
+    pub(super) dyn_unsized_zsts_by_principal: BTreeMap<TypeId, TrackedSet<ZstKey>>,
+    /// Normalized `TypeKind::Dynamic` `TypeId`s observed in a reachable `dyn` `unref` / raw-cast
+    /// hazard.
+    pub(super) dyn_unref_principals: BTreeSet<TypeId>,
+    /// Trait-object coercion/upcast edges `(from_dyn_ty, to_dyn_ty)`: `unref` on `to` propagates
+    /// backward to `from`.
+    pub(super) dyn_upcast_edges: BTreeSet<(TypeId, TypeId)>,
     /// Fail-closed fallback when an opaque/principal-less `dyn` undergoes `unref` or upcast.
     pub(super) any_opaque_dyn_unref: bool,
     /// True whenever a pointer-identity-only immutable `from_ref` was elided from `boxed`: keeps
@@ -848,6 +848,34 @@ impl BoxScanAcc {
                 self.boxed.merge(set);
             }
         }
+        let is_slot_mut = |slot_mutated: &BoxedSet, embeds: &AdtInlineEmbeds, def: DefinitionId| {
+            slot_mutated.all_adts_boxed
+                || slot_mutated.boxed_defs.contains(&def)
+                || slot_mutated
+                    .boxed_defs
+                    .iter()
+                    .any(|&u_def| embeds.may_embed(u_def, def))
+        };
+        // Capture any boxed or WeakMap-tracked ADT that is also mutated via a slot/reference write
+        // (for example `Cell<Vec<T>>::set`, `Cell<String>::replace`, `Cell<Vec<T>>::take`, or
+        // std's stdout `Cell<Vec<u8>>`) BEFORE identity-free pruning and before extending
+        // `needs_weakmap_box` with `raw_field_projected` defs. Keeping these defs in dedicated
+        // `slot_mutated_boxed_defs` ensures `HeapPlan::needs_in_place_overwrite` returns `true`
+        // (so `can_direct_plain_store` returns `false` and `write_indirect` overwrites `obj` in
+        // place instead of clobbering a temporary 1-element `__rt.box(obj)` array) without
+        // retaining identity-free defs in `boxed_defs` or polluting `raw_field_projected_defs`
+        // (both of which turn on `_track_field`/`_track_elem` in `ty_needs_field_box_tracking`).
+        let mut slot_mutated_boxed_defs = BTreeSet::new();
+        for &def in self
+            .boxed
+            .boxed_defs
+            .iter()
+            .chain(self.needs_weakmap_box.iter())
+        {
+            if is_slot_mut(&self.slot_mutated, &self.adt_inline_embeds, def) {
+                slot_mutated_boxed_defs.insert(def);
+            }
+        }
         self.needs_weakmap_box
             .extend(self.raw_field_projected.boxed_defs.iter().copied());
 
@@ -868,30 +896,9 @@ impl BoxScanAcc {
             && !self.boxed.all_non_adt_boxed
             && self.boxed.boxed_non_adt_keys.is_empty();
         if can_prune_identity_free_defs {
-            // A boxed plain struct that is also mutated via a slot/reference write (for example
-            // `Cell<Vec<T>>::set` / `Cell<String>::replace` via `mem::replace(&mut *cell.get(), v)`)
-            // can be written through a 1-element `__rt.box(obj)` wrapper; pruning it would let
-            // `can_direct_plain_store` / `plain_box_only` clobber the temporary `[obj]` array
-            // instead of overwriting `obj` in place.
-            let slot_mutated = &self.slot_mutated;
-            let embeds = &self.adt_inline_embeds;
-            self.boxed.boxed_defs.retain(|def| {
-                if self.needs_weakmap_box.contains(def) {
-                    return true;
-                }
-                let is_slot_mut = slot_mutated.all_adts_boxed
-                    || slot_mutated.boxed_defs.contains(def)
-                    || slot_mutated
-                        .boxed_defs
-                        .iter()
-                        .any(|&u_def| embeds.may_embed(u_def, *def));
-                if is_slot_mut {
-                    self.needs_weakmap_box.insert(*def);
-                    true
-                } else {
-                    false
-                }
-            });
+            self.boxed
+                .boxed_defs
+                .retain(|def| self.needs_weakmap_box.contains(def));
         }
 
         // Map-key-only immutable `from_ref(&T)`: every concrete type unsized to a principal in
@@ -986,42 +993,32 @@ impl BoxScanAcc {
             }
         }
 
-        let mut raw_field_projected_defs = self.raw_field_projected.boxed_defs;
-        // Any ADT whose raw pointer was written through (`needs_weakmap_box` ∩ `slot_mutated`,
-        // such as `Cell<Vec<T>>::take` or std's stdout `Cell<Vec<u8>>`) may arrive at
-        // `StoreThrough` wrapped in a 1-element `__rt.box(obj)` slot; keeping it in
-        // `raw_field_projected_defs` ensures `can_direct_plain_store` returns `false` so
-        // `write_indirect` overwrites `obj` in place instead of clobbering the temporary `[obj]`
-        // array, without enabling WeakMap `_track_field`/`_track_elem` overhead.
-        for &def in &self.needs_weakmap_box {
-            let is_slot_mut = self.slot_mutated.all_adts_boxed
-                || self.slot_mutated.boxed_defs.contains(&def)
-                || self
-                    .slot_mutated
-                    .boxed_defs
-                    .iter()
-                    .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, def));
-            if is_slot_mut {
-                raw_field_projected_defs.insert(def);
+        for &def in &self.boxed.boxed_defs {
+            if is_slot_mut(&self.slot_mutated, &self.adt_inline_embeds, def) {
+                slot_mutated_boxed_defs.insert(def);
             }
         }
+
+        let mut raw_field_projected_defs = self.raw_field_projected.boxed_defs;
 
         let plain_box_only = can_prune_identity_free_defs
             && !raw_alloc_reachable
             && !self.has_identity_only_raw_ptrs
             && self.boxed.boxed_defs.is_empty()
             && raw_field_projected_defs.is_empty()
+            && slot_mutated_boxed_defs.is_empty()
             && !self.boxed.all_arrays_boxed
             && self.boxed.boxed_array_elems.is_empty();
         let any_boxed = self.boxed.any_boxed();
         if debug_enabled() {
             eprintln!(
-                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} dyn_unref_principals={} zst_obs={} weakmap_defs={}",
+                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} slot_mut_boxed={} dyn_unref={} dyn_unref_principals={} zst_obs={} weakmap_defs={}",
                 any_boxed,
                 plain_box_only,
                 self.boxed.all_adts_boxed,
                 self.boxed.all_non_adt_boxed,
                 self.boxed.boxed_defs.len(),
+                slot_mutated_boxed_defs.len(),
                 any_dyn_unref,
                 self.dyn_unref_principals.len(),
                 any_observed_zst_erasure,
@@ -1047,6 +1044,7 @@ impl BoxScanAcc {
             boxed_array_elems,
             raw_field_projected_defs,
             raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
+            slot_mutated_boxed_defs,
             observed_zst_fields,
             plain_box_only,
         }
@@ -1101,6 +1099,7 @@ pub(super) struct FinalizedBoxes {
     pub(super) boxed_array_elems: TrackedSet<NonAdtElemKey>,
     pub(super) raw_field_projected_defs: BTreeSet<DefinitionId>,
     pub(super) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    pub(super) slot_mutated_boxed_defs: BTreeSet<DefinitionId>,
     pub(super) observed_zst_fields: TrackedSet<ZstKey>,
     pub(super) plain_box_only: bool,
 }
@@ -1235,5 +1234,73 @@ mod wave9a_map_key_tests {
                 "slot_mutated {mutated:?} MUST fail closed and box Schema so _track_elem preserves slot address"
             );
         }
+    }
+
+    #[test]
+    fn identity_free_slot_mutated_def_routes_to_slot_mutated_boxed_defs_only() {
+        let vec_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 101,
+        };
+        let raw_written_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 102,
+        };
+        let mk_ctx = || BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        };
+
+        // 1. Identity-free plain struct (`Vec`) in `boxed` ∩ `slot_mutated` (not in
+        //    `needs_weakmap_box`): must be pruned from `boxed_defs` and kept out of
+        //    `raw_field_projected_defs`, while recorded in `slot_mutated_boxed_defs` and
+        //    disabling `plain_box_only`.
+        let mut acc = BoxScanAcc::default();
+        acc.boxed.boxed_defs.insert(vec_def);
+        acc.slot_mutated.boxed_defs.insert(vec_def);
+        acc.adt_inline_embeds.known.insert(vec_def, BTreeSet::new());
+        let fin = acc.finalize(mk_ctx());
+        assert!(
+            !fin.boxed_defs.contains(&vec_def),
+            "identity-free slot_mutated Vec must be pruned from boxed_defs"
+        );
+        assert!(
+            !fin.raw_field_projected_defs.contains(&vec_def),
+            "identity-free slot_mutated Vec must NOT leak into raw_field_projected_defs"
+        );
+        assert!(
+            fin.slot_mutated_boxed_defs.contains(&vec_def),
+            "identity-free slot_mutated Vec MUST enter slot_mutated_boxed_defs for in-place overwrite"
+        );
+        assert!(
+            !fin.plain_box_only,
+            "slot_mutated_boxed_defs must keep plain_box_only = false"
+        );
+
+        // 2. WeakMap-tracked def written through raw pointer (`needs_weakmap_box` ∩
+        //    `slot_mutated`, without being in `boxed` or `raw_field_projected`): must enter
+        //    `slot_mutated_boxed_defs` without polluting `raw_field_projected_defs`.
+        let mut acc_wm = BoxScanAcc::default();
+        acc_wm.needs_weakmap_box.insert(raw_written_def);
+        acc_wm.slot_mutated.boxed_defs.insert(raw_written_def);
+        acc_wm
+            .adt_inline_embeds
+            .known
+            .insert(raw_written_def, BTreeSet::new());
+        let fin_wm = acc_wm.finalize(mk_ctx());
+        assert!(
+            !fin_wm.raw_field_projected_defs.contains(&raw_written_def),
+            "needs_weakmap_box ∩ slot_mutated must NOT leak into raw_field_projected_defs"
+        );
+        assert!(
+            fin_wm.slot_mutated_boxed_defs.contains(&raw_written_def),
+            "needs_weakmap_box ∩ slot_mutated MUST enter slot_mutated_boxed_defs"
+        );
+        assert!(
+            !fin_wm.plain_box_only,
+            "slot_mutated_boxed_defs from needs_weakmap_box must keep plain_box_only = false"
+        );
     }
 }

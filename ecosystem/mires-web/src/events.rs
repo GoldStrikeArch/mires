@@ -606,6 +606,19 @@ impl ListenerCallback {
     }
 }
 
+/// Wraps a DOM event handler in a disposable callback only when `F` has Rust drop glue;
+/// drop-free closures use plain [`JsFn::new_mut`] (preserving `FnMut` state, re-entrancy guards,
+/// and `removeEventListener` on drop while avoiding `FinalizationRegistry` and `.dispose`
+/// allocations).
+#[inline(always)]
+fn wrap_listener_handler<F: FnMut(Event) + 'static>(handler: F) -> ListenerCallback {
+    if core::mem::needs_drop::<F>() {
+        ListenerCallback::Disposable(JsFn::<(Event,), ()>::new_disposable_mut(handler))
+    } else {
+        ListenerCallback::Unmanaged(JsFn::<(Event,), ()>::new_mut(handler))
+    }
+}
+
 struct ActiveListener {
     target: JsValue,
     event_type: String,
@@ -683,14 +696,14 @@ impl EventListener {
         handler: impl FnMut(Event) + 'static,
     ) -> Self {
         let target = target.as_event_target();
-        let disposable = JsFn::<(Event,), ()>::new_disposable_mut(handler);
-        target_add_event_listener(target, event_type, disposable.as_fn());
+        let callback = wrap_listener_handler(handler);
+        target_add_event_listener(target, event_type, callback.as_fn());
         Self {
             active: Some(ActiveListener {
                 target,
                 event_type: event_type.to_string(),
                 capture: false,
-                callback: ListenerCallback::Disposable(disposable),
+                callback,
             }),
         }
     }
@@ -705,11 +718,11 @@ impl EventListener {
     ) -> Self {
         let target = target.as_event_target();
         let capture = options.capture;
-        let disposable = JsFn::<(Event,), ()>::new_disposable_mut(handler);
+        let callback = wrap_listener_handler(handler);
         target_add_event_listener_opts(
             target,
             event_type,
-            disposable.as_fn(),
+            callback.as_fn(),
             options.into_js_object(),
         );
         Self {
@@ -717,7 +730,7 @@ impl EventListener {
                 target,
                 event_type: event_type.to_string(),
                 capture,
-                callback: ListenerCallback::Disposable(disposable),
+                callback,
             }),
         }
     }
@@ -1246,6 +1259,12 @@ mod tests {
             });
             let _cb = listener.callback();
             listener.remove();
+
+            let owned = alloc::string::String::from("captured");
+            let drop_listener = EventListener::attach_disposable(el, "click", move |_ev: Event| {
+                let _n = owned.len();
+            });
+            drop_listener.remove();
 
             let opts = EventListenerOptions::new().capture(true).passive(false);
             let opt_listener = on_with_options(el, "wheel", opts, |_ev: Event| {});

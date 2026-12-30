@@ -10,15 +10,18 @@ use crate::jir::interns::Interns;
 use crate::jir::repr::{
     CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
-use crate::jir::semantic::{CastKind, TypeId};
+use crate::jir::semantic::{CallSemantic, CastKind, TypeId};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
 
-use super::super::analysis::{is_react_element_ctor_call, ElementCtorHelper};
+use super::super::analysis::ElementCtorHelper;
 use super::super::common::*;
 use super::super::island::is_object_is_call;
 use super::super::MAX_INTERPROC_CALLBACK_STATES;
-use super::helpers::{is_direct_react_element_objlit, is_js_callback_wrapper, js_arg_method_name};
+use super::helpers::{
+    is_dom_event_prop_key, is_intrinsic_react_element_objlit, is_js_callback_wrapper,
+    js_arg_method_name, objlit_stores_val_only_in_dom_event_props, static_tag_str_of,
+};
 use super::inner_cache::{InnerCacheMemo, InnerSlotArrayAuditEnv};
 use super::private_cache::PrivateCacheIndex;
 
@@ -31,10 +34,13 @@ pub(super) enum CallbackTrack {
     /// element index `idx`.
     ArrSlot(usize),
     /// Tracking a JS event-handler `JsFn` (created by `Callback0..4 | CallbackMut | CallbackOnce |
-    /// CallbackDisposable`) or a JSX props object/array wrapping it: safe once it reaches JSX
-    /// element creation (`jsx`/`jsxs`/`createElement` or React 19 direct element `ObjLit`) or a
-    /// verified private cache slot.
+    /// CallbackDisposable`). Must be placed under a DOM `on*` event prop key before entering a
+    /// JSX element props object (`EventProps`).
     EventJsVal,
+    /// Tracking a JS props object whose callback property keys are strictly React DOM `on*` event
+    /// handlers: safe once passed as the props argument to an intrinsic DOM tag element creation
+    /// (`jsx`/`jsxs`/`createElement`, `ElementCtorHelper`, or React 19 direct element `ObjLit`).
+    EventProps,
 }
 
 impl CallbackTrack {
@@ -46,8 +52,13 @@ impl CallbackTrack {
         matches!(self, Self::Direct(p) if !p.is_empty())
     }
 
+    const fn is_event_fn(self) -> bool {
+        self.is_direct_empty() || matches!(self, Self::EventJsVal)
+    }
+
     const fn is_flat_js(self) -> bool {
-        self.is_direct_empty() || matches!(self, Self::ArrSlot(_) | Self::EventJsVal)
+        self.is_direct_empty()
+            || matches!(self, Self::ArrSlot(_) | Self::EventJsVal | Self::EventProps)
     }
 }
 
@@ -382,7 +393,9 @@ impl<'a> EventOnlyCallbackAuditor<'a> {
                         }
                         true
                     }
-                    CallbackTrack::ArrSlot(_) | CallbackTrack::EventJsVal => false,
+                    CallbackTrack::ArrSlot(_)
+                    | CallbackTrack::EventJsVal
+                    | CallbackTrack::EventProps => false,
                 }
             }
             OpKind::Call { .. } => self.step_call(cur, bi, oi, op),
@@ -403,12 +416,43 @@ impl<'a> EventOnlyCallbackAuditor<'a> {
         if let Some(intrinsic) = call_host_intrinsic(op, cur.interns) {
             return self.step_intrinsic(cur, bi, oi, op, intrinsic, args);
         }
-        if (is_jsx_element_creation_call(op, cur.interns)
-            || is_react_element_ctor_call(op, cur.interns, self.ctx.element_ctors)
-            || is_object_is_call(op, cur.interns))
-            && cur.track.is_flat_js()
-        {
+        if is_object_is_call(op, cur.interns) && cur.track.is_flat_js() {
             return true;
+        }
+        if cur.track == CallbackTrack::EventProps {
+            let defs = &self.func_cache[cur.fname].defs;
+            if is_jsx_element_creation_call(op, cur.interns)
+                && args.len() >= 2
+                && args[0] != cur.val
+                && args[1] == cur.val
+                && !args[2..].contains(&cur.val)
+                && static_tag_str_of(cur.func, cur.interns, defs, args[0]).is_some()
+            {
+                return true;
+            }
+            if let RCallee::Direct { link_name, .. } = callee {
+                if matches!(semantic, CallSemantic::Ordinary) {
+                    if let Some(ctor) = cur
+                        .interns
+                        .str(*link_name)
+                        .and_then(|s| self.ctx.element_ctors.get(s))
+                    {
+                        if ctor
+                            .props_param
+                            .is_some_and(|pi| args.get(pi) == Some(&cur.val))
+                            && args
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &a)| Some(i) == ctor.props_param || a != cur.val)
+                            && args.get(ctor.type_param).is_some_and(|&tv| {
+                                static_tag_str_of(cur.func, cur.interns, defs, tv).is_some()
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         // Any React hook or other `HostPayload::Extern` / `Block` -> REJECT!
         if semantic.is_host() {
@@ -505,25 +549,51 @@ impl<'a> EventOnlyCallbackAuditor<'a> {
                 true
             }
             HostIntrinsic::ArrLit => self.step_arr_lit(cur, op.result, args),
-            HostIntrinsic::ObjLit if is_flat_js => {
-                if is_direct_react_element_objlit(
+            HostIntrinsic::ObjLit if cur.track == CallbackTrack::EventProps => {
+                is_intrinsic_react_element_objlit(
                     op,
                     cur.func,
                     cur.interns,
                     &self.func_cache[cur.fname].defs,
                     cur.val,
+                )
+            }
+            HostIntrinsic::ObjLit if cur.track.is_event_fn() => {
+                let defs = &self.func_cache[cur.fname].defs;
+                if !objlit_stores_val_only_in_dom_event_props(
+                    cur.func,
+                    cur.interns,
+                    defs,
+                    args,
+                    cur.val,
                 ) {
-                    return true;
+                    return false;
                 }
                 let Some(res) = op.result else { return false };
-                self.push_st(cur.fname.clone(), res, CallbackTrack::EventJsVal, cur.stack);
+                self.push_st(cur.fname.clone(), res, CallbackTrack::EventProps, cur.stack);
                 true
             }
-            HostIntrinsic::PropSet if args.len() == 3 && args[2] == cur.val && is_flat_js => {
+            HostIntrinsic::PropSet
+                if args.len() == 3
+                    && args[0] == cur.val
+                    && args[2] != cur.val
+                    && cur.track == CallbackTrack::EventProps =>
+            {
+                true
+            }
+            HostIntrinsic::PropSet
+                if args.len() == 3 && args[2] == cur.val && cur.track.is_event_fn() =>
+            {
+                let defs = &self.func_cache[cur.fname].defs;
+                if !static_tag_str_of(cur.func, cur.interns, defs, args[1])
+                    .is_some_and(|k| is_dom_event_prop_key(&k))
+                {
+                    return false;
+                }
                 self.push_st(
                     cur.fname.clone(),
                     args[0],
-                    CallbackTrack::EventJsVal,
+                    CallbackTrack::EventProps,
                     cur.stack,
                 );
                 true

@@ -50,6 +50,11 @@ impl JsCx<'_> {
         if std_op == Some(StandardOperation::SliceSwap) {
             return self.lower_slice_swap_inline(op, args);
         }
+        if entry.is_some_and(|e| {
+            e.is_core && crate::lower::js::emit::names_lang_fn(&e.name, "mires_slice_fill")
+        }) {
+            return self.lower_slice_fill_inline(op, args);
+        }
         let is_reverse = std_op == Some(StandardOperation::SliceReverse)
             || self
                 .ascii()
@@ -245,6 +250,173 @@ impl JsCx<'_> {
             jsast::binary(jsast::BinOp::StrictNe, a, b),
             swap_body,
         ));
+        Ok(Some(Lowered::Done(setup)))
+    }
+
+    /// Lowers authenticated `core::slice::specialize::mires_slice_fill::<T>(&mut [T], T)` for
+    /// primitive scalar `Copy` slices (`u8..=u32`, `i8..=i32`, `usize`, `isize`, `f32`, `f64`,
+    /// `bool`, `char`) directly to native `buf.fill(val, off, off + len)`, guarded by `len > 0`
+    /// and a `typeof buf.fill === "function"` element-loop fallback for `_field_view` single-slot
+    /// mutable slices (`slice::from_mut(&mut s.field)`).
+    fn lower_slice_fill_inline(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        use mires_object::jir::types::{FloatWidth, IntWidth};
+
+        let [slice_v, val_v] = args else {
+            return Ok(None);
+        };
+        if op
+            .result
+            .is_some_and(|r| self.ty_of(r).ok().is_none_or(|t| !self.table.is_zst(t)))
+        {
+            return Ok(None);
+        }
+        if self.func.values[*slice_v].carrier != Carrier::Baseline
+            || self.func.values[*val_v].carrier != Carrier::Baseline
+            || self.byte_view(*slice_v).is_some()
+        {
+            return Ok(None);
+        }
+        let table = self.table;
+        let slice_ty = table.peeled(self.ty_of(*slice_v)?);
+        let Some(TypeKind::Reference {
+            pointee,
+            mutable: true,
+        }) = value::kind(table, slice_ty)
+        else {
+            return Ok(None);
+        };
+        let Some(TypeKind::Slice(elem_ty)) = value::kind(table, table.peeled(*pointee)) else {
+            return Ok(None);
+        };
+        let elem_ty = *elem_ty;
+        // Require unpeeled primitive scalar type matching `val_ty` directly (never peel newtypes).
+        if elem_ty != self.ty_of(*val_v)? {
+            return Ok(None);
+        }
+        let Some(desc) = table.get(elem_ty) else {
+            return Ok(None);
+        };
+        let is_u32 = matches!(
+            desc.kind,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            }
+        );
+        let is_i32 = matches!(
+            desc.kind,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            }
+        );
+        let is_plain_fill_scalar = desc.layout.is_sized()
+            && !desc.layout.is_zst()
+            && !desc.js.is_indirect
+            && matches!(
+                desc.kind,
+                TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+                    | TypeKind::Integer {
+                        width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                        ..
+                    }
+            )
+            && (!matches!(desc.kind, TypeKind::Integer { .. })
+                || desc.js.int().is_some_and(|i| i.repr() == IntRepr::Number));
+        if !is_plain_fill_scalar
+            || !self.plans.byte_views.proxy_free()
+            || !value::is_slot_pointee(table, elem_ty)
+            || table.crosses_transparent_union(elem_ty)
+            || self.soa_layout(elem_ty).is_some()
+            || self.pod_flat_layout(elem_ty).is_some()
+            || self.flat_array_shape(elem_ty).is_some()
+        {
+            return Ok(None);
+        }
+        let slice_summary = self.ptr_summary_of_val(Some(*slice_v));
+        if slice_summary.byte_view.raw_byte_derefs()
+            || !slice_summary.byte_view.elide_scale_scalar()
+            || slice_summary.world.is_world2_linear()
+            || slice_summary.world.needs_w2_guard()
+        {
+            return Ok(None);
+        }
+
+        // Evaluate arguments in exact Rust order: `slice`, then `value`.
+        let slice_expr = self.expr_of(*slice_v)?;
+        let raw_val_expr = self.expr_of(*val_v)?;
+        let val_expr = if is_u32 {
+            value::simplify_u32_wrap(raw_val_expr)
+        } else if is_i32 {
+            value::simplify_i32_wrap(raw_val_expr)
+        } else {
+            raw_val_expr
+        };
+        let mut setup = Vec::new();
+        let (buf_raw, off_raw, len_raw) = self.unpack_slice_triple(slice_expr, &mut setup);
+        let buf = self.bind_atom(&mut setup, buf_raw).into_expr();
+        let off_is_zero = matches!(off_raw, Expr::Num(v) if v == 0.0);
+        let off = if off_is_zero {
+            off_raw
+        } else {
+            self.bind_atom(&mut setup, off_raw).into_expr()
+        };
+        let len = self.bind_atom(&mut setup, len_raw).into_expr();
+        let val = self.bind_atom(&mut setup, val_expr).into_expr();
+
+        if matches!(len, Expr::Num(v) if v == 0.0) {
+            return Ok(Some(Lowered::Done(setup)));
+        }
+
+        let mut fill_block = Vec::new();
+        let (start, end) = if off_is_zero {
+            (jsast::num(0), len.clone())
+        } else {
+            let (bend, end_id) =
+                self.temp(jsast::binary(jsast::BinOp::Add, off.clone(), len.clone()));
+            fill_block.push(bend);
+            (off, end_id)
+        };
+        let native_fill = vec![jsast::expr_stmt(jsast::call(
+            jsast::member(buf.clone(), "fill"),
+            vec![val.clone(), start.clone(), end.clone()],
+        ))];
+        let (bi, i_name) = self.temp_var(start);
+        let i = jsast::id(i_name.clone());
+        let fallback_loop = vec![
+            bi,
+            jsast::while_(
+                jsast::binary(jsast::BinOp::Lt, i.clone(), end),
+                vec![
+                    jsast::assign_stmt(jsast::AssignTarget::index(buf.clone(), i), val),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(i_name),
+                        jsast::num(1),
+                    )),
+                ],
+            ),
+        ];
+        fill_block.push(jsast::if_else(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::type_of(jsast::member(buf, "fill")),
+                jsast::string("function"),
+            ),
+            native_fill,
+            fallback_loop,
+        ));
+
+        if matches!(len, Expr::Num(v) if v > 0.0) {
+            setup.extend(fill_block);
+        } else {
+            setup.push(jsast::if_(
+                jsast::binary(jsast::BinOp::Gt, len, jsast::num(0)),
+                fill_block,
+            ));
+        }
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -2762,6 +2934,297 @@ mod tests {
              let zstThrew = false;\n\
              try {{ swap_zst({{ $b: null, $o: 0, $l: 2 }}, 2, 0); }} catch (e) {{ zstThrew = String(e).includes('index out of bounds'); }}\n\
              if (!zstThrew) throw new Error('OOB ZST swap did not throw');\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises native slice::fill positive, wrapper, float, and fail-closed lowering cases together"
+    )]
+    fn slice_fill_inlines_native_fill_with_field_view_fallback_and_fails_closed() {
+        use crate::analysis::heap::HeapPlan;
+        use mires_object::jir::types::{FieldDescriptor, FieldKey, FloatWidth, IntWidth};
+
+        let mut interns = Interns::new();
+        let fill_link = "core$slice$specialize$mires_slice_fill$h0123456789abcdef";
+        let fill_sym = interns.intern_str(fill_link);
+        let wrap_name = interns.intern_str("WrapU32");
+
+        let (t_unit, t_u32, t_f64, t_wrap) = (TypeId(1), TypeId(2), TypeId(3), TypeId(4));
+        let (t_slice_u32, t_mut_slice_u32) = (TypeId(5), TypeId(6));
+        let (t_slice_f64, t_mut_slice_f64) = (TypeId(7), TypeId(8));
+        let (t_slice_wrap, t_mut_slice_wrap) = (TypeId(9), TypeId(10));
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_desc(3, TypeKind::Float(FloatWidth::F64), 8));
+        let mut wrap_desc = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: wrap_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+        );
+        wrap_desc.js.peeled = t_u32;
+        wrap_desc.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: FieldIdx(0),
+            ty: t_u32,
+        });
+        interns.types.insert(wrap_desc);
+        interns.types.insert(mk_desc(5, TypeKind::Slice(t_u32), 0));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Reference {
+                pointee: t_slice_u32,
+                mutable: true,
+            },
+            8,
+        ));
+        interns.types.insert(mk_desc(7, TypeKind::Slice(t_f64), 0));
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Reference {
+                pointee: t_slice_f64,
+                mutable: true,
+            },
+            8,
+        ));
+        interns.types.insert(mk_desc(9, TypeKind::Slice(t_wrap), 0));
+        interns.types.insert(mk_desc(
+            10,
+            TypeKind::Reference {
+                pointee: t_slice_wrap,
+                mutable: true,
+            },
+            8,
+        ));
+
+        let callee_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 61,
+            },
+            instantiation: 1,
+        };
+        let lower_case = |name: &str,
+                          slice_ref_ty: TypeId,
+                          val_ty: TypeId,
+                          is_core: bool,
+                          byte_views: ByteViewPlan|
+         -> String {
+            let mk_v = |ty| ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 4,
+                    },
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: vec![slice_ref_ty, val_ty],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![mk_v(slice_ref_ty), mk_v(val_ty)]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: callee_item,
+                                link_name: fill_sym,
+                            },
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    }],
+                    term: RTerm::Return(None),
+                }]),
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let mut items = host::ItemIndex::new();
+            items.insert(
+                callee_item,
+                host::ItemEntry {
+                    name: fill_link.to_owned(),
+                    params: Some(2),
+                    result: Some(t_unit),
+                    arguments: vec![slice_ref_ty, val_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let js_name = JsName::new(name.to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimized()
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = unsize::VtableIndex::new();
+            let heap = HeapPlan::test_unregistered();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let js_u32 = lower_case(
+            "fill_u32",
+            t_mut_slice_u32,
+            t_u32,
+            true,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_u32.contains(fill_link)
+                && js_u32.contains(".fill(")
+                && js_u32.contains("typeof")
+                && js_u32.contains(">>> 0"),
+            "primitive u32 mires_slice_fill must inline native .fill with u32 wrap and fallback:\n{js_u32}"
+        );
+        let js_f64 = lower_case(
+            "fill_f64",
+            t_mut_slice_f64,
+            t_f64,
+            true,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            !js_f64.contains(fill_link) && js_f64.contains(".fill("),
+            "primitive f64 mires_slice_fill must inline native .fill:\n{js_f64}"
+        );
+        let js_non_core = lower_case(
+            "fill_non_core",
+            t_mut_slice_u32,
+            t_u32,
+            false,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            js_non_core.contains(fill_link),
+            "non-core callee must fail closed:\n{js_non_core}"
+        );
+        let js_newtype = lower_case(
+            "fill_newtype",
+            t_mut_slice_wrap,
+            t_wrap,
+            true,
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            js_newtype.contains(fill_link),
+            "transparent newtype slice must fail closed:\n{js_newtype}"
+        );
+        let js_proxy = lower_case(
+            "fill_proxy",
+            t_mut_slice_u32,
+            t_u32,
+            true,
+            ByteViewPlan::DirectInline,
+        );
+        assert!(
+            js_proxy.contains(fill_link),
+            "non-proxy-free byte view plan must fail closed:\n{js_proxy}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_u32}\n{js_f64}\n\
+             const ta = new Uint32Array([1, 2, 3, 4, 5]);\n\
+             fill_u32({{ $b: ta, $o: 1, $l: 3 }}, -1);\n\
+             assert.deepEqual(Array.from(ta), [1, 4294967295, 4294967295, 4294967295, 5]);\n\
+             const arr = [10, 20, 30, 40];\n\
+             fill_u32({{ $b: arr, $o: 2, $l: 2 }}, -1);\n\
+             assert.deepEqual(arr, [10, 20, 4294967295, 4294967295]);\n\
+             fill_u32({{ $b: null, $o: 0, $l: 0 }}, 7);\n\
+             const holder = {{ f: 1.5 }};\n\
+             const fv = Object.create(null);\n\
+             Object.defineProperty(fv, 0, {{ get() {{ return holder.f; }}, set(v) {{ holder.f = v; }} }});\n\
+             fill_f64({{ $b: fv, $o: 0, $l: 1 }}, 9.25);\n\
+             assert.equal(holder.f, 9.25);\n\
              console.log('OK');\n"
         );
         let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");

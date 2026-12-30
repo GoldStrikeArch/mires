@@ -2128,6 +2128,14 @@ impl RenderAuditCtx<'_> {
                 self.direct_callees.push(JsName::new(cname.to_owned()));
                 true
             }
+            RCallee::Runtime {
+                sysroot: false,
+                member,
+            } if self.interns.str(*member)
+                == Some(mires_runtime::rt_helper::ShimHelper::BoxVal.js_name()) =>
+            {
+                true
+            }
             RCallee::Indirect { .. }
             | RCallee::Virtual { .. }
             | RCallee::Foreign { .. }
@@ -2565,6 +2573,12 @@ pub(super) fn check_local_host_args_readonly(
                                         "slice_from_parts" | "str_from_parts" | "byte_slice_ref"
                                     )
                                 }) => {}
+                            RCallee::Runtime {
+                                sysroot: false,
+                                member,
+                            } if interns.str(*member)
+                                == Some(mires_runtime::rt_helper::ShimHelper::BoxVal.js_name()) => {
+                            }
                             RCallee::Direct { link_name, .. } => {
                                 let cname = interns.str(*link_name)?;
                                 if let Some(&mask) =
@@ -3514,6 +3528,14 @@ fn audit_clone_call(
                 return false;
             };
             direct_callees.push(JsName::new(cname.to_owned()));
+            true
+        }
+        RCallee::Runtime {
+            sysroot: false,
+            member,
+        } if interns.str(*member)
+            == Some(mires_runtime::rt_helper::ShimHelper::BoxVal.js_name()) =>
+        {
             true
         }
         RCallee::Indirect { .. }

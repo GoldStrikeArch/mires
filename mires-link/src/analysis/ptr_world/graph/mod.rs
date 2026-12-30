@@ -41,9 +41,10 @@ pub(crate) use types::{
 
 pub(super) use types::{
     const_tree_is_pure_scalar, deref_view_is_numeric_raw_u8_safe, is_direct_ptr_or_ref,
-    is_w2_direct_scalar_ref, is_w2_metadata_or_addr_only_byte_slice_ref, single_ptr_field_enum,
-    single_ptr_field_tuple, ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee,
-    ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr, ty_may_carry_ptr,
+    is_w2_direct_scalar_ref, is_w2_metadata_or_addr_only_byte_slice_ref, ptr_world_tuple_def,
+    single_ptr_field_enum, single_ptr_field_tuple, ty_is_linear_storable_pointee,
+    ty_is_numeric_raw_u8_pointee, ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr,
+    ty_may_carry_ptr, type_structural_hash,
 };
 
 /// Context describing which Tier-A / native hooks are intercepted (and therefore represent pure

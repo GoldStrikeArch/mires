@@ -660,190 +660,115 @@ fn stabilizes_event_only_callback_and_refuses_when_passed_to_use_effect() {
     let s_objlit = interns.intern_str("mires.host.objlit");
     let s_arrlit = interns.intern_str("mires.host.arrlit");
     let s_dummy = interns.intern_str("dummy");
+    let s_k_onclick = interns.intern_str("onClick");
+    let s_k_gettext = interns.intern_str("getText");
+    let s_tag_button = interns.intern_str("button");
+    const STR_TY: TypeId = TypeId(40);
+    const REF_STR: TypeId = TypeId(41);
+    interns.intern_type(TypeDescriptor {
+        id: STR_TY,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(STR_TY),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_STR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: STR_TY,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(REF_STR),
+    });
 
-    let build_component = |pass_to_effect: bool, id_num: u64| -> VerifiedFunc<PreAbi> {
-        let mut b = FuncBuilder::new(
-            mk_id(id_num),
-            Signature {
-                abi: AbiSignature {
-                    parameters: 1,
-                    ..AbiSignature::default()
-                },
-                arguments: vec![U32],
-                result: JS_VAL,
-            },
-        );
-        let e = FuncBuilder::ENTRY;
-        let px = b.param(U32, O);
-        let n2 = b.op(
-            e,
-            OpKind::Const(ConstTree::Scalar {
-                bits: 2,
-                width: IntWidth::W32,
-            }),
-            U32,
-            O,
-        );
-        let arr = b.op(
-            e,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(1),
-                    link_name: s_dummy,
-                },
-                args: vec![n2],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
-            },
-            JS_VAL,
-            O,
-        );
-        let dirty_bb = b.block();
-        let clean_bb = b.block();
-        let join_bb = b.block();
-        let cb_join = b.block_param(join_bb, JS_VAL, O);
-        b.terminate(
-            e,
-            RTerm::Switch {
-                scrut: px,
-                scrut_ty: U32,
-                cases: vec![SwitchCase {
-                    value: 0,
-                    target: BlockTarget {
-                        block: clean_bb,
-                        args: Vec::new(),
+    let build_component =
+        |pass_to_effect: bool, prop_key: StrId, id_num: u64| -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                mk_id(id_num),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
                     },
-                }],
-                default: BlockTarget {
-                    block: dirty_bb,
-                    args: Vec::new(),
+                    arguments: vec![U32],
+                    result: JS_VAL,
                 },
-            },
-        );
-        // Dirty branch: `cb = BoxNew(Closure(px)); $[1] = cb; goto join(cb)`.
-        let clos = b.op(
-            dirty_bb,
-            OpKind::Aggregate {
-                ty: CB_CLOSURE,
-                variant: 0,
-                active_field: None,
-                fields: vec![px],
-            },
-            CB_CLOSURE,
-            O,
-        );
-        let cb_new = b.op(
-            dirty_bb,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(2),
-                    link_name: s_dummy,
-                },
-                args: vec![clos],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Marker {
-                    section: s_boxnew,
-                    def: DefinitionId {
-                        crate_id: 0,
-                        local_hash: 2,
-                    },
-                    helpers: Vec::new(),
+            );
+            let e = FuncBuilder::ENTRY;
+            let px = b.param(U32, O);
+            let n2 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 2,
+                    width: IntWidth::W32,
                 }),
-            },
-            JS_VAL,
-            O,
-        );
-        let s1_d = b.op(
-            dirty_bb,
-            OpKind::Const(ConstTree::Scalar {
-                bits: 1,
-                width: IntWidth::W32,
-            }),
-            U32,
-            O,
-        );
-        b.effect(
-            dirty_bb,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(3),
-                    link_name: s_dummy,
-                },
-                args: vec![arr, s1_d, cb_new],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Marker {
-                    section: s_slotset,
-                    def: DefinitionId {
-                        crate_id: 0,
-                        local_hash: 3,
-                    },
-                    helpers: Vec::new(),
-                }),
-            },
-            O,
-        );
-        b.terminate(
-            dirty_bb,
-            RTerm::Goto(BlockTarget {
-                block: join_bb,
-                args: vec![cb_new],
-            }),
-        );
-        // Clean branch: `cb = $[1]; goto join(cb)`.
-        let s1_c = b.op(
-            clean_bb,
-            OpKind::Const(ConstTree::Scalar {
-                bits: 1,
-                width: IntWidth::W32,
-            }),
-            U32,
-            O,
-        );
-        let cb_old = b.op(
-            clean_bb,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(4),
-                    link_name: s_dummy,
-                },
-                args: vec![arr, s1_c],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Marker {
-                    section: s_slotget,
-                    def: DefinitionId {
-                        crate_id: 0,
-                        local_hash: 4,
-                    },
-                    helpers: Vec::new(),
-                }),
-            },
-            JS_VAL,
-            O,
-        );
-        b.terminate(
-            clean_bb,
-            RTerm::Goto(BlockTarget {
-                block: join_bb,
-                args: vec![cb_old],
-            }),
-        );
-        // Join branch: either event-only `onClick: callback0(|| cb.emit)` in `jsx(...)`, or
-        // ALSO passed into `useEffect(fn, [cb])` (negative!).
-        if pass_to_effect {
-            let deps_arr = b.op(
-                join_bb,
+                U32,
+                O,
+            );
+            let arr = b.op(
+                e,
                 OpKind::Call {
                     callee: RCallee::Direct {
-                        item: mk_id(5),
+                        item: mk_id(1),
                         link_name: s_dummy,
                     },
-                    args: vec![cb_join],
+                    args: vec![n2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(c_bytes)),
+                },
+                JS_VAL,
+                O,
+            );
+            let dirty_bb = b.block();
+            let clean_bb = b.block();
+            let join_bb = b.block();
+            let cb_join = b.block_param(join_bb, JS_VAL, O);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: px,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget {
+                            block: clean_bb,
+                            args: Vec::new(),
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: dirty_bb,
+                        args: Vec::new(),
+                    },
+                },
+            );
+            // Dirty branch: `cb = BoxNew(Closure(px)); $[1] = cb; goto join(cb)`.
+            let clos = b.op(
+                dirty_bb,
+                OpKind::Aggregate {
+                    ty: CB_CLOSURE,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![px],
+                },
+                CB_CLOSURE,
+                O,
+            );
+            let cb_new = b.op(
+                dirty_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(2),
+                        link_name: s_dummy,
+                    },
+                    args: vec![clos],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host(HostPayload::Marker {
-                        section: s_arrlit,
+                        section: s_boxnew,
                         def: DefinitionId {
                             crate_id: 0,
-                            local_hash: 5,
+                            local_hash: 2,
                         },
                         helpers: Vec::new(),
                     }),
@@ -851,95 +776,201 @@ fn stabilizes_event_only_callback_and_refuses_when_passed_to_use_effect() {
                 JS_VAL,
                 O,
             );
+            let s1_d = b.op(
+                dirty_bb,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
             b.effect(
-                join_bb,
+                dirty_bb,
                 OpKind::Call {
                     callee: RCallee::Direct {
-                        item: mk_id(6),
+                        item: mk_id(3),
                         link_name: s_dummy,
                     },
-                    args: vec![deps_arr],
+                    args: vec![arr, s1_d, cb_new],
                     track_caller: CallerLocation::None,
-                    semantic: CallSemantic::Host(HostPayload::Extern(use_effect_bytes)),
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_slotset,
+                        def: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 3,
+                        },
+                        helpers: Vec::new(),
+                    }),
                 },
                 O,
             );
-        }
-        let ev_clos = b.op(
-            join_bb,
-            OpKind::Aggregate {
-                ty: EVENT_WRAPPER_CLOS,
-                variant: 0,
-                active_field: None,
-                fields: vec![cb_join],
-            },
-            EVENT_WRAPPER_CLOS,
-            O,
-        );
-        let js_fn = b.op(
-            join_bb,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(7),
-                    link_name: s_dummy,
-                },
-                args: vec![ev_clos],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Marker {
-                    section: s_cb0,
-                    def: DefinitionId {
-                        crate_id: 0,
-                        local_hash: 7,
-                    },
-                    helpers: Vec::new(),
+            b.terminate(
+                dirty_bb,
+                RTerm::Goto(BlockTarget {
+                    block: join_bb,
+                    args: vec![cb_new],
                 }),
-            },
-            JS_VAL,
-            O,
-        );
-        let props = b.op(
-            join_bb,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(8),
-                    link_name: s_dummy,
-                },
-                args: vec![js_fn],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Marker {
-                    section: s_objlit,
-                    def: DefinitionId {
-                        crate_id: 0,
-                        local_hash: 8,
-                    },
-                    helpers: Vec::new(),
+            );
+            // Clean branch: `cb = $[1]; goto join(cb)`.
+            let s1_c = b.op(
+                clean_bb,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
                 }),
-            },
-            JS_VAL,
-            O,
-        );
-        let el = b.op(
-            join_bb,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: mk_id(9),
-                    link_name: s_dummy,
+                U32,
+                O,
+            );
+            let cb_old = b.op(
+                clean_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(4),
+                        link_name: s_dummy,
+                    },
+                    args: vec![arr, s1_c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_slotget,
+                        def: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 4,
+                        },
+                        helpers: Vec::new(),
+                    }),
                 },
-                args: vec![props],
-                track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Extern(jsx_bytes)),
-            },
-            JS_VAL,
-            O,
-        );
-        b.terminate(join_bb, RTerm::Return(Some(el)));
-        b.finish()
-            .into_verified::<PreAbi>(&interns.types)
-            .expect("component verifies")
-    };
+                JS_VAL,
+                O,
+            );
+            b.terminate(
+                clean_bb,
+                RTerm::Goto(BlockTarget {
+                    block: join_bb,
+                    args: vec![cb_old],
+                }),
+            );
+            // Join branch: either event-only `onClick: callback0(|| cb.emit)` in `jsx(...)`, or
+            // ALSO passed into `useEffect(fn, [cb])` (negative!).
+            if pass_to_effect {
+                let deps_arr = b.op(
+                    join_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_id(5),
+                            link_name: s_dummy,
+                        },
+                        args: vec![cb_join],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Marker {
+                            section: s_arrlit,
+                            def: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 5,
+                            },
+                            helpers: Vec::new(),
+                        }),
+                    },
+                    JS_VAL,
+                    O,
+                );
+                b.effect(
+                    join_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_id(6),
+                            link_name: s_dummy,
+                        },
+                        args: vec![deps_arr],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(use_effect_bytes)),
+                    },
+                    O,
+                );
+            }
+            let ev_clos = b.op(
+                join_bb,
+                OpKind::Aggregate {
+                    ty: EVENT_WRAPPER_CLOS,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![cb_join],
+                },
+                EVENT_WRAPPER_CLOS,
+                O,
+            );
+            let js_fn = b.op(
+                join_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(7),
+                        link_name: s_dummy,
+                    },
+                    args: vec![ev_clos],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_cb0,
+                        def: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 7,
+                        },
+                        helpers: Vec::new(),
+                    }),
+                },
+                JS_VAL,
+                O,
+            );
+            let k_prop = b.op(join_bb, OpKind::Const(ConstTree::Str(prop_key)), REF_STR, O);
+            let props = b.op(
+                join_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(8),
+                        link_name: s_dummy,
+                    },
+                    args: vec![k_prop, js_fn],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_objlit,
+                        def: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 8,
+                        },
+                        helpers: Vec::new(),
+                    }),
+                },
+                JS_VAL,
+                O,
+            );
+            let tag_btn = b.op(
+                join_bb,
+                OpKind::Const(ConstTree::Str(s_tag_button)),
+                REF_STR,
+                O,
+            );
+            let el = b.op(
+                join_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(9),
+                        link_name: s_dummy,
+                    },
+                    args: vec![tag_btn, props],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(jsx_bytes)),
+                },
+                JS_VAL,
+                O,
+            );
+            b.terminate(join_bb, RTerm::Return(Some(el)));
+            b.finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("component verifies")
+        };
 
-    let ok_comp = build_component(false, 301);
-    let bad_comp = build_component(true, 302);
+    let ok_comp = build_component(false, s_k_onclick, 301);
+    let bad_comp = build_component(true, s_k_onclick, 302);
+    let bad_prop_comp = build_component(false, s_k_gettext, 303);
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("event_only_comp"),
@@ -949,9 +980,14 @@ fn stabilizes_event_only_callback_and_refuses_when_passed_to_use_effect() {
         JsName::from("effect_dep_comp"),
         mk_item("effect_dep_comp", mk_id(302), &interns, &[]),
     );
+    table.insert(
+        JsName::from("getter_prop_comp"),
+        mk_item("getter_prop_comp", mk_id(303), &interns, &[]),
+    );
     let mut funcs = BTreeMap::new();
     funcs.insert(JsName::from("event_only_comp"), Ok(ok_comp));
     funcs.insert(JsName::from("effect_dep_comp"), Ok(bad_comp));
+    funcs.insert(JsName::from("getter_prop_comp"), Ok(bad_prop_comp));
     let live: BTreeSet<JsName> = table.keys().cloned().collect();
 
     let touched = run(
@@ -969,6 +1005,10 @@ fn stabilizes_event_only_callback_and_refuses_when_passed_to_use_effect() {
     assert!(
         !touched.contains(&JsName::from("effect_dep_comp")),
         "Callback passed into useEffect deps MUST NOT be stabilized"
+    );
+    assert!(
+        !touched.contains(&JsName::from("getter_prop_comp")),
+        "Callback passed under a non-DOM prop key (`getText`) MUST NOT be stabilized"
     );
 
     let stabilized = funcs
@@ -1818,6 +1858,7 @@ fn stabilizes_callback_through_props_boxref_keyed_cache_and_rejects_unsafe() {
     let s_k_dc = interns.intern_str("dc");
     let s_k_m = interns.intern_str("m");
     let s_k_onclick = interns.intern_str("onClick");
+    let s_tag_button = interns.intern_str("button");
     let s_k_typeof = interns.intern_str("$$typeof");
     let s_k_type = interns.intern_str("type");
     let s_k_key = interns.intern_str("key");
@@ -2052,12 +2093,14 @@ fn stabilizes_callback_through_props_boxref_keyed_cache_and_rejects_unsafe() {
     let k_ref = arb.op(are, OpKind::Const(ConstTree::Str(s_k_ref)), REF_STR, O);
     let k_props = arb.op(are, OpKind::Const(ConstTree::Str(s_k_props)), REF_STR, O);
     let v_null = arb.op(are, marker(s_null, Vec::new(), 512), JS_VAL, O);
+    let v_tag_btn = arb.op(are, OpKind::Const(ConstTree::Str(s_tag_button)), REF_STR, O);
     let el = arb.op(
         are,
         marker(
             s_objlit,
             vec![
-                k_typeof, v_null, k_type, v_null, k_key, v_null, k_ref, v_null, k_props, btn_props,
+                k_typeof, v_null, k_type, v_tag_btn, k_key, v_null, k_ref, v_null, k_props,
+                btn_props,
             ],
             513,
         ),
@@ -2728,6 +2771,7 @@ fn stabilizes_callback_through_shared_keyed_cache_helpers_inner_memo_and_box_wra
     let s_k_ref = interns.intern_str("ref");
     let s_k_props = interns.intern_str("props");
     let s_k_onclick = interns.intern_str("onClick");
+    let s_tag_button = interns.intern_str("button");
 
     let s_new_detached = interns.intern_str("kc_new_detached");
     let s_get_prev = interns.intern_str("kc_get_prev");
@@ -3104,12 +3148,13 @@ fn stabilizes_callback_through_shared_keyed_cache_helpers_inner_memo_and_box_wra
         let k_ref = b.op(e, OpKind::Const(ConstTree::Str(s_k_ref)), REF_STR, O);
         let k_props = b.op(e, OpKind::Const(ConstTree::Str(s_k_props)), REF_STR, O);
         let v_null = b.op(e, marker(s_null, Vec::new(), 631), JS_VAL, O);
+        let v_tag_btn = b.op(e, OpKind::Const(ConstTree::Str(s_tag_button)), REF_STR, O);
         let el = b.op(
             e,
             marker(
                 s_objlit,
                 vec![
-                    k_typeof, v_null, k_type, v_null, k_key, v_null, k_ref, v_null, k_props,
+                    k_typeof, v_null, k_type, v_tag_btn, k_key, v_null, k_ref, v_null, k_props,
                     btn_props,
                 ],
                 632,
@@ -49930,5 +49975,199 @@ fn forward_immutable_aggregate_preserves_cell_store_for_invoke_drop() {
     assert!(
         has_cell_store,
         "forward_immutable_aggregate_fields must preserve CellStore feeding an Invoke(Drop) on the cell"
+    );
+}
+
+#[test]
+fn op_sinks_past_move_or_mut_allows_pre_slice_move_unwind_and_non_sunk_cell_load_store() {
+    use crate::jir::repr::CellId;
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 9901,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32, U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let p0 = b.param(U32, O);
+    let p1 = b.param(U32, O);
+
+    // Block 0 (`e`):
+    //   op 0: v_moved = Move(p0)           [pre-slice move!]
+    //   op 1: CellAlloc(c)
+    //   op 2: CellStore(c, p1)
+    //   op 3: v_loaded = CellLoad(c)       [non-sunk CellLoad!]
+    //   op 4: v_view = BorrowView(Cell(c)) [pointer to Cell(c)]
+    //   op 5: v_use_moved = Copy(v_moved)  [sunk op reading pre-slice moved value]
+    //   op 6: v_use_loaded = Copy(v_loaded)[sunk op reading non-sunk CellLoad]
+    //   op 7: v_use_view = Copy(v_view)    [sunk op reading BorrowView(Cell(c))]
+    //   branch -> normal_bb or unwind_bb
+    // Block 1 (`normal_bb`):
+    //   op 0: CellStore(c, p0)             [intervening store to c]
+    //   op 1: v_anchor = Copy(p0)          [anchor]
+    //   Return(Some(v_anchor))
+    // Block 2 (`unwind_bb`):
+    //   op 0: _dead_move = Move(p0)        [unwind-only move: cannot reach normal_bb]
+    //   Throw(None)
+    let normal_bb = b.block();
+    let unwind_bb = b.block();
+
+    let v_moved = b.op(e, OpKind::Move(p0), U32, O);
+    let c = b.cell(U32, false, O);
+    b.effect(e, OpKind::CellAlloc(c), O);
+    b.effect(e, OpKind::CellStore { cell: c, v: p1 }, O);
+    let v_loaded = b.op(e, OpKind::CellLoad(c), U32, O);
+    let v_view = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Cell(c),
+            path: Vec::new(),
+            mutable: false,
+        },
+        U32,
+        O,
+    );
+    let _v_use_moved = b.op(e, OpKind::Copy(v_moved), U32, O); // (e, 5)
+    let _v_use_loaded = b.op(e, OpKind::Copy(v_loaded), U32, O); // (e, 6)
+    let _v_use_view = b.op(e, OpKind::Copy(v_view), U32, O); // (e, 7)
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: p0,
+            scrut_ty: U32,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: unwind_bb,
+                    args: Vec::new(),
+                },
+            }],
+            default: BlockTarget {
+                block: normal_bb,
+                args: Vec::new(),
+            },
+        },
+    );
+
+    b.effect(normal_bb, OpKind::CellStore { cell: c, v: p0 }, O); // (normal_bb, 0)
+    let v_anchor = b.op(normal_bb, OpKind::Copy(p0), U32, O); // (normal_bb, 1)
+    b.terminate(normal_bb, RTerm::Return(Some(v_anchor)));
+
+    let _dead_move = b.op(unwind_bb, OpKind::Move(p0), U32, O); // (unwind_bb, 0)
+    b.terminate(unwind_bb, RTerm::Throw(None));
+
+    let func = b.finish();
+    let du = build_defs_and_uses(&func);
+    let mut move_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), func.values.len());
+    move_locs[p0].push((e, 0));
+    move_locs[p0].push((unwind_bb, 0));
+    let val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), func.values.len());
+    let mut cell_stores: IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>> =
+        IndexVec::from_elem(Vec::new(), func.cells.len());
+    cell_stores[c].push((e, 2, p1));
+    cell_stores[c].push((normal_bb, 0, p0));
+    let mut cell_mut_locs: IndexVec<CellId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), func.cells.len());
+    let exempt: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let local_cells: BTreeSet<CellId> = BTreeSet::new();
+
+    // 1. Unwind-only block cannot reach `normal_bb`, so `mut_may_lie_between` must return false.
+    assert!(
+        !mut_may_lie_between(&func, e, 5, normal_bb, 1, unwind_bb, 0),
+        "unwind block that cannot reach anchor must not be treated as intervening"
+    );
+    // 2. Pre-slice `Move(p0)` at `(e, 0)` + unwind-only `Move(p0)` at `(unwind_bb, 0)` must NOT
+    //    reject sinking `(e, 5)` to `(normal_bb, 1)`.
+    assert!(
+        !op_sinks_past_move_or_mut(
+            &func,
+            &du,
+            &exempt,
+            &local_cells,
+            (e, 5),
+            (normal_bb, 1),
+            &move_locs,
+            &val_mut_locs,
+            &cell_stores,
+            &cell_mut_locs,
+        ),
+        "pre-slice Move and non-reaching unwind Move must not reject sinking"
+    );
+    // 3. Non-sunk `CellLoad(c)` at `(e, 3)` is unaffected by subsequent `CellStore(c, p0)` at
+    //    `(normal_bb, 0)`, so sinking `(e, 6)` is allowed...
+    assert!(
+        !op_sinks_past_move_or_mut(
+            &func,
+            &du,
+            &exempt,
+            &local_cells,
+            (e, 6),
+            (normal_bb, 1),
+            &move_locs,
+            &val_mut_locs,
+            &cell_stores,
+            &cell_mut_locs,
+        ),
+        "non-sunk CellLoad must not be rejected by a later CellStore"
+    );
+    // ...while a `BorrowView(Cell(c))` at `(e, 4)` points at the slot itself and MUST be rejected.
+    assert!(
+        op_sinks_past_move_or_mut(
+            &func,
+            &du,
+            &exempt,
+            &local_cells,
+            (e, 7),
+            (normal_bb, 1),
+            &move_locs,
+            &val_mut_locs,
+            &cell_stores,
+            &cell_mut_locs,
+        ),
+        "BorrowView(Cell(c)) must still fail closed on intervening CellStore"
+    );
+    // 4. An actual intervening `Move(p0)` or in-place `cell_mut_locs[c]` at `(normal_bb, 0)`
+    //    MUST still be rejected.
+    move_locs[p0].push((normal_bb, 0));
+    assert!(
+        op_sinks_past_move_or_mut(
+            &func,
+            &du,
+            &exempt,
+            &local_cells,
+            (e, 5),
+            (normal_bb, 1),
+            &move_locs,
+            &val_mut_locs,
+            &cell_stores,
+            &cell_mut_locs,
+        ),
+        "intervening Move on path to anchor must fail closed"
+    );
+    cell_mut_locs[c].push((normal_bb, 0));
+    assert!(
+        op_sinks_past_move_or_mut(
+            &func,
+            &du,
+            &exempt,
+            &local_cells,
+            (e, 6),
+            (normal_bb, 1),
+            &move_locs,
+            &val_mut_locs,
+            &cell_stores,
+            &cell_mut_locs,
+        ),
+        "intervening in-place mutation of Cell(c) must still reject sinking even for non-sunk CellLoad"
     );
 }

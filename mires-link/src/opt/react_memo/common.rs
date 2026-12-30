@@ -2738,6 +2738,22 @@ pub(super) fn classify_call_host_mutation(
             {
                 HostMutationTarget::None
             }
+            RCallee::Runtime {
+                sysroot: false,
+                member,
+            } if interns.str(*member)
+                == Some(mires_runtime::rt_helper::ShimHelper::BoxVal.js_name()) =>
+            {
+                HostMutationTarget::None
+            }
+            RCallee::Runtime {
+                sysroot: false,
+                member,
+            } if interns.str(*member)
+                == Some(mires_runtime::rt_helper::ShimHelper::BoxMut.js_name()) =>
+            {
+                HostMutationTarget::Arg(0)
+            }
             RCallee::Direct { link_name, .. } => {
                 let is_ro = interns
                     .str(*link_name)
@@ -3325,14 +3341,15 @@ pub(super) fn collect_host_mutations(
     graph.solve(func.values.len(), func.cells.len())
 }
 
-/// Returns `true` when a mutation at `(mb, mo)` may execute along any path from `(sb, so)` to
-/// the downstream anchor `(bi, anchor_oi)` to which `(sb, so)` is being sunk.
+/// Returns `true` when a mutation or move at `(mb, mo)` may execute along any path from `(sb, so)`
+/// to the downstream anchor `(bi, anchor_oi)` to which `(sb, so)` is being sunk.
 ///
-/// - Intra-block (`sb == bi && so <= anchor_oi`): only mutations in the same block with
+/// - Intra-block (`sb == bi && so <= anchor_oi`): only locations in the same block with
 ///   `so <= mo < anchor_oi` can intervene.
-/// - Cross-block (`sb != bi`): a mutation can intervene if it lies in `sb` at/after `so`, in `bi`
-///   before `anchor_oi`, or in any block reachable from `sb`'s successors without crossing `bi`
-///   (including a back-edge returning to `sb`).
+/// - Cross-block (`sb != bi`): a location can intervene iff it lies in `sb` at/after `so`, in `bi`
+///   before `anchor_oi`, or in a block `mb` that is forward-reachable from `sb`'s successors
+///   without crossing `bi` AND from which `bi` is reachable (excluding unwind, panic, and exit
+///   blocks that cannot flow into `bi`).
 pub(super) fn mut_may_lie_between(
     func: &Func,
     sb: RBlockId,
@@ -3361,15 +3378,37 @@ pub(super) fn mut_may_lie_between(
             work.push(t.block);
         }
     });
+    let mut reached_mb = false;
     while let Some(cur) = work.pop() {
         if cur == mb {
-            return true;
+            reached_mb = true;
+            break;
         }
         func.blocks[cur].term.for_each_target(|t| {
             if t.block != bi && visited.insert(t.block) {
                 work.push(t.block);
             }
         });
+    }
+    if !reached_mb {
+        return false;
+    }
+    let mut reach_bi_visited = BTreeSet::new();
+    let mut reach_bi_work = Vec::new();
+    reach_bi_visited.insert(mb);
+    reach_bi_work.push(mb);
+    while let Some(cur) = reach_bi_work.pop() {
+        let mut hit_bi = false;
+        func.blocks[cur].term.for_each_target(|t| {
+            if t.block == bi {
+                hit_bi = true;
+            } else if reach_bi_visited.insert(t.block) {
+                reach_bi_work.push(t.block);
+            }
+        });
+        if hit_bi {
+            return true;
+        }
     }
     false
 }
@@ -3383,7 +3422,6 @@ pub(super) fn mut_may_lie_between(
 )]
 pub(super) fn op_sinks_past_move_or_mut(
     func: &Func,
-    doms: &crate::jir::repr::Dominators,
     du: &DefsAndUses,
     exempt_ops: &BTreeSet<(RBlockId, usize)>,
     local_cells: &BTreeSet<CellId>,
@@ -3398,7 +3436,20 @@ pub(super) fn op_sinks_past_move_or_mut(
         return false;
     };
     let mut bad = false;
-    let check_cell = |c: CellId, bad: &mut bool| {
+    let check_cell_muts = |c: CellId, bad: &mut bool| {
+        if *bad || local_cells.contains(&c) {
+            return;
+        }
+        for &(mb, mo) in &cell_mut_locs[c] {
+            if !exempt_ops.contains(&(mb, mo))
+                && mut_may_lie_between(func, sb, so, bi, anchor_oi, mb, mo)
+            {
+                *bad = true;
+                return;
+            }
+        }
+    };
+    let check_cell_stores_and_muts = |c: CellId, bad: &mut bool| {
         if *bad || local_cells.contains(&c) {
             return;
         }
@@ -3410,14 +3461,7 @@ pub(super) fn op_sinks_past_move_or_mut(
                 return;
             }
         }
-        for &(mb, mo) in &cell_mut_locs[c] {
-            if !exempt_ops.contains(&(mb, mo))
-                && mut_may_lie_between(func, sb, so, bi, anchor_oi, mb, mo)
-            {
-                *bad = true;
-                return;
-            }
-        }
+        check_cell_muts(c, bad);
     };
     match &sop.kind {
         OpKind::CellLoad(c)
@@ -3428,7 +3472,7 @@ pub(super) fn op_sinks_past_move_or_mut(
         | OpKind::RawView {
             root: Root::Cell(c),
             ..
-        } => check_cell(*c, &mut bad),
+        } => check_cell_stores_and_muts(*c, &mut bad),
         _ => {}
     }
     if bad {
@@ -3441,12 +3485,11 @@ pub(super) fn op_sinks_past_move_or_mut(
         let mut cur = u;
         for _ in 0..8 {
             for &(mb, mo) in &move_locs[cur] {
-                if !exempt_ops.contains(&(mb, mo)) {
-                    let strictly_after = doms.dominates(bi, mb) && (mb != bi || mo > anchor_oi);
-                    if !strictly_after {
-                        bad = true;
-                        return;
-                    }
+                if !exempt_ops.contains(&(mb, mo))
+                    && mut_may_lie_between(func, sb, so, bi, anchor_oi, mb, mo)
+                {
+                    bad = true;
+                    return;
                 }
             }
             for &(mb, mo) in &val_mut_locs[cur] {
@@ -3476,8 +3519,18 @@ pub(super) fn op_sinks_past_move_or_mut(
                     root: Root::Value(s),
                     ..
                 } => cur = *s,
-                OpKind::CellLoad(c)
-                | OpKind::BorrowView {
+                OpKind::CellLoad(c) => {
+                    // If the `CellLoad` itself is NOT sunk, it already ran before the slice and
+                    // subsequent `CellStore`s to `c` cannot change the already-loaded JS value;
+                    // only in-place mutations (`cell_mut_locs[c]`) can alias it.
+                    if exempt_ops.contains(&(db, do_)) {
+                        check_cell_stores_and_muts(*c, &mut bad);
+                    } else {
+                        check_cell_muts(*c, &mut bad);
+                    }
+                    break;
+                }
+                OpKind::BorrowView {
                     root: Root::Cell(c),
                     ..
                 }
@@ -3485,7 +3538,7 @@ pub(super) fn op_sinks_past_move_or_mut(
                     root: Root::Cell(c),
                     ..
                 } => {
-                    check_cell(*c, &mut bad);
+                    check_cell_stores_and_muts(*c, &mut bad);
                     break;
                 }
                 _ => break,

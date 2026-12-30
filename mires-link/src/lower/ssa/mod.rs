@@ -2591,6 +2591,15 @@ impl<'a> Builder<'a> {
                             .get(idx)
                             .copied()
                             .unwrap_or(false)
+                } else if place
+                    .projection
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                {
+                    // Moving out of a dereferenced allocation (e.g. `let old = *boxed; *boxed = new;`)
+                    // must detach from the slot's existing object before a subsequent in-place
+                    // `_put` / `overwrite` mutates that object in place.
+                    true
                 } else if !self.analysis.identity_preserved_fields.is_empty() {
                     let (downcast, field) = single_field(&place.projection);
                     field.is_some_and(|field| {

@@ -597,6 +597,7 @@ impl<'a, K: MapKey, V> VacantEntry<'a, K, V> {
 }
 
 impl<K: MapKey, V: Clone> Clone for HashMap<K, V> {
+    #[inline(never)]
     fn clone(&self) -> Self {
         let cloned = Self::new();
         for (k, v) in self.iter() {
@@ -721,10 +722,12 @@ pub struct IntoIter<K, V> {
 impl<K, V> Iterator for IntoIter<K, V> {
     type Item = (K, V);
 
+    #[inline(never)]
     fn next(&mut self) -> Option<(K, V)> {
         self.inner.next()
     }
 
+    #[inline(never)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
     }
@@ -789,6 +792,7 @@ pub struct Keys<'a, K: MapKey, V> {
 impl<'a, K: MapKey, V> Iterator for Keys<'a, K, V> {
     type Item = &'a K::Class;
 
+    #[inline(never)]
     fn next(&mut self) -> Option<&'a K::Class> {
         if self.index < self.keys.len() {
             let i = self.index;
@@ -798,6 +802,7 @@ impl<'a, K: MapKey, V> Iterator for Keys<'a, K, V> {
         None
     }
 
+    #[inline(never)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.keys.len().saturating_sub(self.index);
         (rem, Some(rem))
@@ -817,6 +822,7 @@ pub struct Values<'a, K: MapKey, V> {
 impl<'a, K: MapKey, V> Iterator for Values<'a, K, V> {
     type Item = &'a V;
 
+    #[inline(never)]
     fn next(&mut self) -> Option<&'a V> {
         while self.index < self.vals.len() {
             let i = self.index;
@@ -835,6 +841,7 @@ impl<'a, K: MapKey, V> Iterator for Values<'a, K, V> {
         None
     }
 
+    #[inline(never)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.vals.len().saturating_sub(self.index);
         (rem, Some(rem))
@@ -854,6 +861,7 @@ pub struct ValuesMut<'a, K: MapKey, V> {
 impl<'a, K: MapKey, V> Iterator for ValuesMut<'a, K, V> {
     type Item = &'a mut V;
 
+    #[inline(never)]
     fn next(&mut self) -> Option<&'a mut V> {
         while self.index < self.vals.len() {
             let i = self.index;
@@ -873,6 +881,7 @@ impl<'a, K: MapKey, V> Iterator for ValuesMut<'a, K, V> {
         None
     }
 
+    #[inline(never)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.vals.len().saturating_sub(self.index);
         (rem, Some(rem))

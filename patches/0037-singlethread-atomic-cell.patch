@@ -1,0 +1,827 @@
+mires: lower core::sync::atomic directly for single-threaded JS and streamline core::cell::Cell.
+
+1. `core/src/sync/atomic.rs`: keep exact invalid-`Ordering` panic checks (so invalid orderings
+   still panic with identical messages and valid literal orderings constant-fold away), and
+   replace internal `atomic_{load,store,xchg,xadd,xsub,and,nand,or,xor,max,min,umax,umin,cxchg,
+   cxchgweak}` intrinsic calls across `AtomicBool`, `AtomicPtr`, integer atomics, `fence`, and
+   `compiler_fence` with direct single-threaded `*dst` / `ptr::write` / `wrapping_*` /
+   strict-provenance pointer ops while preserving `const_atomic` compatibility and `pub`
+   `atomic_compare_exchange` for `stdarch`.
+2. `core/src/cell.rs`: in `Cell::set`, write directly via `ptr::write(UnsafeCell::raw_get(&raw const self.value), val)`
+   when `const { !mem::needs_drop::<T>() }` (avoiding read-before-write while preserving exact
+   drop-after-store semantics for droppable `T`), and route `Cell::{get,replace,as_ptr}` through
+   `UnsafeCell::raw_get(&raw const self.value)`.
+
+--- a/library/core/src/cell.rs
++++ b/library/core/src/cell.rs
+@@ -439,7 +439,15 @@ impl<T> Cell<T> {
+     where
+         T: [const] Destruct,
+     {
+-        self.replace(val);
++        if const { !mem::needs_drop::<T>() } {
++            // SAFETY: `Cell` is `!Sync`, no references to the inner value can exist,
++            // and `T` needs no drop, so writing directly avoids a read-before-write.
++            unsafe {
++                ptr::write(UnsafeCell::raw_get(&raw const self.value), val);
++            }
++        } else {
++            self.replace(val);
++        }
+     }
+ 
+     /// Swaps the values of two `Cell`s.
+@@ -515,7 +523,7 @@ impl<T> Cell<T> {
+     pub const fn replace(&self, val: T) -> T {
+         // SAFETY: This can cause data races if called from a separate thread,
+         // but `Cell` is `!Sync` so this won't happen.
+-        mem::replace(unsafe { &mut *self.value.get() }, val)
++        mem::replace(unsafe { &mut *UnsafeCell::raw_get(&raw const self.value) }, val)
+     }
+ 
+     /// Unwraps the value, consuming the cell.
+@@ -557,7 +565,7 @@ impl<T: Copy> Cell<T> {
+     pub const fn get(&self) -> T {
+         // SAFETY: This can cause data races if called from a separate thread,
+         // but `Cell` is `!Sync` so this won't happen.
+-        unsafe { *self.value.get() }
++        unsafe { *UnsafeCell::raw_get(&raw const self.value) }
+     }
+ 
+     /// Updates the contained value using a function.
+@@ -603,7 +611,7 @@ impl<T: ?Sized> Cell<T> {
+     #[lint::as_ptr]
+     #[lint::never_returns_null_ptr]
+     pub const fn as_ptr(&self) -> *mut T {
+-        self.value.get()
++        UnsafeCell::raw_get(&raw const self.value)
+     }
+ 
+     /// Returns a mutable reference to the underlying data.
+--- a/library/core/src/sync/atomic.rs
++++ b/library/core/src/sync/atomic.rs
+@@ -1072,18 +1072,18 @@ impl AtomicBool {
+             };
+             if old == current { Ok(old) } else { Err(old) }
+         } else {
+-            // SAFETY: data races are prevented by atomic intrinsics.
+-            match unsafe {
+-                atomic_compare_exchange(
+-                    self.v.get().cast::<u8>(),
+-                    current as u8,
+-                    new as u8,
+-                    success,
+-                    failure,
+-                )
+-            } {
+-                Ok(x) => Ok(x != 0),
+-                Err(x) => Err(x != 0),
++            let _ = success;
++            check_cas_failure_order(failure);
++            let dst = self.v.get().cast::<u8>();
++            // SAFETY: single-threaded target; `self.v` is valid for reads and writes.
++            unsafe {
++                let prev = *dst;
++                if prev == current as u8 {
++                    crate::ptr::write(dst, new as u8);
++                    Ok(prev != 0)
++                } else {
++                    Err(prev != 0)
++                }
+             }
+         }
+     }
+@@ -1149,23 +1149,7 @@ impl AtomicBool {
+         success: Ordering,
+         failure: Ordering,
+     ) -> Result<bool, bool> {
+-        if EMULATE_ATOMIC_BOOL {
+-            return self.compare_exchange(current, new, success, failure);
+-        }
+-
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        match unsafe {
+-            atomic_compare_exchange_weak(
+-                self.v.get().cast::<u8>(),
+-                current as u8,
+-                new as u8,
+-                success,
+-                failure,
+-            )
+-        } {
+-            Ok(x) => Ok(x != 0),
+-            Err(x) => Err(x != 0),
+-        }
++        self.compare_exchange(current, new, success, failure)
+     }
+ 
+     /// Logical "and" with a boolean value.
+@@ -1207,8 +1191,14 @@ impl AtomicBool {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub const fn fetch_and(&self, val: bool, order: Ordering) -> bool {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_and(self.v.get().cast::<u8>(), val as u8, order) != 0 }
++        let _ = order;
++        let dst = self.v.get().cast::<u8>();
++        // SAFETY: single-threaded target; `self.v` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev & (val as u8));
++            prev != 0
++        }
+     }
+ 
+     /// Logical "nand" with a boolean value.
+@@ -1305,8 +1295,14 @@ impl AtomicBool {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub const fn fetch_or(&self, val: bool, order: Ordering) -> bool {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_or(self.v.get().cast::<u8>(), val as u8, order) != 0 }
++        let _ = order;
++        let dst = self.v.get().cast::<u8>();
++        // SAFETY: single-threaded target; `self.v` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev | (val as u8));
++            prev != 0
++        }
+     }
+ 
+     /// Logical "xor" with a boolean value.
+@@ -1348,8 +1344,14 @@ impl AtomicBool {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub const fn fetch_xor(&self, val: bool, order: Ordering) -> bool {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_xor(self.v.get().cast::<u8>(), val as u8, order) != 0 }
++        let _ = order;
++        let dst = self.v.get().cast::<u8>();
++        // SAFETY: single-threaded target; `self.v` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev ^ (val as u8));
++            prev != 0
++        }
+     }
+ 
+     /// Logical "not" with a boolean value.
+@@ -2176,8 +2178,19 @@ impl<T> AtomicPtr<T> {
+         success: Ordering,
+         failure: Ordering,
+     ) -> Result<*mut T, *mut T> {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_compare_exchange(self.as_ptr(), current, new, success, failure) }
++        let _ = success;
++        check_cas_failure_order(failure);
++        let dst = self.as_ptr();
++        // SAFETY: single-threaded target; `self` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            if crate::ptr::eq(prev, current) {
++                crate::ptr::write(dst, new);
++                Ok(prev)
++            } else {
++                Err(prev)
++            }
++        }
+     }
+ 
+     /// Stores a value into the pointer if the current value is the same as the `current` value.
+@@ -2240,11 +2253,7 @@ impl<T> AtomicPtr<T> {
+         success: Ordering,
+         failure: Ordering,
+     ) -> Result<*mut T, *mut T> {
+-        // SAFETY: This intrinsic is unsafe because it operates on a raw pointer
+-        // but we know for sure that the pointer is valid (we just got it from
+-        // an `UnsafeCell` that we have by reference) and the atomic operation
+-        // itself allows us to safely mutate the `UnsafeCell` contents.
+-        unsafe { atomic_compare_exchange_weak(self.as_ptr(), current, new, success, failure) }
++        self.compare_exchange(current, new, success, failure)
+     }
+ 
+     /// An alias for [`AtomicPtr::try_update`].
+@@ -2532,8 +2541,14 @@ impl<T> AtomicPtr<T> {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub fn fetch_byte_add(&self, val: usize, order: Ordering) -> *mut T {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_add(self.as_ptr(), val, order).cast() }
++        let _ = order;
++        let dst = self.as_ptr();
++        // SAFETY: single-threaded target; `self` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev.wrapping_byte_add(val));
++            prev
++        }
+     }
+ 
+     /// Offsets the pointer's address by subtracting `val` *bytes*, returning the
+@@ -2568,8 +2583,14 @@ impl<T> AtomicPtr<T> {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub fn fetch_byte_sub(&self, val: usize, order: Ordering) -> *mut T {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_sub(self.as_ptr(), val, order).cast() }
++        let _ = order;
++        let dst = self.as_ptr();
++        // SAFETY: single-threaded target; `self` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev.wrapping_byte_sub(val));
++            prev
++        }
+     }
+ 
+     /// Performs a bitwise "or" operation on the address of the current pointer,
+@@ -2619,8 +2640,14 @@ impl<T> AtomicPtr<T> {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub fn fetch_or(&self, val: usize, order: Ordering) -> *mut T {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_or(self.as_ptr(), val, order).cast() }
++        let _ = order;
++        let dst = self.as_ptr();
++        // SAFETY: single-threaded target; `self` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev.map_addr(|a| a | val));
++            prev
++        }
+     }
+ 
+     /// Performs a bitwise "and" operation on the address of the current
+@@ -2669,8 +2696,14 @@ impl<T> AtomicPtr<T> {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub fn fetch_and(&self, val: usize, order: Ordering) -> *mut T {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_and(self.as_ptr(), val, order).cast() }
++        let _ = order;
++        let dst = self.as_ptr();
++        // SAFETY: single-threaded target; `self` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev.map_addr(|a| a & val));
++            prev
++        }
+     }
+ 
+     /// Performs a bitwise "xor" operation on the address of the current
+@@ -2717,8 +2750,14 @@ impl<T> AtomicPtr<T> {
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     #[lint::should_not_be_called_on_const_items]
+     pub fn fetch_xor(&self, val: usize, order: Ordering) -> *mut T {
+-        // SAFETY: data races are prevented by atomic intrinsics.
+-        unsafe { atomic_xor(self.as_ptr(), val, order).cast() }
++        let _ = order;
++        let dst = self.as_ptr();
++        // SAFETY: single-threaded target; `self` is valid for reads and writes.
++        unsafe {
++            let prev = *dst;
++            crate::ptr::write(dst, prev.map_addr(|a| a ^ val));
++            prev
++        }
+     }
+ 
+     /// Returns a mutable pointer to the underlying pointer.
+@@ -3446,8 +3485,19 @@ macro_rules! atomic_int {
+                                     new: $int_type,
+                                     success: Ordering,
+                                     failure: Ordering) -> Result<$int_type, $int_type> {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_compare_exchange(self.as_ptr(), current, new, success, failure) }
++                let _ = success;
++                check_cas_failure_order(failure);
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    if prev == current {
++                        crate::ptr::write(dst, new);
++                        Ok(prev)
++                    } else {
++                        Err(prev)
++                    }
++                }
+             }
+ 
+             /// Stores a value into the atomic integer if the current value is the same as
+@@ -3512,10 +3562,7 @@ macro_rules! atomic_int {
+                                          new: $int_type,
+                                          success: Ordering,
+                                          failure: Ordering) -> Result<$int_type, $int_type> {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe {
+-                    atomic_compare_exchange_weak(self.as_ptr(), current, new, success, failure)
+-                }
++                self.compare_exchange(current, new, success, failure)
+             }
+ 
+             /// Adds to the current value, returning the previous value.
+@@ -3547,8 +3594,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_add(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_add(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, prev.wrapping_add(val));
++                    prev
++                }
+             }
+ 
+             /// Subtracts from the current value, returning the previous value.
+@@ -3580,8 +3633,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_sub(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_sub(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, prev.wrapping_sub(val));
++                    prev
++                }
+             }
+ 
+             /// Bitwise "and" with the current value.
+@@ -3616,8 +3675,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_and(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_and(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, prev & val);
++                    prev
++                }
+             }
+ 
+             /// Bitwise "nand" with the current value.
+@@ -3652,8 +3717,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_nand(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_nand(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, !(prev & val));
++                    prev
++                }
+             }
+ 
+             /// Bitwise "or" with the current value.
+@@ -3688,8 +3759,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_or(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_or(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, prev | val);
++                    prev
++                }
+             }
+ 
+             /// Bitwise "xor" with the current value.
+@@ -3724,8 +3801,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_xor(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { atomic_xor(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, prev ^ val);
++                    prev
++                }
+             }
+ 
+             /// An alias for
+@@ -3928,8 +4011,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_max(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { $max_fn(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, if prev > val { prev } else { val });
++                    prev
++                }
+             }
+ 
+             /// Minimum with the current value.
+@@ -3978,8 +4067,14 @@ macro_rules! atomic_int {
+             #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+             #[lint::should_not_be_called_on_const_items]
+             pub const fn fetch_min(&self, val: $int_type, order: Ordering) -> $int_type {
+-                // SAFETY: data races are prevented by atomic intrinsics.
+-                unsafe { $min_fn(self.as_ptr(), val, order) }
++                let _ = order;
++                let dst = self.as_ptr();
++                // SAFETY: single-threaded target; `self` is valid for reads and writes.
++                unsafe {
++                    let prev = *dst;
++                    crate::ptr::write(dst, if prev < val { prev } else { val });
++                    prev
++                }
+             }
+ 
+             /// Returns a mutable pointer to the underlying integer.
+@@ -4301,88 +4396,57 @@ const fn strongest_failure_ordering(order: Ordering) -> Ordering {
+     }
+ }
+ 
+-#[inline]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
++#[inline(always)]
++#[cfg(any(target_has_atomic, doc))]
++#[cfg_attr(miri, track_caller)]
+ #[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_store<T: Copy, const VOLATILE: bool>(dst: *mut T, val: T, order: Ordering) {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_store`.
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_store::<T, { AO::Relaxed }, VOLATILE>(dst, val),
+-            Release => intrinsics::atomic_store::<T, { AO::Release }, VOLATILE>(dst, val),
+-            SeqCst => intrinsics::atomic_store::<T, { AO::SeqCst }, VOLATILE>(dst, val),
+-            Acquire => panic!("there is no such thing as an acquire store"),
+-            AcqRel => panic!("there is no such thing as an acquire-release store"),
+-        }
++const fn check_cas_failure_order(failure: Ordering) {
++    match failure {
++        Relaxed | Acquire | SeqCst => {}
++        AcqRel => panic!("there is no such thing as an acquire-release failure ordering"),
++        Release => panic!("there is no such thing as a release failure ordering"),
+     }
+ }
+ 
+ #[inline]
+ #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+ #[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_load<T: Copy, const VOLATILE: bool>(dst: *const T, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_load`.
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_load::<T, { AO::Relaxed }, VOLATILE>(dst),
+-            Acquire => intrinsics::atomic_load::<T, { AO::Acquire }, VOLATILE>(dst),
+-            SeqCst => intrinsics::atomic_load::<T, { AO::SeqCst }, VOLATILE>(dst),
+-            Release => panic!("there is no such thing as a release load"),
+-            AcqRel => panic!("there is no such thing as an acquire-release load"),
+-        }
++const unsafe fn atomic_store<T: Copy, const VOLATILE: bool>(dst: *mut T, val: T, order: Ordering) {
++    match order {
++        Relaxed | Release | SeqCst => {}
++        Acquire => panic!("there is no such thing as an acquire store"),
++        AcqRel => panic!("there is no such thing as an acquire-release store"),
+     }
+-}
+-
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_swap<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_swap`.
++    // SAFETY: single-threaded target; caller upholds pointer validity for writes.
+     unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_xchg::<T, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_xchg::<T, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_xchg::<T, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_xchg::<T, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_xchg::<T, { AO::SeqCst }>(dst, val),
+-        }
++        crate::ptr::write(dst, val);
+     }
+ }
+ 
+-/// Returns the previous value (like __sync_fetch_and_add).
+ #[inline]
+-#[cfg(target_has_atomic)]
+ #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+ #[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_add<T: Copy, U: Copy>(dst: *mut T, val: U, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_add`.
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_xadd::<T, U, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_xadd::<T, U, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_xadd::<T, U, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_xadd::<T, U, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_xadd::<T, U, { AO::SeqCst }>(dst, val),
+-        }
++const unsafe fn atomic_load<T: Copy, const VOLATILE: bool>(dst: *const T, order: Ordering) -> T {
++    match order {
++        Relaxed | Acquire | SeqCst => {}
++        Release => panic!("there is no such thing as a release load"),
++        AcqRel => panic!("there is no such thing as an acquire-release load"),
+     }
++    // SAFETY: single-threaded target; caller upholds pointer validity for reads.
++    unsafe { *dst }
+ }
+ 
+-/// Returns the previous value (like __sync_fetch_and_sub).
+ #[inline]
+ #[cfg(target_has_atomic)]
+ #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+ #[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_sub<T: Copy, U: Copy>(dst: *mut T, val: U, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_sub`.
++const unsafe fn atomic_swap<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T {
++    let _ = order;
++    // SAFETY: single-threaded target; caller upholds pointer validity.
+     unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_xsub::<T, U, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_xsub::<T, U, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_xsub::<T, U, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_xsub::<T, U, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_xsub::<T, U, { AO::SeqCst }>(dst, val),
+-        }
++        let prev = *dst;
++        crate::ptr::write(dst, val);
++        prev
+     }
+ }
+ 
+@@ -4455,212 +4519,6 @@ pub const unsafe fn atomic_compare_exchange<T: Copy>(
+     if ok { Ok(val) } else { Err(val) }
+ }
+ 
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_compare_exchange_weak<T: Copy>(
+-    dst: *mut T,
+-    old: T,
+-    new: T,
+-    success: Ordering,
+-    failure: Ordering,
+-) -> Result<T, T> {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_compare_exchange_weak`.
+-    let (val, ok) = unsafe {
+-        match (success, failure) {
+-            (Relaxed, Relaxed) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Relaxed }, { AO::Relaxed }>(dst, old, new)
+-            }
+-            (Relaxed, Acquire) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Relaxed }, { AO::Acquire }>(dst, old, new)
+-            }
+-            (Relaxed, SeqCst) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Relaxed }, { AO::SeqCst }>(dst, old, new)
+-            }
+-            (Acquire, Relaxed) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Acquire }, { AO::Relaxed }>(dst, old, new)
+-            }
+-            (Acquire, Acquire) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Acquire }, { AO::Acquire }>(dst, old, new)
+-            }
+-            (Acquire, SeqCst) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Acquire }, { AO::SeqCst }>(dst, old, new)
+-            }
+-            (Release, Relaxed) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Release }, { AO::Relaxed }>(dst, old, new)
+-            }
+-            (Release, Acquire) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Release }, { AO::Acquire }>(dst, old, new)
+-            }
+-            (Release, SeqCst) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::Release }, { AO::SeqCst }>(dst, old, new)
+-            }
+-            (AcqRel, Relaxed) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::AcqRel }, { AO::Relaxed }>(dst, old, new)
+-            }
+-            (AcqRel, Acquire) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::AcqRel }, { AO::Acquire }>(dst, old, new)
+-            }
+-            (AcqRel, SeqCst) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::AcqRel }, { AO::SeqCst }>(dst, old, new)
+-            }
+-            (SeqCst, Relaxed) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::SeqCst }, { AO::Relaxed }>(dst, old, new)
+-            }
+-            (SeqCst, Acquire) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::SeqCst }, { AO::Acquire }>(dst, old, new)
+-            }
+-            (SeqCst, SeqCst) => {
+-                intrinsics::atomic_cxchgweak::<T, { AO::SeqCst }, { AO::SeqCst }>(dst, old, new)
+-            }
+-            (_, AcqRel) => panic!("there is no such thing as an acquire-release failure ordering"),
+-            (_, Release) => panic!("there is no such thing as a release failure ordering"),
+-        }
+-    };
+-    if ok { Ok(val) } else { Err(val) }
+-}
+-
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_and<T: Copy, U: Copy>(dst: *mut T, val: U, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_and`
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_and::<T, U, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_and::<T, U, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_and::<T, U, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_and::<T, U, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_and::<T, U, { AO::SeqCst }>(dst, val),
+-        }
+-    }
+-}
+-
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_nand<T: Copy, U: Copy>(dst: *mut T, val: U, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_nand`
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_nand::<T, U, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_nand::<T, U, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_nand::<T, U, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_nand::<T, U, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_nand::<T, U, { AO::SeqCst }>(dst, val),
+-        }
+-    }
+-}
+-
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_or<T: Copy, U: Copy>(dst: *mut T, val: U, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_or`
+-    unsafe {
+-        match order {
+-            SeqCst => intrinsics::atomic_or::<T, U, { AO::SeqCst }>(dst, val),
+-            Acquire => intrinsics::atomic_or::<T, U, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_or::<T, U, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_or::<T, U, { AO::AcqRel }>(dst, val),
+-            Relaxed => intrinsics::atomic_or::<T, U, { AO::Relaxed }>(dst, val),
+-        }
+-    }
+-}
+-
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_xor<T: Copy, U: Copy>(dst: *mut T, val: U, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_xor`
+-    unsafe {
+-        match order {
+-            SeqCst => intrinsics::atomic_xor::<T, U, { AO::SeqCst }>(dst, val),
+-            Acquire => intrinsics::atomic_xor::<T, U, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_xor::<T, U, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_xor::<T, U, { AO::AcqRel }>(dst, val),
+-            Relaxed => intrinsics::atomic_xor::<T, U, { AO::Relaxed }>(dst, val),
+-        }
+-    }
+-}
+-
+-/// Updates `*dst` to the max value of `val` and the old value (signed comparison)
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_max<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_max`
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_max::<T, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_max::<T, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_max::<T, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_max::<T, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_max::<T, { AO::SeqCst }>(dst, val),
+-        }
+-    }
+-}
+-
+-/// Updates `*dst` to the min value of `val` and the old value (signed comparison)
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_min<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_min`
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_min::<T, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_min::<T, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_min::<T, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_min::<T, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_min::<T, { AO::SeqCst }>(dst, val),
+-        }
+-    }
+-}
+-
+-/// Updates `*dst` to the max value of `val` and the old value (unsigned comparison)
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_umax<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_umax`
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_umax::<T, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_umax::<T, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_umax::<T, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_umax::<T, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_umax::<T, { AO::SeqCst }>(dst, val),
+-        }
+-    }
+-}
+-
+-/// Updates `*dst` to the min value of `val` and the old value (unsigned comparison)
+-#[inline]
+-#[cfg(target_has_atomic)]
+-#[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+-#[rustc_const_unstable(feature = "const_atomic", issue = "160078")]
+-const unsafe fn atomic_umin<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T {
+-    // SAFETY: the caller must uphold the safety contract for `atomic_umin`
+-    unsafe {
+-        match order {
+-            Relaxed => intrinsics::atomic_umin::<T, { AO::Relaxed }>(dst, val),
+-            Acquire => intrinsics::atomic_umin::<T, { AO::Acquire }>(dst, val),
+-            Release => intrinsics::atomic_umin::<T, { AO::Release }>(dst, val),
+-            AcqRel => intrinsics::atomic_umin::<T, { AO::AcqRel }>(dst, val),
+-            SeqCst => intrinsics::atomic_umin::<T, { AO::SeqCst }>(dst, val),
+-        }
+-    }
+-}
+-
+ /// An atomic fence.
+ ///
+ /// Fences create synchronization between themselves and atomic operations or fences in other
+@@ -4820,15 +4678,9 @@ const unsafe fn atomic_umin<T: Copy>(dst: *mut T, val: T, order: Ordering) -> T
+ #[doc(alias = "atomic_thread_fence")]
+ #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+ pub const fn fence(order: Ordering) {
+-    // SAFETY: using an atomic fence is safe.
+-    unsafe {
+-        match order {
+-            Acquire => intrinsics::atomic_fence::<{ AO::Acquire }>(),
+-            Release => intrinsics::atomic_fence::<{ AO::Release }>(),
+-            AcqRel => intrinsics::atomic_fence::<{ AO::AcqRel }>(),
+-            SeqCst => intrinsics::atomic_fence::<{ AO::SeqCst }>(),
+-            Relaxed => panic!("there is no such thing as a relaxed fence"),
+-        }
++    match order {
++        Acquire | Release | AcqRel | SeqCst => {}
++        Relaxed => panic!("there is no such thing as a relaxed fence"),
+     }
+ }
+ 
+@@ -4905,15 +4757,9 @@ pub const fn fence(order: Ordering) {
+ #[doc(alias = "atomic_signal_fence")]
+ #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+ pub const fn compiler_fence(order: Ordering) {
+-    // SAFETY: using an atomic fence is safe.
+-    unsafe {
+-        match order {
+-            Acquire => intrinsics::atomic_singlethreadfence::<{ AO::Acquire }>(),
+-            Release => intrinsics::atomic_singlethreadfence::<{ AO::Release }>(),
+-            AcqRel => intrinsics::atomic_singlethreadfence::<{ AO::AcqRel }>(),
+-            SeqCst => intrinsics::atomic_singlethreadfence::<{ AO::SeqCst }>(),
+-            Relaxed => panic!("there is no such thing as a relaxed fence"),
+-        }
++    match order {
++        Acquire | Release | AcqRel | SeqCst => {}
++        Relaxed => panic!("there is no such thing as a relaxed fence"),
+     }
+ }
+ 

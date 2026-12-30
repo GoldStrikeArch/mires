@@ -1,0 +1,531 @@
+mires: unified typed BTree node representation and element-wise node shifts.
+
+1. `alloc/src/collections/btree/node.rs`:
+   - Unify `LeafNode<K, V>` and `InternalNode<K, V>` into a single `Node<K, V>` with
+     inline `edges: [MaybeUninit<BoxedNode<K, V>>; 2 * B]` and initialized `parent_idx: u16`.
+   - Eliminate all `LeafNode <-> InternalNode` raw-pointer type-punning casts,
+     `Box::new_uninit_in`, and raw `Layout::new::<LeafNode/InternalNode>()` deallocations:
+     every node is allocated via `Box::new_in` (Tier-A typed box for `Global`, custom
+     allocator preserved for `A: AllocatorClone`) and freed via `Box::from_non_null_in`.
+   - Replace raw `ptr::copy` / `ptr::copy_nonoverlapping` in `slice_insert`, `slice_remove`,
+     `slice_shl`, `slice_shr`, and `move_to_slice` with element-wise `get_unchecked` /
+     `assume_init_read` / `write` loops.
+2. `alloc/src/collections/btree/search.rs`: replace `keys[start_index..].iter().enumerate()`
+   in `find_key_index` with a direct indexed loop.
+3. Preserves 100% of `alloc::collections::{BTreeMap, BTreeSet}` public and unstable APIs
+   as well as `mires-link`'s `plan/native_types` `NativeMap` interception.
+
+--- a/library/alloc/src/collections/btree/node.rs
++++ b/library/alloc/src/collections/btree/node.rs
+@@ -37,7 +37,7 @@
+ use core::ptr::{self, NonNull};
+ use core::slice::SliceIndex;
+ 
+-use crate::alloc::{Allocator, AllocatorClone, Layout};
++use crate::alloc::{Allocator, AllocatorClone};
+ use crate::boxed::Box;
+ 
+ const B: usize = 6;
+@@ -47,15 +47,19 @@
+ const EDGE_IDX_LEFT_OF_CENTER: usize = B - 1;
+ const EDGE_IDX_RIGHT_OF_CENTER: usize = B;
+ 
+-/// The underlying representation of leaf nodes and part of the representation of internal nodes.
+-struct LeafNode<K, V> {
++/// Unified representation for both leaf and internal B-Tree nodes.
++///
++/// Storing `edges` inline removes all `LeafNode <-> InternalNode` raw-pointer
++/// type-punning casts so every node is allocated via `Box::new_in` and freed
++/// via `Box::from_non_null_in` with one concrete type and zero raw-byte layout
++/// retyping.
++struct Node<K, V> {
+     /// We want to be covariant in `K` and `V`.
+-    parent: Option<NonNull<InternalNode<K, V>>>,
++    parent: Option<NonNull<Node<K, V>>>,
+ 
+     /// This node's index into the parent node's `edges` array.
+     /// `*node.parent.edges[node.parent_idx]` should be the same thing as `node`.
+-    /// This is only guaranteed to be initialized when `parent` is non-null.
+-    parent_idx: MaybeUninit<u16>,
++    parent_idx: u16,
+ 
+     /// The number of keys and values this node stores.
+     len: u16,
+@@ -64,76 +68,33 @@
+     /// array are initialized and valid.
+     keys: [MaybeUninit<K>; CAPACITY],
+     vals: [MaybeUninit<V>; CAPACITY],
+-}
+ 
+-impl<K, V> LeafNode<K, V> {
+-    /// Initializes a new `LeafNode` in-place.
+-    ///
+-    /// # Safety
+-    ///
+-    /// The caller must ensure that `this` points to a (possibly uninitialized) `LeafNode`
+-    unsafe fn init(this: *mut Self) {
+-        // As a general policy, we leave fields uninitialized if they can be, as this should
+-        // be both slightly faster and easier to track in Valgrind.
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            // parent_idx, keys, and vals are all MaybeUninit
+-            (&raw mut (*this).parent).write(None);
+-            (&raw mut (*this).len).write(0);
+-        }
+-    }
+-
+-    /// Creates a new boxed `LeafNode`.
+-    fn new<A: AllocatorClone>(alloc: A) -> Box<Self, A> {
+-        let mut leaf = Box::new_uninit_in(alloc);
+-
+-        // SAFETY: `leaf` points to a `LeafNode`.
+-        unsafe { LeafNode::init(leaf.as_mut_ptr()) };
+-        // SAFETY: `leaf` was just initialized.
+-        unsafe { leaf.assume_init() }
+-    }
+-}
+-
+-/// The underlying representation of internal nodes. As with `LeafNode`s, these should be hidden
+-/// behind `BoxedNode`s to prevent dropping uninitialized keys and values. Any pointer to an
+-/// `InternalNode` can be directly cast to a pointer to the underlying `LeafNode` portion of the
+-/// node, allowing code to act on leaf and internal nodes generically without having to even check
+-/// which of the two a pointer is pointing at. This property is enabled by the use of `repr(C)`.
+-#[repr(C)]
+-// gdb_providers.py uses this type name for introspection.
+-struct InternalNode<K, V> {
+-    data: LeafNode<K, V>,
+-
+-    /// The pointers to the children of this node. `len + 1` of these are considered
+-    /// initialized and valid, except that near the end, while the tree is held
+-    /// through borrow type `Dying`, some of these pointers are dangling.
++    /// For internal nodes (`height > 0`), `len + 1` of these are initialized and valid
++    /// child pointers (except while tearing down via `Dying`). Unused for leaf nodes.
+     edges: [MaybeUninit<BoxedNode<K, V>>; 2 * B],
+ }
+ 
+-impl<K, V> InternalNode<K, V> {
+-    /// Creates a new boxed `InternalNode`.
+-    ///
+-    /// # Safety
+-    /// An invariant of internal nodes is that they have at least one
+-    /// initialized and valid edge. This function does not set up
+-    /// such an edge.
+-    unsafe fn new<A: AllocatorClone>(alloc: A) -> Box<Self, A> {
+-        let mut node = Box::<Self, _>::new_uninit_in(alloc);
+-
+-        // SAFETY: argument points to the `node.data` `LeafNode`.
+-        unsafe { LeafNode::init(&raw mut (*node.as_mut_ptr()).data) };
+-        // SAFETY: `node.data` was just initialized and `node.edges` is MaybeUninit.
+-        unsafe { node.assume_init() }
++impl<K, V> Node<K, V> {
++    /// Creates a new boxed empty `Node`.
++    fn new<A: AllocatorClone>(alloc: A) -> Box<Self, A> {
++        Box::new_in(
++            Node {
++                parent: None,
++                parent_idx: 0,
++                len: 0,
++                keys: [const { MaybeUninit::uninit() }; CAPACITY],
++                vals: [const { MaybeUninit::uninit() }; CAPACITY],
++                edges: [const { MaybeUninit::uninit() }; 2 * B],
++            },
++            alloc,
++        )
+     }
+ }
+ 
+-/// A managed, non-null pointer to a node. This is either an owned pointer to
+-/// `LeafNode<K, V>` or an owned pointer to `InternalNode<K, V>`.
++/// A managed, non-null pointer to a node (leaf or internal).
+ ///
+-/// However, `BoxedNode` contains no information as to which of the two types
+-/// of nodes it actually contains, and, partially due to this lack of information,
+-/// is not a separate type and has no destructor.
+-type BoxedNode<K, V> = NonNull<LeafNode<K, V>>;
++/// `BoxedNode` has no destructor and must be freed via `Box::from_non_null_in`.
++type BoxedNode<K, V> = NonNull<Node<K, V>>;
+ 
+ // N.B. `NodeRef` is always covariant in `K` and `V`, even when the `BorrowType`
+ // is `Mut`. This is technically wrong, but cannot result in any unsafety due to
+@@ -193,9 +154,8 @@
+     /// node, and derive every other node's height from it.
+     /// Must be zero if `Type` is `Leaf` and non-zero if `Type` is `Internal`.
+     height: usize,
+-    /// The pointer to the leaf or internal node. The definition of `InternalNode`
+-    /// ensures that the pointer is valid either way.
+-    node: NonNull<LeafNode<K, V>>,
++    /// The pointer to the leaf or internal node.
++    node: NonNull<Node<K, V>>,
+     _marker: PhantomData<(BorrowType, Type)>,
+ }
+ 
+@@ -221,10 +181,10 @@
+ 
+ impl<K, V> NodeRef<marker::Owned, K, V, marker::Leaf> {
+     pub(super) fn new_leaf<A: AllocatorClone>(alloc: A) -> Self {
+-        Self::from_new_leaf(LeafNode::new(alloc))
++        Self::from_new_leaf(Node::new(alloc))
+     }
+ 
+-    fn from_new_leaf<A: AllocatorClone>(leaf: Box<LeafNode<K, V>, A>) -> Self {
++    fn from_new_leaf<A: AllocatorClone>(leaf: Box<Node<K, V>, A>) -> Self {
+         // The allocator must be dropped, not leaked.  See also `BTreeMap::alloc`.
+         let (node, _alloc) = Box::into_non_null_with_allocator(leaf);
+         NodeRef { height: 0, node, _marker: PhantomData }
+@@ -234,20 +194,19 @@
+ impl<K, V> NodeRef<marker::Owned, K, V, marker::Internal> {
+     /// Creates a new internal (height > 0) `NodeRef`
+     fn new_internal<A: AllocatorClone>(child: Root<K, V>, alloc: A) -> Self {
+-        // ignore-tidy-undocumented-unsafe
+-        let mut new_node = unsafe { InternalNode::new(alloc) };
++        let mut new_node = Node::new(alloc);
+         new_node.edges[0].write(child.node);
+         NodeRef::from_new_internal(new_node, NonZero::new(child.height + 1).unwrap())
+     }
+ 
+     /// Creates a new internal (height > 0) `NodeRef` from an existing internal node
+     fn from_new_internal<A: AllocatorClone>(
+-        internal: Box<InternalNode<K, V>, A>,
++        internal: Box<Node<K, V>, A>,
+         height: NonZero<usize>,
+     ) -> Self {
+         // The allocator must be dropped, not leaked.  See also `BTreeMap::alloc`.
+         let (node, _alloc) = Box::into_non_null_with_allocator(internal);
+-        let mut this = NodeRef { height: height.into(), node: node.cast(), _marker: PhantomData };
++        let mut this = NodeRef { height: height.into(), node, _marker: PhantomData };
+         this.borrow_mut().correct_all_childrens_parent_links();
+         this
+     }
+@@ -255,9 +214,9 @@
+ 
+ impl<BorrowType, K, V> NodeRef<BorrowType, K, V, marker::Internal> {
+     /// Unpack a node reference that was packed as `NodeRef::parent`.
+-    fn from_internal(node: NonNull<InternalNode<K, V>>, height: usize) -> Self {
++    fn from_internal(node: NonNull<Node<K, V>>, height: usize) -> Self {
+         debug_assert!(height > 0);
+-        NodeRef { height, node: node.cast(), _marker: PhantomData }
++        NodeRef { height, node, _marker: PhantomData }
+     }
+ }
+ 
+@@ -265,15 +224,14 @@
+     /// Exposes the data of an internal node.
+     ///
+     /// Returns a raw ptr to avoid invalidating other references to this node.
+-    fn as_internal_ptr(this: &Self) -> *mut InternalNode<K, V> {
+-        // SAFETY: the static node type is `Internal`.
+-        this.node.as_ptr() as *mut InternalNode<K, V>
++    fn as_internal_ptr(this: &Self) -> *mut Node<K, V> {
++        this.node.as_ptr()
+     }
+ }
+ 
+ impl<'a, K, V> NodeRef<marker::Mut<'a>, K, V, marker::Internal> {
+     /// Borrows exclusive access to the data of an internal node.
+-    fn as_internal_mut(&mut self) -> &mut InternalNode<K, V> {
++    fn as_internal_mut(&mut self) -> &mut Node<K, V> {
+         let ptr = Self::as_internal_ptr(self);
+         // ignore-tidy-undocumented-unsafe
+         unsafe { &mut *ptr }
+@@ -308,8 +266,7 @@
+     /// Exposes the leaf portion of any leaf or internal node.
+     ///
+     /// Returns a raw ptr to avoid invalidating other references to this node.
+-    fn as_leaf_ptr(this: &Self) -> *mut LeafNode<K, V> {
+-        // The node must be valid for at least the LeafNode portion.
++    fn as_leaf_ptr(this: &Self) -> *mut Node<K, V> {
+         // This is not a reference in the NodeRef type because we don't know if
+         // it should be unique or shared.
+         this.node.as_ptr()
+@@ -342,7 +299,7 @@
+             .map(|parent| Handle {
+                 node: NodeRef::from_internal(*parent, self.height + 1),
+                 // ignore-tidy-undocumented-unsafe
+-                idx: unsafe { usize::from((*leaf_ptr).parent_idx.assume_init()) },
++                idx: unsafe { usize::from((*leaf_ptr).parent_idx) },
+                 _marker: PhantomData,
+             })
+             .ok_or(self)
+@@ -391,7 +348,7 @@
+ 
+ impl<'a, K: 'a, V: 'a, Type> NodeRef<marker::Immut<'a>, K, V, Type> {
+     /// Exposes the leaf portion of any leaf or internal node in an immutable tree.
+-    fn into_leaf(self) -> &'a LeafNode<K, V> {
++    fn into_leaf(self) -> &'a Node<K, V> {
+         let ptr = Self::as_leaf_ptr(&self);
+         // SAFETY: there can be no mutable references into this tree borrowed as `Immut`.
+         unsafe { &*ptr }
+@@ -413,21 +370,11 @@
+         self,
+         alloc: A,
+     ) -> Option<Handle<NodeRef<marker::Dying, K, V, marker::Internal>, marker::Edge>> {
+-        let height = self.height;
+         let node = self.node;
+         let ret = self.ascend().ok();
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            crate::alloc::ManagedDealloc::deallocate_managed(
+-                &alloc,
+-                node.cast(),
+-                if height > 0 {
+-                    Layout::new::<InternalNode<K, V>>()
+-                } else {
+-                    Layout::new::<LeafNode<K, V>>()
+-                },
+-            );
+-        }
++        // SAFETY: `node` was allocated via `Box::new_in` with `alloc` and its
++        // initialized keys/values have already been moved out or dropped.
++        drop(unsafe { Box::from_non_null_in(node, alloc) });
+         ret
+     }
+     /// Drops all kvs in this node without deallocating the node itself
+@@ -487,14 +434,14 @@
+     }
+ 
+     /// Borrows exclusive access to the leaf portion of a leaf or internal node.
+-    fn as_leaf_mut(&mut self) -> &mut LeafNode<K, V> {
++    fn as_leaf_mut(&mut self) -> &mut Node<K, V> {
+         let ptr = Self::as_leaf_ptr(self);
+         // SAFETY: we have exclusive access to the entire node.
+         unsafe { &mut *ptr }
+     }
+ 
+     /// Offers exclusive access to the leaf portion of a leaf or internal node.
+-    fn into_leaf_mut(mut self) -> &'a mut LeafNode<K, V> {
++    fn into_leaf_mut(mut self) -> &'a mut Node<K, V> {
+         let ptr = Self::as_leaf_ptr(&mut self);
+         // SAFETY: we have exclusive access to the entire node.
+         unsafe { &mut *ptr }
+@@ -521,7 +468,7 @@
+ 
+ impl<K, V, Type> NodeRef<marker::Dying, K, V, Type> {
+     /// Borrows exclusive access to the leaf portion of a dying leaf or internal node.
+-    fn as_leaf_dying(&mut self) -> &mut LeafNode<K, V> {
++    fn as_leaf_dying(&mut self) -> &mut Node<K, V> {
+         let ptr = Self::as_leaf_ptr(self);
+         // SAFETY: we have exclusive access to the entire node.
+         unsafe { &mut *ptr }
+@@ -625,12 +572,12 @@
+ impl<'a, K: 'a, V: 'a> NodeRef<marker::Mut<'a>, K, V, marker::LeafOrInternal> {
+     /// Sets the node's link to its parent edge,
+     /// without invalidating other references to the node.
+-    fn set_parent_link(&mut self, parent: NonNull<InternalNode<K, V>>, parent_idx: usize) {
++    fn set_parent_link(&mut self, parent: NonNull<Node<K, V>>, parent_idx: usize) {
+         let leaf = Self::as_leaf_ptr(self);
+         // ignore-tidy-undocumented-unsafe
+         unsafe { (*leaf).parent = Some(parent) };
+         // ignore-tidy-undocumented-unsafe
+-        unsafe { (*leaf).parent_idx.write(parent_idx as u16) };
++        unsafe { (*leaf).parent_idx = parent_idx as u16 };
+     }
+ }
+ 
+@@ -684,14 +631,8 @@
+         self.height -= 1;
+         self.clear_parent_link();
+ 
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            crate::alloc::ManagedDealloc::deallocate_managed(
+-                &alloc,
+-                top.cast(),
+-                Layout::new::<InternalNode<K, V>>(),
+-            );
+-        }
++        // SAFETY: `top` was allocated via `Box::new_in` with `alloc` and has no live KVs.
++        drop(unsafe { Box::from_non_null_in(top, alloc) });
+     }
+ }
+ 
+@@ -1309,7 +1250,7 @@
+ impl<'a, K: 'a, V: 'a, NodeType> Handle<NodeRef<marker::Mut<'a>, K, V, NodeType>, marker::KV> {
+     /// Helps implementations of `split` for a particular `NodeType`,
+     /// by taking care of leaf data.
+-    fn split_leaf_data(&mut self, new_node: &mut LeafNode<K, V>) -> (K, V) {
++    fn split_leaf_data(&mut self, new_node: &mut Node<K, V>) -> (K, V) {
+         debug_assert!(self.idx < self.node.len());
+         let old_len = self.node.len();
+         let new_len = old_len - self.idx - 1;
+@@ -1346,7 +1287,7 @@
+         mut self,
+         alloc: A,
+     ) -> SplitResult<'a, K, V, marker::Leaf> {
+-        let mut new_node = LeafNode::new(alloc);
++        let mut new_node = Node::new(alloc);
+ 
+         let kv = self.split_leaf_data(&mut new_node);
+ 
+@@ -1385,9 +1326,9 @@
+         let old_len = self.node.len();
+         // ignore-tidy-undocumented-unsafe
+         unsafe {
+-            let mut new_node = InternalNode::new(alloc);
+-            let kv = self.split_leaf_data(&mut new_node.data);
+-            let new_len = usize::from(new_node.data.len);
++            let mut new_node = Node::new(alloc);
++            let kv = self.split_leaf_data(&mut new_node);
++            let new_len = usize::from(new_node.len);
+             move_to_slice(
+                 self.node.edge_area_mut(self.idx + 1..old_len + 1),
+                 &mut new_node.edges[..new_len + 1],
+@@ -1546,17 +1487,9 @@
+ 
+                 left_node.correct_childrens_parent_links(old_left_len + 1..new_left_len + 1);
+ 
+-                crate::alloc::ManagedDealloc::deallocate_managed(
+-                    &alloc,
+-                    right_node.node.cast(),
+-                    Layout::new::<InternalNode<K, V>>(),
+-                );
++                drop(Box::from_non_null_in(right_node.node, alloc));
+             } else {
+-                crate::alloc::ManagedDealloc::deallocate_managed(
+-                    &alloc,
+-                    right_node.node.cast(),
+-                    Layout::new::<LeafNode<K, V>>(),
+-                );
++                drop(Box::from_non_null_in(right_node.node, alloc));
+             }
+         }
+         result(parent_node, left_node)
+@@ -1940,14 +1873,17 @@
+ unsafe fn slice_insert<T>(slice: &mut [MaybeUninit<T>], idx: usize, val: T) {
+     let len = slice.len();
+     debug_assert!(len > idx);
+-    let slice_ptr = slice.as_mut_ptr();
+-    // ignore-tidy-undocumented-unsafe
+-    unsafe {
+-        if len > idx + 1 {
+-            ptr::copy(slice_ptr.add(idx), slice_ptr.add(idx + 1), len - idx - 1);
+-        }
+-        (*slice_ptr.add(idx)).write(val);
++    let mut i = len - 1;
++    while i > idx {
++        // SAFETY: `idx < i < len`; shifting initialized elements right by one slot.
++        unsafe {
++            let prev = slice.get_unchecked(i - 1).assume_init_read();
++            slice.get_unchecked_mut(i).write(prev);
++        }
++        i -= 1;
+     }
++    // SAFETY: `idx < len`.
++    unsafe { slice.get_unchecked_mut(idx).write(val) };
+ }
+ 
+ /// Removes and returns a value from a slice of all initialized elements, leaving behind one
+@@ -1958,11 +1894,15 @@
+ unsafe fn slice_remove<T>(slice: &mut [MaybeUninit<T>], idx: usize) -> T {
+     let len = slice.len();
+     debug_assert!(idx < len);
+-    let slice_ptr = slice.as_mut_ptr();
+-    // ignore-tidy-undocumented-unsafe
++    // SAFETY: `idx < len` and all elements in `0..len` are initialized.
+     unsafe {
+-        let ret = (*slice_ptr.add(idx)).assume_init_read();
+-        ptr::copy(slice_ptr.add(idx + 1), slice_ptr.add(idx), len - idx - 1);
++        let ret = slice.get_unchecked(idx).assume_init_read();
++        let mut i = idx;
++        while i + 1 < len {
++            let next = slice.get_unchecked(i + 1).assume_init_read();
++            slice.get_unchecked_mut(i).write(next);
++            i += 1;
++        }
+         ret
+     }
+ }
+@@ -1972,11 +1912,19 @@
+ /// # Safety
+ /// The slice has at least `distance` elements.
+ unsafe fn slice_shl<T>(slice: &mut [MaybeUninit<T>], distance: usize) {
+-    let slice_ptr = slice.as_mut_ptr();
+-    // ignore-tidy-undocumented-unsafe
+-    unsafe {
+-        ptr::copy(slice_ptr.add(distance), slice_ptr, slice.len() - distance);
++    if distance == 0 {
++        return;
+     }
++    let count = slice.len() - distance;
++    let mut i = 0;
++    while i < count {
++        // SAFETY: `i + distance < slice.len()` and `i < slice.len()`.
++        unsafe {
++            let val = slice.get_unchecked(i + distance).assume_init_read();
++            slice.get_unchecked_mut(i).write(val);
++        }
++        i += 1;
++    }
+ }
+ 
+ /// Shifts the elements in a slice `distance` positions to the right.
+@@ -1984,11 +1932,18 @@
+ /// # Safety
+ /// The slice has at least `distance` elements.
+ unsafe fn slice_shr<T>(slice: &mut [MaybeUninit<T>], distance: usize) {
+-    let slice_ptr = slice.as_mut_ptr();
+-    // ignore-tidy-undocumented-unsafe
+-    unsafe {
+-        ptr::copy(slice_ptr, slice_ptr.add(distance), slice.len() - distance);
++    if distance == 0 {
++        return;
+     }
++    let mut i = slice.len();
++    while i > distance {
++        i -= 1;
++        // SAFETY: `i < slice.len()` and `i >= distance`.
++        unsafe {
++            let val = slice.get_unchecked(i - distance).assume_init_read();
++            slice.get_unchecked_mut(i).write(val);
++        }
++    }
+ }
+ 
+ /// Moves all values from a slice of initialized elements to a slice
+@@ -1996,9 +1951,15 @@
+ /// Works like `dst.copy_from_slice(src)` but does not require `T` to be `Copy`.
+ fn move_to_slice<T>(src: &mut [MaybeUninit<T>], dst: &mut [MaybeUninit<T>]) {
+     assert!(src.len() == dst.len());
+-    // ignore-tidy-undocumented-unsafe
+-    unsafe {
+-        ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len());
++    let len = src.len();
++    let mut i = 0;
++    while i < len {
++        // SAFETY: `i < len == src.len() == dst.len()` and `src[i]` is initialized.
++        unsafe {
++            let val = src.get_unchecked(i).assume_init_read();
++            dst.get_unchecked_mut(i).write(val);
++        }
++        i += 1;
+     }
+ }
+ 
+--- a/library/alloc/src/collections/btree/search.rs
++++ b/library/alloc/src/collections/btree/search.rs
+@@ -229,16 +229,19 @@
+     {
+         let node = self.reborrow();
+         let keys = node.keys();
+-        debug_assert!(start_index <= keys.len());
+-        // ignore-tidy-undocumented-unsafe
+-        for (offset, k) in unsafe { keys.get_unchecked(start_index..) }.iter().enumerate() {
++        let len = keys.len();
++        debug_assert!(start_index <= len);
++        let mut idx = start_index;
++        while idx < len {
++            // SAFETY: `start_index <= idx < len == keys.len()`.
++            let k = unsafe { keys.get_unchecked(idx) };
+             match key.cmp(k.borrow()) {
+-                Ordering::Greater => {}
+-                Ordering::Equal => return IndexResult::KV(start_index + offset),
+-                Ordering::Less => return IndexResult::Edge(start_index + offset),
++                Ordering::Greater => idx += 1,
++                Ordering::Equal => return IndexResult::KV(idx),
++                Ordering::Less => return IndexResult::Edge(idx),
+             }
+         }
+-        IndexResult::Edge(keys.len())
++        IndexResult::Edge(len)
+     }
+ 
+     /// Finds an edge index in the node delimiting the lower bound of a range.

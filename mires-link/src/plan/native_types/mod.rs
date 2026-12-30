@@ -155,8 +155,8 @@ impl ReprOutcome {
         &self.committed_collections
     }
 
-    /// True when at least one `BTreeMap`, `StdHashMap`, or `StdHashSet` type committed to native
-    /// JS lowering, so nested struct copies in `value::clone_expr_with` and
+    /// True when at least one `BTreeMap`, `StdHashMap`, `StdHashSet`, or `HostHashMap` type
+    /// committed to native JS lowering, so nested struct copies in `value::clone_expr_with` and
     /// `ptr::try_inline_overwrite` guard against native map carriers.
     pub(crate) fn has_native_map(&self) -> bool {
         self.committed_collections.values().any(|kind| {
@@ -165,6 +165,7 @@ impl ReprOutcome {
                 NativeCollectionKind::BTreeMap
                     | NativeCollectionKind::StdHashMap
                     | NativeCollectionKind::StdHashSet
+                    | NativeCollectionKind::HostHashMap
             )
         })
     }
@@ -200,10 +201,17 @@ impl ReprOutcome {
                 self.committed_hybrid_btrees.contains(ty)
                     || !new_repr.committed_hybrid_btrees.contains(ty)
             })
-            && self
-                .committed_map_proofs
-                .iter()
-                .all(|(ty, prev)| new_repr.committed_map_proofs.get(ty) == Some(prev))
+            && self.committed_map_proofs.iter().all(|(ty, prev)| {
+                new_repr.committed_map_proofs.get(ty).is_some_and(|next| {
+                    // `tier2_values_reuse_slot` only affects `NativeBody` `Values` iterators
+                    // (never baked SSA ops), so post-Phase-O may safely upgrade `false -> true`.
+                    let mut normalized_next = next.clone();
+                    if !prev.tier2_values_reuse_slot {
+                        normalized_next.tier2_values_reuse_slot = false;
+                    }
+                    normalized_next == *prev
+                })
+            })
     }
 
     /// What a lane retry falls back to: accounting kept, commit disowned.
@@ -1784,6 +1792,67 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                 map_proofs.entry(m).or_default().btree_values_reuse_slot = true;
             }
         }
+        // Unlock zero-allocation reusable per-iterator `$s` slot on Tier-2 `StdHashMap`/`HostHashMap`
+        // `Values` iterators when every reachable `Values::next` call site uses an unaliased local
+        // iterator cell whose `&V` is identity-free and never read after a subsequent `.next()` or
+        // store to that cell, and no `Values` item is copied, exported, or called indirectly.
+        for &m in &surviving {
+            if !matches!(
+                index.maps[&m].kind,
+                NativeCollectionKind::StdHashMap | NativeCollectionKind::HostHashMap
+            ) {
+                continue;
+            }
+            if let Some(p) = map_proofs.get_mut(&m) {
+                p.tier2_values_reuse_slot = false;
+            }
+            if audit.maps_with_tier2_values_reuse_unsafe.contains(&m) {
+                continue;
+            }
+            let values_aux_safe = index.iter_to_maps.iter().all(|(aux_ty, owners)| {
+                if !owners.contains(&m) {
+                    return true;
+                }
+                let is_values_aux = reachable_aux_items.get(aux_ty).is_some_and(|items| {
+                    items.iter().any(|name| {
+                        index.supported_map_items.get(name).is_some_and(|info| {
+                            matches!(
+                                info.op,
+                                CollectionItemOp::HashAux(
+                                    HashAuxOp::IterNext(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterSizeHint(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterLen(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterClone(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterDefault(HashIterFamily::MapValues)
+                                        | HashAuxOp::IterDrop(HashIterFamily::MapValues)
+                                )
+                            )
+                        })
+                    })
+                });
+                if !is_values_aux {
+                    return true;
+                }
+                !audit.copied_iter_types.contains(aux_ty)
+                    && reachable_aux_items.get(aux_ty).is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|name| table.get(name).is_some_and(|it| !it.linkage.is_exported()))
+                    })
+            });
+            let values_ctor_safe = direct_map_items.get(&m).is_none_or(|items| {
+                items.iter().all(|name| {
+                    let is_values = index
+                        .supported_map_items
+                        .get(name)
+                        .is_some_and(|info| info.op == CollectionItemOp::Basic(MapOp::Values));
+                    !is_values || table.get(name).is_some_and(|it| !it.linkage.is_exported())
+                })
+            });
+            if values_aux_safe && values_ctor_safe {
+                map_proofs.entry(m).or_default().tier2_values_reuse_slot = true;
+            }
+        }
         let groups = build_shared_map_groups(&surviving, &index.iter_to_maps);
         // Normalize group-wide proof flags conservatively so a shared iterator group never
         // declines merely because one member is stricter than another.
@@ -1811,6 +1880,16 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                         }
                     }
                 }
+                let all_t2_reuse = group
+                    .iter()
+                    .all(|m| map_proofs.get(m).is_some_and(|p| p.tier2_values_reuse_slot));
+                if !all_t2_reuse {
+                    for &m in group {
+                        if let Some(p) = map_proofs.get_mut(&m) {
+                            p.tier2_values_reuse_slot = false;
+                        }
+                    }
+                }
             }
         }
         let mut map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();
@@ -1829,6 +1908,9 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
             let first_bt_reuse = map_proofs
                 .get(&canon)
                 .is_some_and(|p| p.btree_values_reuse_slot);
+            let first_t2_reuse = map_proofs
+                .get(&canon)
+                .is_some_and(|p| p.tier2_values_reuse_slot);
             let glue_compatible = group.iter().all(|m| {
                 let e = &index.maps[m];
                 e.kind == kind
@@ -1843,6 +1925,8 @@ fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
                         == first_str_cap
                     && map_proofs.get(m).is_some_and(|p| p.btree_values_reuse_slot)
                         == first_bt_reuse
+                    && map_proofs.get(m).is_some_and(|p| p.tier2_values_reuse_slot)
+                        == first_t2_reuse
             });
             if !glue_compatible {
                 for &m in group {
@@ -3386,6 +3470,9 @@ fn ty_is_owned_heap_key_leaf(
     ty: TypeId,
     allow_extended: bool,
 ) -> bool {
+    if map::ty_is_simple_tagged_enum_key(types, interns, ty) {
+        return true;
+    }
     if allow_extended
         && (ty_is_rc_str_key(types, ty)
             || ty_is_cow_str_key(types, interns, ty)
@@ -5618,290 +5705,495 @@ fn extract_pure_closure_key_pred(
     )
 }
 
-/// Verifies a rustc-inlined `HashMap::retain` / `HashSet::retain` MIR body whose predicate was
-/// inlined away (leaving no `Terminator::Call` to `FnMut::call_mut`) and extracts the exact pure
-/// scalar key predicate expression.
-///
-/// Fails closed (`None`) unless the body strictly matches `mires-std`'s dense retain loop skeleton
-/// (`i = 0; while i < keys.len() { if pure_key_pred(keys[i], f) { i += 1; } else {
-/// remove_dense_entry_at(self, i); } }`) with zero mutations of `f` or `vals` and zero arbitrary
-/// calls or side effects.
+fn retain_call_origin_path<'a>(
+    call: &Call,
+    interns: &'a Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
+) -> Option<(&'a str, &'a str)> {
+    let Callee::Direct(callee_ref) = &call.callee else {
+        return None;
+    };
+    let link_str = interns.str(callee_ref.link_name)?;
+    let origin = table
+        .get(link_str)
+        .and_then(|it| {
+            it.jir
+                .interns()
+                .map(|ci| semantic_ops::item_origin_info(it, ci).1)
+        })
+        .unwrap_or(link_str);
+    Some((link_str, origin))
+}
+
+fn is_std_vec_len_call(call: &Call, interns: &Interns, table: &BTreeMap<JsName, LinkItem>) -> bool {
+    match call.semantic {
+        CallSemantic::Standard(StandardOperation::VecLen) => true,
+        CallSemantic::Ordinary => {
+            call.arguments.len() == 1
+                && retain_call_origin_path(call, interns, table)
+                    .is_some_and(|(_, p)| p.contains("vec::Vec") && p.ends_with("::len"))
+        }
+        CallSemantic::Standard(_)
+        | CallSemantic::GlobalAllocator
+        | CallSemantic::RawParts
+        | CallSemantic::Host(_) => false,
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RetainPrefixCall {
+    VecAsSlice,
+    VecIndex,
+    VecAsMutSlice,
+    VecIndexMut,
+    SliceIndex,
+    SliceIndexMut,
+}
+
+fn classify_retain_prefix_call(
+    call: &Call,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Option<RetainPrefixCall> {
+    match call.semantic {
+        CallSemantic::Standard(
+            StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice,
+        ) => Some(RetainPrefixCall::VecAsSlice),
+        CallSemantic::Standard(StandardOperation::VecIndex) => Some(RetainPrefixCall::VecIndex),
+        CallSemantic::Standard(
+            StandardOperation::NativeVecAsMutSlice | StandardOperation::VecAsMutSlice,
+        ) => Some(RetainPrefixCall::VecAsMutSlice),
+        CallSemantic::Standard(StandardOperation::VecIndexMut) => {
+            Some(RetainPrefixCall::VecIndexMut)
+        }
+        CallSemantic::Ordinary => {
+            let (_, path) = retain_call_origin_path(call, interns, table)?;
+            if path.contains("vec::Vec") {
+                if path.ends_with("::as_slice") || path.ends_with("::deref") {
+                    Some(RetainPrefixCall::VecAsSlice)
+                } else if path.ends_with("::as_mut_slice") || path.ends_with("::deref_mut") {
+                    Some(RetainPrefixCall::VecAsMutSlice)
+                } else if path.ends_with("::index") {
+                    Some(RetainPrefixCall::VecIndex)
+                } else if path.ends_with("::index_mut") {
+                    Some(RetainPrefixCall::VecIndexMut)
+                } else {
+                    None
+                }
+            } else if path.contains("SliceIndex") {
+                if path.ends_with("::index") {
+                    Some(RetainPrefixCall::SliceIndex)
+                } else if path.ends_with("::index_mut") {
+                    Some(RetainPrefixCall::SliceIndexMut)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        CallSemantic::Standard(_)
+        | CallSemantic::GlobalAllocator
+        | CallSemantic::RawParts
+        | CallSemantic::Host(_) => None,
+    }
+}
+
+fn mir_place_uses_local(place: &Place, target: LocalId) -> bool {
+    place.local == target
+        || place
+            .projection
+            .iter()
+            .any(|p| matches!(p, Projection::Index(l) if *l == target))
+}
+
+fn mir_operand_uses_local(op: &Operand, target: LocalId) -> bool {
+    match &op.kind {
+        OperandKind::Copy(place) | OperandKind::Move(place) => mir_place_uses_local(place, target),
+        OperandKind::Constant(_) | OperandKind::RuntimeCheck(_) => false,
+    }
+}
+
+fn mir_rvalue_uses_local(rv: &Rvalue, target: LocalId) -> bool {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::Repeat { value: op, .. }
+        | Rvalue::Cast { value: op, .. }
+        | Rvalue::Unary { value: op, .. }
+        | Rvalue::WrapUnsafeBinder(op) => mir_operand_uses_local(op, target),
+        Rvalue::Reference { place, .. }
+        | Rvalue::RawPointer { place, .. }
+        | Rvalue::Discriminant(place)
+        | Rvalue::CopyForDeref(place)
+        | Rvalue::Reborrow { place, .. } => mir_place_uses_local(place, target),
+        Rvalue::Binary { left, right, .. } => {
+            mir_operand_uses_local(left, target) || mir_operand_uses_local(right, target)
+        }
+        Rvalue::Aggregate { operands, .. } => {
+            operands.iter().any(|op| mir_operand_uses_local(op, target))
+        }
+    }
+}
+
+fn mir_block_mentions_local(
+    block: &mires_object::jir::semantic::BasicBlock,
+    target: LocalId,
+) -> bool {
+    for stmt in &block.statements {
+        let hit = match &stmt.kind {
+            StatementKind::Assign { destination, value } => {
+                mir_place_uses_local(destination, target) || mir_rvalue_uses_local(value, target)
+            }
+            StatementKind::SetDiscriminant { place, .. } => mir_place_uses_local(place, target),
+            StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => *l == target,
+            StatementKind::Assume(op) => mir_operand_uses_local(op, target),
+            StatementKind::CopyNonOverlapping {
+                source,
+                destination,
+                count,
+            } => {
+                mir_operand_uses_local(source, target)
+                    || mir_operand_uses_local(destination, target)
+                    || mir_operand_uses_local(count, target)
+            }
+            StatementKind::Nop => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    match &block.terminator {
+        Terminator::Switch { discriminant, .. } => mir_operand_uses_local(discriminant, target),
+        Terminator::Call(call) => {
+            let callee_hit = match &call.callee {
+                Callee::Indirect { function, .. } => mir_operand_uses_local(function, target),
+                Callee::Direct(_)
+                | Callee::Foreign { .. }
+                | Callee::Intrinsic { .. }
+                | Callee::Virtual { .. }
+                | Callee::Runtime { .. }
+                | Callee::Nop => false,
+            };
+            callee_hit
+                || mir_place_uses_local(&call.destination, target)
+                || call
+                    .arguments
+                    .iter()
+                    .any(|a| mir_operand_uses_local(a, target))
+        }
+        Terminator::Drop { place, .. } => mir_place_uses_local(place, target),
+        Terminator::Assert { condition, .. } => mir_operand_uses_local(condition, target),
+        Terminator::Goto(_)
+        | Terminator::Return
+        | Terminator::Unreachable
+        | Terminator::UnwindResume
+        | Terminator::UnwindTerminate(_)
+        | Terminator::FalseEdge { .. }
+        | Terminator::FalseUnwind { .. } => false,
+    }
+}
+
+/// Returns `Some(is_removal_witness)` when `call` is a trusted `mires-std`/`core`/`alloc` helper
+/// that can appear inside an inlined `HashMap::remove_dense_entry_at`, or `None` for any user,
+/// closure, host, indirect, or unknown call.
+fn is_trusted_inlined_remove_call(
+    call: &Call,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Option<bool> {
+    match call.semantic {
+        CallSemantic::Standard(StandardOperation::VecSwapRemove) => return Some(true),
+        CallSemantic::Standard(
+            StandardOperation::VecLen
+            | StandardOperation::VecIsEmpty
+            | StandardOperation::VecAsSlice
+            | StandardOperation::NativeVecAsSlice
+            | StandardOperation::VecAsMutSlice
+            | StandardOperation::NativeVecAsMutSlice
+            | StandardOperation::VecIndex
+            | StandardOperation::VecIndexMut,
+        ) => return Some(false),
+        CallSemantic::Host(_) | CallSemantic::GlobalAllocator | CallSemantic::RawParts => {
+            return None;
+        }
+        CallSemantic::Standard(_) | CallSemantic::Ordinary => {}
+    }
+    let (link_str, path) = retain_call_origin_path(call, interns, table)?;
+    if path.contains("{{closure")
+        || path.contains("::call_mut")
+        || path.contains("::call_once")
+        || path.contains("::call>")
+    {
+        return None;
+    }
+    if path.contains("remove_dense_entry_at")
+        || link_str.contains("remove_dense_entry_at")
+        || ((path.contains("collections::hash_map::") || path.contains("collections::hash_set::"))
+            && path.contains("::remove_at"))
+        || ((path.contains("vec::Vec") || path.contains("alloc::vec::"))
+            && path.ends_with("::swap_remove"))
+    {
+        return Some(true);
+    }
+    if path.contains("find_slot_for_entry")
+        || link_str.contains("find_slot_for_entry")
+        || path.contains("ctrl_tag")
+    {
+        return Some(false);
+    }
+    if path.starts_with("<[")
+        && (path.contains(" as core::ops::index::Index<")
+            || path.contains(" as core::ops::index::IndexMut<"))
+    {
+        return Some(false);
+    }
+    let is_std_crate = path.starts_with("core::")
+        || path.starts_with("<core::")
+        || path.starts_with("alloc::")
+        || path.starts_with("<alloc::")
+        || path.starts_with("std::")
+        || path.starts_with("<std::")
+        || path.starts_with("mires_std::")
+        || path.starts_with("<mires_std::");
+    if is_std_crate
+        && (path.contains("vec::Vec")
+            || path.contains("slice::")
+            || path.contains("SliceIndex")
+            || path.contains("ops::range::")
+            || path.contains("ops::index::")
+            || path.contains("ops::deref::")
+            || path.contains("iter::range::")
+            || path.contains("mem::drop")
+            || path.contains("panicking::")
+            || path.contains("hint::")
+            || path.contains("ptr::"))
+    {
+        return Some(false);
+    }
+    None
+}
+
 #[expect(
-    clippy::too_many_lines,
-    reason = "single-pass MIR verification of inlined HashMap/HashSet::retain loop skeleton and predicate CFG"
+    clippy::too_many_arguments,
+    reason = "bounded DFS collects the unique non-keep target block of an inlined retain predicate CFG"
 )]
-fn extract_inlined_retain_key_pred(
+fn find_inlined_remove_bb_rec(
+    body: &FnBody,
+    types: &TypeTable,
+    interns: &Interns,
+    bb: BlockId,
+    mut env: BTreeMap<LocalId, MirRetainVal>,
+    key_peeled: TypeId,
+    idx_local: LocalId,
+    keep_bb: BlockId,
+    depth: u8,
+    visiting: &mut BTreeSet<BlockId>,
+    cand_removes: &mut BTreeSet<BlockId>,
+) -> bool {
+    if bb == keep_bb {
+        return true;
+    }
+    if depth == 0 || !visiting.insert(bb) {
+        return false;
+    }
+    let Some(block) = body.blocks.get(bb) else {
+        visiting.remove(&bb);
+        return false;
+    };
+    if block.cleanup {
+        visiting.remove(&bb);
+        return false;
+    }
+    if !step_mir_retain_block_stmts(
+        block,
+        &mut env,
+        types,
+        interns,
+        body,
+        key_peeled,
+        Some(idx_local),
+        false,
+    ) {
+        cand_removes.insert(bb);
+        visiting.remove(&bb);
+        return true;
+    }
+    let ok = match &block.terminator {
+        Terminator::Goto(next) => find_inlined_remove_bb_rec(
+            body,
+            types,
+            interns,
+            *next,
+            env,
+            key_peeled,
+            idx_local,
+            keep_bb,
+            depth - 1,
+            visiting,
+            cand_removes,
+        ),
+        Terminator::Switch {
+            discriminant,
+            targets,
+            otherwise,
+        } if targets.len() == 1 && targets[0].0 == 0 => {
+            let cond_is_bool = eval_mir_operand_for_retain(
+                discriminant,
+                &env,
+                types,
+                interns,
+                body,
+                key_peeled,
+                Some(idx_local),
+            )
+            .is_some_and(|v| {
+                matches!(
+                    v,
+                    MirRetainVal::Expr { ty, .. }
+                        if types.get(types.peeled(ty)).map(|d| &d.kind) == Some(&TypeKind::Bool)
+                )
+            });
+            if !cond_is_bool {
+                cand_removes.insert(bb);
+                true
+            } else {
+                find_inlined_remove_bb_rec(
+                    body,
+                    types,
+                    interns,
+                    *otherwise,
+                    env.clone(),
+                    key_peeled,
+                    idx_local,
+                    keep_bb,
+                    depth - 1,
+                    visiting,
+                    cand_removes,
+                ) && find_inlined_remove_bb_rec(
+                    body,
+                    types,
+                    interns,
+                    targets[0].1,
+                    env,
+                    key_peeled,
+                    idx_local,
+                    keep_bb,
+                    depth - 1,
+                    visiting,
+                    cand_removes,
+                )
+            }
+        }
+        Terminator::Switch { .. }
+        | Terminator::Call(_)
+        | Terminator::Drop { .. }
+        | Terminator::Assert { .. }
+        | Terminator::Return
+        | Terminator::Unreachable
+        | Terminator::UnwindResume
+        | Terminator::UnwindTerminate(_)
+        | Terminator::FalseEdge { .. }
+        | Terminator::FalseUnwind { .. } => {
+            cand_removes.insert(bb);
+            true
+        }
+    };
+    visiting.remove(&bb);
+    ok
+}
+
+/// Verifies that every non-cleanup block reachable from `remove_bb` before returning to `loop_hdr`
+/// belongs strictly to an inlined `HashMap::remove_dense_entry_at` (never touches `f`/`LocalId(2)`,
+/// never returns, calls only trusted stdlib dense-table removal helpers, and witnesses at least one
+/// `remove_dense_entry_at` / `remove_at` / `Vec::swap_remove` call).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies isolated removal subgraph against loop header, exit, keep, and body-start boundaries"
+)]
+fn verify_inlined_remove_region(
     body: &FnBody,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
-    k_peeled: TypeId,
-    f_ty: TypeId,
-) -> Option<InlinedRetainExpr> {
-    let types = &interns.types;
-    if !is_scalar_inline_retain_ty(types, k_peeled) {
-        return None;
-    }
-    if body.blocks.len() < 5 || body.blocks.len() > 48 {
-        return None;
-    }
+    remove_bb: BlockId,
+    loop_hdr: BlockId,
+    exit_bb: BlockId,
+    keep_bb: BlockId,
+    body_start: BlockId,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(remove_bb);
+    queue.push_back(remove_bb);
+    let mut reached_hdr = false;
+    let mut saw_witness = false;
 
-    // 1. Identify `remove_bb` (unique non-cleanup block calling `remove_dense_entry_at(self, i)`
-    //    and returning to `loop_hdr`) and loop index local `idx_local`.
-    let mut remove_info: Option<(BlockId, BlockId, LocalId)> = None;
-    for (bb_id, block) in body.blocks.iter_enumerated() {
+    while let Some(bb) = queue.pop_front() {
+        if bb == BlockId(0)
+            || bb == loop_hdr
+            || bb == exit_bb
+            || bb == keep_bb
+            || bb == body_start
+            || visited.len() > 64
+        {
+            return false;
+        }
+        let Some(block) = body.blocks.get(bb) else {
+            return false;
+        };
         if block.cleanup {
             continue;
         }
-        let Terminator::Call(call) = &block.terminator else {
-            continue;
-        };
-        let Callee::Direct(callee_ref) = &call.callee else {
-            continue;
-        };
-        let Some(link_str) = interns.str(callee_ref.link_name) else {
-            continue;
-        };
-        let is_remove_dense = table
-            .get(link_str)
-            .and_then(|it| {
-                it.jir
-                    .interns()
-                    .map(|ci| semantic_ops::item_origin_info(it, ci).1)
-            })
-            .is_some_and(|p| p.contains("remove_dense_entry_at"))
-            || link_str.contains("remove_dense_entry_at");
-        if !is_remove_dense {
-            continue;
+        if mir_block_mentions_local(block, LocalId(2)) {
+            return false;
         }
-        let next_hdr = call.target?;
-        if call.arguments.len() != 2 {
-            return None;
-        }
-        let (OperandKind::Copy(idx_place) | OperandKind::Move(idx_place)) = &call.arguments[1].kind
-        else {
-            return None;
-        };
-        if !idx_place.projection.is_empty() {
-            return None;
-        }
-        // Only allow pure reborrows of `LocalId(1)` (`&mut *self`) and storage markers in `remove_bb`.
-        for stmt in &block.statements {
-            match &stmt.kind {
-                StatementKind::StorageLive(_)
-                | StatementKind::StorageDead(_)
-                | StatementKind::Nop => {}
-                StatementKind::Assign {
-                    destination,
-                    value:
-                        Rvalue::Reference {
-                            kind: BorrowKind::Mutable | BorrowKind::TwoPhase,
-                            place,
-                        }
-                        | Rvalue::Use(Operand {
-                            kind: OperandKind::Copy(place) | OperandKind::Move(place),
-                            ..
-                        }),
-                } if destination.projection.is_empty() && place.local == LocalId(1) => {}
-                StatementKind::Assign { .. }
-                | StatementKind::SetDiscriminant { .. }
-                | StatementKind::Assume(_)
-                | StatementKind::CopyNonOverlapping { .. } => return None,
+        let mut push_next = |next: BlockId, reached: &mut bool| {
+            if next == loop_hdr {
+                *reached = true;
+            } else if visited.insert(next) {
+                queue.push_back(next);
             }
-        }
-        if remove_info.is_some() {
-            return None;
-        }
-        remove_info = Some((bb_id, next_hdr, idx_place.local));
-    }
-    let (remove_bb, loop_hdr, idx_local) = remove_info?;
-
-    // 2. Verify `bb0` initializes `idx_local = 0` and jumps to `loop_hdr`, capturing any simple
-    //    `Copy`/`Move` aliases of closure arg `LocalId(2)` hoisted into `bb0`.
-    let mut base_env = BTreeMap::new();
-    base_env.insert(
-        LocalId(2),
-        MirRetainVal::Expr {
-            expr: InlinedRetainExpr::ClosureArg,
-            ty: f_ty,
-        },
-    );
-    let bb0 = body.blocks.get(BlockId(0))?;
-    let mut saw_idx_zero = false;
-    for stmt in &bb0.statements {
-        match &stmt.kind {
-            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
-            StatementKind::Assign { destination, value } if destination.projection.is_empty() => {
-                if destination.local == idx_local {
-                    if let Rvalue::Use(Operand {
-                        kind: OperandKind::Constant(c),
-                        ..
-                    }) = value
-                    {
-                        if matches!(
-                            c,
-                            Constant::Scalar { bits: 0, .. }
-                                | Constant::Memory(ConstTree::Scalar { bits: 0, .. })
-                        ) {
-                            saw_idx_zero = true;
-                            base_env.insert(idx_local, MirRetainVal::LoopIdx);
-                            continue;
-                        }
-                    }
-                    return None;
-                }
-                match value {
-                    Rvalue::Use(op) => {
-                        let v = eval_mir_operand_for_retain(
-                            op,
-                            &base_env,
-                            types,
-                            interns,
-                            body,
-                            k_peeled,
-                            Some(idx_local),
-                        )?;
-                        base_env.insert(destination.local, v);
-                    }
-                    Rvalue::Reference {
-                        kind:
-                            BorrowKind::Shared
-                            | BorrowKind::FakeShallow
-                            | BorrowKind::FakeDeep
-                            | BorrowKind::Mutable
-                            | BorrowKind::TwoPhase,
-                        place,
-                    } => {
-                        let Some(MirRetainVal::Expr { expr, ty }) = eval_mir_place_for_retain(
-                            place,
-                            &base_env,
-                            types,
-                            interns,
-                            body,
-                            k_peeled,
-                            Some(idx_local),
-                        ) else {
-                            return None;
-                        };
-                        base_env.insert(
-                            destination.local,
-                            MirRetainVal::RefTo {
-                                expr,
-                                pointee_ty: ty,
-                            },
-                        );
-                    }
-                    Rvalue::Repeat { .. }
-                    | Rvalue::Reference { .. }
-                    | Rvalue::RawPointer { .. }
-                    | Rvalue::Cast { .. }
-                    | Rvalue::Binary { .. }
-                    | Rvalue::Unary { .. }
-                    | Rvalue::Discriminant(_)
-                    | Rvalue::Aggregate { .. }
-                    | Rvalue::CopyForDeref(_)
-                    | Rvalue::WrapUnsafeBinder(_)
-                    | Rvalue::Reborrow { .. } => return None,
-                }
-            }
-            StatementKind::Assign { .. }
-            | StatementKind::SetDiscriminant { .. }
-            | StatementKind::Assume(_)
-            | StatementKind::CopyNonOverlapping { .. } => return None,
-        }
-    }
-    if !saw_idx_zero || bb0.terminator != Terminator::Goto(loop_hdr) {
-        return None;
-    }
-
-    // 3. Verify `loop_hdr` checks `idx_local < self.keys.len()` (stepping past optional
-    //    `VecLen`/`NativeVecLen` call block) and switches to `exit_bb` (`Return`) vs `body_start`.
-    let mut hdr_bb = loop_hdr;
-    let mut hdr_seen = BTreeSet::new();
-    let (exit_bb, body_start) = loop {
-        if !hdr_seen.insert(hdr_bb) || hdr_seen.len() > 4 {
-            return None;
-        }
-        let hb = body.blocks.get(hdr_bb)?;
-        if hb.cleanup {
-            return None;
-        }
-        match &hb.terminator {
-            Terminator::Call(call)
-                if matches!(
-                    call.semantic,
-                    CallSemantic::Standard(StandardOperation::VecLen)
-                ) =>
-            {
-                hdr_bb = call.target?;
-            }
-            Terminator::Goto(next) => {
-                hdr_bb = *next;
-            }
+        };
+        match &block.terminator {
+            Terminator::Return => return false,
+            Terminator::Goto(t) => push_next(*t, &mut reached_hdr),
             Terminator::Switch {
-                targets: hdr_targets,
-                otherwise,
-                ..
-            } if hdr_targets.len() == 1 && hdr_targets[0].0 == 0 => {
-                break (hdr_targets[0].1, *otherwise);
+                targets, otherwise, ..
+            } => {
+                for &(_, t) in targets {
+                    push_next(t, &mut reached_hdr);
+                }
+                push_next(*otherwise, &mut reached_hdr);
             }
-            Terminator::Switch { .. }
-            | Terminator::Return
-            | Terminator::Unreachable
-            | Terminator::Call(_)
-            | Terminator::Drop { .. }
-            | Terminator::Assert { .. }
-            | Terminator::UnwindResume
-            | Terminator::UnwindTerminate(_)
-            | Terminator::FalseEdge { .. }
-            | Terminator::FalseUnwind { .. } => return None,
-        }
-    };
-    // Verify `exit_bb` only performs storage cleanup / drops of `LocalId(2)` (or pure `Return`).
-    let mut cur_exit = exit_bb;
-    for _ in 0..4 {
-        let eb = body.blocks.get(cur_exit)?;
-        if eb.cleanup {
-            return None;
-        }
-        for stmt in &eb.statements {
-            if !matches!(
-                stmt.kind,
-                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop
-            ) {
-                return None;
+            Terminator::Assert { target, .. } => push_next(*target, &mut reached_hdr),
+            Terminator::Drop { place, target, .. } => {
+                if place.local == LocalId(1) || place.local == LocalId(2) {
+                    return false;
+                }
+                push_next(*target, &mut reached_hdr);
             }
-        }
-        match &eb.terminator {
-            Terminator::Return => break,
-            Terminator::Goto(next) => cur_exit = *next,
-            Terminator::Drop {
-                place,
-                target,
-                glue: DropGlue::None | DropGlue::Direct(_),
-                ..
-            } if place.local == LocalId(2) && place.projection.is_empty() => {
-                cur_exit = *target;
+            Terminator::Call(call) => {
+                let Some(is_witness) = is_trusted_inlined_remove_call(call, interns, table) else {
+                    return false;
+                };
+                saw_witness |= is_witness;
+                if let Some(t) = call.target {
+                    push_next(t, &mut reached_hdr);
+                }
             }
-            Terminator::Switch { .. }
-            | Terminator::Unreachable
-            | Terminator::Call(_)
-            | Terminator::Drop { .. }
-            | Terminator::Assert { .. }
-            | Terminator::UnwindResume
-            | Terminator::UnwindTerminate(_)
-            | Terminator::FalseEdge { .. }
-            | Terminator::FalseUnwind { .. } => return None,
+            Terminator::Unreachable | Terminator::UnwindResume | Terminator::UnwindTerminate(_) => {
+            }
+            Terminator::FalseEdge { real, .. } | Terminator::FalseUnwind { real, .. } => {
+                push_next(*real, &mut reached_hdr);
+            }
         }
     }
-    if body.blocks.get(cur_exit)?.terminator != Terminator::Return {
-        return None;
-    }
+    reached_hdr && saw_witness
+}
 
-    // 4. Identify `keep_bb`: the unique non-cleanup block that computes `idx_local += 1` (with
-    //    optional overflow assert) and jumps back to `loop_hdr`.
+fn find_keep_bb_for_idx(body: &FnBody, loop_hdr: BlockId, idx_local: LocalId) -> Option<BlockId> {
     let mut keep_bb = None;
     for (bb_id, block) in body.blocks.iter_enumerated() {
-        if block.cleanup || bb_id == BlockId(0) || bb_id == loop_hdr || bb_id == remove_bb {
+        if block.cleanup || bb_id == BlockId(0) || bb_id == loop_hdr {
             continue;
         }
         let mut updates_idx_by_one = false;
@@ -5991,11 +6283,331 @@ fn extract_inlined_retain_key_pred(
             keep_bb = Some(bb_id);
         }
     }
-    let keep_bb = keep_bb?;
+    keep_bb
+}
 
-    // 5. Walk the linear loop-body prefix from `body_start` across `NativeVecAsSlice` / `VecAsSlice`
-    //    / `VecIndex` (binding `KeysSlice` or `&K`), `NativeVecAsMutSlice` / `VecAsMutSlice` /
-    //    `VecIndexMut` (binding `ValsSlice` / `DeadValRef`), and their `BoundsCheck` asserts until
+/// Verifies a rustc-inlined `HashMap::retain` / `HashSet::retain` MIR body whose predicate was
+/// inlined away (leaving no `Terminator::Call` to `FnMut::call_mut`) and extracts the exact pure
+/// scalar key predicate expression.
+///
+/// Fails closed (`None`) unless the body strictly matches `mires-std`'s dense retain loop skeleton
+/// (`i = 0; while i < keys.len() { if pure_key_pred(keys[i], f) { i += 1; } else {
+/// remove_dense_entry_at(self, i); } }`, whether or not `remove_dense_entry_at`/`find_slot_for_entry`/
+/// `remove_at` were also inlined) with zero mutations of `f` or `vals` and zero arbitrary calls or
+/// side effects.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass MIR verification of inlined HashMap/HashSet::retain loop skeleton and predicate CFG"
+)]
+fn extract_inlined_retain_key_pred(
+    body: &FnBody,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    k_peeled: TypeId,
+    f_ty: TypeId,
+) -> Option<InlinedRetainExpr> {
+    let types = &interns.types;
+    if !is_scalar_inline_retain_ty(types, k_peeled) {
+        return None;
+    }
+    if body.blocks.len() < 5 || body.blocks.len() > 128 {
+        return None;
+    }
+
+    // 1. Identify `loop_hdr`, candidate `idx_local`s initialized to 0 in `bb0`, and unique
+    //    `(idx_local, keep_bb)` where `keep_bb` increments `idx_local += 1` back to `loop_hdr`.
+    let bb0 = body.blocks.get(BlockId(0))?;
+    let Terminator::Goto(loop_hdr) = bb0.terminator else {
+        return None;
+    };
+    let mut direct_remove_bb: Option<(BlockId, LocalId)> = None;
+    let mut direct_remove_ambiguous = false;
+    for (bb_id, block) in body.blocks.iter_enumerated() {
+        if block.cleanup {
+            continue;
+        }
+        let Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        let Some((link_str, origin)) = retain_call_origin_path(call, interns, table) else {
+            continue;
+        };
+        let is_remove_dense =
+            origin.contains("remove_dense_entry_at") || link_str.contains("remove_dense_entry_at");
+        if !is_remove_dense {
+            continue;
+        }
+        if call.target != Some(loop_hdr) || call.arguments.len() != 2 {
+            return None;
+        }
+        let (OperandKind::Copy(idx_place) | OperandKind::Move(idx_place)) = &call.arguments[1].kind
+        else {
+            return None;
+        };
+        if !idx_place.projection.is_empty() {
+            return None;
+        }
+        let only_self_reborrow = block.statements.iter().all(|stmt| match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {
+                true
+            }
+            StatementKind::Assign {
+                destination,
+                value:
+                    Rvalue::Reference {
+                        kind: BorrowKind::Mutable | BorrowKind::TwoPhase,
+                        place,
+                    }
+                    | Rvalue::Use(Operand {
+                        kind: OperandKind::Copy(place) | OperandKind::Move(place),
+                        ..
+                    }),
+            } if destination.projection.is_empty() && place.local == LocalId(1) => true,
+            StatementKind::Assign { .. }
+            | StatementKind::SetDiscriminant { .. }
+            | StatementKind::Assume(_)
+            | StatementKind::CopyNonOverlapping { .. } => false,
+        });
+        if !only_self_reborrow {
+            return None;
+        }
+        if direct_remove_bb.is_some() {
+            direct_remove_ambiguous = true;
+            break;
+        }
+        direct_remove_bb = Some((bb_id, idx_place.local));
+    }
+    if direct_remove_ambiguous {
+        return None;
+    }
+
+    let (idx_local, keep_bb) = if let Some((_, idx_l)) = direct_remove_bb {
+        (idx_l, find_keep_bb_for_idx(body, loop_hdr, idx_l)?)
+    } else {
+        let mut zero_locals = BTreeSet::new();
+        for stmt in &bb0.statements {
+            if let StatementKind::Assign {
+                destination,
+                value:
+                    Rvalue::Use(Operand {
+                        kind: OperandKind::Constant(c),
+                        ..
+                    }),
+            } = &stmt.kind
+            {
+                if destination.projection.is_empty()
+                    && matches!(
+                        c,
+                        Constant::Scalar { bits: 0, .. }
+                            | Constant::Memory(ConstTree::Scalar { bits: 0, .. })
+                    )
+                {
+                    zero_locals.insert(destination.local);
+                }
+            }
+        }
+        let mut found: Option<(LocalId, BlockId)> = None;
+        for cand_idx in zero_locals {
+            if let Some(kbb) = find_keep_bb_for_idx(body, loop_hdr, cand_idx) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((cand_idx, kbb));
+            }
+        }
+        found?
+    };
+
+    // 2. Verify `bb0` initializes `idx_local = 0` and captures only pure aliases/borrows of
+    //    closure arg `LocalId(2)` hoisted into `bb0`.
+    let mut base_env = BTreeMap::new();
+    base_env.insert(
+        LocalId(2),
+        MirRetainVal::Expr {
+            expr: InlinedRetainExpr::ClosureArg,
+            ty: f_ty,
+        },
+    );
+    let mut saw_idx_zero = false;
+    for stmt in &bb0.statements {
+        match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            StatementKind::Assign { destination, value } if destination.projection.is_empty() => {
+                if destination.local == idx_local {
+                    if let Rvalue::Use(Operand {
+                        kind: OperandKind::Constant(c),
+                        ..
+                    }) = value
+                    {
+                        if matches!(
+                            c,
+                            Constant::Scalar { bits: 0, .. }
+                                | Constant::Memory(ConstTree::Scalar { bits: 0, .. })
+                        ) {
+                            saw_idx_zero = true;
+                            base_env.insert(idx_local, MirRetainVal::LoopIdx);
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                match value {
+                    Rvalue::Use(op) => {
+                        let v = eval_mir_operand_for_retain(
+                            op,
+                            &base_env,
+                            types,
+                            interns,
+                            body,
+                            k_peeled,
+                            Some(idx_local),
+                        )?;
+                        base_env.insert(destination.local, v);
+                    }
+                    Rvalue::CopyForDeref(place) => {
+                        let v = eval_mir_place_for_retain(
+                            place,
+                            &base_env,
+                            types,
+                            interns,
+                            body,
+                            k_peeled,
+                            Some(idx_local),
+                        )?;
+                        base_env.insert(destination.local, v);
+                    }
+                    Rvalue::Reference {
+                        kind:
+                            BorrowKind::Shared
+                            | BorrowKind::FakeShallow
+                            | BorrowKind::FakeDeep
+                            | BorrowKind::Mutable
+                            | BorrowKind::TwoPhase,
+                        place,
+                    } => {
+                        let Some(MirRetainVal::Expr { expr, ty }) = eval_mir_place_for_retain(
+                            place,
+                            &base_env,
+                            types,
+                            interns,
+                            body,
+                            k_peeled,
+                            Some(idx_local),
+                        ) else {
+                            return None;
+                        };
+                        base_env.insert(
+                            destination.local,
+                            MirRetainVal::RefTo {
+                                expr,
+                                pointee_ty: ty,
+                            },
+                        );
+                    }
+                    Rvalue::Repeat { .. }
+                    | Rvalue::Reference { .. }
+                    | Rvalue::RawPointer { .. }
+                    | Rvalue::Cast { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::Aggregate { .. }
+                    | Rvalue::WrapUnsafeBinder(_)
+                    | Rvalue::Reborrow { .. } => return None,
+                }
+            }
+            StatementKind::Assign { .. }
+            | StatementKind::SetDiscriminant { .. }
+            | StatementKind::Assume(_)
+            | StatementKind::CopyNonOverlapping { .. } => return None,
+        }
+    }
+    if !saw_idx_zero {
+        return None;
+    }
+
+    // 3. Verify `loop_hdr` checks `idx_local < self.keys.len()` (stepping past optional
+    //    `VecLen` call block) and switches to `exit_bb` (`Return`) vs `body_start`.
+    let mut hdr_bb = loop_hdr;
+    let mut hdr_seen = BTreeSet::new();
+    let (exit_bb, body_start) = loop {
+        if !hdr_seen.insert(hdr_bb) || hdr_seen.len() > 4 {
+            return None;
+        }
+        let hb = body.blocks.get(hdr_bb)?;
+        if hb.cleanup {
+            return None;
+        }
+        match &hb.terminator {
+            Terminator::Call(call) if is_std_vec_len_call(call, interns, table) => {
+                hdr_bb = call.target?;
+            }
+            Terminator::Goto(next) => {
+                hdr_bb = *next;
+            }
+            Terminator::Switch {
+                targets: hdr_targets,
+                otherwise,
+                ..
+            } if hdr_targets.len() == 1 && hdr_targets[0].0 == 0 => {
+                break (hdr_targets[0].1, *otherwise);
+            }
+            Terminator::Switch { .. }
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::Call(_)
+            | Terminator::Drop { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => return None,
+        }
+    };
+    // Verify `exit_bb` only performs storage cleanup / drops of `LocalId(2)` (or pure `Return`).
+    let mut cur_exit = exit_bb;
+    for _ in 0..4 {
+        let eb = body.blocks.get(cur_exit)?;
+        if eb.cleanup {
+            return None;
+        }
+        for stmt in &eb.statements {
+            if !matches!(
+                stmt.kind,
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop
+            ) {
+                return None;
+            }
+        }
+        match &eb.terminator {
+            Terminator::Return => break,
+            Terminator::Goto(next) => cur_exit = *next,
+            Terminator::Drop {
+                place,
+                target,
+                glue: DropGlue::None | DropGlue::Direct(_),
+                ..
+            } if place.local == LocalId(2) && place.projection.is_empty() => {
+                cur_exit = *target;
+            }
+            Terminator::Switch { .. }
+            | Terminator::Unreachable
+            | Terminator::Call(_)
+            | Terminator::Drop { .. }
+            | Terminator::Assert { .. }
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => return None,
+        }
+    }
+    if body.blocks.get(cur_exit)?.terminator != Terminator::Return {
+        return None;
+    }
+
+    // 4. Walk the linear loop-body prefix from `body_start` across `VecAsSlice` / `VecIndex` /
+    //    `SliceIndex` (binding `KeysSlice` or `&K`), `VecAsMutSlice` / `VecIndexMut` /
+    //    `SliceIndexMut` (binding `ValsSlice` / `DeadValRef`), and `BoundsCheck` asserts until
     //    we reach the predicate block.
     let mut env = base_env;
     let mut cur_bb = body_start;
@@ -6024,10 +6636,9 @@ fn extract_inlined_retain_key_pred(
                     return None;
                 }
                 let next_bb = call.target?;
-                match call.semantic {
-                    CallSemantic::Standard(
-                        StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice,
-                    ) => {
+                let prefix_kind = classify_retain_prefix_call(call, interns, table)?;
+                match prefix_kind {
+                    RetainPrefixCall::VecAsSlice => {
                         let dest = &call.destination;
                         if !dest.projection.is_empty() {
                             return None;
@@ -6046,7 +6657,7 @@ fn extract_inlined_retain_key_pred(
                             saw_keys_slice = true;
                         }
                     }
-                    CallSemantic::Standard(StandardOperation::VecIndex) => {
+                    RetainPrefixCall::VecIndex => {
                         let dest = &call.destination;
                         if !dest.projection.is_empty() || call.arguments.len() != 2 {
                             return None;
@@ -6078,25 +6689,59 @@ fn extract_inlined_retain_key_pred(
                         );
                         saw_keys_slice = true;
                     }
-                    CallSemantic::Standard(
-                        StandardOperation::NativeVecAsMutSlice | StandardOperation::VecAsMutSlice,
-                    ) => {
+                    RetainPrefixCall::SliceIndex => {
+                        let dest = &call.destination;
+                        if !dest.projection.is_empty() || call.arguments.len() != 2 {
+                            return None;
+                        }
+                        let (OperandKind::Copy(ip) | OperandKind::Move(ip)) =
+                            &call.arguments[0].kind
+                        else {
+                            return None;
+                        };
+                        let (OperandKind::Copy(sp) | OperandKind::Move(sp)) =
+                            &call.arguments[1].kind
+                        else {
+                            return None;
+                        };
+                        if ip.local != idx_local
+                            || !ip.projection.is_empty()
+                            || !sp.projection.is_empty()
+                            || !matches!(env.get(&sp.local), Some(MirRetainVal::KeysSlice))
+                        {
+                            return None;
+                        }
+                        let TypeKind::Reference {
+                            pointee,
+                            mutable: false,
+                        } = types.get(types.peeled(dest.ty))?.kind
+                        else {
+                            return None;
+                        };
+                        if types.peeled(pointee) != k_peeled {
+                            return None;
+                        }
+                        env.insert(
+                            dest.local,
+                            MirRetainVal::RefTo {
+                                expr: InlinedRetainExpr::Key,
+                                pointee_ty: pointee,
+                            },
+                        );
+                        saw_keys_slice = true;
+                    }
+                    RetainPrefixCall::VecAsMutSlice => {
                         let dest = &call.destination;
                         if dest.projection.is_empty() {
                             env.insert(dest.local, MirRetainVal::ValsSlice);
                         }
                     }
-                    CallSemantic::Standard(StandardOperation::VecIndexMut) => {
+                    RetainPrefixCall::VecIndexMut | RetainPrefixCall::SliceIndexMut => {
                         let dest = &call.destination;
                         if dest.projection.is_empty() {
                             env.insert(dest.local, MirRetainVal::DeadValRef);
                         }
                     }
-                    CallSemantic::Ordinary
-                    | CallSemantic::GlobalAllocator
-                    | CallSemantic::RawParts
-                    | CallSemantic::Host(_)
-                    | CallSemantic::Standard(_) => return None,
                 }
                 cur_bb = next_bb;
             }
@@ -6134,6 +6779,38 @@ fn extract_inlined_retain_key_pred(
     if !saw_keys_slice {
         return None;
     }
+
+    // 5. Identify and verify `remove_bb` (either direct `remove_dense_entry_at` or an isolated
+    //    inlined `remove_dense_entry_at` / `find_slot_for_entry` / `remove_at` region).
+    let remove_bb = if let Some((rbb, _)) = direct_remove_bb {
+        rbb
+    } else {
+        let mut visiting = BTreeSet::new();
+        let mut cand_removes = BTreeSet::new();
+        if !find_inlined_remove_bb_rec(
+            body,
+            types,
+            interns,
+            cur_bb,
+            env.clone(),
+            k_peeled,
+            idx_local,
+            keep_bb,
+            12,
+            &mut visiting,
+            &mut cand_removes,
+        ) || cand_removes.len() != 1
+        {
+            return None;
+        }
+        let rbb = *cand_removes.iter().next()?;
+        if !verify_inlined_remove_region(
+            body, interns, table, rbb, loop_hdr, exit_bb, keep_bb, body_start,
+        ) {
+            return None;
+        }
+        rbb
+    };
 
     // 6. Evaluate the pure acyclic predicate CFG from `cur_bb` into `(keep_bb, remove_bb)`.
     let mut visited = BTreeSet::new();
@@ -6523,9 +7200,10 @@ fn decode_retain_scalar_key(
             raw_k
         }
         TypeKind::Adt { .. }
-            if k_desc.boundary_kind() == BoundaryKind::JsString
+            if (k_desc.boundary_kind() == BoundaryKind::JsString
                 && !k_desc.js.is_indirect
-                && !k_desc.layout.has_own_drop() =>
+                && !k_desc.layout.has_own_drop())
+                || map::is_fieldless_structural_eq_enum(types, k_desc) =>
         {
             raw_k
         }

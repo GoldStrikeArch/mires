@@ -3929,7 +3929,7 @@ fn find_cross_block_sinkable(
     const USED_OUTSIDE: u8 = 2;
     let mut use_flags: IndexVec<ValueId, u8> = IndexVec::from_elem(0, n_values);
     for (bb, block) in func.blocks.iter_enumerated() {
-        block.for_each_use(|v| {
+        let mut mark = |v: ValueId| {
             if let Some(&Some(def_bb)) = sinkable_def_bb.get(v) {
                 use_flags[v] |= if def_bb == bb {
                     USED_IN_DEF
@@ -3937,7 +3937,24 @@ fn find_cross_block_sinkable(
                     USED_OUTSIDE
                 };
             }
-        });
+        };
+        for op in &block.plain_ops {
+            if matches!(
+                &op.kind,
+                OpKind::Drop {
+                    root: Root::Value(_),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty()
+            ) {
+                continue;
+            }
+            op.kind.for_each_use(&mut mark);
+        }
+        if let Some(inv_op) = block.invoke_op() {
+            inv_op.kind.for_each_use(&mut mark);
+        }
+        block.term.for_each_use(&mut mark);
     }
     if !use_flags.as_slice().contains(&USED_OUTSIDE) {
         return None;
@@ -4984,6 +5001,23 @@ fn match_transparent_ptr_step(
             }
             Some((res, peel_steps, out_pointee))
         }
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: src,
+            from,
+            to,
+        } if *src == parent && is_pure_slot_ptr_transmute(table, *from, *to) == Some(false) => {
+            let from_pt = table.pointee(*from)?;
+            let to_pt = table.pointee(*to)?;
+            if from_pt != parent_pointee || to_pt != out_pointee {
+                return None;
+            }
+            let mut peel_steps = Vec::new();
+            if !append_transparent_peel_projs(table, from_pt, to_pt, &mut peel_steps) {
+                return None;
+            }
+            Some((res, peel_steps, out_pointee))
+        }
         _ => None,
     }
 }
@@ -4994,49 +5028,10 @@ enum RematLeafKind {
     RcDeref,
 }
 
-/// Whether `op` is a read-only `Call(StandardOperation::RcDeref, [ptr_val])` on a committed
-/// direct (`rcfree` / `!is_indirect`) `Rc`/`Arc` pointed to by an immutable `&Rc<T>` -> `&T`.
-fn is_readonly_direct_rc_deref(
-    func: &Func,
-    table: &TypeTable,
-    op: &Op,
-    ptr_val: ValueId,
-    ptr_pointee: TypeId,
-) -> bool {
-    let OpKind::Call {
-        semantic: CallSemantic::Standard(StandardOperation::RcDeref),
-        args,
-        ..
-    } = &op.kind
-    else {
-        return false;
-    };
-    if args.as_slice() != [ptr_val] || !is_direct_rc_field_ty(table, ptr_pointee) {
-        return false;
-    }
-    let Some(ptr_def) = func.values.get(ptr_val) else {
-        return false;
-    };
-    if !matches!(
-        peeled_desc(table, ptr_def.ty).map(|d| &d.kind),
-        Some(TypeKind::Reference { mutable: false, .. })
-    ) {
-        return false;
-    }
-    op.result.is_some_and(|res| {
-        func.values.get(res).is_some_and(|d| {
-            d.carrier == Carrier::Baseline
-                && matches!(
-                    peeled_desc(table, d.ty).map(|td| &td.kind),
-                    Some(TypeKind::Reference { mutable: false, .. })
-                )
-        })
-    })
-}
-
 /// Whether `op` is a read-only `Call(StandardOperation::RcDeref | NativeRcDeref, [ptr_val])` on
-/// an immutable `&Rc<T>` / `&Arc<T>` reference (either `rcfree` direct `RcDeref` or Tier-2
-/// `NativeRcDeref`), returning a baseline immutable reference `&T`.
+/// an immutable `&Rc<T>` / `&Arc<T>` reference (including link-time erased transparent wrappers
+/// around `Rc`/`Arc`, for both `rcfree` direct `RcDeref` and Tier-2 `NativeRcDeref`), returning a
+/// baseline immutable reference `&T`.
 fn is_readonly_rc_or_native_rc_deref(
     func: &Func,
     table: &TypeTable,
@@ -5046,7 +5041,9 @@ fn is_readonly_rc_or_native_rc_deref(
 ) -> bool {
     let OpKind::Call {
         semantic:
-            CallSemantic::Standard(StandardOperation::RcDeref | StandardOperation::NativeRcDeref),
+            CallSemantic::Standard(
+                std_op @ (StandardOperation::RcDeref | StandardOperation::NativeRcDeref),
+            ),
         args,
         ..
     } = &op.kind
@@ -5056,9 +5053,15 @@ fn is_readonly_rc_or_native_rc_deref(
     if args.as_slice() != [ptr_val] {
         return false;
     }
-    let Some(pt_desc) = table.get(ptr_pointee) else {
+    let Some(pt_desc) = peeled_desc(table, ptr_pointee) else {
         return false;
     };
+    // Legacy `RcDeref` only lowers zero-overhead when the `Rc`/`Arc` pointee is direct (`rcfree`).
+    // Indirect non-rcfree `Rc` must fail closed here; Tier-2 `NativeRcDeref` handles indirect
+    // `{ $rc, $wc, $v }` cells natively.
+    if *std_op == StandardOperation::RcDeref && pt_desc.js.is_indirect {
+        return false;
+    }
     if !pt_desc.layout.is_sized()
         || pt_desc.layout.is_zst()
         || pt_desc.boundary() != PinnedBoundary::None
@@ -5352,7 +5355,7 @@ fn rematerialize_non_escaping_view_derefs(
                     continue;
                 }
             }
-            if is_readonly_direct_rc_deref(func, table, u_op, v, v_pointee) {
+            if is_readonly_rc_or_native_rc_deref(func, table, u_op, v, v_pointee) {
                 direct_derefs.push(RematLeaf {
                     deref_bb: u_bb,
                     deref_oi: u_oi,
@@ -5411,7 +5414,7 @@ fn rematerialize_non_escaping_view_derefs(
                                         leaf_kind: RematLeafKind::Deref,
                                     });
                                 }
-                                _ if is_readonly_direct_rc_deref(
+                                _ if is_readonly_rc_or_native_rc_deref(
                                     func, table, w_op, cur_w, cur_pt,
                                 ) =>
                                 {
@@ -5604,7 +5607,13 @@ fn rematerialize_non_escaping_view_derefs(
             }
         }
 
-        if (selected_leaves.is_empty() && direct_dead_copies.is_empty())
+        let outside_noop_drops: Vec<(RBlockId, usize)> = direct_noop_drops
+            .into_iter()
+            .filter(|&(bb, _)| !cfg.doms.dominates(target_bb, bb))
+            .collect();
+        if (selected_leaves.is_empty()
+            && direct_dead_copies.is_empty()
+            && outside_noop_drops.is_empty())
             || selected_leaves.len() > 4
         {
             continue;
@@ -5627,7 +5636,11 @@ fn rematerialize_non_escaping_view_derefs(
                 break;
             }
         }
-        for &loc in selected_drops.iter().chain(direct_dead_copies.iter()) {
+        for &loc in selected_drops
+            .iter()
+            .chain(direct_dead_copies.iter())
+            .chain(outside_noop_drops.iter())
+        {
             if claimed_ops.contains(&loc) || !local_claim.insert(loc) {
                 clash = true;
                 break;
@@ -5672,7 +5685,11 @@ fn rematerialize_non_escaping_view_derefs(
                     root_ty,
                 });
         }
-        for (dr_bb, dr_oi) in selected_drops.into_iter().chain(direct_dead_copies) {
+        for (dr_bb, dr_oi) in selected_drops
+            .into_iter()
+            .chain(direct_dead_copies)
+            .chain(outside_noop_drops)
+        {
             per_block_edits
                 .entry(dr_bb)
                 .or_default()
@@ -9621,9 +9638,15 @@ fn rematerialize_non_escaping_slot_offsets(
                         Some((u_bb, u_oi))
                     })
                     .collect();
+                let outside_noop_drops: Vec<(RBlockId, usize)> = chain_noop_drops
+                    .into_iter()
+                    .chain(root_noop_drops)
+                    .filter(|&(bb, _)| !cfg.doms.dominates(target_bb, bb))
+                    .collect();
                 if (hot_uses.is_empty()
                     && chain_dead_copies.is_empty()
-                    && root_dead_copies.is_empty())
+                    && root_dead_copies.is_empty()
+                    && outside_noop_drops.is_empty())
                     || hot_uses.len() > MAX_HOT_SPLIT_USES
                 {
                     continue;
@@ -9638,7 +9661,11 @@ fn rematerialize_non_escaping_slot_offsets(
                         break;
                     }
                 }
-                for &(dc_bb, dc_oi) in chain_dead_copies.iter().chain(root_dead_copies.iter()) {
+                for &(dc_bb, dc_oi) in chain_dead_copies
+                    .iter()
+                    .chain(root_dead_copies.iter())
+                    .chain(outside_noop_drops.iter())
+                {
                     if claimed_ops.contains(&(dc_bb, dc_oi)) || !local_claim.insert((dc_bb, dc_oi))
                     {
                         clash = true;
@@ -9656,7 +9683,11 @@ fn rematerialize_non_escaping_slot_offsets(
                 }
 
                 claimed_ops.extend(local_claim);
-                for (dc_bb, dc_oi) in chain_dead_copies.into_iter().chain(root_dead_copies) {
+                for (dc_bb, dc_oi) in chain_dead_copies
+                    .into_iter()
+                    .chain(root_dead_copies)
+                    .chain(outside_noop_drops)
+                {
                     per_block_edits
                         .entry(dc_bb)
                         .or_default()
@@ -9961,13 +9992,15 @@ fn sink_pure_ops_checked(
     loop_members: &[BitSet<RBlockId>],
     is_sinkable: &BitSet<ValueId>,
 ) -> bool {
-    // Map each sinkable ValueId -> all blocks where it is used (ops, terminator, or edge args).
-    let mut use_bbs: IndexVec<ValueId, Vec<RBlockId>> =
-        IndexVec::from_elem(Vec::new(), func.values.len());
-    let mut used_in_unreachable: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
+    // Map each sinkable ValueId -> all blocks where it has a real use (excluding empty-path
+    // plain-op `DropGlue::None`, which is a pure no-op and stripped if the value sinks past it).
+    let n_vals = func.values.len();
+    let mut use_bbs: IndexVec<ValueId, Vec<RBlockId>> = IndexVec::from_elem(Vec::new(), n_vals);
+    let mut used_in_unreachable: BitSet<ValueId> = BitSet::with_capacity(n_vals);
+    let mut has_noop_drop: BitSet<ValueId> = BitSet::with_capacity(n_vals);
     for (bb, block) in func.blocks.iter_enumerated() {
         let reachable = cfg.doms.is_reachable(bb);
-        block.for_each_use(|v| {
+        let mut record = |v: ValueId| {
             if !is_sinkable.contains(v) {
                 return;
             }
@@ -9979,7 +10012,27 @@ fn sink_pure_ops_checked(
             if list.last().copied() != Some(bb) {
                 list.push(bb);
             }
-        });
+        };
+        for op in &block.plain_ops {
+            if let OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                glue: DropGlue::None,
+            } = &op.kind
+            {
+                if path.is_empty() {
+                    if is_sinkable.contains(*v) {
+                        has_noop_drop.insert(*v);
+                    }
+                    continue;
+                }
+            }
+            op.kind.for_each_use(&mut record);
+        }
+        if let Some(inv_op) = block.invoke_op() {
+            inv_op.kind.for_each_use(&mut record);
+        }
+        block.term.for_each_use(&mut record);
     }
 
     let mut moved_any = false;
@@ -10037,8 +10090,49 @@ fn sink_pure_ops_checked(
                 continue;
             }
 
-            // Move the op from `def_bb` to the start of `target`.
+            // Move the op from `def_bb` to the start of `target`, stripping any non-dominated
+            // empty-path no-op `DropGlue::None` on `val` so SSA dominance stays exact.
             let op = func.plain_ops_mut(def_bb).remove(op_idx);
+            if has_noop_drop.contains(val) {
+                let raw = func.raw_mut();
+                for (bb, block) in raw.blocks.iter_enumerated_mut() {
+                    if cfg.doms.dominates(target, bb) {
+                        continue;
+                    }
+                    if bb == def_bb {
+                        let mut removed_before = 0usize;
+                        let mut cur_idx = 0usize;
+                        block.plain_ops.retain(|drop_op| {
+                            let idx = cur_idx;
+                            cur_idx += 1;
+                            let drop_it = matches!(
+                                &drop_op.kind,
+                                OpKind::Drop {
+                                    root: Root::Value(r),
+                                    path,
+                                    glue: DropGlue::None,
+                                } if *r == val && path.is_empty()
+                            );
+                            if drop_it && idx < op_idx {
+                                removed_before += 1;
+                            }
+                            !drop_it
+                        });
+                        op_idx -= removed_before;
+                    } else {
+                        block.plain_ops.retain(|drop_op| {
+                            !matches!(
+                                &drop_op.kind,
+                                OpKind::Drop {
+                                    root: Root::Value(r),
+                                    path,
+                                    glue: DropGlue::None,
+                                } if *r == val && path.is_empty()
+                            )
+                        });
+                    }
+                }
+            }
             // Update `use_bbs` for every sinkable operand of `op` so earlier producers in `def_bb`
             // (or dominating blocks) see the op's new home in `target` on this exact pass!
             operands.clear();
@@ -10054,7 +10148,31 @@ fn sink_pure_ops_checked(
                 // Recompute `use_bbs[u]` cleanly only for `def_bb` and `target`.
                 let still_in_def = {
                     let mut found = false;
-                    func.blocks[def_bb].for_each_use(|v| {
+                    for def_op in &func.blocks[def_bb].plain_ops {
+                        if matches!(
+                            &def_op.kind,
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if *r == u && path.is_empty()
+                        ) {
+                            continue;
+                        }
+                        def_op.kind.for_each_use(|v| {
+                            if v == u {
+                                found = true;
+                            }
+                        });
+                    }
+                    if let Some(inv_op) = func.blocks[def_bb].invoke_op() {
+                        inv_op.kind.for_each_use(|v| {
+                            if v == u {
+                                found = true;
+                            }
+                        });
+                    }
+                    func.blocks[def_bb].term.for_each_use(|v| {
                         if v == u {
                             found = true;
                         }
@@ -16999,5 +17117,355 @@ mod tests {
                 "op {pinned:?} must remain in entry block before drop_bb"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SSA fixture exercising erased NativeRcDeref rematerialization and noop-drop-stripped slot sinking"
+    )]
+    fn sinks_slot_borrow_view_past_guard_when_hot_read_is_native_rc_deref_with_join_noop_drop() {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{DropGlue, StandardOperation};
+        use mires_object::jir::types::{
+            AdtKind, FieldIdx, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate,
+            StructMeta, TransparentField,
+        };
+
+        const NODE_INNER: TypeId = TypeId(20);
+        const REF_INNER: TypeId = TypeId(21);
+        const RC_INNER: TypeId = TypeId(22);
+        const NODE_WRAP: TypeId = TypeId(23);
+        const REF_NODE_SLOT: TypeId = TypeId(24);
+        const SLICE_NODE: TypeId = TypeId(25);
+        const REF_SLICE_NODE: TypeId = TypeId(26);
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_size = interns.intern_str("size");
+        let s_rc = interns.intern_str("Rc");
+        let s_node = interns.intern_str("Node");
+        let s_rc_deref = interns.intern_str("rc_deref");
+        let s_cb = interns.intern_str("cb");
+
+        interns.types.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        let mut bool_js = JsFacts::plain(BOOL);
+        bool_js.is_freeze = true;
+        interns.types.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: bool_js,
+        });
+        let mut usize_js = JsFacts::plain(USIZE);
+        usize_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        usize_js.is_freeze = true;
+        interns.types.insert(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: usize_js,
+        });
+        let mut inner_js = JsFacts::plain(NODE_INNER);
+        inner_js.is_indirect = true;
+        inner_js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: NODE_INNER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 601,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_size),
+                        ty: USIZE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: inner_js,
+        });
+        let mut ref_inner_js = JsFacts::plain(REF_INNER);
+        ref_inner_js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(TypeDescriptor {
+            id: REF_INNER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: NODE_INNER,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_inner_js,
+        });
+        let mut rc_js = JsFacts::plain(RC_INNER);
+        rc_js.is_indirect = false;
+        rc_js.needs_clone = false;
+        interns.types.insert(TypeDescriptor {
+            id: RC_INNER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 602,
+                },
+                args: vec![NODE_INNER],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: rc_js,
+        });
+        // Link-time erased newtype `struct Node(Rc<NodeInner>)`.
+        let mut node_js = JsFacts::plain(NODE_WRAP);
+        node_js.peeled = RC_INNER;
+        node_js.is_indirect = false;
+        node_js.needs_clone = false;
+        node_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: RC_INNER,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: NODE_WRAP,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 603,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: RC_INNER,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: node_js,
+        });
+        let mut ref_node_js = JsFacts::plain(REF_NODE_SLOT);
+        ref_node_js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: REF_NODE_SLOT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: NODE_WRAP,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_node_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: SLICE_NODE,
+            name: None,
+            kind: TypeKind::Slice(NODE_WRAP),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts::plain(SLICE_NODE),
+        });
+        let mut ref_slice_js = JsFacts::plain(REF_SLICE_NODE);
+        ref_slice_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.types.insert(TypeDescriptor {
+            id: REF_SLICE_NODE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_NODE,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: ref_slice_js,
+        });
+
+        let item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item(950),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![REF_SLICE_NODE, USIZE, USIZE],
+                result: USIZE,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let join_bb = b.block();
+        let slice = b.param(REF_SLICE_NODE, O);
+        let idx = b.param(USIZE, O);
+        let from = b.param(USIZE, O);
+
+        // Speculative slot view `{ $b: U, $o: m }` before `if (size > from)`.
+        let child_slot = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(slice),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            REF_NODE_SLOT,
+            O,
+        );
+        let inner_ref = b.op(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(951),
+                    link_name: s_rc_deref,
+                },
+                args: vec![child_slot],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+            },
+            REF_INNER,
+            O,
+        );
+        let inner_val = b.op(entry, OpKind::Deref(inner_ref), NODE_INNER, O);
+        let sz = b.op(
+            entry,
+            OpKind::Field {
+                base: inner_val,
+                variant: None,
+                field: 0,
+            },
+            USIZE,
+            O,
+        );
+        // Speculative indirect aggregate in `entry` that only escapes in `then_bb` and has a dead
+        // empty-path `DropGlue::None` in `join_bb` (must not pin it in `entry`!).
+        let cold_agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: NODE_INNER,
+                variant: 0,
+                active_field: None,
+                fields: vec![sz],
+            },
+            NODE_INNER,
+            O,
+        );
+        let cond = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: sz,
+                r: from,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, then_bb)],
+                default: BlockTarget::bare(join_bb),
+            },
+        );
+
+        // Escaping callback use strictly inside `then_bb`.
+        let _ = b.op(
+            then_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(952),
+                    link_name: s_cb,
+                },
+                args: vec![child_slot, cold_agg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(then_bb, RTerm::Goto(BlockTarget::bare(join_bb)));
+
+        // Dead empty-path `DropGlue::None` in `join_bb` (must not pin `cold_agg` in `entry`!).
+        b.effect(
+            join_bb,
+            OpKind::Drop {
+                root: Root::Value(cold_agg),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        b.terminate(join_bb, RTerm::Return(Some(sz)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre verify");
+        assert!(
+            sink_pure_ops_standalone(&mut func, &interns.types),
+            "expected NativeRcDeref rematerialization + slot BorrowView & cold_agg sink past guard"
+        );
+        func.verify(&interns.types).expect("post verify");
+        assert!(
+            func.blocks[then_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(child_slot)
+                    && matches!(op.kind, OpKind::BorrowView { .. })),
+            "escaping child_slot BorrowView must sink into guarded then_bb"
+        );
+        assert!(
+            !func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(child_slot) || op.result == Some(cold_agg)),
+            "escaping child_slot and cold_agg must no longer reside in entry before the guard"
+        );
+        assert!(
+            func.blocks[then_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(cold_agg)),
+            "cold_agg must sink into guarded then_bb and strip join_bb DropGlue::None"
+        );
+        assert!(
+            func.blocks[join_bb].plain_ops.is_empty(),
+            "dead empty-path DropGlue::None in join_bb must be stripped when cold_agg sinks"
+        );
     }
 }

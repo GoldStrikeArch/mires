@@ -1,0 +1,620 @@
+mires: eliminate Vec::as_mut_ptr() cliffs in spec_extend, BinaryHeap, dedup_by, and retain.
+
+Eliminate unnecessary raw-pointer mutations on `Vec<T>` that disqualify native `Vec`
+lowering without changing observable Rust semantics:
+- `alloc/src/vec/spec_extend.rs`: `SpecExtend<&T, slice::Iter<T>>` delegates directly to
+  `self.extend_from_slice(iterator.as_slice())`, hitting `StandardOperation::VecExtendFromSlice`;
+  `Vec::extend_from_slice` falls back through `self.extend_trusted(other.iter().cloned())`
+  (zero recursion and zero `as_mut_ptr()`).
+- `alloc/src/collections/binary_heap/mod.rs`: replace `struct Hole` raw-pointer moves and
+  `into_sorted_vec`'s `ptr::swap` with safe index-based `self.data.swap(...)`, preserving
+  exact comparison order and panic safety.
+- `alloc/src/vec/mod.rs`: rewrite `dedup_by` / `dedup_tail` with `split_at_mut_unchecked`
+  (zero raw-pointer call boundaries since 0027) + `mem::swap` + unwind-safe `DedupGuard`
+  + `truncate`, add a safe index-compaction path in `retain_mut` for
+  `const { !mem::needs_drop::<T>() }` (keeping `retain_raw` untouched for droppable `T`
+  and `VecDeque`), and rewrite `retain_unstable` via `get_unchecked_mut` + `swap_remove`.
+
+--- a/library/alloc/src/collections/binary_heap/mod.rs
++++ b/library/alloc/src/collections/binary_heap/mod.rs
+@@ -144,10 +144,10 @@
+ 
+ use core::alloc::Allocator;
+ use core::iter::{FusedIterator, InPlaceIterable, SourceIter, TrustedFused, TrustedLen};
+-use core::mem::{self, ManuallyDrop, swap};
++use core::mem::{self, swap};
+ use core::num::NonZero;
+ use core::ops::{Deref, DerefMut};
+-use core::{fmt, ptr};
++use core::fmt;
+ 
+ use crate::alloc::{AllocatorNightly, Global};
+ use crate::collections::TryReserveError;
+@@ -773,14 +773,7 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
+         let mut end = self.len();
+         while end > 1 {
+             end -= 1;
+-            // SAFETY: `end` goes from `self.len() - 1` to 1 (both included),
+-            //  so it's always a valid index to access.
+-            //  It is safe to access index 0 (i.e. `ptr`), because
+-            //  1 <= end < self.len(), which means self.len() >= 2.
+-            unsafe {
+-                let ptr = self.data.as_mut_ptr();
+-                ptr::swap(ptr, ptr.add(end));
+-            }
++            self.data.swap(0, end);
+             // SAFETY: `end` goes from `self.len() - 1` to 1 (both included) so:
+             //  0 < 1 <= end <= self.len() - 1 < self.len()
+             //  Which means 0 < end and end < self.len().
+@@ -789,41 +782,26 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
+         self.into_vec()
+     }
+ 
+-    // The implementations of sift_up and sift_down use unsafe blocks in
+-    // order to move an element out of the vector (leaving behind a
+-    // hole), shift along the others and move the removed element back into the
+-    // vector at the final location of the hole.
+-    // The `Hole` type is used to represent this, and make sure
+-    // the hole is filled back at the end of its scope, even on panic.
+-    // Using a hole reduces the constant factor compared to using swaps,
+-    // which involves twice as many moves.
+-
+     /// # Safety
+     ///
+     /// The caller must guarantee that `pos < self.len()`.
+     ///
+     /// Returns the new position of the element.
+-    unsafe fn sift_up(&mut self, start: usize, pos: usize) -> usize {
+-        // Take out the value at `pos` and create a hole.
+-        // SAFETY: The caller guarantees that pos < self.len()
+-        let mut hole = unsafe { Hole::new(&mut self.data, pos) };
+-
+-        while hole.pos() > start {
+-            let parent = (hole.pos() - 1) / 2;
+-
+-            // SAFETY: hole.pos() > start >= 0, which means hole.pos() > 0
+-            //  and so hole.pos() - 1 can't underflow.
+-            //  This guarantees that parent < hole.pos() so
+-            //  it's a valid index and also != hole.pos().
+-            if hole.element() <= unsafe { hole.get(parent) } {
++    unsafe fn sift_up(&mut self, start: usize, mut pos: usize) -> usize {
++        while pos > start {
++            let parent = (pos - 1) / 2;
++
++            // SAFETY: `pos > start >= 0` and `pos < self.len()`, so
++            // `parent < pos < self.len()` are both valid indices.
++            if unsafe { self.data.get_unchecked(pos) <= self.data.get_unchecked(parent) } {
+                 break;
+             }
+ 
+-            // SAFETY: Same as above
+-            unsafe { hole.move_to(parent) };
++            self.data.swap(parent, pos);
++            pos = parent;
+         }
+ 
+-        hole.pos()
++        pos
+     }
+ 
+     /// Take an element at `pos` and move it down the heap,
+@@ -834,43 +812,38 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
+     /// # Safety
+     ///
+     /// The caller must guarantee that `pos < end <= self.len()`.
+-    unsafe fn sift_down_range(&mut self, pos: usize, end: usize) -> usize {
+-        // SAFETY: The caller guarantees that pos < end <= self.len().
+-        let mut hole = unsafe { Hole::new(&mut self.data, pos) };
+-        let mut child = 2 * hole.pos() + 1;
++    unsafe fn sift_down_range(&mut self, mut pos: usize, end: usize) -> usize {
++        let mut child = 2 * pos + 1;
+ 
+-        // Loop invariant: child == 2 * hole.pos() + 1.
++        // Loop invariant: child == 2 * pos + 1.
+         while child <= end.saturating_sub(2) {
+             // compare with the greater of the two children
+-            // SAFETY: child < end - 1 < self.len() and
+-            //  child + 1 < end <= self.len(), so they're valid indexes.
+-            //  child == 2 * hole.pos() + 1 != hole.pos() and
+-            //  child + 1 == 2 * hole.pos() + 2 != hole.pos().
+-            // FIXME: 2 * hole.pos() + 1 or 2 * hole.pos() + 2 could overflow
+-            //  if T is a ZST
+-            child += unsafe { hole.get(child) <= hole.get(child + 1) } as usize;
++            // SAFETY: `child < end - 1 < self.len()` and `child + 1 < end <= self.len()`.
++            // FIXME: 2 * pos + 1 or 2 * pos + 2 could overflow if T is a ZST
++            child += unsafe { self.data.get_unchecked(child) <= self.data.get_unchecked(child + 1) }
++                as usize;
+ 
+             // if we are already in order, stop.
+-            // SAFETY: child is now either the old child or the old child+1
+-            //  We already proven that both are < self.len() and != hole.pos()
+-            if hole.element() >= unsafe { hole.get(child) } {
+-                return hole.pos();
++            // SAFETY: `pos < end <= self.len()` and `child < end <= self.len()`.
++            if unsafe { self.data.get_unchecked(pos) >= self.data.get_unchecked(child) } {
++                return pos;
+             }
+ 
+-            // SAFETY: same as above.
+-            unsafe { hole.move_to(child) };
+-            child = 2 * hole.pos() + 1;
++            self.data.swap(pos, child);
++            pos = child;
++            child = 2 * pos + 1;
+         }
+ 
+         // SAFETY: && short circuit, which means that in the
+-        //  second condition it's already true that child == end - 1 < self.len().
+-        if child == end - 1 && hole.element() < unsafe { hole.get(child) } {
+-            // SAFETY: child is already proven to be a valid index and
+-            //  child == 2 * hole.pos() + 1 != hole.pos().
+-            unsafe { hole.move_to(child) };
++        // second condition it's already true that child == end - 1 < self.len().
++        if child == end - 1
++            && unsafe { self.data.get_unchecked(pos) < self.data.get_unchecked(child) }
++        {
++            self.data.swap(pos, child);
++            pos = child;
+         }
+ 
+-        hole.pos()
++        pos
+     }
+ 
+     /// # Safety
+@@ -895,36 +868,26 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
+     unsafe fn sift_down_to_bottom(&mut self, mut pos: usize) {
+         let end = self.len();
+         let start = pos;
++        let mut child = 2 * pos + 1;
+ 
+-        // SAFETY: The caller guarantees that pos < self.len().
+-        let mut hole = unsafe { Hole::new(&mut self.data, pos) };
+-        let mut child = 2 * hole.pos() + 1;
+-
+-        // Loop invariant: child == 2 * hole.pos() + 1.
++        // Loop invariant: child == 2 * pos + 1.
+         while child <= end.saturating_sub(2) {
+-            // SAFETY: child < end - 1 < self.len() and
+-            //  child + 1 < end <= self.len(), so they're valid indexes.
+-            //  child == 2 * hole.pos() + 1 != hole.pos() and
+-            //  child + 1 == 2 * hole.pos() + 2 != hole.pos().
+-            // FIXME: 2 * hole.pos() + 1 or 2 * hole.pos() + 2 could overflow
+-            //  if T is a ZST
+-            child += unsafe { hole.get(child) <= hole.get(child + 1) } as usize;
+-
+-            // SAFETY: Same as above
+-            unsafe { hole.move_to(child) };
+-            child = 2 * hole.pos() + 1;
++            // SAFETY: `child < end - 1 < self.len()` and `child + 1 < end <= self.len()`.
++            // FIXME: 2 * pos + 1 or 2 * pos + 2 could overflow if T is a ZST
++            child += unsafe { self.data.get_unchecked(child) <= self.data.get_unchecked(child + 1) }
++                as usize;
++
++            self.data.swap(pos, child);
++            pos = child;
++            child = 2 * pos + 1;
+         }
+ 
+         if child == end - 1 {
+-            // SAFETY: child == end - 1 < self.len(), so it's a valid index
+-            //  and child == 2 * hole.pos() + 1 != hole.pos().
+-            unsafe { hole.move_to(child) };
++            self.data.swap(pos, child);
++            pos = child;
+         }
+-        pos = hole.pos();
+-        drop(hole);
+ 
+-        // SAFETY: pos is the position in the hole and was already proven
+-        //  to be a valid index.
++        // SAFETY: `pos` is a valid index `< self.len()`.
+         unsafe { self.sift_up(start, pos) };
+     }
+ 
+@@ -1527,86 +1490,6 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
+     }
+ }
+ 
+-/// Hole represents a hole in a slice i.e., an index without valid value
+-/// (because it was moved from or duplicated).
+-/// In drop, `Hole` will restore the slice by filling the hole
+-/// position with the value that was originally removed.
+-struct Hole<'a, T: 'a> {
+-    data: &'a mut [T],
+-    elt: ManuallyDrop<T>,
+-    pos: usize,
+-}
+-
+-impl<'a, T> Hole<'a, T> {
+-    /// Creates a new `Hole` at index `pos`.
+-    ///
+-    /// # Safety
+-    ///
+-    /// `pos` must be within the data slice.
+-    #[inline]
+-    unsafe fn new(data: &'a mut [T], pos: usize) -> Self {
+-        debug_assert!(pos < data.len());
+-        // SAFETY: Caller ensures pos is inside the slice.
+-        let elt = unsafe { ptr::read(data.get_unchecked(pos)) };
+-        Hole { data, elt: ManuallyDrop::new(elt), pos }
+-    }
+-
+-    #[inline]
+-    fn pos(&self) -> usize {
+-        self.pos
+-    }
+-
+-    /// Returns a reference to the element removed.
+-    #[inline]
+-    fn element(&self) -> &T {
+-        &self.elt
+-    }
+-
+-    /// Returns a reference to the element at `index`.
+-    ///
+-    /// # Safety
+-    ///
+-    /// `index` must be within the data slice and not equal to the current position.
+-    #[inline]
+-    unsafe fn get(&self, index: usize) -> &T {
+-        debug_assert!(index != self.pos);
+-        debug_assert!(index < self.data.len());
+-        // SAFETY: Upheld by caller.
+-        unsafe { self.data.get_unchecked(index) }
+-    }
+-
+-    /// Move hole to new location
+-    ///
+-    /// # Safety
+-    ///
+-    /// `index` must be within the data slice and not equal to the current position.
+-    #[inline]
+-    unsafe fn move_to(&mut self, index: usize) {
+-        debug_assert!(index != self.pos);
+-        debug_assert!(index < self.data.len());
+-        let ptr = self.data.as_mut_ptr();
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            let index_ptr: *const _ = ptr.add(index);
+-            let hole_ptr = ptr.add(self.pos);
+-            ptr::copy_nonoverlapping(index_ptr, hole_ptr, 1);
+-        }
+-        self.pos = index;
+-    }
+-}
+-
+-impl<T> Drop for Hole<'_, T> {
+-    #[inline]
+-    fn drop(&mut self) {
+-        // fill the hole again
+-        let pos = self.pos;
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            ptr::copy_nonoverlapping(&*self.elt, self.data.get_unchecked_mut(pos), 1);
+-        }
+-    }
+-}
+-
+ /// An iterator over the elements of a `BinaryHeap`.
+ ///
+ /// This `struct` is created by [`BinaryHeap::iter()`]. See its
+--- a/library/alloc/src/vec/mod.rs
++++ b/library/alloc/src/vec/mod.rs
+@@ -109,7 +109,7 @@ use core::mem::{self, Assume, ManuallyDrop, MaybeUninit, SizedTypeProperties, Tr
+ use core::ops::{self, Index, IndexMut, Range, RangeBounds};
+ use core::ptr::{self, NonNull};
+ use core::slice::{self, SliceIndex};
+-use core::{cmp, fmt, hint, intrinsics, ub_checks};
++use core::{cmp, fmt, intrinsics, ub_checks};
+ 
+ #[stable(feature = "extract_if", since = "1.87.0")]
+ pub use self::extract_if::ExtractIf;
+@@ -2997,7 +2997,7 @@ impl<T, A: Allocator> Vec<T, A> {
+     /// assert_eq!(vec, [2, 3, 4]);
+     /// ```
+     #[stable(feature = "vec_retain_mut", since = "1.61.0")]
+-    pub fn retain_mut<F>(&mut self, f: F)
++    pub fn retain_mut<F>(&mut self, mut f: F)
+     where
+         F: FnMut(&mut T) -> bool,
+     {
+@@ -3018,6 +3018,49 @@ impl<T, A: Allocator> Vec<T, A> {
+             }
+         }
+ 
++        if const { !mem::needs_drop::<T>() } {
++            let len = self.len();
++            if len == 0 {
++                return;
++            }
++
++            struct RetainGuard<'a, T, A: Allocator> {
++                vec: &'a mut Vec<T, A>,
++                read: usize,
++                write: usize,
++            }
++
++            impl<T, A: Allocator> Drop for RetainGuard<'_, T, A> {
++                #[cold]
++                fn drop(&mut self) {
++                    if self.write < self.read {
++                        let remaining = self.vec.len() - self.read;
++                        for i in 0..remaining {
++                            self.vec.swap(self.write + i, self.read + i);
++                        }
++                        self.vec.truncate(self.write + remaining);
++                    }
++                }
++            }
++
++            let mut g = RetainGuard { vec: self, read: 0, write: 0 };
++            while g.read < len {
++                // SAFETY: `g.read < len == g.vec.len()`.
++                let keep = f(unsafe { g.vec.get_unchecked_mut(g.read) });
++                if keep {
++                    if g.write != g.read {
++                        g.vec.swap(g.write, g.read);
++                    }
++                    g.write += 1;
++                }
++                g.read += 1;
++            }
++            let final_len = g.write;
++            mem::forget(g);
++            self.truncate(final_len);
++            return;
++        }
++
+         let buf = self.as_mut_ptr();
+         let front_len = self.len();
+         // SAFETY: `buf[..len]` is initialized. `front_len == self.len`,
+@@ -3060,55 +3103,14 @@ impl<T, A: Allocator> Vec<T, A> {
+     where
+         F: FnMut(&mut T) -> bool,
+     {
+-        // Currently this does the following:
+-        // 1) Search backward until you find an element you want to remove
+-        // 2) Swap this element with an element that was kept in the back
+-        //    (or if there are no remaining elements, simply truncate the vec)
+-        // 3) Repeat from 1) until there's no element to iterate through
+-
+-        let original_len = self.len();
+-
+-        if original_len == 0 {
+-            // Empty case: explicit return allows better optimization, vs letting compiler infer it
+-            return;
+-        }
+-
+-        let mut read_back = original_len;
+-        let mut hole = loop {
+-            if read_back == 0 {
+-                // All elements are kept
+-                return;
+-            }
+-            // SAFETY: read_back - 1 < original_len
+-            let cur = unsafe { &mut *self.as_mut_ptr().add(read_back - 1) };
+-            if hint::unlikely(!f(cur)) {
+-                break cur;
+-            }
+-            read_back -= 1;
+-        };
+-
+-        if read_back < self.len {
+-            let swap = self.pop().unwrap();
+-            *hole = swap;
+-        } else {
+-            self.truncate(self.len - 1);
+-        }
+-        read_back -= 1;
+-
++        let mut read_back = self.len();
+         while read_back > 0 {
+-            // SAFETY: read_back - 1 is always less than current length of
+-            // the vector and the loop condition, read_back > 0, prevents
+-            // read_back from underflowing
+-            hole = unsafe { &mut *self.as_mut_ptr().add(read_back - 1) };
+-            if !f(hole) {
+-                if read_back < self.len {
+-                    let swap = self.pop().unwrap();
+-                    *hole = swap;
+-                } else {
+-                    self.truncate(self.len - 1);
+-                }
+-            }
+             read_back -= 1;
++            // SAFETY: `read_back < self.len()` because `read_back` decreases monotonically
++            // and `swap_remove(read_back)` only shrinks `self` to at least `read_back`.
++            if !f(unsafe { self.get_unchecked_mut(read_back) }) {
++                self.swap_remove(read_back);
++            }
+         }
+     }
+ 
+@@ -3190,29 +3192,22 @@ impl<T, A: Allocator> Vec<T, A> {
+             return;
+         }
+ 
+-        // Check if we ever want to remove anything.
+-        // This allows to use copy_non_overlapping in next cycle.
+-        // And avoids any memory writes if we don't need to remove anything.
+         let mut first_duplicate_idx: usize = 1;
+-        let start = self.as_mut_ptr();
+         while first_duplicate_idx != len {
+             let found_duplicate = {
+-                // SAFETY: first_duplicate always in range [1..len).
+-                // Note that we start iteration from 1 so we never overflow.
+-                let prev = unsafe { start.add(first_duplicate_idx.wrapping_sub(1)) };
+-                // ignore-tidy-undocumented-unsafe
+-                let current = unsafe { start.add(first_duplicate_idx) };
++                // SAFETY: `1 <= first_duplicate_idx < len == self.len()`.
++                let (left, right) =
++                    unsafe { self.as_mut_slice().split_at_mut_unchecked(first_duplicate_idx) };
++                let prev = unsafe { left.get_unchecked_mut(first_duplicate_idx - 1) };
++                let current = unsafe { right.get_unchecked_mut(0) };
+                 // We explicitly say in docs that references are reversed.
+-                // ignore-tidy-undocumented-unsafe
+-                unsafe { same_bucket(&mut *current, &mut *prev) }
++                same_bucket(current, prev)
+             };
+             if found_duplicate {
+                 break;
+             }
+             first_duplicate_idx += 1;
+         }
+-        // Don't need to remove anything.
+-        // We cannot get bigger than len.
+         if first_duplicate_idx == len {
+             return;
+         }
+@@ -3234,102 +3229,49 @@ impl<T, A: Allocator> Vec<T, A> {
+     where
+         F: FnMut(&mut T, &mut T) -> bool,
+     {
+-        /* INVARIANT: vec.len() > read > write > write-1 >= 0 */
+-        struct FillGapOnDrop<'a, T, A: core::alloc::Allocator> {
+-            /* Offset of the element we want to check if it is duplicate */
++        /* INVARIANT: vec.len() >= read > write >= 1 */
++        struct DedupGuard<'a, T, A: Allocator> {
+             read: usize,
+-
+-            /* Offset of the place where we want to place the non-duplicate
+-             * when we find it. */
+             write: usize,
+-
+-            /* The Vec that would need correction if `same_bucket` panicked */
+             vec: &'a mut Vec<T, A>,
+         }
+ 
+-        impl<'a, T, A: core::alloc::Allocator> Drop for FillGapOnDrop<'a, T, A> {
++        impl<T, A: Allocator> Drop for DedupGuard<'_, T, A> {
++            #[cold]
+             fn drop(&mut self) {
+-                /* This code gets executed when `same_bucket` panics */
+-
+-                // SAFETY: invariant guarantees that `read - write`
+-                // and `len - read` never overflow and that the copy is always
+-                // in-bounds.
+-                unsafe {
+-                    let ptr = self.vec.as_mut_ptr();
+-                    let len = self.vec.len();
+-
+-                    /* How many items were left when `same_bucket` panicked.
+-                     * Basically vec[read..].len() */
+-                    let items_left = len.wrapping_sub(self.read);
+-
+-                    /* Pointer to first item in vec[write..write+items_left] slice */
+-                    let dropped_ptr = ptr.add(self.write);
+-                    /* Pointer to first item in vec[read..] slice */
+-                    let valid_ptr = ptr.add(self.read);
+-
+-                    /* Copy `vec[read..]` to `vec[write..write+items_left]`.
+-                     * The slices can overlap, so `copy_nonoverlapping` cannot be used */
+-                    ptr::copy(valid_ptr, dropped_ptr, items_left);
+-
+-                    /* How many items have been already dropped
+-                     * Basically vec[read..write].len() */
+-                    let dropped = self.read.wrapping_sub(self.write);
+-
+-                    self.vec.set_len(len - dropped);
++                let remaining = self.vec.len() - self.read;
++                for i in 0..remaining {
++                    self.vec.swap(self.write + i, self.read + i);
+                 }
++                self.vec.truncate(self.write + remaining);
+             }
+         }
+ 
+-        let start = self.as_mut_ptr();
+         let len = self.len();
++        let mut g = DedupGuard { read: first_duplicate + 1, write: first_duplicate, vec: self };
+ 
+-        /* Drop items while going through Vec, it should be more efficient than
+-         * doing slice partition_dedup + truncate */
+-
+-        // Construct gap first and then drop item to avoid memory corruption if `T::drop` panics.
+-        let mut gap =
+-            FillGapOnDrop { read: first_duplicate + 1, write: first_duplicate, vec: self };
+-
+-        // SAFETY: By this function's safety contract, `first_duplicate < self.len()`.
+-        // If drop panics, `gap` would remove this item without drop.
+-        unsafe {
+-            ptr::drop_in_place(start.add(first_duplicate));
+-        }
+-
+-        // SAFETY: Because of the invariant, read_ptr, prev_ptr and write_ptr
+-        // are always in-bounds and read_ptr never aliases prev_ptr
+-        unsafe {
+-            while gap.read < len {
+-                let read_ptr = start.add(gap.read);
+-                let prev_ptr = start.add(gap.write.wrapping_sub(1));
+-
++        while g.read < len {
++            // SAFETY: `1 <= g.write < g.read < len == g.vec.len()`.
++            let (left, right) = unsafe { g.vec.as_mut_slice().split_at_mut_unchecked(g.read) };
++            let found_duplicate = {
++                let prev = unsafe { left.get_unchecked_mut(g.write - 1) };
++                let current = unsafe { right.get_unchecked_mut(0) };
+                 // We explicitly say in docs that references are reversed.
+-                let found_duplicate = same_bucket(&mut *read_ptr, &mut *prev_ptr);
+-                if found_duplicate {
+-                    // Increase `gap.read` now since the drop may panic.
+-                    gap.read += 1;
+-                    /* We have found duplicate, drop it in-place */
+-                    ptr::drop_in_place(read_ptr);
+-                } else {
+-                    let write_ptr = start.add(gap.write);
+-
+-                    /* read_ptr cannot be equal to write_ptr because at this point
+-                     * we guaranteed to skip at least one element (before loop starts).
+-                     */
+-                    ptr::copy_nonoverlapping(read_ptr, write_ptr, 1);
+-
+-                    /* We have filled that place, so go further */
+-                    gap.write += 1;
+-                    gap.read += 1;
++                same_bucket(current, prev)
++            };
++            if !found_duplicate {
++                // SAFETY: `g.write < g.read == left.len()` and `right.len() >= 1`.
++                unsafe {
++                    mem::swap(left.get_unchecked_mut(g.write), right.get_unchecked_mut(0));
+                 }
++                g.write += 1;
+             }
+-
+-            /* Technically we could let `gap` clean up with its Drop, but
+-             * when `same_bucket` is guaranteed to not panic, this bloats a little
+-             * the codegen, so we just do it manually */
+-            gap.vec.set_len(gap.write);
+-            mem::forget(gap);
++            g.read += 1;
+         }
++
++        let final_len = g.write;
++        mem::forget(g);
++        self.truncate(final_len);
+     }
+ 
+     /// Appends an element and returns a reference to it if there is sufficient spare capacity,
+@@ -4200,7 +4142,7 @@ impl<T: Clone, A: Allocator> Vec<T, A> {
+     #[cfg(not(no_global_oom_handling))]
+     #[stable(feature = "vec_extend_from_slice", since = "1.6.0")]
+     pub fn extend_from_slice(&mut self, other: &[T]) {
+-        self.spec_extend(other.iter())
++        self.extend_trusted(other.iter().cloned())
+     }
+ 
+     /// Given a range `src`, clones a slice of elements in that range and appends it to the end.
+--- a/library/alloc/src/vec/spec_extend.rs
++++ b/library/alloc/src/vec/spec_extend.rs
+@@ -49,8 +49,6 @@ where
+     T: TrivialClone,
+ {
+     fn spec_extend(&mut self, iterator: slice::Iter<'a, T>) {
+-        let slice = iterator.as_slice();
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { self.append_elements(slice) };
++        self.extend_from_slice(iterator.as_slice());
+     }
+ }

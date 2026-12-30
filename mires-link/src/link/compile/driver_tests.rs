@@ -161,6 +161,10 @@ mod phase_state_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end rollback verification across all speculative compile artifacts"
+    )]
     fn speculation_roll_back_clears_str_prov_clones_spills_sentinel_react_report_and_fat_items() {
         let dcx = Sink::default();
         let opts = Opts::default().with_optimized();
@@ -296,6 +300,37 @@ mod phase_state_tests {
         let mut outcome = ReprOutcome::default();
         outcome.block.committed = 1;
         outcome.touched.insert(orig_name.clone());
+        let tracked_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let loc_def = DefinitionId {
+            crate_id: 0,
+            local_hash: 99,
+        };
+        core.indexes.items.insert(
+            tracked_item_id,
+            crate::lower::js::host::ItemEntry {
+                name: "tracked_callee".to_owned(),
+                params: Some(1),
+                result: None,
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let pre_abi_loc_undo = vec![crate::link::compile::pre_abi_loc::PreAbiLocUndo {
+            item: tracked_item_id,
+            caller_location: true,
+            caller_location_def: Some(loc_def),
+            params: Some(2),
+        }];
         let spec = Speculation {
             world,
             tier: SpeculativeTier::Full,
@@ -335,11 +370,24 @@ mod phase_state_tests {
             )),
             abi_plan: plan,
             abi_clone_names: BTreeSet::from([clone_name.clone()]),
+            pre_abi_loc_undo,
             soa_allowed: true,
             active_soa_helpers: ActiveSoaHelpers::default(),
         };
 
         let (restored_world, carry) = spec.roll_back(&mut core, &pristine);
+
+        let restored_tracked = core
+            .indexes
+            .items
+            .get(&tracked_item_id)
+            .expect("tracked_callee entry must remain present after rollback");
+        assert!(
+            restored_tracked.caller_location
+                && restored_tracked.caller_location_def == Some(loc_def)
+                && restored_tracked.params == Some(2),
+            "Speculation::roll_back must restore pre-B2 stripped caller_location metadata"
+        );
 
         assert_eq!(
             core.indexes.str_prov,

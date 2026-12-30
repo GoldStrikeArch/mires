@@ -39,10 +39,10 @@ pub(crate) use classify::{
     classify_tier1_i64_layout, classify_tier1_layout_with_proofs, collection_kind_of,
     collection_value_ty, deref_collection_kind, drop_glue_collection_kind_of,
     entry_unboxed_scalarization_supported, get_mut_unboxed_ssa_supported, is_default_random_state,
-    is_str_pair_key_map, is_u16_ty, is_u8_ty, key_ty_is_adaptive_str, native_vec_string_field,
-    required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
-    val_ty_supports_unboxed_mut_ref, value_is_provably_non_undefined_with_indirect,
-    BaselineStringLayout, PackedTupleSpec,
+    is_fieldless_structural_eq_enum, is_str_pair_key_map, is_u16_ty, is_u8_ty,
+    key_ty_is_adaptive_str, native_vec_string_field, required_value_drop_ty_with_rcfree,
+    ty_is_obj_id_raw_ptr_eligible, ty_is_simple_tagged_enum_key, val_ty_supports_unboxed_mut_ref,
+    value_is_provably_non_undefined_with_indirect, BaselineStringLayout, PackedTupleSpec,
 };
 pub(crate) use collection::{
     emit_adaptive_promote_stmts, rewrite_collection_with_proofs, rewrite_hash_aux_with_proofs,
@@ -181,6 +181,10 @@ pub(crate) fn is_adaptive_str_map_meta(
 /// Whole-program proofs computed by `plan::native_types::audit` that unlock pure custom
 /// `BuildHasher`s, derived-`Eq`/`Hash` newtype keys, non-trivial `V: Clone`, and object-identity
 /// raw-pointer keys without weakening `classify.rs`'s fail-closed defaults.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent orthogonal proof facts audited by plan::native_types::audit"
+)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MapProofs {
     /// `true` when `plan::native_types::audit` proved that a custom non-`RandomState` hasher `S`
@@ -206,6 +210,11 @@ pub(crate) struct MapProofs {
     /// iterator is never aliased or exported), allowing a single reusable per-iterator `$s` slot
     /// object for direct values instead of allocating `{ $b, $o }` on every `.next()` step.
     pub btree_values_reuse_slot: bool,
+    /// `true` when every reachable Tier-2 `HashMap`/`HostHashMap` `Values::next` call site uses an
+    /// unaliased local iterator cell whose yielded `&V` is proven identity-free and never read
+    /// after any subsequent `.next()` or store to that iterator cell, allowing a single reusable
+    /// per-iterator `$s` slot object for direct non-ZST values (zero `{ $b, $o }` / `[v]` per step).
+    pub tier2_values_reuse_slot: bool,
 }
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed

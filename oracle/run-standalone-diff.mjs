@@ -105,9 +105,14 @@ const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mires-standalone-diff-"));
 const nativeExpected = new Map();
 
 async function buildNative(name) {
+  const code = readFileSync(path.join(casesDir, `${name}.rs`), "utf8");
+  const expectMatch = code.match(/^\/\/ expect:\s*(.+)$/m);
+  if (expectMatch) {
+    nativeExpected.set(name, expectMatch[1].trim());
+    return;
+  }
   const dir = path.join(tmpRoot, "native", name);
   mkdirSync(dir, { recursive: true });
-  const code = readFileSync(path.join(casesDir, `${name}.rs`), "utf8");
   writeFileSync(path.join(dir, "native.rs"), `${code}\nfn main() { show(); }\n`);
   const binPath = path.join(dir, process.platform === "win32" ? "native.exe" : "native");
   const build = await execAsync(
@@ -152,9 +157,12 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
     path.join(dir, "rust-toolchain.toml")
   );
   copyFileSync(path.join(repoRoot, "Cargo.lock"), path.join(dir, "Cargo.lock"));
+  const jsExprMatch = code.match(/^\/\/ js:\s*(.+)$/m);
   writeFileSync(
     path.join(srcDir, "lib.rs"),
-    `${code}\n#[mires::js_export(name = "run_case")]\npub fn run_case() { show(); }\n`
+    jsExprMatch
+      ? `${code}\n`
+      : `${code}\n#[mires::js_export(name = "run_case")]\npub fn run_case() { show(); }\n`
   );
 
   const built = await execAsync(
@@ -178,11 +186,10 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
   }
 
   const modUrl = pathToFileURL(path.join(outDir, "case.mjs")).href;
-  const js = await execAsync(
-    process.execPath,
-    ["--input-type=module", "-e", `(await import(${JSON.stringify(modUrl)})).run_case()`],
-    dir
-  );
+  const nodeEval = jsExprMatch
+    ? `const m = await import(${JSON.stringify(modUrl)}); console.log(${jsExprMatch[1].trim()});`
+    : `(await import(${JSON.stringify(modUrl)})).run_case()`;
+  const js = await execAsync(process.execPath, ["--input-type=module", "-e", nodeEval], dir);
   const want = nativeExpected.get(name);
   if (!js.ok) {
     const errLine =

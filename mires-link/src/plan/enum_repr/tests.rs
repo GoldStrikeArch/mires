@@ -11744,3 +11744,330 @@ fn nullable_extern_option_host_handle_sentinel_niche_and_fail_closed_boundaries(
         "SOUNDNESS: chunked build (no module-private $sn) must fail closed to Tag for Option<DomElement>"
     );
 }
+
+#[test]
+fn positional_keys_collapse_20_variant_closed_int_tag_enum_to_uniform_and_preserve_exported() {
+    use crate::lower::js::value::{int_tag_shape, pad_uniform_int_tag_expr, IntTagShape, TAG};
+    use mires_jsast::jsast;
+
+    let mut interns = Interns::default();
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_f64 = TypeId(3);
+    let t_ast_closed = TypeId(4);
+    let t_mut_ast_closed = TypeId(5);
+    let t_ast_exported = TypeId(6);
+    let t_ast_host = TypeId(7);
+
+    interns.types.insert(unit_desc(t_unit));
+    interns.types.insert(u32_desc(t_u32));
+    interns.types.insert(TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_f64),
+    });
+
+    let mk_20_variant_ast = |interns: &mut Interns,
+                             id: TypeId,
+                             local_hash: u64,
+                             boundary: PinnedBoundary|
+     -> TypeDescriptor {
+        let mut variants = IndexVec::new();
+        for vi in 0u32..20 {
+            let vname = interns.intern_str(&format!("NodeV{vi}"));
+            let mut fields = IndexVec::new();
+            if vi == 0 {
+                // Unit variant.
+            } else if vi == 1 {
+                // Variant with a ZST field originally named `_0` before a non-ZST field.
+                let k_zst = interns.intern_str("_0");
+                let k_val = interns.intern_str("ident_name");
+                fields.push(FieldDescriptor {
+                    key: FieldKey::Name(k_zst),
+                    ty: t_unit,
+                    offset: 4,
+                });
+                fields.push(FieldDescriptor {
+                    key: FieldKey::Name(k_val),
+                    ty: t_u32,
+                    offset: 4,
+                });
+            } else if vi == 2 {
+                // Variant with an f64 payload at slot 0 (isolated to `_0$f` by float split).
+                let k_num = interns.intern_str("float_val");
+                let k_raw = interns.intern_str("raw_span");
+                fields.push(FieldDescriptor {
+                    key: FieldKey::Name(k_num),
+                    ty: t_f64,
+                    offset: 8,
+                });
+                fields.push(FieldDescriptor {
+                    key: FieldKey::Name(k_raw),
+                    ty: t_u32,
+                    offset: 16,
+                });
+            } else {
+                // 1..=4 uniquely named fields per variant (>40 distinct Rust field names total).
+                let n_fields = ((vi - 3) % 4) + 1;
+                for fi in 0..n_fields {
+                    let fname = interns.intern_str(&format!("v{vi}_field_{fi}"));
+                    fields.push(FieldDescriptor {
+                        key: FieldKey::Name(fname),
+                        ty: t_u32,
+                        offset: 4 + u64::from(fi) * 4,
+                    });
+                }
+            }
+            variants.push(VariantDescriptor {
+                name: vname,
+                fields,
+                logical_discr: i128::from(vi),
+            });
+        }
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary,
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+            js,
+        }
+    };
+
+    let d_closed = mk_20_variant_ast(&mut interns, t_ast_closed, 901, PinnedBoundary::None);
+    let d_exported = mk_20_variant_ast(&mut interns, t_ast_exported, 902, PinnedBoundary::None);
+    let d_host = mk_20_variant_ast(&mut interns, t_ast_host, 903, PinnedBoundary::Host);
+    interns.types.insert(d_closed);
+    interns.types.insert(d_exported);
+    interns.types.insert(d_host);
+
+    let mut mut_ref_js = base_facts(t_mut_ast_closed);
+    mut_ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+    interns.types.insert(TypeDescriptor {
+        id: t_mut_ast_closed,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_ast_closed,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mut_ref_js,
+    });
+
+    let shared = Arc::new(interns);
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut item_internal = dummy_item("use_closed_ast", Arc::clone(&shared), t_ast_closed, false);
+    if let Some(Body::Function(f)) = item_internal.jir.body_mut() {
+        f.item.definition.local_hash = 910;
+    }
+    let mut item_exported = dummy_item(
+        "use_exported_ast",
+        Arc::clone(&shared),
+        t_ast_exported,
+        true,
+    );
+    if let Some(Body::Function(f)) = item_exported.jir.body_mut() {
+        f.item.definition.local_hash = 911;
+    }
+    let mut item_host = dummy_item("use_host_ast", Arc::clone(&shared), t_ast_host, false);
+    if let Some(Body::Function(f)) = item_host.jir.body_mut() {
+        f.item.definition.local_hash = 912;
+    }
+    let n_int = item_internal.name.clone();
+    let n_exp = item_exported.name.clone();
+    let n_host = item_host.name.clone();
+    table.insert(n_int.clone(), item_internal);
+    table.insert(n_exp.clone(), item_exported);
+    table.insert(n_host.clone(), item_host);
+
+    let reachable = vec![n_int.clone(), n_exp, n_host];
+    let opts = crate::opts::Opts::for_profile(Profile::ReleaseSpeed);
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+
+    assert_eq!(
+        plan.decisions.get(&t_ast_closed),
+        Some(&SpecializedEnumRepr::IntTag { fieldless: false })
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_ast_exported),
+        "exported enum must stay pinned to Tag"
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_ast_host),
+        "host-boundary enum must stay pinned to Tag"
+    );
+
+    let rewritten = table[&n_int].jir.interns().expect("rewritten interns");
+    let shape = int_tag_shape(&rewritten.types, rewritten, t_ast_closed);
+    let Some(IntTagShape::Uniform(keys)) = shape else {
+        panic!("20-variant closed IntTag enum must collapse to Uniform shape, got: {shape:?}");
+    };
+    // Max 4 non-ZST fields (`_0..=_3`) + 1 float-isolated `_0$f` = 5 payload keys (<= max_fields + 1).
+    assert!(
+        keys.len() <= 5,
+        "expected <= max_fields + 1 payload keys, got {keys:?}"
+    );
+    assert!(
+        keys.contains(&"_0".to_owned())
+            && keys.contains(&"_1".to_owned())
+            && keys.contains(&"_2".to_owned())
+            && keys.contains(&"_3".to_owned()),
+        "expected positional keys _0..=_3, got {keys:?}"
+    );
+
+    // Verify variant 1's ZST `_0` was shifted to `_z0` and does not collide with non-ZST `_0`.
+    let v1_fields = &rewritten.types.variants(t_ast_closed)[1].fields;
+    assert_eq!(
+        crate::lower::js::value::key_name(rewritten, v1_fields[FieldIdx(0)].key).as_deref(),
+        Some("_z0")
+    );
+    assert_eq!(
+        crate::lower::js::value::key_name(rewritten, v1_fields[FieldIdx(1)].key).as_deref(),
+        Some("_0")
+    );
+
+    // Verify literal padding produces identical key sequence across unit and payload variants.
+    let lit_unit = pad_uniform_int_tag_expr(
+        &rewritten.types,
+        rewritten,
+        t_ast_closed,
+        jsast::object_of(vec![(TAG, jsast::num(0.0))]),
+    );
+    let lit_v6 = pad_uniform_int_tag_expr(
+        &rewritten.types,
+        rewritten,
+        t_ast_closed,
+        jsast::object_of(vec![
+            (TAG, jsast::num(6.0)),
+            ("_0", jsast::id("a")),
+            ("_1", jsast::id("b")),
+            ("_2", jsast::id("c")),
+            ("_3", jsast::id("d")),
+        ]),
+    );
+    let (jsast::Expr::Object(e0), jsast::Expr::Object(e6)) = (&lit_unit, &lit_v6) else {
+        panic!("expected padded object literals");
+    };
+    let k0: Vec<&str> = e0.iter().map(|(k, _)| k.as_str()).collect();
+    let k6: Vec<&str> = e6.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(k0, k6, "all 20 variants must share one exact key order");
+    assert_eq!(k0.len(), 1 + keys.len());
+
+    // Verify in-place overwrite (`*dst = val`) lowers to straight-line Uniform writes with zero
+    // `delete` and zero `__rt.overwrite`.
+    let ow_item = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 999,
+        },
+        instantiation: 0,
+    };
+    let ow_sig = Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![t_mut_ast_closed, t_ast_closed],
+        result: t_unit,
+    };
+    let mut b = mires_jir_ssa::repr::FuncBuilder::new(ow_item, ow_sig.clone());
+    let entry = mires_jir_ssa::repr::FuncBuilder::ENTRY;
+    let p_dst = b.param(t_mut_ast_closed, mires_object::jir::OriginId(0));
+    let p_val = b.param(t_ast_closed, mires_object::jir::OriginId(0));
+    b.effect(
+        entry,
+        mires_jir_ssa::repr::OpKind::StoreThrough {
+            ptr: p_dst,
+            v: p_val,
+        },
+        mires_object::jir::OriginId(0),
+    );
+    b.terminate(entry, mires_jir_ssa::repr::RTerm::Return(None));
+    let ow_func = b.finish();
+    let verified = ow_func
+        .into_verified::<mires_jir_ssa::repr::PreAbi>(&rewritten.types)
+        .expect("overwrite func verifies")
+        .into_abi_rewritten_unchanged();
+    let ow_name = JsName::new("overwrite_20_variant_ast".to_owned());
+    let ow_summary = mires_object::jir::summary::ItemSummary::synthetic_available(
+        ow_name.clone(),
+        Some(ow_item),
+    );
+    let ow_dummy_body = Body::Function(FnBody {
+        item: ow_item,
+        signature: ow_sig,
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+        semantic: BodySemantic::Ordinary,
+    });
+    let origins = mires_object::jir::origin::OriginTable::empty(StrId(0));
+    let heap = crate::analysis::heap::HeapPlan::default();
+    let items_idx = crate::lower::js::host::ItemIndex::default();
+    let vtables_idx = crate::lower::js::unsize::VtableIndex::default();
+    let plans = crate::lower::WholeProgramPlans {
+        items: &items_idx,
+        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+        vtables: &vtables_idx,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+        heap: &heap,
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let lower_in = crate::lower::LowerInput {
+        name: &ow_name,
+        body: crate::item::BodyRef::Decoded(&ow_dummy_body),
+        origins: Some(&origins),
+        interns: rewritten,
+        table: &rewritten.types,
+        summary: &ow_summary,
+        opts: &opts,
+        str_repr: crate::lower::StrWireRepr::HostUtf16,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        origin_object: None,
+        plans: &plans,
+        ascii: None,
+    };
+    let lowered = crate::lower::lower_func_probe(&lower_in, &verified).expect("lowers overwrite");
+    let ow_js = jsast::stmt_to_string(&lowered.decl);
+    assert!(
+        !ow_js.contains("delete")
+            && !ow_js.contains("__rt.overwrite")
+            && !ow_js.contains("copy_from")
+            && !ow_js.contains("switch"),
+        "Uniform positional 20-variant overwrite must emit straight-line property copies with zero delete/overwrite/switch:\n{ow_js}"
+    );
+    assert!(
+        ow_js.contains(".TAG") && ow_js.contains("._0") && ow_js.contains("._3"),
+        "expected positional property assignments in overwrite JS:\n{ow_js}"
+    );
+
+    // Negative controls: exported and host-boundary 20-variant enums preserve original field names.
+    for (label, ty) in [("exported", t_ast_exported), ("host", t_ast_host)] {
+        let v3_f0 = rewritten.types.variants(ty)[3].fields[FieldIdx(0)].key;
+        assert_eq!(
+            crate::lower::js::value::key_name(rewritten, v3_f0).as_deref(),
+            Some("v3_field_0"),
+            "{label} enum must preserve original Rust field name"
+        );
+    }
+}

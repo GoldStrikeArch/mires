@@ -343,9 +343,27 @@ impl<'a> JsCx<'a> {
                 .map(|(pair, ovf)| (pair.clone(), ovf.clone()))
             {
                 return match field {
-                    0 => self
-                        .bind_i64_pair_result(result, Vec::new(), pair)
-                        .map(Some),
+                    0 => {
+                        if self.is_i64_pair_value(result) {
+                            self.bind_i64_pair_result(result, Vec::new(), pair)
+                                .map(Some)
+                        } else {
+                            let signed = self
+                                .ty_of(result)
+                                .ok()
+                                .and_then(|ty| {
+                                    super::super::i64_pair::i64_signedness(self.table, ty)
+                                })
+                                .unwrap_or(false);
+                            self.bind_scalar_result(
+                                result,
+                                Vec::new(),
+                                pair.into_bigint(signed).into_expr(),
+                                false,
+                            )
+                            .map(Some)
+                        }
+                    }
                     1 => self
                         .bind_scalar_result(result, Vec::new(), ovf, false)
                         .map(Some),
@@ -361,9 +379,27 @@ impl<'a> JsCx<'a> {
                 .map(|(limbs, ovf)| (limbs.clone(), ovf.clone()))
             {
                 return match field {
-                    0 => self
-                        .bind_i128_limbs_result(result, Vec::new(), limbs)
-                        .map(Some),
+                    0 => {
+                        if self.is_i128_limbs_value(result) {
+                            self.bind_i128_limbs_result(result, Vec::new(), limbs)
+                                .map(Some)
+                        } else {
+                            let signed = self
+                                .ty_of(result)
+                                .ok()
+                                .and_then(|ty| {
+                                    super::super::i128_limbs::i128_signedness(self.table, ty)
+                                })
+                                .unwrap_or(false);
+                            self.bind_scalar_result(
+                                result,
+                                Vec::new(),
+                                limbs.into_bigint(signed).into_expr(),
+                                false,
+                            )
+                            .map(Some)
+                        }
+                    }
                     1 => self
                         .bind_scalar_result(result, Vec::new(), ovf, false)
                         .map(Some),

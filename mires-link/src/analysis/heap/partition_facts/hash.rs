@@ -514,6 +514,23 @@ fn hash_zst_slice(
     }
 }
 
+fn hash_adt_def_slice(
+    hasher: &mut Hasher128,
+    tag: u8,
+    referenced_adt_defs: &[DefinitionId],
+    defs: &BTreeSet<DefinitionId>,
+) {
+    hasher.write(&[tag]);
+    if !defs.is_empty() {
+        for &def in dedup_sorted(referenced_adt_defs).as_ref() {
+            if defs.contains(&def) {
+                hasher.write(&[1]);
+                hash_def_id(hasher, def);
+            }
+        }
+    }
+}
+
 /// Hashes ONLY the global heap/byte-view flags and the partition-relevant slices of [`HeapPlan`]
 /// referenced by `facts` into `hasher`, so adding an unrelated boxed ADT, raw-projected ADT, ZST
 /// marker, or packed `Vec` in another crate never invalidates this partition's Stage 2 cache key.
@@ -561,6 +578,7 @@ pub(crate) fn hash_partition_heap_slice_filtered(
         boxed_non_adt_keys,
         raw_field_projected_defs,
         raw_field_projected_non_adt_keys,
+        slot_mutated_boxed_defs,
         smi_u32_fields,
         split_i64_fields,
         packed_arr_vec_types,
@@ -611,28 +629,19 @@ pub(crate) fn hash_partition_heap_slice_filtered(
     ]);
 
     // Section 1: Partition-referenced `boxed_defs` (omitted when `All` or empty).
-    hasher.write(&[1]);
     if let Some(exact) = boxed_defs.exact() {
-        if !exact.is_empty() {
-            for &def in dedup_sorted(&facts.referenced_adt_defs).as_ref() {
-                if exact.contains(&def) {
-                    hasher.write(&[1]);
-                    hash_def_id(hasher, def);
-                }
-            }
-        }
+        hash_adt_def_slice(hasher, 1, &facts.referenced_adt_defs, exact);
+    } else {
+        hasher.write(&[1]);
     }
 
     // Section 2: Partition-referenced `raw_field_projected_defs`.
-    hasher.write(&[2]);
-    if !raw_field_projected_defs.is_empty() {
-        for &def in dedup_sorted(&facts.referenced_adt_defs).as_ref() {
-            if raw_field_projected_defs.contains(&def) {
-                hasher.write(&[1]);
-                hash_def_id(hasher, def);
-            }
-        }
-    }
+    hash_adt_def_slice(
+        hasher,
+        2,
+        &facts.referenced_adt_defs,
+        raw_field_projected_defs,
+    );
 
     let non_adt_sorted = facts
         .referenced_non_adt_keys
@@ -789,6 +798,14 @@ pub(crate) fn hash_partition_heap_slice_filtered(
             }
         }
     }
+
+    // Section 18: Partition-referenced `slot_mutated_boxed_defs`.
+    hash_adt_def_slice(
+        hasher,
+        18,
+        &facts.referenced_adt_defs,
+        slot_mutated_boxed_defs,
+    );
 }
 
 // -------------------------------------------------------------------------------------------

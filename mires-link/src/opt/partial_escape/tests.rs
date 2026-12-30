@@ -9094,4 +9094,159 @@ mod unit {
             );
         }
     }
+
+    #[test]
+    fn copy_of_escaped_block_param_without_field_access_never_splits_into_fields() {
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::repr::Root;
+        use crate::jir::semantic::CallSemantic;
+        use crate::jir::types::PointerForm;
+
+        const ITER_TY: TypeId = TypeId(71);
+        const MUT_REF_ITER: TypeId = TypeId(72);
+
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        let mut tbl = table();
+        let iter_fields = IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: I32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: I32,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(2),
+                ty: I32,
+                offset: 8,
+            },
+        ]);
+        tbl.insert(TypeDescriptor {
+            id: ITER_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: mk_item(9400).definition,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: StrId(0),
+                    fields: iter_fields.clone(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::PositionalFields(iter_fields),
+                ..JsFacts::plain(ITER_TY)
+            },
+        });
+        tbl.insert(TypeDescriptor {
+            id: MUT_REF_ITER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ITER_TY,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(MUT_REF_ITER)
+            },
+        });
+
+        let mut b = FuncBuilder::new(
+            mk_item(9401),
+            Signature {
+                arguments: Vec::new(),
+                result: I32,
+                abi: AbiSignature::default(),
+            },
+        );
+        let bb0 = FuncBuilder::ENTRY;
+        let bb1 = b.block();
+        let bb2 = b.block();
+
+        let call_iter = b.op(
+            bb0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9402),
+                    link_name: StrId(1),
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ITER_TY,
+            NO_ORIGIN,
+        );
+        b.terminate(bb0, RTerm::Goto(BlockTarget::new(bb1, vec![call_iter])));
+
+        // `p_iter` is discovered as a `BlockParam` node, then escapes because its incoming
+        // argument is a real `Call` result. `copy = Copy(p_iter)` has no field accesses and
+        // flows into an escaped `&mut` call parameter `p_mut`: PEA must NOT split `copy`
+        // into baseline `Field(0..3)` + `Aggregate(ITER_TY)`, which corrupts opaque native
+        // collection iterators whose runtime fields differ from baseline Rust fields.
+        let p_iter = b.block_param(bb1, ITER_TY, NO_ORIGIN);
+        let copy = b.op(bb1, OpKind::Copy(p_iter), ITER_TY, NO_ORIGIN);
+        b.terminate(bb1, RTerm::Goto(BlockTarget::new(bb2, vec![copy])));
+
+        let p_mut = b.block_param(bb2, ITER_TY, NO_ORIGIN);
+        let r = b.op(
+            bb2,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_REF_ITER,
+            NO_ORIGIN,
+        );
+        let res = b.op(
+            bb2,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_item(9403),
+                    link_name: StrId(2),
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(bb2, RTerm::Return(Some(res)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify");
+        run(&mut func, &tbl);
+        func.verify(&tbl).expect("post verify");
+
+        let fabricated_fields = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Field { .. } | OpKind::Aggregate { ty: ITER_TY, .. }
+                )
+            })
+        });
+        assert!(
+            !fabricated_fields,
+            "PEA must not fabricate baseline Field/Aggregate splits for CopyOf(escaped BlockParam) with no field accesses:\n{func:#?}"
+        );
+    }
 }

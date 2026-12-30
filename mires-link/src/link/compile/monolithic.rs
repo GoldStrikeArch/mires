@@ -508,6 +508,7 @@ pub(super) struct Speculation<'a> {
     pub(super) react_report: Option<AtEpoch<mires_jsast::artifact::ReactArtifactReport>>,
     pub(super) abi_plan: AbiPlan,
     pub(super) abi_clone_names: BTreeSet<JsName>,
+    pub(super) pre_abi_loc_undo: Vec<super::pre_abi_loc::PreAbiLocUndo>,
     pub(super) soa_allowed: bool,
     pub(super) active_soa_helpers: ActiveSoaHelpers,
 }
@@ -547,6 +548,7 @@ impl<'a> Speculation<'a> {
             react_report,
             abi_plan,
             abi_clone_names,
+            pre_abi_loc_undo: _,
             soa_allowed: _,
             active_soa_helpers: _,
         } = self;
@@ -598,10 +600,12 @@ impl<'a> Speculation<'a> {
             react_report: _,
             abi_plan,
             abi_clone_names,
+            pre_abi_loc_undo,
             soa_allowed: _,
             mut active_soa_helpers,
         } = self;
 
+        super::pre_abi_loc::PreAbiLocUndo::restore_all(pre_abi_loc_undo, &mut core.indexes.items);
         active_soa_helpers.clear_world_txn(&mut world);
         for register in abi_plan.spill_names() {
             world.unregister_name_if_absent(register);
@@ -1962,6 +1966,26 @@ impl<'a> PhaseB1Dev<'a> {
 
 impl<'a> PhaseB1Opt<'a> {
     fn plan_abi_phase_b2(mut self) -> PhaseB2Opt<'a> {
+        let mut pre_abi_loc_undo = Vec::new();
+        if PassConfig::from_opts(self.core.opts).flat_abi() {
+            let table = self.stage_b1.world.table();
+            let live = self.stage_b1.world.live();
+            let items = &mut self.core.indexes.items;
+            let repr_mut = self.stage_b1.repr.outcome_mut();
+            let str_region = &self.stage_b1.str_region;
+            let opts = self.core.opts;
+            self.funcs.mutate_batch(|entries, batch_touched| {
+                let (undo, touched) = crate::profile::time("lane.B2.pre_abi_loc", || {
+                    super::pre_abi_loc::strip_dead_caller_locations_pre_abi(
+                        table, live, entries, items, repr_mut, str_region, opts,
+                    )
+                });
+                let changed = !touched.is_empty();
+                pre_abi_loc_undo = undo;
+                batch_touched.extend(touched);
+                changed
+            });
+        }
         let repr_outcome = self.stage_b1.repr.outcome();
         let mut abi_excluded: BTreeSet<crate::jir::semantic::ItemId> = repr_outcome
             .bodies
@@ -2125,6 +2149,7 @@ impl<'a> PhaseB1Opt<'a> {
                 react_report,
                 abi_plan: plan,
                 abi_clone_names,
+                pre_abi_loc_undo,
                 soa_allowed,
                 active_soa_helpers: ActiveSoaHelpers::default(),
             }),
@@ -2741,6 +2766,7 @@ fn rebuild_attempt_after_rollback<'a>(
             react_report: None,
             abi_plan: emptied_abi,
             abi_clone_names: BTreeSet::new(),
+            pre_abi_loc_undo: Vec::new(),
             soa_allowed: false,
             active_soa_helpers: ActiveSoaHelpers::default(),
         }))

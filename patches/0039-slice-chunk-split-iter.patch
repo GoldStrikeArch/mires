@@ -1,0 +1,340 @@
+mires: add index-cursor fold/try_fold overrides for slice Chunks, ChunksExact, Windows, Split, and SplitInclusive.
+
+Upstream `Chunks`, `ChunksExact`, `Windows`, `Split`, and `SplitInclusive` inherit the
+default `Iterator::fold` / `Iterator::try_fold` (`while let Some(x) = self.next()`),
+which re-slices and writes back `self.v` on every iteration (and calls `v.iter().position(...)`
+per segment in `Split` / `SplitInclusive`).
+
+Override `fold` and `try_fold` using local `usize` index cursors over `self.v`, updating
+`self.v` (and `self.finished` for `Split` / `SplitInclusive`) cleanly before returning on
+early `ControlFlow::Break` or exhaustion.
+
+--- a/library/core/src/slice/iter.rs
++++ b/library/core/src/slice/iter.rs
+@@ -9,6 +9,7 @@ use crate::iter::{FusedIterator, TrustedLen, TrustedRandomAccess, TrustedRandomA
+ use crate::marker::PhantomData;
+ use crate::mem::{self, SizedTypeProperties};
+ use crate::num::NonZero;
++use crate::ops::{ControlFlow, FromResidual, Try};
+ use crate::ptr::NonNull;
+ use crate::{cmp, fmt};
+ 
+@@ -457,6 +458,69 @@ where
+             (1, Some(self.v.len() + 1))
+         }
+     }
++
++    #[inline]
++    fn fold<B, F>(mut self, mut acc: B, mut f: F) -> B
++    where
++        F: FnMut(B, Self::Item) -> B,
++    {
++        if self.finished {
++            return acc;
++        }
++        let v = self.v;
++        let len = v.len();
++        let mut start = 0;
++        let mut i = 0;
++        while i < len {
++            // SAFETY: `i < len == v.len()`.
++            if (self.pred)(unsafe { v.get_unchecked(i) }) {
++                // SAFETY: `start <= i < len == v.len()`.
++                acc = f(acc, unsafe { v.get_unchecked(start..i) });
++                start = i + 1;
++            }
++            i += 1;
++        }
++        // SAFETY: `start <= len == v.len()`.
++        f(acc, unsafe { v.get_unchecked(start..len) })
++    }
++
++    #[inline]
++    fn try_fold<B, F, R>(&mut self, mut acc: B, mut f: F) -> R
++    where
++        F: FnMut(B, Self::Item) -> R,
++        R: Try<Output = B>,
++    {
++        if self.finished {
++            return Try::from_output(acc);
++        }
++        let v = self.v;
++        let len = v.len();
++        let mut start = 0;
++        let mut i = 0;
++        while i < len {
++            // SAFETY: `i < len == v.len()`.
++            if (self.pred)(unsafe { v.get_unchecked(i) }) {
++                // SAFETY: `start <= i < len == v.len()`.
++                match f(acc, unsafe { v.get_unchecked(start..i) }).branch() {
++                    ControlFlow::Continue(next) => {
++                        acc = next;
++                        start = i + 1;
++                    }
++                    ControlFlow::Break(residual) => {
++                        // SAFETY: `i + 1 <= len == v.len()`.
++                        self.v = unsafe { v.get_unchecked(i + 1..) };
++                        return FromResidual::from_residual(residual);
++                    }
++                }
++            }
++            i += 1;
++        }
++        // SAFETY: `start <= len == v.len()`.
++        let tail = unsafe { v.get_unchecked(start..len) };
++        self.v = tail;
++        self.finished = true;
++        f(acc, tail)
++    }
+ }
+ 
+ #[stable(feature = "rust1", since = "1.0.0")]
+@@ -598,6 +662,80 @@ where
+             (1, Some(cmp::max(1, self.v.len())))
+         }
+     }
++
++    #[inline]
++    fn fold<B, F>(mut self, mut acc: B, mut f: F) -> B
++    where
++        F: FnMut(B, Self::Item) -> B,
++    {
++        if self.finished {
++            return acc;
++        }
++        let v = self.v;
++        let len = v.len();
++        let mut start = 0;
++        let mut i = 0;
++        while i < len {
++            // SAFETY: `i < len == v.len()`.
++            if (self.pred)(unsafe { v.get_unchecked(i) }) {
++                let end = i + 1;
++                // SAFETY: `start < end <= len == v.len()`.
++                acc = f(acc, unsafe { v.get_unchecked(start..end) });
++                start = end;
++            }
++            i += 1;
++        }
++        if start < len || len == 0 {
++            // SAFETY: `start <= len == v.len()`.
++            acc = f(acc, unsafe { v.get_unchecked(start..len) });
++        }
++        acc
++    }
++
++    #[inline]
++    fn try_fold<B, F, R>(&mut self, mut acc: B, mut f: F) -> R
++    where
++        F: FnMut(B, Self::Item) -> R,
++        R: Try<Output = B>,
++    {
++        if self.finished {
++            return Try::from_output(acc);
++        }
++        let v = self.v;
++        let len = v.len();
++        let mut start = 0;
++        let mut i = 0;
++        while i < len {
++            // SAFETY: `i < len == v.len()`.
++            if (self.pred)(unsafe { v.get_unchecked(i) }) {
++                let end = i + 1;
++                // SAFETY: `start < end <= len == v.len()`.
++                match f(acc, unsafe { v.get_unchecked(start..end) }).branch() {
++                    ControlFlow::Continue(next) => {
++                        acc = next;
++                        start = end;
++                    }
++                    ControlFlow::Break(residual) => {
++                        // SAFETY: `end <= len == v.len()`.
++                        self.v = unsafe { v.get_unchecked(end..) };
++                        if end == len {
++                            self.finished = true;
++                        }
++                        return FromResidual::from_residual(residual);
++                    }
++                }
++            }
++            i += 1;
++        }
++        self.v = &v[len..];
++        self.finished = true;
++        if start < len || len == 0 {
++            // SAFETY: `start <= len == v.len()`.
++            f(acc, unsafe { v.get_unchecked(start..len) })
++        } else {
++            Try::from_output(acc)
++        }
++    }
+ }
+ 
+ #[stable(feature = "split_inclusive", since = "1.51.0")]
+@@ -1372,6 +1510,58 @@ impl<'a, T> Iterator for Windows<'a, T> {
+         }
+     }
+ 
++    #[inline]
++    fn fold<B, F>(self, mut acc: B, mut f: F) -> B
++    where
++        F: FnMut(B, Self::Item) -> B,
++    {
++        let v = self.v;
++        let len = v.len();
++        let size = self.size.get();
++        if size <= len {
++            let count = len - size + 1;
++            let mut i = 0;
++            while i < count {
++                // SAFETY: `i + size <= (len - size) + size == len == v.len()`.
++                acc = f(acc, unsafe { v.get_unchecked(i..i + size) });
++                i += 1;
++            }
++        }
++        acc
++    }
++
++    #[inline]
++    fn try_fold<B, F, R>(&mut self, mut acc: B, mut f: F) -> R
++    where
++        F: FnMut(B, Self::Item) -> R,
++        R: Try<Output = B>,
++    {
++        let v = self.v;
++        let len = v.len();
++        let size = self.size.get();
++        if size <= len {
++            let count = len - size + 1;
++            let mut i = 0;
++            while i < count {
++                // SAFETY: `i + size <= len == v.len()`.
++                match f(acc, unsafe { v.get_unchecked(i..i + size) }).branch() {
++                    ControlFlow::Continue(next) => {
++                        acc = next;
++                        i += 1;
++                    }
++                    ControlFlow::Break(residual) => {
++                        // SAFETY: `i + 1 <= count <= len == v.len()`.
++                        self.v = unsafe { v.get_unchecked(i + 1..) };
++                        return FromResidual::from_residual(residual);
++                    }
++                }
++            }
++            // SAFETY: `count <= len == v.len()`.
++            self.v = unsafe { v.get_unchecked(count..) };
++        }
++        Try::from_output(acc)
++    }
++
+     unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> Self::Item {
+         // SAFETY: since the caller guarantees that `i` is in bounds,
+         // which means that `i` cannot overflow an `isize`, and the
+@@ -1522,6 +1712,53 @@ impl<'a, T> Iterator for Chunks<'a, T> {
+         }
+     }
+ 
++    #[inline]
++    fn fold<B, F>(self, mut acc: B, mut f: F) -> B
++    where
++        F: FnMut(B, Self::Item) -> B,
++    {
++        let v = self.v;
++        let len = v.len();
++        let chunk_size = self.chunk_size;
++        let mut i = 0;
++        while i < len {
++            let end = cmp::min(i.saturating_add(chunk_size), len);
++            // SAFETY: `i < end <= len == v.len()`.
++            acc = f(acc, unsafe { v.get_unchecked(i..end) });
++            i = end;
++        }
++        acc
++    }
++
++    #[inline]
++    fn try_fold<B, F, R>(&mut self, mut acc: B, mut f: F) -> R
++    where
++        F: FnMut(B, Self::Item) -> R,
++        R: Try<Output = B>,
++    {
++        let v = self.v;
++        let len = v.len();
++        let chunk_size = self.chunk_size;
++        let mut i = 0;
++        while i < len {
++            let end = cmp::min(i.saturating_add(chunk_size), len);
++            // SAFETY: `i < end <= len == v.len()`.
++            match f(acc, unsafe { v.get_unchecked(i..end) }).branch() {
++                ControlFlow::Continue(next) => {
++                    acc = next;
++                    i = end;
++                }
++                ControlFlow::Break(residual) => {
++                    // SAFETY: `end <= len == v.len()`.
++                    self.v = unsafe { v.get_unchecked(end..) };
++                    return FromResidual::from_residual(residual);
++                }
++            }
++        }
++        self.v = &v[..0];
++        Try::from_output(acc)
++    }
++
+     unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> Self::Item {
+         let start = idx * self.chunk_size;
+         // SAFETY: the caller guarantees that `i` is in bounds,
+@@ -1898,6 +2135,54 @@ impl<'a, T> Iterator for ChunksExact<'a, T> {
+         self.next_back()
+     }
+ 
++    #[inline]
++    fn fold<B, F>(self, mut acc: B, mut f: F) -> B
++    where
++        F: FnMut(B, Self::Item) -> B,
++    {
++        let v = self.v;
++        let len = v.len();
++        let chunk_size = self.chunk_size;
++        let mut i = 0;
++        while len - i >= chunk_size {
++            let end = i + chunk_size;
++            // SAFETY: `i < end <= len == v.len()`.
++            acc = f(acc, unsafe { v.get_unchecked(i..end) });
++            i = end;
++        }
++        acc
++    }
++
++    #[inline]
++    fn try_fold<B, F, R>(&mut self, mut acc: B, mut f: F) -> R
++    where
++        F: FnMut(B, Self::Item) -> R,
++        R: Try<Output = B>,
++    {
++        let v = self.v;
++        let len = v.len();
++        let chunk_size = self.chunk_size;
++        let mut i = 0;
++        while len - i >= chunk_size {
++            let end = i + chunk_size;
++            // SAFETY: `i < end <= len == v.len()`.
++            match f(acc, unsafe { v.get_unchecked(i..end) }).branch() {
++                ControlFlow::Continue(next) => {
++                    acc = next;
++                    i = end;
++                }
++                ControlFlow::Break(residual) => {
++                    // SAFETY: `end <= len == v.len()`.
++                    self.v = unsafe { v.get_unchecked(end..) };
++                    return FromResidual::from_residual(residual);
++                }
++            }
++        }
++        // SAFETY: `i <= len == v.len()`.
++        self.v = unsafe { v.get_unchecked(i..) };
++        Try::from_output(acc)
++    }
++
+     unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> Self::Item {
+         let start = idx * self.chunk_size;
+         // SAFETY: mostly identical to `Chunks::__iterator_get_unchecked`.

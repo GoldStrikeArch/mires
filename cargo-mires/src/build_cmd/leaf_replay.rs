@@ -2463,21 +2463,45 @@ fn collect_local_dep_info_stamps(
 
     for pkg in local_dep_pkgs {
         let crate_name = pkg.crate_name.as_str();
-        let mut matched: Vec<PathBuf> = externs
+        let pkg_dir_canon = canonicalize_clean(&pkg.pkg_dir);
+
+        // Multiple path dependencies can share the same crate name (e.g. a renamed/aliased
+        // transitive `[lib] name = "domain"` alongside a direct `"domain"` dependency). Gather
+        // every candidate artifact matching `crate_name` across direct externs, search artifacts,
+        // and host deps, then verify via its `.d` dep-info that it actually belongs to `pkg`.
+        let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+        for art in externs
             .direct_externs
             .iter()
-            .filter(|art| artifact_crate_name(art) == Some(crate_name))
-            .cloned()
-            .collect();
-        if matched.is_empty() {
-            matched = externs
-                .search_artifacts
-                .iter()
-                .filter(|art| artifact_crate_name(art) == Some(crate_name))
-                .cloned()
-                .collect();
+            .chain(externs.search_artifacts.iter())
+        {
+            if artifact_crate_name(art) == Some(crate_name) {
+                candidates.insert(art.clone());
+            }
         }
-        if matched.is_empty() {
+        let collect_matching_dep_infos =
+            |arts: &BTreeSet<PathBuf>| -> Option<Vec<(PathBuf, PathBuf, ParsedDepInfo)>> {
+                let mut hits = Vec::new();
+                for art in arts {
+                    let dep_info = canonicalize_clean(&sibling_dep_info_path(art)?);
+                    if !dep_info.is_file() {
+                        continue;
+                    }
+                    let dep_text = fs::read_to_string(&dep_info).ok()?;
+                    let parsed = parse_dep_info_content(&dep_text)?;
+                    let belongs_to_pkg = parsed.paths.iter().any(|raw_dep| {
+                        resolve_dep_info_entry(raw_dep, cwd, workspace_root, &pkg.pkg_dir)
+                            .is_some_and(|resolved| resolved.starts_with(&pkg_dir_canon))
+                    });
+                    if belongs_to_pkg {
+                        hits.push((art.clone(), dep_info, parsed));
+                    }
+                }
+                Some(hits)
+            };
+
+        let mut matched_dep_infos = collect_matching_dep_infos(&candidates)?;
+        if matched_dep_infos.is_empty() {
             let host_list = host_deps_artifacts.get_or_insert_with(|| {
                 scan_host_deps_artifacts(
                     target_dir_canon,
@@ -2486,35 +2510,32 @@ fn collect_local_dep_info_stamps(
                     externs.leaf_crate_name.as_deref(),
                 )
             });
+            let mut host_candidates: BTreeSet<PathBuf> = BTreeSet::new();
             for art in host_list
                 .iter()
                 .filter(|art| artifact_crate_name(art) == Some(crate_name))
             {
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    externs.stamps.entry(art.clone())
-                {
-                    let stamp = capture_file_stamp(slot.key(), timing.post_build_now)?;
-                    slot.insert(stamp);
+                if !candidates.contains(art) {
+                    host_candidates.insert(art.clone());
                 }
-                matched.push(art.clone());
+            }
+            if !host_candidates.is_empty() {
+                matched_dep_infos = collect_matching_dep_infos(&host_candidates)?;
             }
         }
-        if matched.is_empty() {
+        if matched_dep_infos.is_empty() {
             return None;
         }
 
-        let mut dep_info_files: BTreeSet<PathBuf> = BTreeSet::new();
-        for art in &matched {
-            let dep_info = sibling_dep_info_path(art)?;
-            dep_info_files.insert(canonicalize_clean(&dep_info));
-        }
-
-        for dep_info in dep_info_files {
-            if !dep_info.is_file() {
-                return None;
+        let mut seen_dep_infos: BTreeSet<PathBuf> = BTreeSet::new();
+        for (art, dep_info, parsed) in matched_dep_infos {
+            if let std::collections::btree_map::Entry::Vacant(slot) = externs.stamps.entry(art) {
+                let stamp = capture_file_stamp(slot.key(), timing.post_build_now)?;
+                slot.insert(stamp);
             }
-            let dep_text = fs::read_to_string(&dep_info).ok()?;
-            let parsed = parse_dep_info_content(&dep_text)?;
+            if !seen_dep_infos.insert(dep_info.clone()) {
+                continue;
+            }
             // The `.d` file itself is generated under `target_dir` during `cargo rustc`.
             let dep_info_stamp = capture_file_stamp(&dep_info, timing.post_build_now)?;
             extra_stamps.insert(dep_info, dep_info_stamp);

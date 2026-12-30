@@ -3384,6 +3384,214 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
 console.log("SYNC_STORE_IDENTITY_PARITY_OK");
 EOF
 
+echo "==> Building isolated React regression crates (Unicode State+format/repeat, JsFn getter prop, HostBox total) across all 4 profiles"
+iso_r_dir="$tmp/iso_react_regressions"
+mkdir -p "$iso_r_dir"
+for rcase in r1_unicode_pad r2_unicode_repeat r3_jsfn_getter r4_hostbox_total; do
+	rc_dir="$iso_r_dir/$rcase"
+	mkdir -p "$rc_dir/src"
+	cp "$root/Cargo.lock" "$rc_dir/Cargo.lock"
+	cat >"$rc_dir/Cargo.toml" <<EOF
+[package]
+name = "$rcase"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+EOF
+	case "$rcase" in
+		r1_unicode_pad)
+			cat >"$rc_dir/src/lib.rs" <<'EOF'
+use mires_react::prelude::*;
+#[component(export)]
+pub fn App() -> Element {
+    let (name, set_name) = use_state(|| "Zoë".to_string());
+    let (n, set_n) = use_state(|| 7u32);
+    rsx! { <div>
+        <button id="go" on_click={move |_| { set_name.set("Привет".to_string()); set_n.update(|n| n + 1); }}>"next"</button>
+        <b>{name.get()}</b><i>{format!("{:>5}", n.get())}</i>
+    </div> }
+}
+EOF
+			;;
+		r2_unicode_repeat)
+			cat >"$rc_dir/src/lib.rs" <<'EOF'
+use mires_react::prelude::*;
+#[component(export)]
+pub fn App() -> Element {
+    let (name, set_name) = use_state(|| "£".to_string());
+    let (n, set_n) = use_state(|| 7u32);
+    rsx! { <div>
+        <button id="go" on_click={move |_| { set_name.set("Привет".to_string()); set_n.update(|n| n + 1); }}>"next"</button>
+        <b>{name.get()}</b><i>{"-".repeat(n.get() as usize)}</i>
+    </div> }
+}
+EOF
+			;;
+		r3_jsfn_getter)
+			cat >"$rc_dir/host.mjs" <<'EOF'
+import { jsx } from "react/jsx-runtime";
+export function Readout({ getText }) { return jsx("span", { children: getText() }); }
+EOF
+			cat >"$rc_dir/src/lib.rs" <<'EOF'
+use mires::prelude::*;
+use mires_react::prelude::*;
+extern_components! { module = "./host.mjs"; pub fn Readout(get_text: JsFn<(), JsValue>); }
+#[component(export)]
+pub fn App() -> Element {
+    let (n, set_n) = use_state(|| 1u32);
+    let get_text = JsFn::<(), JsValue>::new(move || JsString::new(&format!("n is {}", n.get())).as_value());
+    rsx! { <div>
+        <button id="go" on_click={move |_| set_n.update(|n| n + 1)}>"next"</button>
+        <b>{n.get()}</b><i><Readout get_text={get_text} /></i>
+    </div> }
+}
+EOF
+			;;
+		r4_hostbox_total)
+			cat >"$rc_dir/src/lib.rs" <<'EOF'
+use mires::prelude::*;
+use mires_react::prelude::*;
+use std::rc::Rc;
+struct Cart { amounts: Vec<HostBox<i32>> }
+impl Cart { fn total(&self) -> i32 { self.amounts.iter().map(|a| a.with_ref(|n| *n)).sum() } }
+#[component(export)]
+pub fn App() -> Element {
+    let (name, set_name) = use_state(String::new);
+    let (cart, _) = use_state(|| Rc::new(Cart { amounts: vec![HostBox::new(0), HostBox::new(1)] }));
+    let (clicks, set_clicks) = use_state(|| 0i32);
+    let c = cart.get();
+    rsx! { <div>
+        <input value={name.get()} on_change={move |e: ChangeEvent| set_name.set(e.target_value())} />
+        <button id="go" on_click={move |_| { cart.with(|c| c.amounts[0].with_mut(|n| *n += 1)); set_clicks.update(|n| n + 1); }}>"+"</button>
+        <b>{clicks.get()}</b><i>{c.total()}</i>
+    </div> }
+}
+EOF
+			;;
+	esac
+	for profile in dev release-fast release-speed release-size; do
+		"$cargo_mires" build \
+			--manifest-path "$rc_dir/Cargo.toml" \
+			--profile "$profile" \
+			--no-dev-esm \
+			--message-format json \
+			--out-dir "$rc_dir/out-$profile" \
+			--target-dir "$target_dir" \
+			--mires-root "$root" >"$rc_dir/report-$profile.json"
+		if [ -f "$rc_dir/host.mjs" ]; then
+			cp "$rc_dir/host.mjs" "$rc_dir/out-$profile/host.mjs"
+		fi
+	done
+done
+
+MIRES_ISO_R_DIR="$iso_r_dir" HARNESS_DIR="$harness_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import moduleApi from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const harnessDir = process.env.HARNESS_DIR;
+moduleApi.register(pathToFileURL(path.join(harnessDir, "loader.mjs")).href, { data: { harnessDir } });
+const { __withInstance, __flushEffects } = await import(pathToFileURL(path.join(harnessDir, "react.mjs")).href);
+
+function createTreeRenderer(rootComp) {
+  const instances = new Map();
+  let latestTree = null;
+  let dirty = false;
+  let active = false;
+  function cleanup(inst) { inst.unmounted = true; for (const fn of inst.cleanups) fn(); inst.cleanups.length = 0; }
+  function renderNode(el, keyPath) {
+    if (el === null || el === undefined || typeof el === "boolean") return null;
+    if (typeof el === "string" || typeof el === "number") return { kind: "text", text: String(el) };
+    if (Array.isArray(el)) return el.map((c, i) => renderNode(c, `${keyPath}[${i}]`));
+    if (typeof el.type === "function") {
+      let inst = instances.get(keyPath);
+      if (!inst) {
+        inst = { type: el.type, hooks: [], cleanups: [], unmounted: false, onUpdate() { if (active) dirty = true; else rerender(); } };
+        instances.set(keyPath, inst);
+      }
+      return renderNode(__withInstance(inst, () => el.type(el.props ?? {})), `${keyPath}>0`);
+    }
+    const rawKids = el.props?.children;
+    const kids = rawKids === undefined ? [] : Array.isArray(rawKids) ? rawKids.map((c, i) => renderNode(c, `${keyPath}/${i}`)) : [renderNode(rawKids, `${keyPath}/0`)];
+    return { kind: "element", tag: el.type, props: el.props ?? {}, children: kids };
+  }
+  function rerender() {
+    active = true;
+    try {
+      let passes = 0;
+      do {
+        dirty = false;
+        latestTree = renderNode({ type: rootComp, props: {} }, "root");
+        __flushEffects();
+        passes += 1;
+        if (passes > 16) throw new Error("exceeded 16 rerender passes");
+      } while (dirty);
+    } finally {
+      active = false;
+    }
+    return latestTree;
+  }
+  return {
+    render() { return rerender(); },
+    unmount() { for (const inst of instances.values()) cleanup(inst); instances.clear(); },
+    get tree() { return latestTree; },
+  };
+}
+function textOf(node) {
+  if (!node) return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return node.kind === "text" ? node.text : (node.children ?? []).map(textOf).join("");
+}
+function findTag(node, pred) {
+  if (!node) return null;
+  if (Array.isArray(node)) { for (const x of node) { const h = findTag(x, pred); if (h) return h; } return null; }
+  if (node.kind !== "element") return null;
+  if (pred(node)) return node;
+  for (const c of node.children ?? []) { const h = findTag(c, pred); if (h) return h; }
+  return null;
+}
+
+const cases = [
+  ["r1_unicode_pad", "Zoë|    7  Привет|    8  Привет|    9"],
+  ["r2_unicode_repeat", "£|-------  Привет|--------  Привет|---------"],
+  ["r3_jsfn_getter", "1|n is 1  2|n is 2  3|n is 3"],
+  ["r4_hostbox_total", "0|1  1|2  2|3"],
+];
+
+const isoDir = process.env.MIRES_ISO_R_DIR;
+for (const [name, expected] of cases) {
+  for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) {
+    const report = JSON.parse(fs.readFileSync(path.join(isoDir, name, `report-${profile}.json`), "utf8"));
+    const mod = await import(`${pathToFileURL(report.program).href}?case=${name}&p=${profile}`);
+    const r = createTreeRenderer(mod.App);
+    const read = () => {
+      const b = findTag(r.tree, (n) => n.tag === "b");
+      const i = findTag(r.tree, (n) => n.tag === "i");
+      return `${textOf(b)}|${textOf(i)}`;
+    };
+    r.render();
+    const out = [read()];
+    for (let k = 0; k < 2; k += 1) {
+      const btn = findTag(r.tree, (n) => n.tag === "button" && n.props.id === "go");
+      assert.ok(btn, `${name} [${profile}]: missing #go button`);
+      btn.props.onClick({});
+      out.push(read());
+    }
+    r.unmount();
+    assert.equal(out.join("  "), expected, `${name} [${profile}] mismatch`);
+  }
+}
+console.log("ISOLATED_REACT_REGRESSIONS_OK");
+EOF
+
 echo "==> Building compiled SSR nested use_id() bailout crate across all 4 profiles"
 ssr_dir="$tmp/ssr_nested_id"
 mkdir -p "$ssr_dir/src"

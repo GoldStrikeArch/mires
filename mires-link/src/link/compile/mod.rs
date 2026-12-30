@@ -17,6 +17,7 @@ mod monolithic;
 mod o_group;
 mod phase_c;
 pub(crate) mod phase_c_cache;
+mod pre_abi_loc;
 mod report;
 mod stage6_synth;
 #[cfg(test)]

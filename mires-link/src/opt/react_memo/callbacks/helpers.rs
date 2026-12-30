@@ -106,6 +106,125 @@ pub(in super::super) fn static_str_of(
     None
 }
 
+/// Returns `true` iff `key` is a React DOM event handler prop name (`onClick`, `onChange`,
+/// `onClickCapture`, etc.: `"on"` followed by an ASCII uppercase letter).
+pub(super) fn is_dom_event_prop_key(key: &str) -> bool {
+    key.starts_with("on") && key.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
+}
+
+/// Peels trivial copies, moves, casts, single-field wrappers (`JsString`, `JsValue`), and
+/// pass-through host intrinsics to recover a compile-time string literal (e.g. an intrinsic
+/// HTML/SVG element tag like `"button"` or a DOM event prop key like `"onClick"`).
+pub(super) fn static_tag_str_of(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    mut v: ValueId,
+) -> Option<String> {
+    let types = &interns.types;
+    for _ in 0..16 {
+        let Some((bi, oi)) = defs[v] else {
+            v = unique_block_param_arg(func, v)?;
+            continue;
+        };
+        let op = func.blocks[bi].op(oi)?;
+        match &op.kind {
+            OpKind::Const(ConstTree::Str(id)) => return interns.str(*id).map(str::to_owned),
+            OpKind::Const(ConstTree::Reference(inner)) => {
+                if let ConstTree::Str(id) = inner.as_ref() {
+                    return interns.str(*id).map(str::to_owned);
+                }
+                return None;
+            }
+            OpKind::Copy(src) | OpKind::Move(src) | OpKind::Cast { v: src, .. } => v = *src,
+            OpKind::Aggregate { fields, .. } => {
+                let (fi, _) = single_non_zst_field(types, func.values[v].ty)?;
+                v = *fields.get(fi as usize)?;
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } if single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                == Some(*field) =>
+            {
+                v = *base;
+            }
+            OpKind::Call { args, .. }
+                if args.len() == 1
+                    && matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(
+                            HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::RawFromJs
+                                | HostIntrinsic::OpaqueToJs
+                                | HostIntrinsic::OpaqueFromJs
+                        )
+                    ) =>
+            {
+                v = args[0];
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` iff every occurrence of `val` in an `ObjLit` argument list is a property value
+/// whose static string key is a React DOM event handler prop (`onClick`, `onChange`, etc.).
+pub(super) fn objlit_stores_val_only_in_dom_event_props(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    args: &[ValueId],
+    val: ValueId,
+) -> bool {
+    if !args.len().is_multiple_of(2) {
+        return false;
+    }
+    let mut saw_val = false;
+    for pair in args.as_chunks::<2>().0 {
+        if pair[0] == val {
+            return false;
+        }
+        if pair[1] == val {
+            saw_val = true;
+            if !static_tag_str_of(func, interns, defs, pair[0])
+                .is_some_and(|k| is_dom_event_prop_key(&k))
+            {
+                return false;
+            }
+        }
+    }
+    saw_val
+}
+
+/// Returns `true` iff `op` constructs a React 19 direct element literal for an **intrinsic DOM
+/// tag** (`{ $$typeof: ..., type: "<tag>", key: ..., ref: ..., props: val }`) and `val` appears
+/// ONLY in the `"props"` value slot.
+pub(super) fn is_intrinsic_react_element_objlit(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    val: ValueId,
+) -> bool {
+    if !is_direct_react_element_objlit(op, func, interns, defs, val) {
+        return false;
+    }
+    let OpKind::Call { args, .. } = &op.kind else {
+        return false;
+    };
+    for pair in args.as_chunks::<2>().0 {
+        if static_str_of(func, interns, defs, pair[0]).as_deref() == Some("type") {
+            return static_tag_str_of(func, interns, defs, pair[1]).is_some();
+        }
+    }
+    false
+}
+
 /// Returns `true` iff `op` constructs a React 19 direct element literal
 /// (`{ $$typeof: ..., type: ..., key: ..., ref: ..., props: val }`) via `HostIntrinsic::ObjLit`
 /// and `val` appears ONLY in the `"props"` value slot.

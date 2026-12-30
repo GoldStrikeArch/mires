@@ -48,7 +48,7 @@ use super::eligibility::{
     strip_unused_last_param, trivial_pure_leaf, try_import_assert_panic_dep,
     unused_caller_location, virtualizable, Criterion, SENTINEL_ASSERT_ORIGIN,
 };
-use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
+use super::remap::{InternsDelta, InternsView, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
 use super::splice::{splice, splice_boundary_compatible, splice_owned};
 
@@ -1137,6 +1137,11 @@ where
                 func.as_func(),
                 self.backend.caller_interns(&current_metadata),
             )
+            && !(self.config.allow_std_post_repr
+                && func_has_host_box_borrow_call(
+                    func.as_func(),
+                    self.backend.caller_interns(&current_metadata),
+                ))
         {
             return CallerWorkResult {
                 accepted: None,
@@ -1281,6 +1286,9 @@ where
             lookup,
         );
         self.try_inline_host_try_extern_closures(&mut state, &mut probe.dce, lookup);
+        if self.config.allow_std_post_repr {
+            self.try_inline_host_box_borrow_closures(&mut state, &mut probe.dce, lookup);
+        }
 
         let entry_bytes = state.entry_bytes;
         let peak_budget_checked_delta = state.peak_budget_checked_delta;
@@ -5121,6 +5129,193 @@ where
         }
     }
 
+    /// Post-repr SSA inlining of single-shot `HostIntrinsic::BoxRef` (`HostBox::with_ref`) and
+    /// `HostIntrinsic::BoxMut` (`HostBox::with_mut`) closures.
+    ///
+    /// Replaces `BoxRef(cell, closure)` / `BoxMut(cell, closure)` with the exact `$b` validity
+    /// check (throwing via `__rt.box_val(cell)` / `__rt.box_mut(cell, undefined)` on invalid or
+    /// conflicting borrows, including `NaN`), extracts `cell.$v` directly into `&T` / `&mut T`,
+    /// and splices the closure body directly into the caller via `splice_owned` whenever the
+    /// closure is `!needs_drop`, statically resolved, and transitively proven non-reentrant
+    /// (`SharedSafe` for `BoxRef`, `MutSafe` for `BoxMut`).
+    ///
+    /// Running inside Phase O2 (`allow_std_post_repr == true`) preserves original `HostBox`
+    /// boundaries for all pre-repr analyses (`react_memo`, `unbox_scalar`, `rc_cell`, `heap`)
+    /// while eliminating nested closure trampolines and temporary array allocations (such as
+    /// multi-hop `useSyncExternalStore` snapshot checks).
+    fn try_inline_host_box_borrow_closures(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        probe_dce: &mut ProbeDceState,
+        lookup: SiteLookup<'_, 'm>,
+    ) {
+        const MAX_BOX_SITES_PER_CALLER: usize = 16;
+        state.switch_to_accepted();
+        let mut rejected_closures: BTreeSet<JsName> = BTreeSet::new();
+        for _ in 0..MAX_BOX_SITES_PER_CALLER {
+            let candidate_site = {
+                let caller_interns = self.backend.caller_interns(state.metadata());
+                find_inlinable_host_box_borrow_site(
+                    state.caller,
+                    state.current(),
+                    state.metadata(),
+                    caller_interns,
+                    self.config,
+                    &self.backend,
+                    lookup,
+                    &rejected_closures,
+                )
+            };
+            let Some(site) = candidate_site else {
+                break;
+            };
+            let Some(cl_func) = lookup.func(&site.closure_name) else {
+                rejected_closures.insert(site.closure_name);
+                continue;
+            };
+            let Some(provider) = lookup.metadata(&site.closure_name) else {
+                rejected_closures.insert(site.closure_name);
+                continue;
+            };
+            let mut imported = state.metadata().clone();
+            let Ok((imported_cl, cross_universe)) = self.backend.import_in_place(
+                &mut imported,
+                provider,
+                lookup.universe_key(&site.closure_name),
+                lookup.delta(&site.closure_name),
+                cl_func,
+                site.origin,
+            ) else {
+                rejected_closures.insert(site.closure_name);
+                continue;
+            };
+            let cell_ty = state.current().ty(site.cell_val);
+            let (synth_ids, synth_mark, synth_used_pool) = {
+                let (interns_mut, mark, used_pool) =
+                    self.backend.caller_interns_mut_with_mark(&mut imported);
+                let ids = ensure_host_box_synth_ids(interns_mut, cell_ty);
+                (ids, mark, used_pool)
+            };
+            let mut spliced = state.current().clone();
+            let splice_ok = {
+                let caller_interns = self.backend.caller_interns(&imported);
+                splice_host_box_borrow_closure(
+                    &mut spliced,
+                    &site,
+                    imported_cl,
+                    &synth_ids,
+                    &caller_interns.types,
+                )
+            };
+            let Some(tracked_tmp_cell) = splice_ok else {
+                self.backend
+                    .rollback_caller_interns(&mut imported, synth_mark);
+                rejected_closures.insert(site.closure_name);
+                continue;
+            };
+            let merged_policy =
+                union_carrier_policy(state.carrier_policy(), cl_func.carrier_policy());
+            let cleaned_opt = {
+                let caller_interns = self.backend.caller_interns(&imported);
+                match clean_candidate_scoped(
+                    spliced,
+                    caller_interns,
+                    merged_policy,
+                    None,
+                    DceScope::default(),
+                    probe_dce.fresh_cache_for(&caller_interns.types),
+                    self.dce_workspace,
+                ) {
+                    Ok(mut cleaned) => {
+                        // Re-clean once when Pass 1 simplified cells/aggregates so `env_cell`,
+                        // `Tuple1Ref`, and direct-Freeze `tmp_cell` fold completely before the
+                        // soundness and size checks.
+                        if cleaned.dce.changed && !cleaned.verified.as_func().cells.is_empty() {
+                            if let Ok(second) = clean_candidate_scoped(
+                                cleaned.verified.as_func().clone(),
+                                caller_interns,
+                                merged_policy,
+                                None,
+                                DceScope::default(),
+                                probe_dce.fresh_cache_for(&caller_interns.types),
+                                self.dce_workspace,
+                            ) {
+                                cleaned = second;
+                            }
+                        }
+                        Some(cleaned)
+                    }
+                    Err(_) => None,
+                }
+            };
+            let Some(cleaned) = cleaned_opt else {
+                self.backend
+                    .rollback_caller_interns(&mut imported, synth_mark);
+                rejected_closures.insert(site.closure_name);
+                continue;
+            };
+            // Soundness: for direct non-ZST Freeze `BoxRef`, `&T` must NEVER observe the address
+            // of our synthetic `tmp_cell` instead of `{ $b: cell, $o: "$v" }`. Fail closed and
+            // roll back if `tmp_cell` was not 100% eliminated by `clean_candidate_scoped`.
+            if let Some(tc) = tracked_tmp_cell {
+                if func_uses_cell(cleaned.verified.as_func(), tc) {
+                    self.backend
+                        .rollback_caller_interns(&mut imported, synth_mark);
+                    rejected_closures.insert(site.closure_name);
+                    continue;
+                }
+            }
+            state.probes = state.probes.saturating_add(1);
+            let Some((after, refs)) =
+                self.measure_with_pool(state.caller, &cleaned.verified, &imported)
+            else {
+                self.backend
+                    .rollback_caller_interns(&mut imported, synth_mark);
+                rejected_closures.insert(site.closure_name);
+                continue;
+            };
+            let current_bytes = state.bytes();
+            let removed = if (self.config.sole_referrer)(&site.closure_name, state.caller)
+                && !refs.contains(&site.closure_name)
+            {
+                self.size_of(lookup, &site.closure_name).unwrap_or_default()
+            } else {
+                0
+            };
+            let net_delta = after as i64 - current_bytes as i64 - removed as i64;
+            if net_delta > 0 {
+                let raw_delta = after as i64 - current_bytes as i64;
+                if after > state.limit
+                    || self.cost.growth + raw_delta.max(MIN_SITE_CHARGE) > self.cost.budget as i64
+                {
+                    self.backend
+                        .rollback_caller_interns(&mut imported, synth_mark);
+                    rejected_closures.insert(site.closure_name);
+                    continue;
+                }
+                self.cost.growth += raw_delta;
+            } else {
+                self.cost.growth += net_delta;
+            }
+            let caller_uk = state.metadata().universe_key();
+            let used_pool =
+                cross_universe || synth_used_pool || self.committed_universes.contains(&caller_uk);
+            let current_blocks = cleaned.verified.blocks.len();
+            state.record_accepted(AcceptedUpdate {
+                current: None,
+                current_blocks,
+                func: cleaned.verified,
+                metadata: imported,
+                bytes: after,
+                refs,
+                sites_applied: 1,
+                used_pool_interns: used_pool,
+                inlined_non_leaf: false,
+                trivial_leaf_only: false,
+            });
+        }
+    }
+
     /// The criterion one located site meets, if any (the checks that need the graph and interns
     /// were made when the site was collected). The loop shape is checked first: it is the one that
     /// may grow, so a site meeting it and a size criterion keeps the wider allowance.
@@ -5481,6 +5676,1573 @@ fn func_has_host_try_call(func: &Func, interns: &Interns) -> bool {
     func.blocks
         .iter()
         .any(|block| block.all_ops().any(|op| is_host_try_op(op, interns)))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BoxBorrowInlineKind {
+    Shared,
+    Mutable,
+}
+
+#[derive(Clone, Copy)]
+enum HostBoxOpLoc {
+    Plain(usize),
+    Invoke,
+}
+
+#[derive(Clone, Copy)]
+enum BoxClosureEnvMode {
+    /// Zero-env `FnDef` (`fn(&T) -> R`).
+    None,
+    /// Closure body takes its environment by value (`FnOnce`).
+    ByValue,
+    /// Closure body takes `&Closure` / `&mut Closure` (`Fn` / `FnMut`).
+    ByRef {
+        mutable: bool,
+        ref_ty: crate::jir::semantic::TypeId,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BoxClosureArgMode {
+    DirectRef {
+        ref_ty: crate::jir::semantic::TypeId,
+    },
+    Tuple1Ref {
+        tuple_ty: crate::jir::semantic::TypeId,
+        ref_ty: crate::jir::semantic::TypeId,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BoxInnerRefPlan {
+    Zst,
+    Indirect,
+    DirectFreezeTempCell {
+        inner_ty: crate::jir::semantic::TypeId,
+    },
+}
+
+struct HostBoxBorrowSite {
+    block: RBlockId,
+    loc: HostBoxOpLoc,
+    kind: BoxBorrowInlineKind,
+    cell_val: ValueId,
+    closure_val: ValueId,
+    closure_ty: crate::jir::semantic::TypeId,
+    closure_name: JsName,
+    origin: OriginId,
+    env_mode: BoxClosureEnvMode,
+    arg_mode: BoxClosureArgMode,
+    inner_plan: BoxInnerRefPlan,
+}
+
+struct HostBoxSynthIds {
+    bool_ty: crate::jir::semantic::TypeId,
+    f64_ty: crate::jir::semantic::TypeId,
+    ref_str_ty: crate::jir::semantic::TypeId,
+    jsval_ty: crate::jir::semantic::TypeId,
+    s_truthy: crate::jir::StrId,
+    s_prop_get: crate::jir::StrId,
+    s_is_number: crate::jir::StrId,
+    s_read: crate::jir::StrId,
+    s_undefined: crate::jir::StrId,
+    s_opaque_from_js: crate::jir::StrId,
+    s_key_b: crate::jir::StrId,
+    s_key_v: crate::jir::StrId,
+    s_box_val: crate::jir::StrId,
+    s_box_mut: crate::jir::StrId,
+}
+
+fn host_box_borrow_kind<'a>(
+    op: &Op,
+    interns: impl Into<InternsView<'a>>,
+) -> Option<BoxBorrowInlineKind> {
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_marker_abi::host::HostIntrinsic;
+
+    let interns = interns.into();
+    let OpKind::Call {
+        args,
+        semantic:
+            CallSemantic::Host(HostPayload::Marker {
+                section, helpers, ..
+            }),
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if args.len() != 2
+        || !helpers.is_empty()
+        || crate::lower::js::host_box::UnboxBoxMarker::from_op(op).is_some()
+    {
+        return None;
+    }
+    match interns.str(*section).and_then(HostIntrinsic::from_section) {
+        Some(HostIntrinsic::BoxRef) => Some(BoxBorrowInlineKind::Shared),
+        Some(HostIntrinsic::BoxMut) => Some(BoxBorrowInlineKind::Mutable),
+        _ => None,
+    }
+}
+
+pub(super) fn func_has_host_box_borrow_call(func: &Func, interns: &Interns) -> bool {
+    func.blocks.iter().any(|block| {
+        block
+            .all_ops()
+            .any(|op| host_box_borrow_kind(op, interns).is_some())
+    })
+}
+
+/// Resolves the static closure / `FnDef` callee name of a `HostIntrinsic::BoxRef` or
+/// `HostIntrinsic::BoxMut` call site when its closure argument has `!needs_drop`.
+pub(super) fn resolve_host_box_borrow_closure_name<'a>(
+    func: &Func,
+    op: &Op,
+    interns: impl Into<InternsView<'a>>,
+    items: &crate::lower::js::host::ItemIndex,
+) -> Option<JsName> {
+    use crate::jir::semantic::ItemId;
+    use mires_object::jir::types::TypeKind;
+
+    let interns = interns.into();
+    host_box_borrow_kind(op, interns)?;
+    let OpKind::Call { args, .. } = &op.kind else {
+        return None;
+    };
+    let closure_val = *args.get(1)?;
+    let closure_ty = func.ty(closure_val)?;
+    let desc = interns.ty(closure_ty)?;
+    if desc.layout.needs_drop() {
+        return None;
+    }
+    let peeled_cl = desc.js.peeled;
+    let def = match interns.ty(peeled_cl)?.kind {
+        TypeKind::Closure { def, .. } | TypeKind::FnDef { def, .. } => def,
+        _ => return None,
+    };
+    let item_id = ItemId {
+        definition: def,
+        instantiation: peeled_cl.0,
+    };
+    Some(JsName::new(items.get(&item_id)?.name.clone()))
+}
+
+fn std_op_is_box_borrow_non_reentrant(op: crate::jir::semantic::StandardOperation) -> bool {
+    use crate::jir::semantic::StandardOperation as S;
+    matches!(
+        op,
+        S::VecNew
+            | S::VecWithCapacity
+            | S::VecLen
+            | S::VecCapacity
+            | S::VecPush
+            | S::VecReserve
+            | S::VecAsSlice
+            | S::VecAsMutSlice
+            | S::VecIsEmpty
+            | S::VecIndex
+            | S::VecIndexMut
+            | S::StringNew
+            | S::StringWithCapacity
+            | S::StringLen
+            | S::StringCapacity
+            | S::StringPush
+            | S::StringPushStr
+            | S::StringClear
+            | S::StringAsStr
+            | S::StringDrop
+            | S::StrLen
+            | S::StrIsCharBoundary
+            | S::StrStartsWith
+            | S::StrEndsWith
+            | S::StrFind
+            | S::StrRFind
+            | S::StrContains
+            | S::StrIndex
+            | S::StrEq
+            | S::StrCmp
+            | S::StrStripPrefix
+            | S::StrStripSuffix
+            | S::StrTrim
+            | S::StrTrimStart
+            | S::StrTrimEnd
+            | S::StrGet
+            | S::StrPartialCmp
+            | S::StrIsAscii
+            | S::SliceIsAscii
+            | S::SliceSwap
+            | S::SliceCopyFromSlice
+            | S::RcNew
+            | S::RcClone
+            | S::RcDeref
+            | S::RcPtrEq
+            | S::RcSameAlloc
+            | S::RcStrongCount
+            | S::RcFromStr
+            | S::RcFromString
+            | S::RcFromVec
+            | S::RcFromSliceCopy
+            | S::NativeRcNew
+            | S::NativeRcClone
+            | S::NativeRcDeref
+            | S::NativeRcStrongCount
+            | S::NativeRcWeakCount
+            | S::NativeRcIsUnique
+            | S::NativeRcAsPtr
+            | S::NativeRcFromStr
+            | S::NativeRcFromString
+            | S::NativeRcFromVec
+            | S::NativeRcFromSliceCopy
+            | S::NativeRcDowncastUnchecked
+            | S::CellSwap
+            | S::IntToString
+            | S::BoolToString
+            | S::CharToString
+            | S::F64SpecToString
+            | S::NoAllocShimMarker
+            | S::PanicHasCustomHook
+            | S::BoxNew
+            | S::TypedAlloc
+            | S::TypedRealloc
+            | S::TypedDealloc
+            | S::TypedDeallocRaw
+            | S::ManagedDealloc
+            | S::RefCellNew
+            | S::RefCellBorrow
+            | S::RefCellBorrowMut
+            | S::RefCellIntoInner
+            | S::RefCellGetMut
+            | S::RefCellReplace
+            | S::RefCellRefDeref
+            | S::RefCellRefMutDeref
+            | S::RefCellRefMutDerefMut
+    )
+}
+
+/// Recognizes the exact monotone `PropGet("$b")` (`typeof x.$b === "number" && x.$b >= 0`) and
+/// `PropGet("$v")` (`OpaqueFromJs(x.$v)`) ops synthesized when an inner `HostIntrinsic::BoxRef`
+/// was already SSA-inlined bottom-up inside `cur_func`. Rejects any general `PropGet("$b")` (such
+/// as `try_with_mut`'s `b == 0` check or unused/escaping reads) so outer `Shared` inlining stays
+/// strictly fail-closed.
+fn is_inlined_shared_box_prop_get(
+    cur_func: &Func,
+    cur_interns: InternsView<'_>,
+    op: &Op,
+    args: &[ValueId],
+) -> bool {
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_marker_abi::host::HostIntrinsic;
+    use mires_object::jir::types::IntWidth;
+
+    let (Some(res), [_, key_v]) = (op.result, args) else {
+        return false;
+    };
+    let find_def = |target: ValueId| -> Option<&Op> {
+        cur_func
+            .blocks
+            .iter()
+            .find_map(|b| b.all_ops().find(|o| o.result == Some(target)))
+    };
+    let Some(Op {
+        kind: OpKind::Const(ConstTree::Str(key_sym)),
+        ..
+    }) = find_def(*key_v)
+    else {
+        return false;
+    };
+    let Some(key) = cur_interns.str(*key_sym) else {
+        return false;
+    };
+
+    let used_in_any_term = |val: ValueId| -> bool {
+        cur_func.blocks.iter().any(|b| {
+            let mut found = false;
+            b.term.for_each_use(|u| {
+                if u == val {
+                    found = true;
+                }
+            });
+            found
+        })
+    };
+    let match_marker = |o: &Op| -> Option<(HostIntrinsic, Option<ValueId>)> {
+        let OpKind::Call {
+            args: a,
+            semantic:
+                CallSemantic::Host(HostPayload::Marker {
+                    section, helpers, ..
+                }),
+            ..
+        } = &o.kind
+        else {
+            return None;
+        };
+        if !helpers.is_empty() {
+            return None;
+        }
+        let intr = cur_interns
+            .str(*section)
+            .and_then(HostIntrinsic::from_section)?;
+        let only_arg = (a.len() == 1).then(|| a[0]);
+        Some((intr, only_arg))
+    };
+
+    match key {
+        "$b" => {
+            if used_in_any_term(res) {
+                return false;
+            }
+            let mut has_is_num = false;
+            let mut has_read_ge_zero = false;
+            for b in &cur_func.blocks {
+                for use_op in b.all_ops() {
+                    let mut uses_res = false;
+                    use_op.kind.for_each_use(|u| {
+                        if u == res {
+                            uses_res = true;
+                        }
+                    });
+                    if !uses_res {
+                        continue;
+                    }
+                    match match_marker(use_op) {
+                        Some((HostIntrinsic::IsNumber, Some(u))) if u == res => {
+                            has_is_num = true;
+                        }
+                        Some((HostIntrinsic::Read, Some(u))) if u == res => {
+                            let Some(read_v) = use_op.result else {
+                                return false;
+                            };
+                            if used_in_any_term(read_v) {
+                                return false;
+                            }
+                            let mut read_uses = 0usize;
+                            for b2 in &cur_func.blocks {
+                                for cmp_op in b2.all_ops() {
+                                    let mut uses_read = false;
+                                    cmp_op.kind.for_each_use(|u| {
+                                        if u == read_v {
+                                            uses_read = true;
+                                        }
+                                    });
+                                    if !uses_read {
+                                        continue;
+                                    }
+                                    let OpKind::Binary {
+                                        op: BinaryOp::Ge,
+                                        l,
+                                        r,
+                                        ..
+                                    } = cmp_op.kind
+                                    else {
+                                        return false;
+                                    };
+                                    if l != read_v {
+                                        return false;
+                                    }
+                                    let Some(Op {
+                                        kind:
+                                            OpKind::Const(ConstTree::Scalar {
+                                                bits: 0,
+                                                width: IntWidth::W64,
+                                            }),
+                                        ..
+                                    }) = find_def(r)
+                                    else {
+                                        return false;
+                                    };
+                                    read_uses += 1;
+                                }
+                            }
+                            if read_uses == 0 {
+                                return false;
+                            }
+                            has_read_ge_zero = true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            has_is_num && has_read_ge_zero
+        }
+        "$v" => {
+            if used_in_any_term(res) {
+                return false;
+            }
+            let mut has_opaque = false;
+            for b in &cur_func.blocks {
+                for use_op in b.all_ops() {
+                    let mut uses_res = false;
+                    use_op.kind.for_each_use(|u| {
+                        if u == res {
+                            uses_res = true;
+                        }
+                    });
+                    if !uses_res {
+                        continue;
+                    }
+                    match match_marker(use_op) {
+                        Some((HostIntrinsic::OpaqueFromJs, Some(u))) if u == res => {
+                            has_opaque = true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            has_opaque
+        }
+        _ => false,
+    }
+}
+
+/// Bounded fail-closed transitive non-reentrancy proof for a `HostIntrinsic::BoxRef` (`Shared`)
+/// or `HostIntrinsic::BoxMut` (`Mutable`) closure body.
+///
+/// - For `Shared`: proves no transitive op can mutably borrow/take/drop/replace any `HostBox`,
+///   inspect `$b` via `PropGet`/`PropSet` (such as `try_with_mut`), invoke arbitrary JS/callbacks,
+///   or call an unknown/indirect/virtual/dynamic-drop target. Nested `BoxRef` calls recurse into
+///   their statically resolved `!needs_drop` closure targets.
+/// - For `Mutable`: proves the same AND forbids any nested `BoxRef`, `BoxVal`, or `BoxAlive` so
+///   the omitted `$b = -1` flag can never be observed.
+fn callee_is_box_borrow_safe(
+    root_name: &JsName,
+    kind: BoxBorrowInlineKind,
+    items: &crate::lower::js::host::ItemIndex,
+    backend: &ImportBackend<'_, '_, '_, '_>,
+    lookup: SiteLookup<'_, '_>,
+) -> bool {
+    use crate::jir::repr::RCallee;
+    use crate::jir::semantic::{CallSemantic, DropGlue, HostPayload};
+    use mires_marker_abi::host::HostIntrinsic;
+
+    const MAX_VISITED_FNS: usize = 32;
+    let mut visited: BTreeSet<JsName> = BTreeSet::new();
+    let mut stack: Vec<JsName> = vec![root_name.clone()];
+    visited.insert(root_name.clone());
+
+    while let Some(cur_name) = stack.pop() {
+        let (Some(cur_func), Some(cur_meta)) = (lookup.func(&cur_name), lookup.metadata(&cur_name))
+        else {
+            return false;
+        };
+        let cur_interns = backend.callee_view(cur_meta, lookup.delta(&cur_name));
+        for block in &cur_func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                    | OpKind::Intrinsic { .. } => {}
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(d),
+                        ..
+                    } => {
+                        let Some(sym) = cur_interns.str(d.link_name) else {
+                            return false;
+                        };
+                        let next = JsName::new(sym.to_owned());
+                        if visited.insert(next.clone()) {
+                            if visited.len() > MAX_VISITED_FNS {
+                                return false;
+                            }
+                            stack.push(next);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Dynamic,
+                        ..
+                    }
+                    | OpKind::Host { .. } => return false,
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => match semantic {
+                        CallSemantic::Host(HostPayload::Marker {
+                            section, helpers, ..
+                        }) => {
+                            if !helpers.is_empty() {
+                                return false;
+                            }
+                            let Some(intr) = cur_interns
+                                .str(*section)
+                                .and_then(HostIntrinsic::from_section)
+                            else {
+                                return false;
+                            };
+                            match intr {
+                                HostIntrinsic::Undefined
+                                | HostIntrinsic::Null
+                                | HostIntrinsic::IsUndefined
+                                | HostIntrinsic::IsNull
+                                | HostIntrinsic::Truthy
+                                | HostIntrinsic::StrictEq
+                                | HostIntrinsic::SameCaptureIdentity
+                                | HostIntrinsic::IsBoolean
+                                | HostIntrinsic::IsNumber
+                                | HostIntrinsic::IsBigInt
+                                | HostIntrinsic::IsString
+                                | HostIntrinsic::IsFunction
+                                | HostIntrinsic::IsObject
+                                | HostIntrinsic::IsInteger
+                                | HostIntrinsic::BigIntRange
+                                | HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::BadRead
+                                | HostIntrinsic::Throw
+                                | HostIntrinsic::Abort
+                                | HostIntrinsic::Uint8ArrayFromBytes
+                                | HostIntrinsic::Uint8ArrayLength
+                                | HostIntrinsic::Uint8ArrayIntoBytes
+                                | HostIntrinsic::ObjLit
+                                | HostIntrinsic::ArrLit
+                                | HostIntrinsic::VecArr
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::RawFromJs
+                                | HostIntrinsic::OpaqueToJs
+                                | HostIntrinsic::OpaqueFromJs
+                                | HostIntrinsic::NoMemo
+                                | HostIntrinsic::Map(_) => {}
+                                HostIntrinsic::BoxNew if args.len() == 1 => {}
+                                HostIntrinsic::BoxVal | HostIntrinsic::BoxAlive
+                                    if kind == BoxBorrowInlineKind::Shared => {}
+                                HostIntrinsic::BoxRef if kind == BoxBorrowInlineKind::Shared => {
+                                    let Some(inner_cl) = resolve_host_box_borrow_closure_name(
+                                        cur_func,
+                                        op,
+                                        cur_interns,
+                                        items,
+                                    ) else {
+                                        return false;
+                                    };
+                                    if visited.insert(inner_cl.clone()) {
+                                        if visited.len() > MAX_VISITED_FNS {
+                                            return false;
+                                        }
+                                        stack.push(inner_cl);
+                                    }
+                                }
+                                HostIntrinsic::PropGet
+                                    if kind == BoxBorrowInlineKind::Shared
+                                        && is_inlined_shared_box_prop_get(
+                                            cur_func,
+                                            cur_interns,
+                                            op,
+                                            args,
+                                        ) => {}
+                                _ => return false,
+                            }
+                        }
+                        CallSemantic::Host(_) => return false,
+                        CallSemantic::GlobalAllocator => {}
+                        CallSemantic::Standard(std_op)
+                            if std_op_is_box_borrow_non_reentrant(*std_op) => {}
+                        CallSemantic::Standard(_)
+                        | CallSemantic::Ordinary
+                        | CallSemantic::RawParts => match callee {
+                            RCallee::Nop => {}
+                            RCallee::Runtime {
+                                member,
+                                sysroot: false,
+                            } if kind == BoxBorrowInlineKind::Shared
+                                && cur_interns.str(*member) == Some("box_val") => {}
+                            RCallee::Direct { link_name, .. } => {
+                                let Some(sym) = cur_interns.str(*link_name) else {
+                                    return false;
+                                };
+                                let next = JsName::new(sym.to_owned());
+                                if visited.insert(next.clone()) {
+                                    if visited.len() > MAX_VISITED_FNS {
+                                        return false;
+                                    }
+                                    stack.push(next);
+                                }
+                            }
+                            RCallee::Indirect { .. }
+                            | RCallee::Virtual { .. }
+                            | RCallee::Foreign { .. }
+                            | RCallee::Runtime { .. } => return false,
+                        },
+                    },
+                }
+            }
+        }
+    }
+    true
+}
+
+fn classify_box_closure_params_and_inner(
+    cl_func: &Func,
+    cl_types: &TypeTable,
+    is_closure: bool,
+    closure_ty: crate::jir::semantic::TypeId,
+    kind: BoxBorrowInlineKind,
+) -> Option<(BoxClosureEnvMode, BoxClosureArgMode, BoxInnerRefPlan)> {
+    use crate::jir::repr::Carrier;
+    use mires_object::jir::types::TypeKind;
+
+    let cl_params = cl_func.params();
+    if cl_params.iter().any(|&p| {
+        cl_func
+            .values
+            .get(p)
+            .is_none_or(|d| d.carrier != Carrier::Baseline)
+    }) {
+        return None;
+    }
+
+    let (env_mode, ref_param) = if is_closure {
+        if cl_params.len() != 2 {
+            return None;
+        }
+        let p0 = cl_params[0];
+        let p0_ty = cl_func.ty(p0)?;
+        let env_mode = if p0_ty == closure_ty {
+            BoxClosureEnvMode::ByValue
+        } else if let Some(TypeKind::Reference { pointee, mutable }) =
+            cl_types.get(cl_types.peeled(p0_ty)).map(|d| &d.kind)
+        {
+            if *pointee == closure_ty {
+                BoxClosureEnvMode::ByRef {
+                    mutable: *mutable,
+                    ref_ty: p0_ty,
+                }
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        (env_mode, cl_params[1])
+    } else {
+        if cl_params.len() != 1 {
+            return None;
+        }
+        (BoxClosureEnvMode::None, cl_params[0])
+    };
+
+    let expected_mut = kind == BoxBorrowInlineKind::Mutable;
+    let ref_param_ty = cl_func.ty(ref_param)?;
+    let (arg_mode, inner_ty) = match cl_types.get(cl_types.peeled(ref_param_ty)).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, mutable }) if *mutable == expected_mut => (
+            BoxClosureArgMode::DirectRef {
+                ref_ty: ref_param_ty,
+            },
+            *pointee,
+        ),
+        Some(TypeKind::Tuple(elems)) if elems.len() == 1 => {
+            let elem_ty = elems[0];
+            let Some(TypeKind::Reference { pointee, mutable }) =
+                cl_types.get(cl_types.peeled(elem_ty)).map(|d| &d.kind)
+            else {
+                return None;
+            };
+            if *mutable != expected_mut {
+                return None;
+            }
+            (
+                BoxClosureArgMode::Tuple1Ref {
+                    tuple_ty: ref_param_ty,
+                    ref_ty: elem_ty,
+                },
+                *pointee,
+            )
+        }
+        _ => return None,
+    };
+
+    let inner_desc = cl_types.get(inner_ty)?;
+    if !inner_desc.layout.is_sized() || cl_types.crosses_transparent_union(inner_ty) {
+        return None;
+    }
+    let inner_plan = if cl_types.is_zst(inner_ty) {
+        BoxInnerRefPlan::Zst
+    } else if cl_types.is_indirect(inner_ty) {
+        BoxInnerRefPlan::Indirect
+    } else if kind == BoxBorrowInlineKind::Shared && inner_desc.js.is_freeze {
+        BoxInnerRefPlan::DirectFreezeTempCell { inner_ty }
+    } else {
+        return None;
+    };
+
+    Some((env_mode, arg_mode, inner_plan))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "host box borrow site finder needs caller state, interns, backend, lookup, and rejection set"
+)]
+fn find_inlinable_host_box_borrow_site(
+    caller: &JsName,
+    func: &Func,
+    caller_meta: &WorkMeta<'_>,
+    interns: &Interns,
+    config: &InlineConfig<'_>,
+    backend: &ImportBackend<'_, '_, '_, '_>,
+    lookup: SiteLookup<'_, '_>,
+    rejected_closures: &BTreeSet<JsName>,
+) -> Option<HostBoxBorrowSite> {
+    use crate::jir::repr::Carrier;
+    use crate::jir::semantic::ItemId;
+    use mires_object::jir::types::TypeKind;
+
+    const MAX_CLOSURE_BLOCKS: usize = 24;
+    const MAX_CLOSURE_OPS: usize = 120;
+
+    let types = &interns.types;
+    let check_op = |block: RBlockId, loc: HostBoxOpLoc, op: &Op| -> Option<HostBoxBorrowSite> {
+        let kind = host_box_borrow_kind(op, interns)?;
+        let OpKind::Call { args, .. } = &op.kind else {
+            return None;
+        };
+        let cell_val = args[0];
+        let closure_val = args[1];
+        if func.values.get(cell_val)?.carrier != Carrier::Baseline
+            || func.values.get(closure_val)?.carrier != Carrier::Baseline
+        {
+            return None;
+        }
+        if let Some(res_v) = op.result {
+            if func.values.get(res_v)?.carrier != Carrier::Baseline {
+                return None;
+            }
+        }
+        if matches!(loc, HostBoxOpLoc::Invoke) {
+            if let RTerm::Invoke { unwind, .. } = &func.blocks[block].term {
+                if op.result.is_some_and(|r| unwind.args.contains(&r)) {
+                    return None;
+                }
+            }
+        }
+
+        let closure_ty = func.ty(closure_val)?;
+        if types.get(closure_ty).is_none_or(|d| d.layout.needs_drop()) {
+            return None;
+        }
+        let peeled_cl = types.peeled(closure_ty);
+        let (def, is_closure) = match &types.get(peeled_cl)?.kind {
+            TypeKind::Closure { def, .. } => (*def, true),
+            TypeKind::FnDef { def, .. } => (*def, false),
+            _ => return None,
+        };
+        let item_id = ItemId {
+            definition: def,
+            instantiation: peeled_cl.0,
+        };
+        let closure_name = JsName::new(config.items.get(&item_id)?.name.clone());
+        if closure_name == *caller
+            || rejected_closures.contains(&closure_name)
+            || !(config.zombie_free)(&closure_name)
+            || config
+                .call_retargets
+                .and_then(|m| m.get(&closure_name))
+                .is_some_and(|r| !r.is_empty())
+        {
+            return None;
+        }
+
+        let cl_func = lookup.func(&closure_name)?;
+        let cl_meta = lookup.metadata(&closure_name)?;
+        if !caller_meta.compatible(cl_meta)
+            || cl_func.blocks.is_empty()
+            || cl_func.blocks.len() > MAX_CLOSURE_BLOCKS
+            || callee_total_ops(cl_func) > MAX_CLOSURE_OPS
+            || cl_func.sig.abi.caller_location
+            || cl_func.sig.abi.inline.is_never()
+        {
+            return None;
+        }
+        if matches!(loc, HostBoxOpLoc::Plain(_))
+            && cl_func.has_invoke()
+            && !super::eligibility::callee_has_only_noop_invokes(cl_func)
+        {
+            return None;
+        }
+
+        let cl_view = backend.callee_view(cl_meta, lookup.delta(&closure_name));
+        let (env_mode, arg_mode, inner_plan) = classify_box_closure_params_and_inner(
+            cl_func,
+            cl_view.base_types(),
+            is_closure,
+            closure_ty,
+            kind,
+        )?;
+
+        if let Some(res_v) = op.result {
+            let res_ty = func.ty(res_v)?;
+            for b in &cl_func.blocks {
+                if let RTerm::Return(ret_opt) = b.term {
+                    let rv = ret_opt?;
+                    let rv_def = cl_func.values.get(rv)?;
+                    if rv_def.carrier != Carrier::Baseline || rv_def.ty != res_ty {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if !callee_is_box_borrow_safe(&closure_name, kind, config.items, backend, lookup) {
+            return None;
+        }
+
+        Some(HostBoxBorrowSite {
+            block,
+            loc,
+            kind,
+            cell_val,
+            closure_val,
+            closure_ty,
+            closure_name,
+            origin: op.origin,
+            env_mode,
+            arg_mode,
+            inner_plan,
+        })
+    };
+
+    for (bi, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(site) = check_op(bi, HostBoxOpLoc::Plain(oi), op) {
+                return Some(site);
+            }
+        }
+        if let RTerm::Invoke { op, .. } = &block.term {
+            if let Some(site) = check_op(bi, HostBoxOpLoc::Invoke, op.as_op()) {
+                return Some(site);
+            }
+        }
+    }
+    None
+}
+
+fn alloc_synth_type_id(interns: &Interns, seed: u128) -> crate::jir::semantic::TypeId {
+    use crate::jir::semantic::TypeId;
+    let mut id = TypeId(0x424f_5849_4e4c_0000u128 ^ seed);
+    while interns.types.get(id).is_some() {
+        id = TypeId(id.0.wrapping_add(1));
+    }
+    id
+}
+
+fn ensure_host_box_synth_ids(
+    interns: &mut Interns,
+    cell_ty: Option<crate::jir::semantic::TypeId>,
+) -> HostBoxSynthIds {
+    use crate::jir::semantic::DefinitionId;
+    use mires_marker_abi::host::HostIntrinsic;
+    use mires_object::jir::types::{
+        AdtKind, BoundaryKind, FloatWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructBoundaryKind, StructMeta, TypeDescriptor, TypeKind,
+    };
+
+    let nz1 = std::num::NonZeroU64::new(1).expect("1 != 0");
+    let nz4 = std::num::NonZeroU64::new(4).expect("4 != 0");
+    let nz8 = std::num::NonZeroU64::new(8).expect("8 != 0");
+
+    let bool_ty = interns
+        .types
+        .iter()
+        .find_map(|d| {
+            (d.kind == TypeKind::Bool && d.js.transparent.is_none() && d.js.peeled == d.id)
+                .then_some(d.id)
+        })
+        .unwrap_or_else(|| {
+            let id = alloc_synth_type_id(interns, 1);
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, nz1),
+                js: JsFacts::plain(id),
+            });
+            id
+        });
+
+    let f64_ty = interns
+        .types
+        .iter()
+        .find_map(|d| {
+            (d.kind == TypeKind::Float(FloatWidth::F64)
+                && d.js.transparent.is_none()
+                && d.js.peeled == d.id)
+                .then_some(d.id)
+        })
+        .unwrap_or_else(|| {
+            let id = alloc_synth_type_id(interns, 2);
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, nz8),
+                js: JsFacts::plain(id),
+            });
+            id
+        });
+
+    let ref_str_ty = interns
+        .types
+        .iter()
+        .find_map(|d| {
+            if d.js.transparent.is_some() || d.js.peeled != d.id {
+                return None;
+            }
+            match d.kind {
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } if interns.types.get(pointee).is_some_and(|p| {
+                    p.kind == TypeKind::Str && p.js.transparent.is_none() && p.js.peeled == p.id
+                }) =>
+                {
+                    Some(d.id)
+                }
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| {
+            let str_ty = interns
+                .types
+                .iter()
+                .find_map(|d| {
+                    (d.kind == TypeKind::Str && d.js.transparent.is_none() && d.js.peeled == d.id)
+                        .then_some(d.id)
+                })
+                .unwrap_or_else(|| {
+                    let id = alloc_synth_type_id(interns, 3);
+                    interns.types.insert(TypeDescriptor {
+                        id,
+                        name: None,
+                        kind: TypeKind::Str,
+                        layout: LayoutFacts::unsized_layout(0, nz1),
+                        js: JsFacts {
+                            is_indirect: true,
+                            needs_clone: false,
+                            ..JsFacts::plain(id)
+                        },
+                    });
+                    id
+                });
+            let id = alloc_synth_type_id(interns, 4);
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: str_ty,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Str),
+                    ..JsFacts::plain(id)
+                },
+            });
+            id
+        });
+
+    let jsval_ty = interns
+        .types
+        .iter()
+        .find_map(|d| {
+            (d.boundary_kind() == BoundaryKind::HostAny
+                && d.js.transparent.is_none()
+                && d.js.peeled == d.id)
+                .then_some(d.id)
+        })
+        .or_else(|| {
+            cell_ty.filter(|&cty| {
+                interns.types.get(cty).is_some_and(|d| {
+                    d.boundary() == PinnedBoundary::Host
+                        && !d.layout.needs_drop()
+                        && !d.layout.is_zst()
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            let id = alloc_synth_type_id(interns, 5);
+            let s_name = interns.intern_str("JsValue");
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 0x424f_5849_4e4c_0005,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::Host,
+                    kind: AdtKind::Struct {
+                        name: s_name,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::HostAny,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(id),
+            });
+            id
+        });
+
+    HostBoxSynthIds {
+        bool_ty,
+        f64_ty,
+        ref_str_ty,
+        jsval_ty,
+        s_truthy: interns.intern_str(HostIntrinsic::Truthy.section_name()),
+        s_prop_get: interns.intern_str(HostIntrinsic::PropGet.section_name()),
+        s_is_number: interns.intern_str(HostIntrinsic::IsNumber.section_name()),
+        s_read: interns.intern_str(HostIntrinsic::Read.section_name()),
+        s_undefined: interns.intern_str(HostIntrinsic::Undefined.section_name()),
+        s_opaque_from_js: interns.intern_str(HostIntrinsic::OpaqueFromJs.section_name()),
+        s_key_b: interns.intern_str("$b"),
+        s_key_v: interns.intern_str("$v"),
+        s_box_val: interns.intern_str("box_val"),
+        s_box_mut: interns.intern_str("box_mut"),
+    }
+}
+
+fn func_uses_cell(func: &Func, target: crate::jir::repr::CellId) -> bool {
+    use crate::jir::repr::Root;
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::CellAlloc(c)
+                    | OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if c == target
+            )
+        })
+    })
+}
+
+/// Rewrites a verified `HostIntrinsic::BoxRef`/`BoxMut` site into:
+/// - Exact `cell` / `typeof cell.$b === "number"` / `(cell.$b >= 0 || cell.$b === 0)` validation
+///   blocks branching to `err_bb` (`__rt.box_val(cell)` / `__rt.box_mut(cell, undefined)`),
+/// - Direct `cell.$v` reference synthesis in `ok_bb`, and
+/// - `splice_owned` grafting of `imported_cl` over the synthetic direct call in `ok_bb`.
+///
+/// Returns `Some(tracked_tmp_cell)` on success (`Some(Some(cid))` when a temporary cell was
+/// allocated for direct Freeze `BoxRef` and must be verified eliminated post-clean), or `None`
+/// if splicing failed closed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs validation CFG blocks, reference/env arguments, and splices imported closure cleanly"
+)]
+fn splice_host_box_borrow_closure(
+    func: &mut Func,
+    site: &HostBoxBorrowSite,
+    imported_cl: Func,
+    synth: &HostBoxSynthIds,
+    types: &TypeTable,
+) -> Option<Option<crate::jir::repr::CellId>> {
+    use crate::jir::origin::CallerLocation;
+    use crate::jir::repr::{
+        BlockTarget, CallLikeThrowingOpKind, Carrier, CellDef, InvokeOp, RBlock, RCallee, Root,
+        SwitchCase,
+    };
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_object::jir::types::IntWidth;
+
+    let origin = site.origin;
+    let mk_host_call = |section: crate::jir::StrId, args: Vec<ValueId>| -> OpKind {
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args,
+            track_caller: CallerLocation::NotTracked,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: crate::jir::semantic::DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0,
+                },
+                helpers: Vec::new(),
+            }),
+        }
+    };
+
+    // Extract original call result, trailing ops, and terminator from `site.block`.
+    enum OrigSiteTail {
+        Plain {
+            result: Option<ValueId>,
+            rest_ops: Vec<Op>,
+            term: RTerm,
+        },
+        Invoke {
+            result: Option<ValueId>,
+            normal: BlockTarget,
+            unwind: BlockTarget,
+        },
+    }
+
+    let orig_tail = match site.loc {
+        HostBoxOpLoc::Plain(oi) => {
+            if oi >= func.blocks[site.block].plain_ops.len() {
+                return None;
+            }
+            let rest_ops = func.blocks[site.block].plain_ops.split_off(oi + 1);
+            let call_op = func.blocks[site.block].plain_ops.pop()?;
+            let term = std::mem::replace(&mut func.blocks[site.block].term, RTerm::Unreachable);
+            OrigSiteTail::Plain {
+                result: call_op.result,
+                rest_ops,
+                term,
+            }
+        }
+        HostBoxOpLoc::Invoke => {
+            let old_term = std::mem::replace(&mut func.blocks[site.block].term, RTerm::Unreachable);
+            let RTerm::Invoke { op, normal, unwind } = old_term else {
+                func.blocks[site.block].term = old_term;
+                return None;
+            };
+            OrigSiteTail::Invoke {
+                result: op.result(),
+                normal,
+                unwind,
+            }
+        }
+    };
+
+    // Pre-allocate the 4 (or 5 for Invoke) CFG blocks so branch targets are known up front.
+    let chk_num_bb = func.blocks.push(RBlock {
+        params: Vec::new(),
+        plain_ops: Vec::new(),
+        term: RTerm::Unreachable,
+    });
+    let chk_val_bb = func.blocks.push(RBlock {
+        params: Vec::new(),
+        plain_ops: Vec::new(),
+        term: RTerm::Unreachable,
+    });
+    let err_bb = func.blocks.push(RBlock {
+        params: Vec::new(),
+        plain_ops: Vec::new(),
+        term: RTerm::Unreachable,
+    });
+    let err_unreach_bb = matches!(orig_tail, OrigSiteTail::Invoke { .. }).then(|| {
+        func.blocks.push(RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Unreachable,
+        })
+    });
+    let ok_bb = func.blocks.push(RBlock {
+        params: Vec::new(),
+        plain_ops: Vec::new(),
+        term: RTerm::Unreachable,
+    });
+
+    // 1. `site.block`: truthy check on `cell`.
+    let v_truthy = func.push_value(synth.bool_ty, Carrier::Baseline, origin);
+    func.blocks[site.block].plain_ops.push(Op {
+        result: Some(v_truthy),
+        kind: mk_host_call(synth.s_truthy, vec![site.cell_val]),
+        origin,
+    });
+    func.blocks[site.block].term = RTerm::Switch {
+        scrut: v_truthy,
+        scrut_ty: synth.bool_ty,
+        cases: vec![SwitchCase {
+            value: 1,
+            target: BlockTarget::new(chk_num_bb, Vec::new()),
+        }],
+        default: BlockTarget::new(err_bb, Vec::new()),
+    };
+
+    // 2. `chk_num_bb`: `b_raw = cell.$b; typeof b_raw === "number"`.
+    let v_key_b = func.push_value(synth.ref_str_ty, Carrier::Baseline, origin);
+    let v_b_raw = func.push_value(synth.jsval_ty, Carrier::Baseline, origin);
+    let v_is_num = func.push_value(synth.bool_ty, Carrier::Baseline, origin);
+    func.blocks[chk_num_bb].plain_ops.extend([
+        Op {
+            result: Some(v_key_b),
+            kind: OpKind::Const(ConstTree::Str(synth.s_key_b)),
+            origin,
+        },
+        Op {
+            result: Some(v_b_raw),
+            kind: mk_host_call(synth.s_prop_get, vec![site.cell_val, v_key_b]),
+            origin,
+        },
+        Op {
+            result: Some(v_is_num),
+            kind: mk_host_call(synth.s_is_number, vec![v_b_raw]),
+            origin,
+        },
+    ]);
+    func.blocks[chk_num_bb].term = RTerm::Switch {
+        scrut: v_is_num,
+        scrut_ty: synth.bool_ty,
+        cases: vec![SwitchCase {
+            value: 1,
+            target: BlockTarget::new(chk_val_bb, Vec::new()),
+        }],
+        default: BlockTarget::new(err_bb, Vec::new()),
+    };
+
+    // 3. `chk_val_bb`: `Shared` checks `b >= 0.0` (false on NaN and < 0); `Mutable` checks `b == 0.0`.
+    let v_b_f64 = func.push_value(synth.f64_ty, Carrier::Baseline, origin);
+    let v_zero = func.push_value(synth.f64_ty, Carrier::Baseline, origin);
+    let v_ok_cmp = func.push_value(synth.bool_ty, Carrier::Baseline, origin);
+    let cmp_op = match site.kind {
+        BoxBorrowInlineKind::Shared => BinaryOp::Ge,
+        BoxBorrowInlineKind::Mutable => BinaryOp::Eq,
+    };
+    func.blocks[chk_val_bb].plain_ops.extend([
+        Op {
+            result: Some(v_b_f64),
+            kind: mk_host_call(synth.s_read, vec![v_b_raw]),
+            origin,
+        },
+        Op {
+            result: Some(v_zero),
+            kind: OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(0.0_f64.to_bits()),
+                width: IntWidth::W64,
+            }),
+            origin,
+        },
+        Op {
+            result: Some(v_ok_cmp),
+            kind: OpKind::Binary {
+                op: cmp_op,
+                l: v_b_f64,
+                r: v_zero,
+                ty: synth.f64_ty,
+            },
+            origin,
+        },
+    ]);
+    func.blocks[chk_val_bb].term = RTerm::Switch {
+        scrut: v_ok_cmp,
+        scrut_ty: synth.bool_ty,
+        cases: vec![SwitchCase {
+            value: 1,
+            target: BlockTarget::new(ok_bb, Vec::new()),
+        }],
+        default: BlockTarget::new(err_bb, Vec::new()),
+    };
+
+    // 4. `err_bb`: invoke `__rt.box_val(cell)` or `__rt.box_mut(cell, undefined)` to throw exact
+    //    `TypeError` / `Error`, routing to `orig_unwind` if caller site was `Invoke`.
+    let (err_member, err_args) = match site.kind {
+        BoxBorrowInlineKind::Shared => (synth.s_box_val, vec![site.cell_val]),
+        BoxBorrowInlineKind::Mutable => {
+            let v_undef = func.push_value(synth.jsval_ty, Carrier::Baseline, origin);
+            func.blocks[err_bb].plain_ops.push(Op {
+                result: Some(v_undef),
+                kind: mk_host_call(synth.s_undefined, Vec::new()),
+                origin,
+            });
+            (synth.s_box_mut, vec![site.cell_val, v_undef])
+        }
+    };
+    let err_callee = RCallee::Runtime {
+        member: err_member,
+        sysroot: false,
+    };
+    match &orig_tail {
+        OrigSiteTail::Plain { .. } => {
+            func.blocks[err_bb].plain_ops.push(Op {
+                result: None,
+                kind: OpKind::Call {
+                    callee: err_callee,
+                    args: err_args,
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                origin,
+            });
+            func.blocks[err_bb].term = RTerm::Unreachable;
+        }
+        OrigSiteTail::Invoke { unwind, .. } => {
+            let unreach = err_unreach_bb?;
+            func.blocks[err_bb].term = RTerm::Invoke {
+                op: Box::new(InvokeOp::call_like(
+                    None,
+                    origin,
+                    CallLikeThrowingOpKind::Call {
+                        callee: err_callee,
+                        args: err_args,
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                )),
+                normal: BlockTarget::new(unreach, Vec::new()),
+                unwind: unwind.clone(),
+            };
+        }
+    }
+
+    // 5. `ok_bb`: prepare closure env + `&T`/`&mut T` ref arg + placeholder call, then `splice_owned`.
+    let mut call_args: Vec<ValueId> = Vec::with_capacity(2);
+    match site.env_mode {
+        BoxClosureEnvMode::None => {}
+        BoxClosureEnvMode::ByValue => {
+            call_args.push(site.closure_val);
+        }
+        BoxClosureEnvMode::ByRef { mutable, ref_ty } => {
+            let v_env_ref = func.push_value(ref_ty, Carrier::Baseline, origin);
+            if !mutable
+                && types.is_indirect(site.closure_ty)
+                && types.get(site.closure_ty).is_some_and(|d| d.js.is_freeze)
+            {
+                // Immutable borrow of an indirect Freeze closure env needs no synthetic cell.
+                func.blocks[ok_bb].plain_ops.push(Op {
+                    result: Some(v_env_ref),
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(site.closure_val),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                    origin,
+                });
+            } else {
+                let env_cell = func.cells.push(CellDef {
+                    ty: site.closure_ty,
+                    boxed: !types.is_indirect(site.closure_ty),
+                    preserve_identity: false,
+                    origin,
+                });
+                func.blocks[ok_bb].plain_ops.extend([
+                    Op {
+                        result: None,
+                        kind: OpKind::CellAlloc(env_cell),
+                        origin,
+                    },
+                    Op {
+                        result: None,
+                        kind: OpKind::CellStore {
+                            cell: env_cell,
+                            v: site.closure_val,
+                        },
+                        origin,
+                    },
+                    Op {
+                        result: Some(v_env_ref),
+                        kind: OpKind::BorrowView {
+                            root: Root::Cell(env_cell),
+                            path: Vec::new(),
+                            mutable,
+                        },
+                        origin,
+                    },
+                ]);
+            }
+            call_args.push(v_env_ref);
+        }
+    }
+
+    let ref_ty = match site.arg_mode {
+        BoxClosureArgMode::DirectRef { ref_ty } | BoxClosureArgMode::Tuple1Ref { ref_ty, .. } => {
+            ref_ty
+        }
+    };
+    let mut tracked_tmp_cell: Option<crate::jir::repr::CellId> = None;
+    let v_ref = match site.inner_plan {
+        BoxInnerRefPlan::Zst => {
+            let v_undef = func.push_value(synth.jsval_ty, Carrier::Baseline, origin);
+            let v_r = func.push_value(ref_ty, Carrier::Baseline, origin);
+            func.blocks[ok_bb].plain_ops.extend([
+                Op {
+                    result: Some(v_undef),
+                    kind: mk_host_call(synth.s_undefined, Vec::new()),
+                    origin,
+                },
+                Op {
+                    result: Some(v_r),
+                    kind: mk_host_call(synth.s_opaque_from_js, vec![v_undef]),
+                    origin,
+                },
+            ]);
+            v_r
+        }
+        BoxInnerRefPlan::Indirect => {
+            let v_key_v = func.push_value(synth.ref_str_ty, Carrier::Baseline, origin);
+            let v_raw_v = func.push_value(synth.jsval_ty, Carrier::Baseline, origin);
+            let v_r = func.push_value(ref_ty, Carrier::Baseline, origin);
+            func.blocks[ok_bb].plain_ops.extend([
+                Op {
+                    result: Some(v_key_v),
+                    kind: OpKind::Const(ConstTree::Str(synth.s_key_v)),
+                    origin,
+                },
+                Op {
+                    result: Some(v_raw_v),
+                    kind: mk_host_call(synth.s_prop_get, vec![site.cell_val, v_key_v]),
+                    origin,
+                },
+                Op {
+                    result: Some(v_r),
+                    kind: mk_host_call(synth.s_opaque_from_js, vec![v_raw_v]),
+                    origin,
+                },
+            ]);
+            v_r
+        }
+        BoxInnerRefPlan::DirectFreezeTempCell { inner_ty } => {
+            let v_key_v = func.push_value(synth.ref_str_ty, Carrier::Baseline, origin);
+            let v_raw_v = func.push_value(synth.jsval_ty, Carrier::Baseline, origin);
+            let v_val_t = func.push_value(inner_ty, Carrier::Baseline, origin);
+            let tmp_cell = func.cells.push(CellDef {
+                ty: inner_ty,
+                boxed: true,
+                preserve_identity: false,
+                origin,
+            });
+            tracked_tmp_cell = Some(tmp_cell);
+            let v_r = func.push_value(ref_ty, Carrier::Baseline, origin);
+            func.blocks[ok_bb].plain_ops.extend([
+                Op {
+                    result: Some(v_key_v),
+                    kind: OpKind::Const(ConstTree::Str(synth.s_key_v)),
+                    origin,
+                },
+                Op {
+                    result: Some(v_raw_v),
+                    kind: mk_host_call(synth.s_prop_get, vec![site.cell_val, v_key_v]),
+                    origin,
+                },
+                Op {
+                    result: Some(v_val_t),
+                    kind: mk_host_call(synth.s_opaque_from_js, vec![v_raw_v]),
+                    origin,
+                },
+                Op {
+                    result: None,
+                    kind: OpKind::CellAlloc(tmp_cell),
+                    origin,
+                },
+                Op {
+                    result: None,
+                    kind: OpKind::CellStore {
+                        cell: tmp_cell,
+                        v: v_val_t,
+                    },
+                    origin,
+                },
+                Op {
+                    result: Some(v_r),
+                    kind: OpKind::BorrowView {
+                        root: Root::Cell(tmp_cell),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                    origin,
+                },
+            ]);
+            v_r
+        }
+    };
+
+    let arg1 = match site.arg_mode {
+        BoxClosureArgMode::DirectRef { .. } => v_ref,
+        BoxClosureArgMode::Tuple1Ref { tuple_ty, .. } => {
+            let v_tup = func.push_value(tuple_ty, Carrier::Baseline, origin);
+            func.blocks[ok_bb].plain_ops.push(Op {
+                result: Some(v_tup),
+                kind: OpKind::Aggregate {
+                    ty: tuple_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![v_ref],
+                },
+                origin,
+            });
+            v_tup
+        }
+    };
+    call_args.push(arg1);
+
+    let splice_at = func.blocks[ok_bb].plain_ops.len();
+    match orig_tail {
+        OrigSiteTail::Plain {
+            result,
+            rest_ops,
+            term,
+        } => {
+            func.blocks[ok_bb].plain_ops.push(Op {
+                result,
+                kind: OpKind::Call {
+                    callee: RCallee::Nop,
+                    args: call_args,
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Ordinary,
+                },
+                origin,
+            });
+            func.blocks[ok_bb].plain_ops.extend(rest_ops);
+            func.blocks[ok_bb].term = term;
+        }
+        OrigSiteTail::Invoke {
+            result,
+            normal,
+            unwind,
+        } => {
+            func.blocks[ok_bb].term = RTerm::Invoke {
+                op: Box::new(InvokeOp::call_like(
+                    result,
+                    origin,
+                    CallLikeThrowingOpKind::Call {
+                        callee: RCallee::Nop,
+                        args: call_args,
+                        track_caller: CallerLocation::NotTracked,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                )),
+                normal,
+                unwind,
+            };
+        }
+    }
+
+    if !splice_boundary_compatible(func, ok_bb, splice_at, &imported_cl, types) {
+        return None;
+    }
+    splice_owned(func, ok_bb, splice_at, imported_cl).ok()?;
+    Some(tracked_tmp_cell)
 }
 
 fn func_has_live_cell_ops(func: &Func) -> bool {
@@ -9824,5 +11586,886 @@ mod tests {
             !calls_target("mega_caller_shrink", s_mega_shrink),
             "shrinking SoleCaller above SPEED_CALLER_CAP must still inline in ReleaseSize"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers Wave 2A HostIntrinsic::BoxRef/BoxMut SSA inlining positives (indirect, nested 2-hop, direct Freeze, BoxMut) and fail-closed negatives"
+    )]
+    fn wave2a_host_box_borrow_closure_ssa_inlining_positive_and_fail_closed() {
+        use crate::decline::Decline;
+        use crate::jir::repr::{Proj, Root};
+        use crate::jir::semantic::{CastKind, HostPayload};
+        use crate::jir::StrId;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use mires_marker_abi::host::HostIntrinsic;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructBoundaryKind, StructMeta,
+            TypeDescriptor, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            PositiveIndirectBoxRefTupleByRef,
+            PositiveNestedTwoHopBoxRef,
+            PositiveDirectFreezeScalarBoxRef,
+            PositiveIndirectBoxMut,
+            NegativePreReprDisabled,
+            NegativeNeedsDropClosure,
+            NegativeReentrantBoxMutInsideBoxRef,
+            NegativePropGetInsideBoxRef,
+            NegativeBoxRefInsideBoxMut,
+            NegativeDirectNonFreezeBoxRef,
+            NegativeDirectFreezeEscapingAddrBoxRef,
+            NegativeDirectBoxMut,
+        }
+
+        let run_case = |case: Case| -> (bool, bool, bool) {
+            let nz4 = NonZeroU64::new(4).unwrap();
+            let nz8 = NonZeroU64::new(8).unwrap();
+            let mut interns = Interns::new();
+
+            let s_box_ref = interns.intern_str(HostIntrinsic::BoxRef.section_name());
+            let s_box_mut = interns.intern_str(HostIntrinsic::BoxMut.section_name());
+            let s_prop_get = interns.intern_str(HostIntrinsic::PropGet.section_name());
+            let s_jsval = interns.intern_str("JsValue");
+            let s_state = interns.intern_str("State");
+            let s_x = interns.intern_str("x");
+            let s_key_b = interns.intern_str("$b");
+
+            let t_i32 = TypeId(1);
+            let t_nonfreeze_i32 = TypeId(2);
+            let t_jsval = TypeId(3);
+            let t_state = TypeId(4);
+            let t_ref_state = TypeId(5);
+            let t_mut_state = TypeId(6);
+            let t_tup_ref_state = TypeId(7);
+            let t_ref_i32 = TypeId(8);
+            let t_mut_i32 = TypeId(9);
+            let t_raw_i32 = TypeId(10);
+            let t_ref_nonfreeze = TypeId(11);
+            let t_str = TypeId(12);
+            let t_ref_str = TypeId(13);
+            let t_cl_outer = TypeId(20);
+            let t_ref_cl_outer = TypeId(21);
+            let t_cl_inner = TypeId(22);
+
+            let def_jsval = DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            };
+            let def_state = DefinitionId {
+                crate_id: 1,
+                local_hash: 101,
+            };
+            let def_cl_outer = DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            };
+            let def_cl_inner = DefinitionId {
+                crate_id: 1,
+                local_hash: 202,
+            };
+
+            let mk_i32_desc = |id: TypeId, is_freeze: bool| TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: true,
+                        width: IntWidth::W32,
+                    }),
+                    is_freeze,
+                    ..JsFacts::plain(id)
+                },
+            };
+            interns.types.insert(mk_i32_desc(t_i32, true));
+            interns.types.insert(mk_i32_desc(t_nonfreeze_i32, false));
+            interns.types.insert(TypeDescriptor {
+                id: t_jsval,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: def_jsval,
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::Host,
+                    kind: AdtKind::Struct {
+                        name: s_jsval,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::HostAny,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(t_jsval),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_state,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: def_state,
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_state,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: t_i32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    is_freeze: true,
+                    ..JsFacts::plain(t_state)
+                },
+            });
+            let mk_ref_desc = |id: TypeId, pointee: TypeId, mutable: bool, raw: bool| {
+                let kind = if raw {
+                    TypeKind::RawPointer { pointee, mutable }
+                } else {
+                    TypeKind::Reference { pointee, mutable }
+                };
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(4, nz4),
+                    js: JsFacts {
+                        shape: JsShape::Pointer(PointerForm::Slot),
+                        is_freeze: true,
+                        ..JsFacts::plain(id)
+                    },
+                }
+            };
+            interns
+                .types
+                .insert(mk_ref_desc(t_ref_state, t_state, false, false));
+            interns
+                .types
+                .insert(mk_ref_desc(t_mut_state, t_state, true, false));
+            interns.types.insert(TypeDescriptor {
+                id: t_tup_ref_state,
+                name: None,
+                kind: TypeKind::Tuple(vec![t_ref_state]),
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    is_freeze: true,
+                    shape: JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_ref_state,
+                        offset: 0,
+                    }])),
+                    ..JsFacts::plain(t_tup_ref_state)
+                },
+            });
+            interns
+                .types
+                .insert(mk_ref_desc(t_ref_i32, t_i32, false, false));
+            interns
+                .types
+                .insert(mk_ref_desc(t_mut_i32, t_i32, true, false));
+            interns
+                .types
+                .insert(mk_ref_desc(t_raw_i32, t_i32, false, true));
+            interns
+                .types
+                .insert(mk_ref_desc(t_ref_nonfreeze, t_nonfreeze_i32, false, false));
+            interns.types.insert(TypeDescriptor {
+                id: t_str,
+                name: None,
+                kind: TypeKind::Str,
+                layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: false,
+                    ..JsFacts::plain(t_str)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: t_ref_str,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_str,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, nz8),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Str),
+                    is_freeze: true,
+                    ..JsFacts::plain(t_ref_str)
+                },
+            });
+
+            let cl_outer_cap_ty = match case {
+                Case::PositiveNestedTwoHopBoxRef
+                | Case::NegativeReentrantBoxMutInsideBoxRef
+                | Case::NegativePropGetInsideBoxRef
+                | Case::NegativeBoxRefInsideBoxMut => t_jsval,
+                _ => t_i32,
+            };
+            let cl_outer_drop = if matches!(case, Case::NegativeNeedsDropClosure) {
+                DropKind::Own
+            } else {
+                DropKind::None
+            };
+            interns.types.insert(TypeDescriptor {
+                id: t_cl_outer,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: def_cl_outer,
+                    upvars: vec![cl_outer_cap_ty],
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::sized(4, nz4).with_drop(cl_outer_drop),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    is_freeze: true,
+                    shape: JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: cl_outer_cap_ty,
+                        offset: 0,
+                    }])),
+                    ..JsFacts::plain(t_cl_outer)
+                },
+            });
+            interns
+                .types
+                .insert(mk_ref_desc(t_ref_cl_outer, t_cl_outer, false, false));
+            interns.types.insert(TypeDescriptor {
+                id: t_cl_inner,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: def_cl_inner,
+                    upvars: Vec::new(),
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: false,
+                    is_freeze: true,
+                    ..JsFacts::plain(t_cl_inner)
+                },
+            });
+
+            let mk_host_marker = |sec: StrId, args: Vec<ValueId>| OpKind::Call {
+                callee: RCallee::Nop,
+                args,
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: sec,
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 0,
+                    },
+                    helpers: Vec::new(),
+                }),
+            };
+
+            // Inner closure: `(|s: &State| s.x)` (ByValue env, DirectRef `&State`).
+            let inner_cl_fn = {
+                let sig = Signature {
+                    arguments: vec![t_cl_inner, t_ref_state],
+                    result: t_i32,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        inline: InlineHint::None,
+                        ..AbiSignature::default()
+                    },
+                };
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: def_cl_inner,
+                        instantiation: t_cl_inner.0,
+                    },
+                    sig,
+                );
+                let _p_env = b.param(t_cl_inner, O);
+                let p_s = b.param(t_ref_state, O);
+                let s_val = b.op(FuncBuilder::ENTRY, OpKind::Deref(p_s), t_state, O);
+                let x = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Field {
+                        base: s_val,
+                        variant: None,
+                        field: 0,
+                    },
+                    t_i32,
+                    O,
+                );
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+                b.finish()
+            };
+
+            let is_outer_mut = matches!(
+                case,
+                Case::PositiveIndirectBoxMut
+                    | Case::NegativeBoxRefInsideBoxMut
+                    | Case::NegativeDirectBoxMut
+            );
+            let outer_ret_ty = match case {
+                Case::NegativeDirectFreezeEscapingAddrBoxRef => t_raw_i32,
+                Case::NegativeDirectNonFreezeBoxRef => t_nonfreeze_i32,
+                _ => t_i32,
+            };
+            let (outer_p0_ty, outer_p1_ty) = match case {
+                Case::PositiveIndirectBoxRefTupleByRef | Case::NegativePreReprDisabled => {
+                    (t_ref_cl_outer, t_tup_ref_state)
+                }
+                Case::PositiveDirectFreezeScalarBoxRef
+                | Case::NegativeDirectFreezeEscapingAddrBoxRef => (t_cl_outer, t_ref_i32),
+                Case::NegativeDirectNonFreezeBoxRef => (t_cl_outer, t_ref_nonfreeze),
+                Case::NegativeDirectBoxMut => (t_cl_outer, t_mut_i32),
+                Case::PositiveIndirectBoxMut | Case::NegativeBoxRefInsideBoxMut => {
+                    (t_cl_outer, t_mut_state)
+                }
+                Case::PositiveNestedTwoHopBoxRef
+                | Case::NegativeNeedsDropClosure
+                | Case::NegativeReentrantBoxMutInsideBoxRef
+                | Case::NegativePropGetInsideBoxRef => (t_cl_outer, t_ref_state),
+            };
+
+            let outer_cl_fn = {
+                let sig = Signature {
+                    arguments: vec![outer_p0_ty, outer_p1_ty],
+                    result: outer_ret_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        inline: InlineHint::None,
+                        ..AbiSignature::default()
+                    },
+                };
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: def_cl_outer,
+                        instantiation: t_cl_outer.0,
+                    },
+                    sig,
+                );
+                let e = FuncBuilder::ENTRY;
+                let p_env = b.param(outer_p0_ty, O);
+                let p_arg = b.param(outer_p1_ty, O);
+                match case {
+                    Case::PositiveIndirectBoxRefTupleByRef | Case::NegativePreReprDisabled => {
+                        let env_val = b.op(e, OpKind::Deref(p_env), t_cl_outer, O);
+                        let cap = b.op(
+                            e,
+                            OpKind::Field {
+                                base: env_val,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        let ref_s = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_arg,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_ref_state,
+                            O,
+                        );
+                        let s_val = b.op(e, OpKind::Deref(ref_s), t_state, O);
+                        let sx = b.op(
+                            e,
+                            OpKind::Field {
+                                base: s_val,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        let sum = b.op(
+                            e,
+                            OpKind::Binary {
+                                op: BinaryOp::Add,
+                                l: sx,
+                                r: cap,
+                                ty: t_i32,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(sum)));
+                    }
+                    Case::PositiveNestedTwoHopBoxRef => {
+                        let box2 = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_jsval,
+                            O,
+                        );
+                        let inner_env = b.op(
+                            e,
+                            OpKind::Aggregate {
+                                ty: t_cl_inner,
+                                variant: 0,
+                                active_field: None,
+                                fields: Vec::new(),
+                            },
+                            t_cl_inner,
+                            O,
+                        );
+                        let v2 = b.op(
+                            e,
+                            mk_host_marker(s_box_ref, vec![box2, inner_env]),
+                            t_i32,
+                            O,
+                        );
+                        let s1 = b.op(e, OpKind::Deref(p_arg), t_state, O);
+                        let x1 = b.op(
+                            e,
+                            OpKind::Field {
+                                base: s1,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        let sum = b.op(
+                            e,
+                            OpKind::Binary {
+                                op: BinaryOp::Add,
+                                l: x1,
+                                r: v2,
+                                ty: t_i32,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(sum)));
+                    }
+                    Case::PositiveDirectFreezeScalarBoxRef => {
+                        let v = b.op(e, OpKind::Deref(p_arg), t_i32, O);
+                        let cap = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        let sum = b.op(
+                            e,
+                            OpKind::Binary {
+                                op: BinaryOp::Add,
+                                l: v,
+                                r: cap,
+                                ty: t_i32,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(sum)));
+                    }
+                    Case::NegativeDirectNonFreezeBoxRef => {
+                        let v = b.op(e, OpKind::Deref(p_arg), t_nonfreeze_i32, O);
+                        b.terminate(e, RTerm::Return(Some(v)));
+                    }
+                    Case::NegativeDirectFreezeEscapingAddrBoxRef => {
+                        // Takes raw pointer `&i32 as *const i32` and returns it -> `tmp_cell`
+                        // cannot be eliminated, so post-clean check must fail closed & roll back!
+                        let raw = b.op(
+                            e,
+                            OpKind::Cast {
+                                kind: CastKind::PointerCoercion,
+                                v: p_arg,
+                                from: t_ref_i32,
+                                to: t_raw_i32,
+                            },
+                            t_raw_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(raw)));
+                    }
+                    Case::PositiveIndirectBoxMut => {
+                        let cap = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        let f_ref = b.op(
+                            e,
+                            OpKind::BorrowView {
+                                root: Root::Value(p_arg),
+                                path: vec![
+                                    Proj::Deref,
+                                    Proj::Field {
+                                        field: 0,
+                                        ty: t_i32,
+                                    },
+                                ],
+                                mutable: true,
+                            },
+                            t_mut_i32,
+                            O,
+                        );
+                        b.effect(e, OpKind::StoreThrough { ptr: f_ref, v: cap }, O);
+                        b.terminate(e, RTerm::Return(Some(cap)));
+                    }
+                    Case::NegativeDirectBoxMut => {
+                        let cap = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        b.effect(e, OpKind::StoreThrough { ptr: p_arg, v: cap }, O);
+                        b.terminate(e, RTerm::Return(Some(cap)));
+                    }
+                    Case::NegativeNeedsDropClosure => {
+                        let s = b.op(e, OpKind::Deref(p_arg), t_state, O);
+                        let x = b.op(
+                            e,
+                            OpKind::Field {
+                                base: s,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(x)));
+                    }
+                    Case::NegativeReentrantBoxMutInsideBoxRef => {
+                        let box2 = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_jsval,
+                            O,
+                        );
+                        let inner_env = b.op(
+                            e,
+                            OpKind::Aggregate {
+                                ty: t_cl_inner,
+                                variant: 0,
+                                active_field: None,
+                                fields: Vec::new(),
+                            },
+                            t_cl_inner,
+                            O,
+                        );
+                        let r = b.op(
+                            e,
+                            mk_host_marker(s_box_mut, vec![box2, inner_env]),
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(r)));
+                    }
+                    Case::NegativePropGetInsideBoxRef => {
+                        let box2 = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_jsval,
+                            O,
+                        );
+                        let k = b.op(e, OpKind::Const(ConstTree::Str(s_key_b)), t_ref_str, O);
+                        let _b = b.op(e, mk_host_marker(s_prop_get, vec![box2, k]), t_jsval, O);
+                        let s = b.op(e, OpKind::Deref(p_arg), t_state, O);
+                        let x = b.op(
+                            e,
+                            OpKind::Field {
+                                base: s,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(x)));
+                    }
+                    Case::NegativeBoxRefInsideBoxMut => {
+                        let box2 = b.op(
+                            e,
+                            OpKind::Field {
+                                base: p_env,
+                                variant: None,
+                                field: 0,
+                            },
+                            t_jsval,
+                            O,
+                        );
+                        let inner_env = b.op(
+                            e,
+                            OpKind::Aggregate {
+                                ty: t_cl_inner,
+                                variant: 0,
+                                active_field: None,
+                                fields: Vec::new(),
+                            },
+                            t_cl_inner,
+                            O,
+                        );
+                        let r = b.op(
+                            e,
+                            mk_host_marker(s_box_ref, vec![box2, inner_env]),
+                            t_i32,
+                            O,
+                        );
+                        b.terminate(e, RTerm::Return(Some(r)));
+                    }
+                }
+                b.finish()
+            };
+
+            let caller_fn = {
+                let extra_param_ty = match case {
+                    Case::PositiveNestedTwoHopBoxRef
+                    | Case::NegativeReentrantBoxMutInsideBoxRef
+                    | Case::NegativePropGetInsideBoxRef
+                    | Case::NegativeBoxRefInsideBoxMut => t_jsval,
+                    _ => t_i32,
+                };
+                let sig = Signature {
+                    arguments: vec![t_jsval, extra_param_ty],
+                    result: outer_ret_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        inline: InlineHint::None,
+                        ..AbiSignature::default()
+                    },
+                };
+                let mut b = FuncBuilder::new(item(1), sig);
+                let e = FuncBuilder::ENTRY;
+                let p_box = b.param(t_jsval, O);
+                let p_cap = b.param(extra_param_ty, O);
+                let env = b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: t_cl_outer,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![p_cap],
+                    },
+                    t_cl_outer,
+                    O,
+                );
+                let sec = if is_outer_mut { s_box_mut } else { s_box_ref };
+                let res = b.op(e, mk_host_marker(sec, vec![p_box, env]), outer_ret_ty, O);
+                b.terminate(e, RTerm::Return(Some(res)));
+                b.finish()
+            };
+
+            let n_caller = JsName::new("caller".to_owned());
+            let n_cl_outer = JsName::new("cl_outer".to_owned());
+            let n_cl_inner = JsName::new("cl_inner".to_owned());
+
+            let mut items = ItemIndex::new();
+            items.insert(
+                ItemId {
+                    definition: def_cl_outer,
+                    instantiation: t_cl_outer.0,
+                },
+                ItemEntry {
+                    name: "cl_outer".to_owned(),
+                    params: Some(2),
+                    result: Some(outer_ret_ty),
+                    arguments: vec![outer_p0_ty, outer_p1_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            items.insert(
+                ItemId {
+                    definition: def_cl_inner,
+                    instantiation: t_cl_inner.0,
+                },
+                ItemEntry {
+                    name: "cl_inner".to_owned(),
+                    params: Some(2),
+                    result: Some(t_i32),
+                    arguments: vec![t_cl_inner, t_ref_state],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+
+            let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+                BTreeMap::new();
+            funcs.insert(
+                n_caller.clone(),
+                Ok(caller_fn.into_verified(&interns.types).unwrap()),
+            );
+            funcs.insert(
+                n_cl_outer.clone(),
+                Ok(outer_cl_fn.into_verified(&interns.types).unwrap()),
+            );
+            funcs.insert(
+                n_cl_inner.clone(),
+                Ok(inner_cl_fn.into_verified(&interns.types).unwrap()),
+            );
+
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|k| (k.clone(), &interns)).collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let sizes: BTreeMap<JsName, u64> =
+                BTreeMap::from([(n_caller.clone(), 120), (n_cl_outer, 100), (n_cl_inner, 60)]);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        Metadata {
+                            universe: &interns,
+                            interns: std::borrow::Cow::Borrowed(&interns),
+                            origins: None,
+                            header: None,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+
+            let allow_std_post_repr = !matches!(case, Case::NegativePreReprDisabled);
+            let _out = run_with_config(
+                &mut funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &|_, func, _| {
+                        let mut bytes = 40u64;
+                        for blk in &func.blocks {
+                            for _ in blk.all_ops() {
+                                bytes += 10;
+                            }
+                        }
+                        Some((bytes, BTreeSet::new()))
+                    },
+                    sole_referrer: &|callee, _| matches!(callee.as_str(), "cl_outer" | "cl_inner"),
+                    zombie_free: &|_| true,
+                    program_bytes: 100_000,
+                    sizes: &sizes,
+                    allow_std_post_repr,
+                    profile: Some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+            );
+
+            let out_fn = funcs[&n_caller].as_ref().unwrap().as_func();
+            let out_interns = metadata[&n_caller].interns.as_ref();
+            let still_has_box_borrow = func_has_host_box_borrow_call(out_fn, out_interns);
+            let has_rt_err_call = out_fn.blocks.iter().any(|blk| {
+                blk.all_ops().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Runtime { member, sysroot: false },
+                            ..
+                        } if out_interns.str(member) == Some(if is_outer_mut { "box_mut" } else { "box_val" })
+                    )
+                })
+            });
+            let has_any_live_cell = func_has_live_cell_ops(out_fn);
+            (still_has_box_borrow, has_rt_err_call, has_any_live_cell)
+        };
+
+        // Positives:
+        let (has_box, has_err, has_cell) = run_case(Case::PositiveIndirectBoxRefTupleByRef);
+        assert!(
+            !has_box && has_err && !has_cell,
+            "indirect BoxRef (Tuple1Ref + ByRef env) must inline cleanly with __rt.box_val fallback and zero live cells (got has_box={has_box}, has_err={has_err}, has_cell={has_cell})"
+        );
+        let (has_box, has_err, has_cell) = run_case(Case::PositiveNestedTwoHopBoxRef);
+        assert!(
+            !has_box && has_err && !has_cell,
+            "nested 2-hop BoxRef -> BoxRef must inline BOTH closures in one pass (got has_box={has_box}, has_err={has_err}, has_cell={has_cell})"
+        );
+        let (has_box, has_err, has_cell) = run_case(Case::PositiveDirectFreezeScalarBoxRef);
+        assert!(
+            !has_box && has_err && !has_cell,
+            "direct Freeze scalar BoxRef must inline and eliminate its synthetic tmp_cell completely"
+        );
+        let (has_box, has_err, has_cell) = run_case(Case::PositiveIndirectBoxMut);
+        assert!(
+            !has_box && has_err && !has_cell,
+            "indirect BoxMut must inline with __rt.box_mut fallback and zero live cells"
+        );
+
+        // Negatives (fail closed):
+        for (label, case) in [
+            ("allow_std_post_repr = false", Case::NegativePreReprDisabled),
+            ("needs_drop closure", Case::NegativeNeedsDropClosure),
+            (
+                "re-entrant BoxMut inside BoxRef",
+                Case::NegativeReentrantBoxMutInsideBoxRef,
+            ),
+            (
+                "PropGet(\"$b\") inside BoxRef",
+                Case::NegativePropGetInsideBoxRef,
+            ),
+            ("BoxRef inside BoxMut", Case::NegativeBoxRefInsideBoxMut),
+            (
+                "direct non-Freeze BoxRef",
+                Case::NegativeDirectNonFreezeBoxRef,
+            ),
+            (
+                "direct Freeze address-escaping BoxRef",
+                Case::NegativeDirectFreezeEscapingAddrBoxRef,
+            ),
+            ("direct non-ZST BoxMut", Case::NegativeDirectBoxMut),
+        ] {
+            let (has_box, _, _) = run_case(case);
+            assert!(
+                has_box,
+                "SOUNDNESS: {label} MUST fail closed and keep HostIntrinsic::BoxRef/BoxMut intact"
+            );
+        }
     }
 }

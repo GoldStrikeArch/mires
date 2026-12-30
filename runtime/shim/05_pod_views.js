@@ -2216,6 +2216,31 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     } else {
       const block = globalThis.__rt._heap_block(p.$b);
       if (block !== undefined && (block.fresh || block.es !== 1)) {
+        const rn = dag[root];
+        if (
+          p.$s === undefined &&
+          Array.isArray(rn) &&
+          rn[0] === "a" &&
+          rn[3] > 0 &&
+          rn[2] > 0 &&
+          rn[2] * rn[3] === size &&
+          Array.isArray(dag[rn[1]]) &&
+          dag[rn[1]][0] === "a" &&
+          (block.fresh || block.es === rn[2])
+        ) {
+          const elemNode = rn[1];
+          const elemSize = rn[2];
+          const elemLen = rn[3];
+          const retyped = globalThis.__rt._retype(
+            p,
+            block,
+            elemSize,
+            () => globalThis.__rt._dag_init(dag, elemNode),
+            undefined,
+            (v) => globalThis.__rt._dag_clone(dag, elemNode, v),
+          );
+          return globalThis.__rt.pod_window_slot(retyped, elemLen);
+        }
         return globalThis.__rt._retype(
           p,
           block,
