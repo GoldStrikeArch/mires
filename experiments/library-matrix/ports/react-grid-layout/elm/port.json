@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "react-grid-layout",
+  "language": "elm",
+  "react": true,
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Hybrid. Elm owns the layouts, the layout core, the arithmetic of drags and resizes, the styles, the grid's refs and the driver's choices; the JS host holds the React components with their state and effects, reads and listens to the DOM, and asks Elm through one pair of ports."
+}
