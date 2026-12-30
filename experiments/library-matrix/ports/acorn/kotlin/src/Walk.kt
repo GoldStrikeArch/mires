@@ -1,0 +1,28 @@
+// The walk of the contract: every node reports its fields to a sink.
+
+package acorn
+
+/** The node types in the order of their ordinals, spelled as in ESTree. */
+enum class NodeType {
+    ArrayExpression, ArrayPattern, ArrowFunctionExpression, AssignmentExpression, AssignmentPattern, AwaitExpression,
+    BinaryExpression, BlockStatement, BreakStatement, CallExpression, CatchClause, ChainExpression, ClassBody,
+    ClassDeclaration, ClassExpression, ConditionalExpression, ContinueStatement, DebuggerStatement, DoWhileStatement,
+    EmptyStatement, ExportAllDeclaration, ExportDefaultDeclaration, ExportNamedDeclaration, ExportSpecifier,
+    ExpressionStatement, ForInStatement, ForOfStatement, ForStatement, FunctionDeclaration, FunctionExpression,
+    Identifier, IfStatement, ImportAttribute, ImportDeclaration, ImportDefaultSpecifier, ImportExpression,
+    ImportNamespaceSpecifier, ImportSpecifier, LabeledStatement, Literal, LogicalExpression, MemberExpression,
+    MetaProperty, MethodDefinition, NewExpression, ObjectExpression, ObjectPattern, PrivateIdentifier, Program,
+    Property, PropertyDefinition, RestElement, ReturnStatement, SequenceExpression, SpreadElement, StaticBlock,
+    Super, SwitchCase, SwitchStatement, TaggedTemplateExpression, TemplateElement, TemplateLiteral, ThisExpression,
+    ThrowStatement, TryStatement, UnaryExpression, UpdateExpression, VariableDeclaration, VariableDeclarator,
+    WhileStatement, WithStatement, YieldExpression,
+}
+
+interface Sink {
+    fun text(name: String, text: String)
+    fun optionalText(name: String, text: String?)
+    fun flag(name: String, value: Boolean)
+    fun child(name: String, node: Node?)
+    fun list(name: String, nodes: List<Node?>)
+    fun value(value: LiteralValue)
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "The input record is the caller's object itself and sources are its JavaScript strings, so positions are UTF-16 units throughout; the result is built as records and dicts, which are plain JavaScript objects."
+}

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "kotlin",
+  "boundary": "run(input: Input) with an external interface: the source texts are the JS strings themselves; the result is built from plain JS objects and arrays through typed externals. Exported with @JsExport as a native ES module export."
+}

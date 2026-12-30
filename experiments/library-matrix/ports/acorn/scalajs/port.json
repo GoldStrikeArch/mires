@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "scalajs",
+  "boundary": "run(input: Input) with a @js.native facade trait: the source texts are the JS strings themselves; the result is built from js.Dictionary and js.Array. Exported with @JSExportTopLevel as a native ES module export."
+}

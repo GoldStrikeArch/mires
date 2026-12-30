@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "Every source is converted once to a UTF-8 OCaml string; parsing, the typed AST and the walk are OCaml, positions are converted to UTF-16 units where they leave the parser, and run builds the result object."
+}

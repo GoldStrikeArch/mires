@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "elm",
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Hybrid: the JS host sends the input through the `request` port, tries the regular expression literals that Elm found with `new RegExp` through `tryRegExps` and `triedRegExps`, and returns the value of the `response` port. Elm decodes the input, parses, walks the AST and encodes the result."
+}
