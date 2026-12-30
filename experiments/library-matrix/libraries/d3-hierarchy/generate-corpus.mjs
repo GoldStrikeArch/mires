@@ -158,6 +158,7 @@ add('wide-binary-zeros-1000','treemap',{tile:'binary',data:leaves(Array.from({le
 // children null a leaf, value null weighs 0, and a missing or null id comes back as the reference's
 // `n.data.id`, undefined or null.
 const nullRows = [{id:'a',parentId:null,value:1},{id:'b',parentId:'a',value:null},{id:'c',parentId:'a',value:2,children:null}]
+add('bom-id','stratify',{source:'id',rows:[{id:'\ufeffhello',value:1}]})
 add('null-parentId','stratify',{source:'id',rows:nullRows})
 add('null-parentId-treemap','treemap',{source:'id',rows:nullRows})
 add('null-parentId-roots','stratify',{source:'id',rows:[{id:'a',parentId:null},{id:'b',parentId:null}]})

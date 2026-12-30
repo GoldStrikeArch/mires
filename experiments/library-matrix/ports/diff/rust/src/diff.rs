@@ -5,13 +5,21 @@ use alloc::{
     vec::Vec,
 };
 
-pub const KEEP: u8 = 0;
-pub const REMOVE: u8 = 1;
-pub const ADD: u8 = 2;
-pub const CHARS: u8 = 0;
-pub const WORDS: u8 = 1;
-pub const LINES: u8 = 2;
-pub const JSON: u8 = 3;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Keep,
+    Remove,
+    Add,
+}
+
+/// What a text is split into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tokens {
+    Chars,
+    Words,
+    Lines,
+    Json,
+}
 
 #[derive(Default)]
 pub struct Options {
@@ -24,7 +32,7 @@ pub struct Options {
 }
 #[derive(Clone, Copy)]
 pub struct Run {
-    pub kind: u8,
+    pub kind: Kind,
     pub count: usize,
     previous: usize,
 }
@@ -34,7 +42,7 @@ struct Path {
     last: usize,
 }
 
-fn append(arena: &mut Vec<Run>, path: &mut Path, kind: u8, count: usize, separate: bool) {
+fn append(arena: &mut Vec<Run>, path: &mut Path, kind: Kind, count: usize, separate: bool) {
     if count == 0 {
         return;
     }
@@ -76,7 +84,13 @@ fn common(
         path.old += 1;
         new += 1;
     }
-    append(arena, path, KEEP, (path.old - start) as usize, separate);
+    append(
+        arena,
+        path,
+        Kind::Keep,
+        (path.old - start) as usize,
+        separate,
+    );
     new
 }
 
@@ -97,7 +111,7 @@ pub fn myers(before: &[String], after: &[String], separate: bool) -> Vec<Run> {
     let absent = Path { old: -2, last: 0 };
     let mut best = vec![absent; (base * 2 + 1) as usize];
     let mut arena = vec![Run {
-        kind: KEEP,
+        kind: Kind::Keep,
         count: 0,
         previous: 0,
     }];
@@ -125,11 +139,11 @@ pub fn myers(before: &[String], after: &[String], separate: bool) -> Vec<Run> {
                 let mut path;
                 if !can_remove || (can_add && remove.old < add.old) {
                     path = add;
-                    append(&mut arena, &mut path, ADD, 1, separate);
+                    append(&mut arena, &mut path, Kind::Add, 1, separate);
                 } else {
                     path = remove;
                     path.old += 1;
-                    append(&mut arena, &mut path, REMOVE, 1, separate);
+                    append(&mut arena, &mut path, Kind::Remove, 1, separate);
                 }
                 let new = common(&mut path, k, before, after, &mut arena, separate);
                 if path.old == end_old && new == end_new {
@@ -248,11 +262,11 @@ pub fn line_tokens(s: &str, o: &Options) -> Vec<String> {
     out
 }
 
-pub fn tokens(mode: u8, s: &str, o: &Options) -> Vec<String> {
+pub fn tokens(mode: Tokens, s: &str, o: &Options) -> Vec<String> {
     match mode {
-        WORDS => word_tokens(s),
-        LINES | JSON => line_tokens(s, o),
-        _ => {
+        Tokens::Words => word_tokens(s),
+        Tokens::Lines | Tokens::Json => line_tokens(s, o),
+        Tokens::Chars => {
             let mut out = Vec::new();
             let mut i = 0;
             while i < s.len() {
@@ -264,18 +278,18 @@ pub fn tokens(mode: u8, s: &str, o: &Options) -> Vec<String> {
         }
     }
 }
-fn keys(mode: u8, tokens: &[String], o: &Options) -> Vec<String> {
+fn keys(mode: Tokens, tokens: &[String], o: &Options) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
     for token in tokens {
         let mut s = token.as_str();
-        if mode == WORDS
-            || (mode == LINES && o.ignore_ws && (!o.newline_token || !s.contains('\n')))
+        if mode == Tokens::Words
+            || (mode == Tokens::Lines && o.ignore_ws && (!o.newline_token || !s.contains('\n')))
         {
             s = s.trim_matches(ws)
-        } else if mode == LINES && o.ignore_eof && !o.newline_token {
+        } else if mode == Tokens::Lines && o.ignore_eof && !o.newline_token {
             s = s.strip_suffix('\n').unwrap_or(s)
         }
-        let key = if mode == JSON {
+        let key = if mode == Tokens::Json {
             s.replace(",\r", "\r").replace(",\n", "\n")
         } else {
             s.to_string()
@@ -289,12 +303,12 @@ fn keys(mode: u8, tokens: &[String], o: &Options) -> Vec<String> {
     out
 }
 pub struct Change {
-    pub kind: u8,
+    pub kind: Kind,
     pub count: usize,
     pub value: String,
 }
-pub fn changes(mode: u8, before: &[String], after: &[String], o: &Options) -> Vec<Change> {
-    let runs = if mode == LINES && !o.ignore_case && !o.ignore_eof && !o.ignore_ws {
+pub fn changes(mode: Tokens, before: &[String], after: &[String], o: &Options) -> Vec<Change> {
+    let runs = if mode == Tokens::Lines && !o.ignore_case && !o.ignore_eof && !o.ignore_ws {
         myers(before, after, o.separate)
     } else {
         myers(&keys(mode, before, o), &keys(mode, after, o), o.separate)
@@ -306,25 +320,25 @@ pub fn changes(mode: u8, before: &[String], after: &[String], o: &Options) -> Ve
         let mut value = String::new();
         for j in 0..r.count {
             // diffJson keeps the longer of two equal lines, by UTF-16 length.
-            let token = if r.kind == REMOVE
-                || (mode == JSON
-                    && r.kind == KEEP
+            let token = if r.kind == Kind::Remove
+                || (mode == Tokens::Json
+                    && r.kind == Kind::Keep
                     && crate::utf16::units(&before[old + j]) > crate::utf16::units(&after[new + j]))
             {
                 &before[old + j]
             } else {
                 &after[new + j]
             };
-            value.push_str(if mode == WORDS && j > 0 {
+            value.push_str(if mode == Tokens::Words && j > 0 {
                 token.trim_start_matches(ws)
             } else {
                 token
             });
         }
-        if r.kind != ADD {
+        if r.kind != Kind::Add {
             old += r.count
         }
-        if r.kind != REMOVE {
+        if r.kind != Kind::Remove {
             new += r.count
         }
         out.push(Change {
@@ -333,7 +347,7 @@ pub fn changes(mode: u8, before: &[String], after: &[String], o: &Options) -> Ve
             value,
         });
     }
-    if mode == WORDS && !o.separate {
+    if mode == Tokens::Words && !o.separate {
         crate::words::dedupe(&mut out)
     }
     out

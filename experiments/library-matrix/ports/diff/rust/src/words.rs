@@ -1,4 +1,4 @@
-use crate::diff::{ws, Change, ADD, KEEP, REMOVE};
+use crate::diff::{ws, Change, Kind};
 use alloc::string::{String, ToString};
 fn leading(s: &str) -> &str {
     &s[..s.len() - s.trim_start_matches(ws).len()]
@@ -98,15 +98,14 @@ pub fn dedupe(v: &mut [Change]) {
     let mut ins = none;
     for i in 0..none {
         match v[i].kind {
-            ADD => ins = i,
-            REMOVE => del = i,
-            KEEP => {
+            Kind::Add => ins = i,
+            Kind::Remove => del = i,
+            Kind::Keep => {
                 adjust(v, start, del, ins, i);
                 start = i;
                 del = none;
                 ins = none;
             }
-            _ => {}
         }
     }
     adjust(v, start, del, ins, none);

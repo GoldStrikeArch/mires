@@ -16,7 +16,7 @@ module Huffman exposing
 
 import Bitwise
 import ByteBuf exposing (IntTree(..), intTreeGet, intTreeInc, intTreeSet, shiftForSize)
-import Tables exposing (fdt, flt, rev15)
+import Tables exposing (fdt, flt, rev)
 
 
 {-| Build forward (`isDecode = False`) or reverse (`isDecode = True`) canonical Huffman map.
@@ -78,7 +78,7 @@ hMap cd cdShift s mb isDecode =
                     else
                         let
                             idx =
-                                Bitwise.shiftRightZfBy rvb (rev15 v)
+                                Bitwise.shiftRightZfBy rvb (rev v)
                         in
                         fillSpan (v + 1) m sv (intTreeSet coShift idx sv co)
 
@@ -141,7 +141,7 @@ hMap cd cdShift s mb isDecode =
                                     intTreeSet 3 (c - 1) (Bitwise.and 65535 (code + 1)) le
 
                                 mapped =
-                                    Bitwise.shiftRightZfBy (15 - c) (rev15 code)
+                                    Bitwise.shiftRightZfBy (15 - c) (rev code)
                             in
                             fillEncode (i + 1) nextLe (intTreeSet coShift i mapped co)
 

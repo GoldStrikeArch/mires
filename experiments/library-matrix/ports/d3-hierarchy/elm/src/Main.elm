@@ -300,64 +300,6 @@ stratify paths rows =
 
 layout input ( initial, root ) =
     let
-        sum i ns =
-            let
-                n =
-                    get i ns
-
-                add c ( total, high ) =
-                    let
-                        child =
-                            get c ns
-                    in
-                    ( total + child.value, max high (child.height + 1) )
-
-                ( value, height ) =
-                    -- `+value(node.data) || 0`, then the children's values, the last child first
-                    List.foldr add
-                        ( if truthy n.value then
-                            n.value
-
-                          else
-                            0
-                        , 0
-                        )
-                        n.kids
-
-                -- d3's comparator `b.value - a.value`: a NaN difference is a tie, as
-                -- Array.prototype.sort counts it as 0 (`compare` would answer GT).
-                order a b =
-                    let
-                        difference =
-                            (get b ns).value - (get a ns).value
-                    in
-                    if difference < 0 then
-                        LT
-
-                    else if 0 < difference then
-                        GT
-
-                    else
-                        EQ
-
-                kids =
-                    if input.sort then
-                        List.sortWith order n.kids
-
-                    else
-                        n.kids
-            in
-            alter i (\x -> { x | value = value, height = height, kids = kids }) ns
-
-        sums =
-            List.foldl sum initial (walk True root initial)
-
-        pre =
-            walk False root sums
-
-        post =
-            walk True root sums
-
         depth i ns =
             let
                 n =
@@ -369,8 +311,82 @@ layout input ( initial, root ) =
             else
                 alter i (\x -> { x | depth = (get n.parent ns).depth + 1 }) ns
 
+        deep =
+            List.foldl depth initial (walk False root initial)
+
+        -- `computeHeight`: raises the heights of the ancestors that the node makes taller.
+        climb height i heights =
+            let
+                parent =
+                    (get i deep).parent
+
+                raised =
+                    Array.set i height heights
+            in
+            if parent >= 0 && Maybe.withDefault 0 (Array.get parent heights) < height + 1 then
+                climb (height + 1) parent raised
+
+            else
+                raised
+
+        heightOf =
+            List.foldl (climb 0) (Array.repeat (Array.length deep) 0) (walk False root deep)
+
+        tall =
+            Array.indexedMap (\i n -> { n | height = Maybe.withDefault 0 (Array.get i heightOf) }) deep
+
+        -- `root.sum`: `+value(node.data) || 0`, then the children's values, the last child first
+        sum i ns =
+            let
+                n =
+                    get i ns
+
+                own =
+                    if truthy n.value then
+                        n.value
+
+                    else
+                        0
+
+                value =
+                    List.foldr (\c total -> total + (get c ns).value) own n.kids
+            in
+            alter i (\x -> { x | value = value }) ns
+
+        sums =
+            List.foldl sum tall (walk True root tall)
+
+        -- d3's comparator `b.value - a.value`: a NaN difference is a tie, as
+        -- Array.prototype.sort counts it as 0 (`compare` would answer GT).
+        larger a b =
+            let
+                difference =
+                    (get b sums).value - (get a sums).value
+            in
+            if difference < 0 then
+                LT
+
+            else if 0 < difference then
+                GT
+
+            else
+                EQ
+
+        sort i ns =
+            alter i (\x -> { x | kids = List.sortWith larger x.kids }) ns
+
         ready =
-            List.foldl depth sums pre
+            if input.sort then
+                List.foldl sort sums (walk False root sums)
+
+            else
+                sums
+
+        pre =
+            walk False root ready
+
+        post =
+            walk True root ready
 
         w =
             input.w

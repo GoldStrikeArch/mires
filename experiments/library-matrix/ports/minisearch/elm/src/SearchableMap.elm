@@ -39,7 +39,7 @@ import Text
 `atPrefix` view.
 -}
 type SearchableMap v
-    = SearchableMap String (Node v)
+    = SearchableMap String (Node v) (Maybe Int)
 
 
 type Node v
@@ -61,7 +61,7 @@ edge label child =
 
 empty : SearchableMap v
 empty =
-    SearchableMap "" (Node [])
+    SearchableMap "" (Node []) Nothing
 
 
 
@@ -71,7 +71,7 @@ empty =
 {-| The value of `key` (`lookup`, then the node's leaf).
 -}
 get : String -> SearchableMap v -> Maybe v
-get key (SearchableMap _ root) =
+get key (SearchableMap _ root _) =
     lookup key root |> Maybe.andThen leafValue
 
 
@@ -191,8 +191,8 @@ removeEdge unit nodeEntries =
 `f (current value)`, appended when the node had no leaf.
 -}
 update : String -> (Maybe v -> v) -> SearchableMap v -> SearchableMap v
-update key f (SearchableMap prefix root) =
-    SearchableMap prefix (updateNode key f root)
+update key f (SearchableMap prefix root _) =
+    SearchableMap prefix (updateNode key f root) Nothing
 
 
 updateNode : String -> (Maybe v -> v) -> Node v -> Node v
@@ -294,8 +294,8 @@ and merge on the way back up. Neither happens at the root, which has no parent: 
 one (`cleanup([])`, `merge([])`) is nothing.
 -}
 remove : String -> SearchableMap v -> SearchableMap v
-remove key (SearchableMap prefix root) =
-    SearchableMap prefix (Tuple.first (removeFrom key root))
+remove key (SearchableMap prefix root _) =
+    SearchableMap prefix (Tuple.first (removeFrom key root)) Nothing
 
 
 removeFrom : String -> Node v -> ( Node v, Removal )
@@ -383,8 +383,8 @@ relative to it. When the prefix ends inside an edge, the view is a node holding 
 that edge.
 -}
 atPrefix : String -> SearchableMap v -> SearchableMap v
-atPrefix prefix (SearchableMap own root) =
-    SearchableMap prefix (prefixNode (String.dropLeft (String.length own) prefix) root)
+atPrefix prefix (SearchableMap own root _) =
+    SearchableMap prefix (prefixNode (String.dropLeft (String.length own) prefix) root) Nothing
 
 
 prefixNode : String -> Node v -> Node v
@@ -412,7 +412,7 @@ prefixNode key ((Node nodeEntries) as node) =
 the most recently inserted to the oldest.
 -}
 foldl : (String -> v -> acc -> acc) -> acc -> SearchableMap v -> acc
-foldl f acc (SearchableMap prefix root) =
+foldl f acc (SearchableMap prefix root _) =
     foldNode f prefix root acc
 
 
@@ -445,11 +445,25 @@ keys map =
     List.reverse (foldl (\key _ list -> key :: list) [] map)
 
 
-{-| The number of keys (`size`).
+{-| Return the count and the updated map. The upstream getter only reuses a
+nonzero count. Updates, removals and new prefix views start without one.
 -}
-size : SearchableMap v -> Int
-size map =
-    foldl (\_ _ count -> count + 1) 0 map
+size : SearchableMap v -> ( Int, SearchableMap v )
+size ((SearchableMap prefix root cached) as map) =
+    case cached of
+        Just count ->
+            ( count, map )
+
+        Nothing ->
+            let
+                count =
+                    foldl (\_ _ total -> total + 1) 0 map
+            in
+            if count == 0 then
+                ( 0, map )
+
+            else
+                ( count, SearchableMap prefix root (Just count) )
 
 
 
@@ -472,7 +486,7 @@ never match, so the walk stops there, as the contract allows (MiniSearch walks o
 
 -}
 fuzzyGet : String -> Int -> SearchableMap v -> List ( String, v, Int )
-fuzzyGet query maxDistance (SearchableMap prefix root) =
+fuzzyGet query maxDistance (SearchableMap prefix root _) =
     let
         columns =
             String.length query + 1

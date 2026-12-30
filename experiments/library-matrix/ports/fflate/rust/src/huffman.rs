@@ -5,12 +5,13 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::tables::rev15;
+use crate::tables::REV;
 
 /// Forward (`reverse == false`) or reverse (`reverse == true`) canonical Huffman lookup table
 /// (fflate `hMap`).
 pub fn h_map(cd: &[u8], mb: usize, reverse: bool) -> Vec<u16> {
     let s = cd.len();
+    let rev: &[u16] = &REV;
     let mut l = [0u16; 16];
     for &bits in cd {
         if bits != 0 {
@@ -37,7 +38,11 @@ pub fn h_map(cd: &[u8], mb: usize, reverse: bool) -> Vec<u16> {
                 le[bits - 1] = le[bits - 1].wrapping_add(1);
                 let m = v | ((1u32 << r1) - 1);
                 while v <= m {
-                    let idx = if v < 32768 { (rev15(v) >> rvb) as usize } else { 0 };
+                    let idx = if v < 32768 {
+                        (rev[v as usize] >> rvb) as usize
+                    } else {
+                        0
+                    };
                     co_sl[idx] = sv;
                     v += 1;
                 }
@@ -55,7 +60,7 @@ pub fn h_map(cd: &[u8], mb: usize, reverse: bool) -> Vec<u16> {
                 let code = le[bits - 1] as u32;
                 le[bits - 1] = le[bits - 1].wrapping_add(1);
                 co_sl[sym] = if code < 32768 {
-                    (rev15(code) >> (15 - bits)) as u16
+                    rev[code as usize] >> (15 - bits)
                 } else {
                     0
                 };
@@ -83,7 +88,10 @@ pub fn h_tree(d: &[u16], mb: usize) -> (Vec<u8>, usize) {
     while i < d.len() {
         let f = d[i];
         if f != 0 {
-            t.push(SymFreq { sym: i as u16, freq: f });
+            t.push(SymFreq {
+                sym: i as u16,
+                freq: f,
+            });
         }
         i += 1;
     }

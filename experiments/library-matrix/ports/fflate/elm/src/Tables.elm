@@ -10,16 +10,14 @@ module Tables exposing
     , fl
     , fleb
     , flt
-    , rev15
+    , rev
     , revfd
     , revfl
     )
 
 {-| Immutable lookup tables and O(1) bit/code helpers matching `fflate@0.8.3` (`esm/browser.js`).
 
-All top-level bindings are pure immutable Elm values computed once at module load. `rev15` (4
-bitwise ops) and `revfd` (integer binary search) are computed in O(1) to avoid 32 KiB static
-tables.
+All top-level bindings are pure immutable Elm values computed once at module load, as in fflate.
 
 -}
 
@@ -222,10 +220,24 @@ defaultPlvl len =
         20
 
 
-{-| 15-bit reversal matching `fflate`'s `rev` table (`rev[i]` for `0 <= i < 32768`; `0` for `>= 32768`).
+revTree : IntTree
+revTree =
+    List.foldl (\i tree -> intTreeSet 12 i (reverse15 i) tree) Empty (List.range 0 32767)
+
+
+{-| `rev[i]`: the low 15 bits of `i` reversed; `0` past the table's 32,768 entries.
 -}
-rev15 : Int -> Int
-rev15 i =
+rev : Int -> Int
+rev i =
+    if i < 32768 then
+        intTreeGet 12 i revTree
+
+    else
+        0
+
+
+reverse15 : Int -> Int
+reverse15 i =
     if i < 0 || i >= 32768 then
         0
 
@@ -292,15 +304,17 @@ fl i =
     intTreeGet 3 i flTree
 
 
-revflExactTree : IntTree
-revflExactTree =
+{-| The `r` of fflate's `freb`: for each length or distance `j`, `((j - base[i]) << 5) | i`.
+-}
+buildReverseTable : Int -> IntTree -> IntTree
+buildReverseTable shift bases =
     let
         fillRange i j end base tree =
             if (j - end) >= 0 then
                 tree
 
             else
-                fillRange i (j + 1) end base (intTreeSet 6 j (Bitwise.or (Bitwise.shiftLeftBy 5 (j - base)) i) tree)
+                fillRange i (j + 1) end base (intTreeSet shift j (Bitwise.or (Bitwise.shiftLeftBy 5 (j - base)) i) tree)
 
         go i tree =
             if i >= 30 then
@@ -309,19 +323,24 @@ revflExactTree =
             else
                 let
                     b0 =
-                        intTreeGet 3 i flRawTree
+                        intTreeGet 3 i bases
 
                     b1 =
-                        intTreeGet 3 (i + 1) flRawTree
+                        intTreeGet 3 (i + 1) bases
                 in
                 go (i + 1) (fillRange i b0 b1 b0 tree)
     in
-    intTreeSet 6 258 28 (go 1 Empty)
+    go 1 Empty
+
+
+revflTree : IntTree
+revflTree =
+    intTreeSet 6 258 28 (buildReverseTable 6 flRawTree)
 
 
 revfl : Int -> Int
 revfl l =
-    intTreeGet 6 l revflExactTree
+    intTreeGet 6 l revflTree
 
 
 fdTree : IntTree
@@ -338,81 +357,16 @@ fd i =
         intTreeGet 3 i fdTree
 
 
-{-| O(1) exact match for `freb(fdeb, 0).r[d]` for `1 <= d <= 32768`.
+revfdTree : IntTree
+revfdTree =
+    buildReverseTable 15 fdTree
+
+
+{-| `revfd[d]` for `1 <= d <= 32768`.
 -}
 revfd : Int -> Int
 revfd d =
-    if d <= 4 then
-        if d <= 1 then
-            0
-
-        else
-            d - 1
-
-    else
-        let
-            m =
-                d - 1
-
-            k =
-                if m < 256 then
-                    if m < 16 then
-                        if m < 8 then
-                            2
-
-                        else
-                            3
-
-                    else if m < 64 then
-                        if m < 32 then
-                            4
-
-                        else
-                            5
-
-                    else if m < 128 then
-                        6
-
-                    else
-                        7
-
-                else if m < 4096 then
-                    if m < 1024 then
-                        if m < 512 then
-                            8
-
-                        else
-                            9
-
-                    else if m < 2048 then
-                        10
-
-                    else
-                        11
-
-                else if m < 16384 then
-                    if m < 8192 then
-                        12
-
-                    else
-                        13
-
-                else
-                    14
-
-            eb =
-                k - 1
-
-            half =
-                Bitwise.and 1 (Bitwise.shiftRightZfBy eb m)
-
-            code =
-                k + k + half
-
-            extra =
-                Bitwise.and (Bitwise.shiftLeftBy eb 1 - 1) m
-        in
-        Bitwise.or (Bitwise.shiftLeftBy 5 extra) code
+    intTreeGet 15 d revfdTree
 
 
 {-| Fixed literal/length code lengths (288 entries, shift = 6).

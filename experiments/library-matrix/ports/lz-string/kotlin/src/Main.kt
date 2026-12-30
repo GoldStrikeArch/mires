@@ -1,6 +1,10 @@
 private const val base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 private const val uri = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
 
+private fun reverseAlphabet(alphabet: String) = alphabet.indices.associateBy { alphabet[it].code }
+private val base64Values by lazy { reverseAlphabet(base64) }
+private val uriValues by lazy { reverseAlphabet(uri) }
+
 private fun width(format: String) = when (format) {
     "utf16" -> 15
     "base64", "uri" -> 6
@@ -76,8 +80,8 @@ private fun decompress(data: List<Int>, format: String): String? {
             List(data.size / 2) { data[2 * it] * 256 + data[2 * it + 1] }
         }
         else -> {
-            val alphabet = if (format == "uri") uri else base64
-            data.map { alphabet.indexOf(if (format == "uri" && it == 32) '+' else it.toChar()).coerceAtLeast(0) }
+            val values = if (format == "uri") uriValues else base64Values
+            data.map { values[if (format == "uri" && it == 32) 43 else it] ?: 0 }
         }
     }
     var index = 0

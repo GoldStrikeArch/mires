@@ -1,12 +1,25 @@
 package main
 
 import (
-	"github.com/gopherjs/gopherjs/js"
 	"strings"
+	"sync"
+
+	"github.com/gopherjs/gopherjs/js"
 )
 
 const base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 const uri = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
+
+func reverseAlphabet(alphabet string) map[int]int {
+	values := make(map[int]int, len(alphabet))
+	for index, c := range alphabet {
+		values[int(c)] = index
+	}
+	return values
+}
+
+var base64Values = sync.OnceValue(func() map[int]int { return reverseAlphabet(base64) })
+var uriValues = sync.OnceValue(func() map[int]int { return reverseAlphabet(uri) })
 
 func width(format string) int {
 	switch format {
@@ -147,26 +160,25 @@ func decompress(data []int, format string) (string, bool) {
 		for i := 0; i < len(data); i += 2 {
 			words = append(words, data[i]*256+data[i+1])
 		}
+	} else if format == "uri" || format == "base64" {
+		var values map[int]int
+		if format == "uri" {
+			values = uriValues()
+		} else {
+			values = base64Values()
+		}
+		for _, c := range data {
+			if format == "uri" && c == ' ' {
+				c = '+'
+			}
+			words = append(words, values[c])
+		}
 	} else {
 		for _, c := range data {
-			w := c
-			switch format {
-			case "utf16":
-				w = c - 32
-			case "uri", "base64":
-				alphabet := base64
-				if format == "uri" {
-					alphabet = uri
-					if c == 32 {
-						c = 43
-					}
-				}
-				w = strings.IndexRune(alphabet, rune(c))
-				if w < 0 {
-					w = 0
-				}
+			if format == "utf16" {
+				c -= 32
 			}
-			words = append(words, w)
+			words = append(words, c)
 		}
 	}
 	index, position := 0, size

@@ -10,6 +10,13 @@ extension type Input._(JSObject _) implements JSObject {
 
 const base64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
 const uri = r'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$';
+
+Map<int, int> _reverseAlphabet(String alphabet) => {
+  for (var i = 0; i < alphabet.length; i++) alphabet.codeUnitAt(i): i,
+};
+final _base64Values = _reverseAlphabet(base64);
+final _uriValues = _reverseAlphabet(uri);
+
 int width(String format) => switch (format) {
   'utf16' => 15, 'base64' || 'uri' => 6, 'bytes' || 'raw' => 16,
   _ => throw ArgumentError('unknown format')
@@ -72,13 +79,12 @@ List<int> compress(String text, String format) {
 String? decompress(List<int> data, String format) {
   if (data.isEmpty) return null;
   final size = width(format);
-  final alphabet = format == 'base64' ? base64 : uri;
   int getWord(int i) {
     final c = data[i];
     if (format == 'utf16') return c - 32;
     if (format == 'raw') return c;
-    final n = alphabet.indexOf(String.fromCharCode(format == 'uri' && c == 32 ? 43 : c));
-    return n < 0 ? 0 : n;
+    final values = format == 'uri' ? _uriValues : _base64Values;
+    return values[format == 'uri' && c == 32 ? 43 : c] ?? 0;
   }
   if (format == 'bytes' && data.length.isOdd) throw ArgumentError('odd byte count');
   final words = format == 'bytes' ? [for (int i=0; i<data.length; i+=2) data[i]*256 + data[i+1]]

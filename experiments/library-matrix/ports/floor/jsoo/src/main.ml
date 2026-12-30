@@ -5,6 +5,11 @@ class type input = object
   method text : Js.js_string Js.t Js.readonly_prop
 end
 
-let run (input : input Js.t) = Js.string (Js.to_string input##.text)
+(* Js.string decodes a leading U+FEFF as a BOM. Keep it inside the decoded text. *)
+let js_string text =
+  if String.starts_with ~prefix:"\u{FEFF}" text then (Js.string (" " ^ text))##substring_toEnd 1
+  else Js.string text
+
+let run (input : input Js.t) = js_string (Js.to_string input##.text)
 
 let () = Js.export "run" (Js.wrap_callback run)

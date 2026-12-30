@@ -20,6 +20,18 @@ alphabet format =
             ++ (if format == "uri" then "-$" else "/="))
         |> List.map Char.toCode
 
+reverseAlphabet : String -> Dict Int Int
+reverseAlphabet format =
+    alphabet format |> List.indexedMap (\i c -> ( c, i )) |> Dict.fromList
+
+base64Values : Dict Int Int
+base64Values =
+    reverseAlphabet "base64"
+
+uriValues : Dict Int Int
+uriValues =
+    reverseAlphabet "uri"
+
 type alias Width = { bits : Int, left : Int }
 
 advance : Width -> Width
@@ -149,7 +161,7 @@ unpack format data =
         "utf16" -> Ok (List.map (\n -> n - 32) data)
         _ ->
             let
-                table = alphabet format |> List.indexedMap (\i c -> (c,i)) |> Dict.fromList
+                table = if format == "uri" then uriValues else base64Values
                 value c = Dict.get (if format == "uri" && c == 32 then 43 else c) table |> Maybe.withDefault 0
             in
             Ok (List.map value data)

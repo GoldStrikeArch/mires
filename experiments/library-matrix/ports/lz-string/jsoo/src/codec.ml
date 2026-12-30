@@ -6,6 +6,15 @@ let units s = Array.init (String.length s / 2) (fun i -> unit_at s (2*i))
 let ascii s = text (Array.init (String.length s) (fun i -> Char.code s.[i]))
 let base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 let uri = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
+
+let reverse_alphabet alphabet =
+  let values = Hashtbl.create (String.length alphabet) in
+  String.iteri (fun i c -> Hashtbl.add values (Char.code c) i) alphabet;
+  values
+
+let base64_values = lazy (reverse_alphabet base64)
+let uri_values = lazy (reverse_alphabet uri)
+
 let width = function
   | "raw" | "bytes" -> 16 | "utf16" -> 15 | "base64" | "uri" -> 6
   | _ -> invalid_arg "unknown format"
@@ -73,10 +82,10 @@ let decompress data format =
       if Array.length data mod 2 <> 0 then invalid_arg "odd byte length";
       Array.init (Array.length data / 2) (fun i -> data.(2*i)*256 + data.(2*i+1))
     | _ ->
-      let alphabet = if format = "uri" then uri else base64 in
+      let values = Lazy.force (if format = "uri" then uri_values else base64_values) in
       Array.map (fun n ->
         let n = if format = "uri" && n = 32 then 43 else n in
-        if n > 255 then 0 else Option.value ~default:0 (String.index_opt alphabet (Char.chr n))) data
+        Option.value ~default:0 (Hashtbl.find_opt values n)) data
   in
   let index = ref 0 and position = ref size in
   let read n =

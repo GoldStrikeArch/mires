@@ -18,7 +18,7 @@ builder still records its family-specific split of the emit in `dist/meta.json` 
 | Output form | `string`, synchronous |
 | Normalisation | none |
 | Parity environments | node |
-| Corpus | `corpus.json`: empty, ASCII, and BMP plus astral text with a ZWJ sequence |
+| Corpus | `corpus.json` includes empty and ASCII strings, BMP and astral text, a ZWJ sequence and leading, repeated and internal U+FEFF characters |
 | Bench | none (not timed) |
 | Caching | none |
 

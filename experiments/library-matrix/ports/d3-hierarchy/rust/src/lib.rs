@@ -1,13 +1,13 @@
 #![deny(unsafe_code)]
 extern crate alloc;
 
-use std::collections::HashMap;
 use alloc::{
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 use mires::{js_bindings, js_export, throw_value, JsArray, JsValue};
+use std::collections::HashMap;
 
 mod circles;
 mod rectangles;
@@ -110,7 +110,7 @@ struct Node {
     y1: f64,
 }
 impl Node {
-    fn new(id: String, data: JsValue, value: f64, parent: usize) -> Self {
+    fn new(id: String, data: JsValue, parent: usize) -> Self {
         Self {
             id,
             data,
@@ -118,7 +118,7 @@ impl Node {
             children: Vec::new(),
             depth: 0,
             height: 0,
-            value,
+            value: 0.,
             x: 0.,
             y: 0.,
             r: 0.,
@@ -134,8 +134,9 @@ fn nested(data: JsValue) -> (Vec<Node>, usize) {
     let mut todo = vec![(data, NONE)];
     while let Some((d, parent)) = todo.pop() {
         let pos = nodes.len();
-        nodes.push(Node::new(String::new(), d, num(d, "value"), parent));
+        nodes.push(Node::new(String::new(), d, parent));
         if parent != NONE {
+            nodes[pos].depth = nodes[parent].depth + 1;
             nodes[parent].children.push(pos);
         }
         let c = get(d, "children");
@@ -145,6 +146,7 @@ fn nested(data: JsValue) -> (Vec<Node>, usize) {
             }
         }
     }
+    each_before(&mut nodes, 0, compute_height);
     (nodes, 0)
 }
 fn slash(s: &[u8], i: usize) -> bool {
@@ -208,7 +210,7 @@ fn stratify(rows: JsValue, paths: bool) -> (Vec<Node>, usize) {
             map.insert(id.clone(), key);
         }
         parents.push(parent);
-        nodes.push(Node::new(id, row, num(row, "value"), NONE));
+        nodes.push(Node::new(id, row, NONE));
     }
     if paths {
         let mut i = 0;
@@ -218,7 +220,7 @@ fn stratify(rows: JsValue, paths: bool) -> (Vec<Node>, usize) {
                 let id = p.clone();
                 let parent = parent_path(&id);
                 map.insert(id.clone(), Key::Unique(nodes.len()));
-                nodes.push(Node::new(id, JsValue::null(), 0., NONE));
+                nodes.push(Node::new(id, JsValue::null(), NONE));
                 parents.push(parent);
             }
             i += 1;
@@ -251,9 +253,20 @@ fn stratify(rows: JsValue, paths: bool) -> (Vec<Node>, usize) {
         }
     }
     nodes[root].parent = NONE;
-    if walk(&nodes, root, false).len() != expected {
+    let mut reached = 0;
+    each_before(&mut nodes, root, |nodes, v| {
+        let parent = nodes[v].parent;
+        nodes[v].depth = if parent == NONE {
+            0
+        } else {
+            nodes[parent].depth + 1
+        };
+        reached += 1;
+    });
+    if reached != expected {
         fail();
     }
+    each_before(&mut nodes, root, compute_height);
     (nodes, root)
 }
 fn walk(nodes: &[Node], root: usize, post: bool) -> Vec<usize> {
@@ -276,55 +289,72 @@ fn walk(nodes: &[Node], root: usize, post: bool) -> Vec<usize> {
     }
     out
 }
-fn prepare(nodes: &mut [Node], root: usize, sort: bool) {
+/// `node.eachBefore(callback)`: each node before its children, which the callback may reorder.
+fn each_before(nodes: &mut [Node], root: usize, mut visit: impl FnMut(&mut [Node], usize)) {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        visit(nodes, v);
+        stack.extend(nodes[v].children.iter().rev());
+    }
+}
+/// `computeHeight`: raises the heights of the ancestors that the node makes taller.
+fn compute_height(nodes: &mut [Node], v: usize) {
+    let mut node = v;
+    let mut height = 0;
+    loop {
+        nodes[node].height = height;
+        height += 1;
+        node = nodes[node].parent;
+        if node == NONE || nodes[node].height >= height {
+            break;
+        }
+    }
+}
+/// `root.sum(d => d?.value ?? 0)`: each node's own value plus its children's, the last child first.
+fn sum(nodes: &mut [Node], root: usize) {
     for v in walk(nodes, root, true) {
-        let mut height = 0;
-        // `+value(node.data) || 0`
-        let mut val = if truthy(nodes[v].value) {
-            nodes[v].value
+        let data = nodes[v].data;
+        let own = if data.is_null() {
+            0.
         } else {
-            0.0
+            num(data, "value")
         };
+        // `+value(node.data) || 0`
+        let mut total = if truthy(own) { own } else { 0. };
         for &c in nodes[v].children.iter().rev() {
-            val += nodes[c].value;
-            height = height.max(nodes[c].height + 1);
+            total += nodes[c].value;
         }
-        nodes[v].height = height;
-        nodes[v].value = val;
-        if sort {
-            let mut children = core::mem::take(&mut nodes[v].children);
-            // d3's comparator `b.value - a.value`; Array.prototype.sort counts a NaN result as 0.
-            let order = |a: &usize, b: &usize| {
-                nodes[*b]
-                    .value
-                    .partial_cmp(&nodes[*a].value)
-                    .unwrap_or(core::cmp::Ordering::Equal)
-            };
-            if children.iter().any(|&c| nodes[c].value.is_nan()) {
-                // A NaN aggregate makes that comparator inconsistent, which `sort_by` may answer
-                // with a panic. A stable insertion sort moves a child only past ones it orders
-                // before (outside the domain beyond two siblings: CONTRACT.md).
-                for i in 1..children.len() {
-                    let mut j = i;
-                    while j > 0
-                        && order(&children[j - 1], &children[j]) == core::cmp::Ordering::Greater
-                    {
-                        children.swap(j - 1, j);
-                        j -= 1;
-                    }
+        nodes[v].value = total;
+    }
+}
+/// `root.sort((a, b) => b.value - a.value)`.
+fn sort(nodes: &mut [Node], root: usize) {
+    each_before(nodes, root, |nodes, v| {
+        let mut children = core::mem::take(&mut nodes[v].children);
+        // Array.prototype.sort counts a NaN result as 0.
+        let order = |a: &usize, b: &usize| {
+            nodes[*b]
+                .value
+                .partial_cmp(&nodes[*a].value)
+                .unwrap_or(core::cmp::Ordering::Equal)
+        };
+        if children.iter().any(|&c| nodes[c].value.is_nan()) {
+            // A NaN aggregate makes that comparator inconsistent, which `sort_by` may answer
+            // with a panic. A stable insertion sort moves a child only past ones it orders
+            // before (outside the domain beyond two siblings: CONTRACT.md).
+            for i in 1..children.len() {
+                let mut j = i;
+                while j > 0 && order(&children[j - 1], &children[j]) == core::cmp::Ordering::Greater
+                {
+                    children.swap(j - 1, j);
+                    j -= 1;
                 }
-            } else {
-                children.sort_by(order);
             }
-            nodes[v].children = children;
+        } else {
+            children.sort_by(order);
         }
-    }
-    for v in walk(nodes, root, false) {
-        let p = nodes[v].parent;
-        if p != NONE {
-            nodes[v].depth = nodes[p].depth + 1;
-        }
-    }
+        nodes[v].children = children;
+    });
 }
 fn separation(nodes: &[Node], a: usize, b: usize) -> f64 {
     if nodes[a].parent == nodes[b].parent {
@@ -382,7 +412,10 @@ pub fn matrix_run(input: JsValue) -> JsValue {
     } else {
         nested(get(input, "data"))
     };
-    prepare(&mut nodes, root, flag(input, "sort"));
+    sum(&mut nodes, root);
+    if flag(input, "sort") {
+        sort(&mut nodes, root);
+    }
     let w = num(input, "width");
     let h = num(input, "height");
     let p = num(input, "padding");

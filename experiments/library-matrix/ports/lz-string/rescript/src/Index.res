@@ -18,6 +18,20 @@ let alphabet = format => format == "uri"
   : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 let numberAt = (s, i) => String.charCodeAt(s, i)->Option.getOr(0)
 
+let reverseAlphabets: Map.t<string, Map.t<int, int>> = Map.make()
+
+let reverseAlphabet = format => switch reverseAlphabets->Map.get(format) {
+| Some(values) => values
+| None =>
+  let chars = alphabet(format)
+  let values = Map.make()
+  for i in 0 to String.length(chars) - 1 {
+    values->Map.set(numberAt(chars, i), i)
+  }
+  reverseAlphabets->Map.set(format, values)
+  values
+}
+
 let compress = (text, format) => {
   let dict = Map.make()
   let pending = Set.make()
@@ -97,11 +111,10 @@ let decompress = (data, format) => {
     Array.fromInitializer(~length=Array.length(data) / 2, i =>
       Array.getUnsafe(data, 2*i) * 256 + Array.getUnsafe(data, 2*i+1))
   | _ =>
-    let chars = alphabet(format)
+    let values = reverseAlphabet(format)
     data->Array.map(n => {
-      let c = String.fromCharCode(format == "uri" && n == 32 ? 43 : n)
-      let k = String.indexOf(chars, c)
-      k < 0 ? 0 : k
+      let c = format == "uri" && n == 32 ? 43 : n
+      values->Map.get(c)->Option.getOr(0)
     })
   }
   let index = ref(0)

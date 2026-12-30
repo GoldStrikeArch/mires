@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::huffman::{clen, h_map, h_tree, lc};
-use crate::tables::{default_plvl, revfd, CLIM, DEO, FDEB, FDM, FDT, FLEB, FLM, FLT, REVFL};
+use crate::tables::{default_plvl, CLIM, DEO, FDEB, FDM, FDT, FLEB, FLM, FLT, REVFD, REVFL};
 
 /// Round bit count up to whole bytes (fflate `shft`).
 #[inline]
@@ -305,6 +305,7 @@ pub fn dflt(
         let prev: &mut [u16] = &mut prev_vec;
         let head: &mut [u16] = &mut head_vec;
 
+        let revfd: &[u32] = &REVFD;
         let mut syms_vec = vec![0u32; 25000];
         let syms: &mut [u32] = &mut syms_vec;
         let mut lf = [0u16; 288];
@@ -403,7 +404,7 @@ pub fn dflt(
 
                 if d != 0 {
                     let rfl = REVFL[l] as u32;
-                    let rfd = revfd(d);
+                    let rfd = revfd[d];
                     syms[li] = 268435456u32 | (rfl << 18) | rfd;
                     li += 1;
                     let lin = (rfl & 31) as usize;

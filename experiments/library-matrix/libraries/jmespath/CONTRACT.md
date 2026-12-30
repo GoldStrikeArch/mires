@@ -70,3 +70,27 @@ The pre-merge review (2026-11-20) added 20 `review-*` cases:
 | `lexer`, `parser` | Unterminated literals, a lone `=`, escapes, undefined AST nodes, calls on non-identifiers, optional commas, `@` arguments |
 | `nesting-500` | B2: each construct at the nesting bound (including `[?@]`, `.*`, `[::]`, `map`, `max_by`, `sort_by`, `&`), as search and compile, and data nested 500 deep |
 | `wide-20000-records` | Projections, filters, sorts, slices and functions over 20,000 records |
+
+## Elm sort control
+
+npm evaluates expressions in the comparator. Elm computes each key before sorting because
+evaluation can fail or require a host call. [The JS control](keys.mjs) uses the same key
+schedule as Elm while keeping the upstream type checks, stable tie break and projection.
+Use it for valid sort keys. Error evaluation order can differ for invalid heterogeneous keys.
+
+The ordinary `bench-search` case never calls `sort_by`. From the matrix directory, generate
+a separate `bench-sort-keys` case on the same 1,024 records, then run the diagnostic in its
+own receipts directory. These commands leave the registered corpus and registry intact.
+
+```sh
+node libraries/jmespath/check-keys.mjs
+dir=../../build/library-matrix/jmespath-keys
+node tools/build.mjs --matrix "$dir/matrix.json" --receipts "$dir/receipts" --library jmespath --language elm
+node tools/check.mjs --matrix "$dir/matrix.json" --receipts "$dir/receipts" --library jmespath --language elm --environments node
+node tools/bench.mjs --matrix "$dir/matrix.json" --receipts "$dir/receipts" --library jmespath --language elm --environments node --design triplet
+```
+
+The generator checks the corpus, three input variants per timed shape and one expression
+read per element on tied keys. With a built Elm port and the Zed history used by
+`stress/data.mjs`, pass `--stress` to the generator to check all three 20,000-record sorts
+against npm as well. Report both npm and the computed-key control.

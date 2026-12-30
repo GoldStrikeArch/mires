@@ -22,6 +22,20 @@
       "input": {
         "text": "Ünïcödé café — ПРИВЕТ 東京 😀 𝒳𝒴 𠜎 👩‍💻"
       }
+    },
+    {
+      "id": "bom",
+      "note": "leading U+FEFF is text",
+      "input": {
+        "text": "\ufeffhello"
+      }
+    },
+    {
+      "id": "repeated-bom",
+      "note": "preserve consecutive and internal U+FEFF characters",
+      "input": {
+        "text": "\ufeff\ufeff猫\ufeff🪐"
+      }
     }
   ]
 }

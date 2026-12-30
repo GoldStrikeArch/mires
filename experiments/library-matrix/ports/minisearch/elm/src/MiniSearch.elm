@@ -1724,9 +1724,13 @@ documentCount miniSearch =
     miniSearch.documentCount
 
 
-termCount : MiniSearch -> Int
+termCount : MiniSearch -> ( Int, MiniSearch )
 termCount miniSearch =
-    SearchableMap.size miniSearch.index
+    let
+        ( count, index ) =
+            SearchableMap.size miniSearch.index
+    in
+    ( count, { miniSearch | index = index } )
 
 
 dirtCount : MiniSearch -> Int

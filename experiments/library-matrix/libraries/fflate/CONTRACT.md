@@ -692,8 +692,9 @@ a worked reference for every point.
    unsigned right shifts; `hTree`'s `dt >>= lft` and `dflt`'s `endLen & -32768` require signed/bit-mask
    semantics. Watch `i32` overflow on `268435456 | (revfl[l] << 18) | revfd[d]` (fits in signed 31-bit
    positive `i32`: max is `0x1FFFFFFF`).
-3. **Avoid 32 KiB static literals for `rev` and `revfd`.** Both can be computed cleanly at init or
-   in O(1) (`rev15` in 4 bitwise ops; `revfd(d)` via `clz32`) to keep bundle size small.
+3. **Build `rev` and `revfd` at runtime.** fflate initializes both tables on load. Languages with
+   lazy initialization can build them on first use. Keep the hot loops as table lookups. Computing
+   reverse codes with bit swaps or leading-zero counts changes the work in those loops.
 4. **WHATWG `strFromU8`.** Strip one leading UTF-8 BOM (`EF BB BF`) and use WHATWG maximal-subpart
    `U+FFFD` replacement (or call host `TextDecoder` where idiomatic). Return exact UTF-16LE bytes.
 5. **Streaming `Gunzip` recursion.** Reproduce `Gunzip.prototype.push` literally so single-member

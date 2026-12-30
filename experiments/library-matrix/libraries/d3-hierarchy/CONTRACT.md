@@ -2,6 +2,8 @@
 
 Inputs with `source: "hierarchy"` supply a nested `data` object with an optional string `id`, optional numeric `value` and optional `children` array. Flat `rows` with `source: "id"` use the default stratify id and parentId accessors. With `source: "path"`, each row has a string `id` path. Stratification preserves input order, escaping, implicit ancestors, root trimming and upstream errors. Each node aggregates its own weight and its children’s values. A weight of negative zero contributes positive zero. Setting `sort` to true sorts children stably by descending aggregate value.
 
+For comparable work, propagate each node's height up its ancestors until an existing height suffices. Run the postorder sum and optional sort separately. On a chain, the upstream height updates take quadratic work. A fused postorder traversal can give identical rows in linear time.
+
 Operations are hierarchy, stratify, iterator, tree, cluster, treemap, pack and partition. The numeric width and height specify layout size. For tree and cluster the boolean nodeSize selects fixed node spacing. Treemap supports the squarify, binary and sliceDice tilers. Numeric padding applies to treemap, pack and partition. The boolean round selects integer rounding for treemap and partition, by `Math.round`.
 
 Each output row starts with the id, parent id (null for the root), depth, height and aggregate value. Tree and cluster append x and y, pack appends x, y and radius, and rectangular layouts append x0, y0, x1 and y1. The iterator operation returns breadth-first order. All others use pre-order. Equality includes every coordinate as an exact JavaScript number, including NaN and signed zero.

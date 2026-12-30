@@ -15,6 +15,8 @@ trait Input extends js.Object {
 object Main {
   private val base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
   private val uri = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
+  private lazy val base64Values = base64.iterator.map(_.toInt).zipWithIndex.toMap
+  private lazy val uriValues = uri.iterator.map(_.toInt).zipWithIndex.toMap
   private def width(format: String): Int = format match {
     case "raw" | "bytes" => 16
     case "utf16" => 15
@@ -94,8 +96,8 @@ object Main {
         Array.tabulate(data.length / 2)(i => data(2*i) * 256 + data(2*i+1))
       case "utf16" => data.map(_ - 32)
       case _ =>
-        val alphabet = if (format == "base64") base64 else uri
-        data.map(n => alphabet.indexOf(if (format == "uri" && n == 32) '+' else n.toChar).max(0))
+        val values = if (format == "base64") base64Values else uriValues
+        data.map(n => values.getOrElse(if (format == "uri" && n == 32) 43 else n, 0))
     }
     var index = 0
     var position = size

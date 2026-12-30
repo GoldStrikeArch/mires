@@ -1,6 +1,7 @@
 //! Variable-width LZ codes are sent least significant bit first, into words
 //! whose first bit occupies the most significant position.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Format {
@@ -13,6 +14,17 @@ pub enum Format {
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const URI: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$";
+
+fn reverse_alphabet(alphabet: &[u8]) -> HashMap<u16, u16> {
+    alphabet
+        .iter()
+        .enumerate()
+        .map(|(index, &unit)| (u16::from(unit), index as u16))
+        .collect()
+}
+
+static BASE64_VALUES: LazyLock<HashMap<u16, u16>> = LazyLock::new(|| reverse_alphabet(BASE64));
+static URI_VALUES: LazyLock<HashMap<u16, u16>> = LazyLock::new(|| reverse_alphabet(URI));
 
 impl Format {
     fn width(self) -> u32 {
@@ -59,39 +71,42 @@ impl Width {
     }
 }
 
-const USED: u32 = 65536;
-fn emit(writer: &mut Writer, width: &mut Width, code: usize, pending: &mut [u32]) {
-    let literal = pending[code];
-    if literal == USED {
-        writer.bits(width.bits, code);
-    } else {
-        let wide = literal >= 256;
-        writer.bits(width.bits, wide as usize);
-        writer.bits(if wide { 16 } else { 8 }, literal as usize);
-        pending[code] = USED;
+/// The phrases seen so far, by text. `pending` holds the units that have a code but were not yet sent.
+struct Dictionary {
+    codes: HashMap<Vec<u16>, usize>,
+    pending: HashSet<Vec<u16>>,
+    next: usize,
+}
+impl Dictionary {
+    /// Every phrase takes a number, but the JS dictionary is an ordinary object: assigning
+    /// "__proto__" does not create an own key.
+    fn add(&mut self, phrase: Vec<u16>) {
+        if !phrase.iter().copied().eq("__proto__".encode_utf16()) {
+            self.codes.insert(phrase, self.next);
+        }
+        self.next += 1;
+    }
+
+    fn emit(&mut self, phrase: &[u16], writer: &mut Writer, width: &mut Width) {
+        if self.pending.remove(phrase) {
+            let unit = phrase[0] as usize;
+            let wide = unit >= 256;
+            writer.bits(width.bits, wide as usize);
+            writer.bits(if wide { 16 } else { 8 }, unit);
+            width.advance();
+        } else {
+            writer.bits(width.bits, self.codes[phrase]);
+        }
         width.advance();
     }
-    width.advance();
 }
 
-const PROTO: [u16; 9] = [
-    b'_' as u16,
-    b'_' as u16,
-    b'p' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b't' as u16,
-    b'o' as u16,
-    b'_' as u16,
-    b'_' as u16,
-];
-
 pub fn compress(input: &[u16], format: Format) -> Vec<u16> {
-    // Prefix code 0 is reserved (codes 0..=2 are control codes), so (0, unit) keys single-unit
-    // phrases and (prefix_code, unit) keys every longer phrase without per-character Vec allocs.
-    // The JS dictionary is an ordinary object: assigning "__proto__" does not create an own key.
-    let mut dictionary: HashMap<(usize, u16), usize> = HashMap::new();
-    let mut pending = vec![USED; 3];
+    let mut dictionary = Dictionary {
+        codes: HashMap::new(),
+        pending: HashSet::new(),
+        next: 3,
+    };
     let mut writer = Writer {
         width: format.width(),
         used: 0,
@@ -99,38 +114,21 @@ pub fn compress(input: &[u16], format: Format) -> Vec<u16> {
         words: Vec::new(),
     };
     let mut width = Width { bits: 2, left: 2 };
-    let mut cur_code: usize = 0;
-    let mut proto_match: usize = 0;
+    let mut phrase = Vec::new();
     for &unit in input {
-        let single = *dictionary.entry((0, unit)).or_insert_with(|| {
-            pending.push(u32::from(unit));
-            pending.len() - 1
-        });
-        if cur_code == 0 {
-            cur_code = single;
-            proto_match = usize::from(unit == PROTO[0]);
-            continue;
+        if !dictionary.codes.contains_key(&[unit][..]) {
+            dictionary.add(vec![unit]);
+            dictionary.pending.insert(vec![unit]);
         }
-        let next_proto = if proto_match > 0 && proto_match < PROTO.len() && unit == PROTO[proto_match] {
-            proto_match + 1
-        } else {
-            0
-        };
-        if let Some(&next_code) = dictionary.get(&(cur_code, unit)) {
-            cur_code = next_code;
-            proto_match = next_proto;
-            continue;
+        phrase.push(unit);
+        if !dictionary.codes.contains_key(&phrase) {
+            dictionary.emit(&phrase[..phrase.len() - 1], &mut writer, &mut width);
+            dictionary.add(phrase);
+            phrase = vec![unit];
         }
-        emit(&mut writer, &mut width, cur_code, &mut pending);
-        if next_proto != PROTO.len() {
-            dictionary.insert((cur_code, unit), pending.len());
-        }
-        pending.push(USED);
-        cur_code = single;
-        proto_match = usize::from(unit == PROTO[0]);
     }
-    if cur_code != 0 {
-        emit(&mut writer, &mut width, cur_code, &mut pending);
+    if !phrase.is_empty() {
+        dictionary.emit(&phrase, &mut writer, &mut width);
     }
     writer.bits(width.bits, 2);
     writer.bits(writer.width - writer.used, 0);
@@ -184,32 +182,33 @@ pub fn decompress(input: &[u16], format: Format) -> Option<Vec<u16>> {
     if input.is_empty() {
         return None;
     }
-    let mut words = Vec::new();
-    if format == Format::Bytes {
-        if input.len() % 2 != 0 {
-            panic!("odd compressed byte count");
+    let words = match format {
+        Format::Bytes => {
+            let (pairs, rest) = input.as_chunks::<2>();
+            assert!(rest.is_empty(), "odd compressed byte count");
+            pairs.iter().map(|pair| pair[0] << 8 | pair[1]).collect()
         }
-        for pair in input.as_chunks::<2>().0 {
-            words.push(pair[0] << 8 | pair[1]);
-        }
-    } else {
-        for &unit in input {
-            let word = match format {
-                Format::Utf16 => unit.wrapping_sub(32),
-                Format::Base64 | Format::Uri => {
+        Format::Base64 | Format::Uri => {
+            let values = if format == Format::Uri {
+                &*URI_VALUES
+            } else {
+                &*BASE64_VALUES
+            };
+            input
+                .iter()
+                .map(|&unit| {
                     let ch = if format == Format::Uri && unit == 32 {
                         43
                     } else {
                         unit
                     };
-                    let alphabet = if format == Format::Uri { URI } else { BASE64 };
-                    alphabet.iter().position(|&b| b as u16 == ch).unwrap_or(0) as u16
-                }
-                _ => unit,
-            };
-            words.push(word);
+                    values.get(&ch).copied().unwrap_or(0)
+                })
+                .collect()
         }
-    }
+        Format::Utf16 => input.iter().map(|unit| unit.wrapping_sub(32)).collect(),
+        Format::Raw => input.to_vec(),
+    };
     let mut reader = Reader {
         words,
         width: format.width(),

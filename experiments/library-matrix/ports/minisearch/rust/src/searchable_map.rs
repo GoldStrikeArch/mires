@@ -12,9 +12,14 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::num::NonZeroUsize;
 
 pub struct SearchableMap<T> {
     root: Node<T>,
+    /// `_size`: the counted size, unset by every change. MiniSearch tests it with
+    /// `if (this._size)`, so an empty map is counted again.
+    size: Cell<Option<NonZeroUsize>>,
 }
 
 struct Node<T> {
@@ -31,11 +36,15 @@ enum Entry<T> {
 
 impl<T> Node<T> {
     const fn new() -> Self {
-        Node { entries: Vec::new() }
+        Node {
+            entries: Vec::new(),
+        }
     }
 
     fn leaf_index(&self) -> Option<usize> {
-        self.entries.iter().position(|entry| matches!(entry, Entry::Leaf(_)))
+        self.entries
+            .iter()
+            .position(|entry| matches!(entry, Entry::Leaf(_)))
     }
 
     fn leaf(&self) -> Option<&T> {
@@ -54,7 +63,9 @@ impl<T> Node<T> {
 
     /// The edge whose label starts with `unit`.
     fn edge_starting_with(&self, unit: u16) -> Option<usize> {
-        self.entries.iter().position(|entry| matches!(entry, Entry::Edge { label, .. } if label[0] == unit))
+        self.entries
+            .iter()
+            .position(|entry| matches!(entry, Entry::Edge { label, .. } if label[0] == unit))
     }
 
     /// The edge whose label is a prefix of `key` (`key.startsWith(k)`), with its label length.
@@ -69,7 +80,10 @@ impl<T> Node<T> {
 
 impl<T> SearchableMap<T> {
     pub const fn new() -> Self {
-        SearchableMap { root: Node::new() }
+        SearchableMap {
+            root: Node::new(),
+            size: Cell::new(None),
+        }
     }
 
     pub fn get(&self, key: &[u16]) -> Option<&T> {
@@ -86,6 +100,7 @@ impl<T> SearchableMap<T> {
 
     /// The value at `key`, inserting `initial()` first when there is none (`fetch`).
     pub fn fetch(&mut self, key: &[u16], initial: impl FnOnce() -> T) -> &mut T {
+        self.size.set(None);
         let node = create_path(&mut self.root, key);
         let index = match node.leaf_index() {
             Some(index) => index,
@@ -103,18 +118,19 @@ impl<T> SearchableMap<T> {
     /// Removes `key` (`delete`), cleaning up and merging nodes on the way back up.
     pub fn delete(&mut self, key: &[u16]) {
         // The root has no parent: what it would ask of one is nothing (`cleanup([])`, `merge([])`).
+        self.size.set(None);
         remove(&mut self.root, key);
     }
 
-    /// The number of keys (`size`).
+    /// The number of keys (`size`), counted by walking the entries.
     pub fn size(&self) -> usize {
-        fn count<T>(node: &Node<T>) -> usize {
-            node.entries.iter().map(|entry| match entry {
-                Entry::Leaf(_) => 1,
-                Entry::Edge { child, .. } => count(child),
-            }).sum()
+        if let Some(size) = self.size.get() {
+            return size.get();
         }
-        count(&self.root)
+        let mut size = 0;
+        self.for_each(|_, _| size += 1);
+        self.size.set(NonZeroUsize::new(size));
+        size
     }
 
     /// Every entry in `TreeIterator` order: depth first, each node's entries from the most recently
@@ -125,7 +141,11 @@ impl<T> SearchableMap<T> {
 
     /// Every entry of `atPrefix(prefix)`, in `TreeIterator` order. When the prefix ends inside an
     /// edge, the view is a node holding only the rest of that edge.
-    pub fn for_each_with_prefix<'a>(&'a self, prefix: &[u16], mut visit: impl FnMut(&[u16], &'a T)) {
+    pub fn for_each_with_prefix<'a>(
+        &'a self,
+        prefix: &[u16],
+        mut visit: impl FnMut(&[u16], &'a T),
+    ) {
         let mut node = &self.root;
         let mut rest = prefix;
         let mut key = prefix.to_vec();
@@ -166,7 +186,15 @@ impl<T> SearchableMap<T> {
         for row in 1..rows {
             matrix[row * columns] = row as u8;
         }
-        let mut fuzzy = Fuzzy { query, max_distance, columns, rows, matrix, prefix: Vec::new(), results: Vec::new() };
+        let mut fuzzy = Fuzzy {
+            query,
+            max_distance,
+            columns,
+            rows,
+            matrix,
+            prefix: Vec::new(),
+            results: Vec::new(),
+        };
         fuzzy.recurse(&self.root, 1);
         fuzzy.results
     }
@@ -201,10 +229,15 @@ fn create_path<'a, T>(node: &'a mut Node<T>, key: &[u16]) -> &'a mut Node<T> {
         return node;
     }
     let Some(index) = node.edge_starting_with(key[0]) else {
-        node.entries.push(Entry::Edge { label: Box::from(key), child: Node::new() });
+        node.entries.push(Entry::Edge {
+            label: Box::from(key),
+            child: Node::new(),
+        });
         return last_child(node);
     };
-    let Entry::Edge { label, .. } = &node.entries[index] else { unreachable!() };
+    let Entry::Edge { label, .. } = &node.entries[index] else {
+        unreachable!()
+    };
     let limit = key.len().min(label.len());
     let mut offset = 1;
     while offset < limit && key[offset] == label[offset] {
@@ -213,9 +246,19 @@ fn create_path<'a, T>(node: &'a mut Node<T>, key: &[u16]) -> &'a mut Node<T> {
     if offset < label.len() {
         // Partial match: an intermediate node holds the rest of the old edge. It is set under the
         // shared part and the old edge deleted, so it moves to the end of the node.
-        let Entry::Edge { label, child } = node.entries.remove(index) else { unreachable!() };
-        let intermediate = Node { entries: vec![Entry::Edge { label: Box::from(&label[offset..]), child }] };
-        node.entries.push(Entry::Edge { label: Box::from(&label[..offset]), child: intermediate });
+        let Entry::Edge { label, child } = node.entries.remove(index) else {
+            unreachable!()
+        };
+        let intermediate = Node {
+            entries: vec![Entry::Edge {
+                label: Box::from(&label[offset..]),
+                child,
+            }],
+        };
+        node.entries.push(Entry::Edge {
+            label: Box::from(&label[..offset]),
+            child: intermediate,
+        });
         return create_path(last_child(node), &key[offset..]);
     }
     match &mut node.entries[index] {
@@ -252,8 +295,12 @@ fn remove<T>(node: &mut Node<T>, key: &[u16]) -> Removal {
             _ => Removal::Nothing,
         };
     }
-    let Some(index) = node.edge_starting_with(key[0]) else { return Removal::Nothing };
-    let Entry::Edge { label, child } = &mut node.entries[index] else { unreachable!() };
+    let Some(index) = node.edge_starting_with(key[0]) else {
+        return Removal::Nothing;
+    };
+    let Entry::Edge { label, child } = &mut node.entries[index] else {
+        unreachable!()
+    };
     if !key.starts_with(label) {
         return Removal::Nothing;
     }
@@ -269,12 +316,23 @@ fn remove<T>(node: &mut Node<T>, key: &[u16]) -> Removal {
             }
         }
         Removal::Merge => {
-            let Entry::Edge { label, mut child } = node.entries.remove(index) else { unreachable!() };
-            let Some(Entry::Edge { label: rest, child: grandchild }) = child.entries.pop() else { unreachable!() };
+            let Entry::Edge { label, mut child } = node.entries.remove(index) else {
+                unreachable!()
+            };
+            let Some(Entry::Edge {
+                label: rest,
+                child: grandchild,
+            }) = child.entries.pop()
+            else {
+                unreachable!()
+            };
             let mut joined = Vec::with_capacity(label.len() + rest.len());
             joined.extend_from_slice(&label);
             joined.extend_from_slice(&rest);
-            node.entries.push(Entry::Edge { label: joined.into_boxed_slice(), child: grandchild });
+            node.entries.push(Entry::Edge {
+                label: joined.into_boxed_slice(),
+                child: grandchild,
+            });
             Removal::Nothing
         }
     }

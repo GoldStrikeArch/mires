@@ -64,7 +64,12 @@ type value = Js.Unsafe.any
 (* The datum's id as the input has it, a string, null or undefined: the reference's [n.data.id]. *)
 let id_value (d : datum) : value = Js.Unsafe.inject d##.id
 
-let string s : value = Js.Unsafe.inject (Js.string s)
+(* Js.string decodes a leading U+FEFF as a BOM. Keep it inside the decoded text. *)
+let js_string text =
+  if String.starts_with ~prefix:"\u{FEFF}" text then (Js.string (" " ^ text))##substring_toEnd 1
+  else Js.string text
+
+let string s : value = Js.Unsafe.inject (js_string s)
 let number x : value = Js.Unsafe.inject (Js.number_of_float x)
 let null : value = Js.Unsafe.inject Js.null
 let array (values : value array) : value = Js.Unsafe.inject (Js.array values)

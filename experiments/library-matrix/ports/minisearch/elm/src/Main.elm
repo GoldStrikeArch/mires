@@ -159,10 +159,14 @@ execute operation index =
             )
 
         Stats ->
-            ( index
+            let
+                ( count, counted ) =
+                    MiniSearch.termCount index
+            in
+            ( counted
             , Ok
                 [ ( "documentCount", Encode.int (MiniSearch.documentCount index) )
-                , ( "termCount", Encode.int (MiniSearch.termCount index) )
+                , ( "termCount", Encode.int count )
                 , ( "dirtCount", Encode.int (MiniSearch.dirtCount index) )
                 , ( "dirtFactor", Encode.float (MiniSearch.dirtFactor index) )
                 , ( "isVacuuming", Encode.bool (MiniSearch.isVacuuming index) )

@@ -1,22 +1,20 @@
-//! Immutable lookup tables of fflate 0.8.3, computed at compile time (`const fn`) so they carry
-//! zero cross-call mutable state and zero per-call initialisation cost.
-//!
-//! `rev15` and `revfd` are computed in O(1) instead of storing 32 KiB static literals.
+//! Immutable lookup tables of fflate 0.8.3. The small ones are computed at compile time. `REV` and
+//! `REVFD` have 32,768 entries and are filled on first use, as fflate fills them when it loads: as
+//! constants they would add over 200 KB of literals.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use std::sync::LazyLock;
 
 /// Fixed length extra bits (RFC 1951 / fflate `fleb`).
 pub static FLEB: [u8; 32] = [
-    0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 1, 1, 2, 2, 2, 2,
-    3, 3, 3, 3, 4, 4, 4, 4,
-    5, 5, 5, 5, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0,
 ];
 
 /// Fixed distance extra bits (RFC 1951 / fflate `fdeb`).
 pub static FDEB: [u8; 32] = [
-    0, 0, 0, 0, 1, 1, 2, 2,
-    3, 3, 4, 4, 5, 5, 6, 6,
-    7, 7, 8, 8, 9, 9, 10, 10,
-    11, 11, 12, 12, 13, 13, 0, 0,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13, 0, 0,
 ];
 
 /// Code-length alphabet permutation order (RFC 1951 / fflate `clim`).
@@ -59,27 +57,27 @@ pub static FDRM: [u16; 32] = make_fixed_reverse_32();
 /// Reflected IEEE CRC-32 table (polynomial `0xEDB88320`, fflate `crct`).
 pub static CRCT: [u32; 256] = make_crct();
 
-/// Reverses the low 15 bits of `x` (equivalent to `rev[x]` in fflate for `0 <= x < 32768`).
-#[inline]
-pub const fn rev15(mut x: u32) -> u32 {
+/// The low 15 bits of each index reversed (fflate `rev`).
+pub static REV: LazyLock<Vec<u16>> =
+    LazyLock::new(|| (0..32768).map(|i| reverse15(i) as u16).collect());
+
+/// Reverse distance lookup table: `revfd[d] = ((d - fd[i]) << 5) | i` (the `r` of fflate's `freb`).
+pub static REVFD: LazyLock<Vec<u32>> = LazyLock::new(|| {
+    let mut r = vec![0; FD[30] as usize];
+    for i in 1..30 {
+        for j in FD[i]..FD[i + 1] {
+            r[j as usize] = (u32::from(j - FD[i]) << 5) | i as u32;
+        }
+    }
+    r
+});
+
+/// Reverses the low 15 bits of `x`.
+const fn reverse15(mut x: u32) -> u32 {
     x = ((x & 0xAAAA) >> 1) | ((x & 0x5555) << 1);
     x = ((x & 0xCCCC) >> 2) | ((x & 0x3333) << 2);
     x = ((x & 0xF0F0) >> 4) | ((x & 0x0F0F) << 4);
     (((x & 0xFF00) >> 8) | ((x & 0x00FF) << 8)) >> 1
-}
-
-/// O(1) equivalent of `revfd[d]` for `1 <= d <= 32768`: `((d - fd[i]) << 5) | i`.
-#[inline]
-pub const fn revfd(d: usize) -> u32 {
-    if d <= 4 {
-        if d == 0 { 0 } else { (d - 1) as u32 }
-    } else {
-        let dm1 = (d - 1) as u32;
-        let k = 31 - dm1.leading_zeros();
-        let idx = (k << 1) + ((dm1 >> (k - 1)) & 1);
-        let extra = dm1 & ((1u32 << (k - 1)) - 1);
-        (extra << 5) | idx
-    }
 }
 
 /// Exact integer equivalent of `Math.ceil(Math.max(8, Math.min(13, Math.log(len))) * 1.5)`.
@@ -200,7 +198,7 @@ const fn make_fixed_forward_288() -> [u16; 288] {
         let bits = cd[i] as usize;
         let code = le[bits - 1] as u32;
         le[bits - 1] = le[bits - 1].wrapping_add(1);
-        co[i] = (rev15(code) >> (15 - bits)) as u16;
+        co[i] = (reverse15(code) >> (15 - bits)) as u16;
         i += 1;
     }
     co
@@ -231,7 +229,7 @@ const fn make_fixed_reverse_512() -> [u16; 512] {
         le[bits - 1] = le[bits - 1].wrapping_add(1);
         let m = v | ((1u32 << r1) - 1);
         while v <= m {
-            co[(rev15(v) >> rvb) as usize] = sv;
+            co[(reverse15(v) >> rvb) as usize] = sv;
             v += 1;
         }
         i += 1;
@@ -243,7 +241,7 @@ const fn make_fixed_forward_32() -> [u16; 32] {
     let mut co = [0u16; 32];
     let mut i = 0;
     while i < 32 {
-        co[i] = (rev15(i as u32) >> 10) as u16;
+        co[i] = (reverse15(i as u32) >> 10) as u16;
         i += 1;
     }
     co
@@ -254,7 +252,7 @@ const fn make_fixed_reverse_32() -> [u16; 32] {
     let mut i = 0;
     while i < 32 {
         let sv = ((i as u16) << 4) | 5;
-        co[(rev15(i as u32) >> 10) as usize] = sv;
+        co[(reverse15(i as u32) >> 10) as usize] = sv;
         i += 1;
     }
     co
@@ -267,7 +265,11 @@ const fn make_crct() -> [u32; 256] {
         let mut c = i;
         let mut k = 8;
         while k > 0 {
-            c = if (c & 1) != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
             k -= 1;
         }
         t[i as usize] = c;

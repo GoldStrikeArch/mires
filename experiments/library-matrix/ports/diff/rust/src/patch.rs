@@ -1,4 +1,4 @@
-use crate::diff::{line_tokens, myers, ws, Options, ADD, KEEP, REMOVE};
+use crate::diff::{line_tokens, myers, ws, Kind, Options};
 use crate::utf16::{drop_first_unit, drop_last_unit};
 use alloc::{
     string::{String, ToString},
@@ -75,11 +75,11 @@ fn prefix(mark: char, s: &str) -> String {
     out.push_str(s);
     out
 }
-fn emit(h: &mut Hunk, kind: u8, lines: &[String]) {
+fn emit(h: &mut Hunk, kind: Kind, lines: &[String]) {
     for line in lines {
-        let c = if kind == ADD {
+        let c = if kind == Kind::Add {
             '+'
-        } else if kind == REMOVE {
+        } else if kind == Kind::Remove {
             '-'
         } else {
             ' '
@@ -90,10 +90,10 @@ fn emit(h: &mut Hunk, kind: u8, lines: &[String]) {
             h.lines.push(prefix(c, line));
             h.lines.push("\\ No newline at end of file".to_string())
         }
-        if kind != ADD {
+        if kind != Kind::Add {
             h.old_lines += 1.0
         }
-        if kind != REMOVE {
+        if kind != Kind::Remove {
             h.new_lines += 1.0
         }
     }
@@ -108,11 +108,11 @@ pub fn create(before: &str, after: &str, context: usize, mut patch: Patch) -> Pa
     let mut active = false;
     let mut last_keep = 0;
     for (i, r) in runs.iter().enumerate() {
-        if r.kind == KEEP {
+        if r.kind == Kind::Keep {
             if active {
                 let close = i + 1 == runs.len() || r.count > context.saturating_mul(2);
                 let count = if close { r.count.min(context) } else { r.count };
-                emit(&mut pending, KEEP, &after[new..new + count]);
+                emit(&mut pending, Kind::Keep, &after[new..new + count]);
                 if close {
                     patch.hunks.push(core::mem::take(&mut pending));
                     active = false
@@ -124,19 +124,19 @@ pub fn create(before: &str, after: &str, context: usize, mut patch: Patch) -> Pa
                 let k = context.min(last_keep);
                 pending.old_start = (old + 1 - k) as f64;
                 pending.new_start = (new + 1 - k) as f64;
-                emit(&mut pending, KEEP, &after[new - k..new]);
+                emit(&mut pending, Kind::Keep, &after[new - k..new]);
                 active = true;
             }
-            if r.kind == ADD {
-                emit(&mut pending, ADD, &after[new..new + r.count])
+            if r.kind == Kind::Add {
+                emit(&mut pending, Kind::Add, &after[new..new + r.count])
             } else {
-                emit(&mut pending, REMOVE, &before[old..old + r.count])
+                emit(&mut pending, Kind::Remove, &before[old..old + r.count])
             }
         }
-        if r.kind != ADD {
+        if r.kind != Kind::Add {
             old += r.count
         }
-        if r.kind != REMOVE {
+        if r.kind != Kind::Remove {
             new += r.count
         }
     }
@@ -161,7 +161,10 @@ fn number(out: &mut String, mut n: usize) {
     }
 }
 fn filename(s: &str) -> String {
-    if !s.bytes().any(|b| !(32..=126).contains(&b) || b == 34 || b == 92) {
+    if !s
+        .bytes()
+        .any(|b| !(32..=126).contains(&b) || b == 34 || b == 92)
+    {
         return s.to_string();
     }
     let mut out = String::from("\"");
@@ -368,7 +371,8 @@ fn quoted(s: &str) -> Option<(String, usize)> {
                         // decoded together as UTF-8 by TextDecoder (which also
                         // consumes a leading BOM). Uint8Array keeps the low byte.
                         let value = |at: usize| {
-                            (((b[at] - b'0') as u32) << 6 | ((b[at + 1] - b'0') as u32) << 3
+                            (((b[at] - b'0') as u32) << 6
+                                | ((b[at + 1] - b'0') as u32) << 3
                                 | (b[at + 2] - b'0') as u32) as u8
                         };
                         if !octal(b, j + 1) || !octal(b, j + 2) {
@@ -554,7 +558,9 @@ fn parse_hunk(lines: &[&str], i: &mut usize) -> Result<Hunk, ()> {
     let mut adds = 0usize;
     let mut removes = 0usize;
     while let Some(&line) = lines.get(*i) {
-        if !((removes as f64) < h.old_lines || (adds as f64) < h.new_lines || line.starts_with('\\'))
+        if !((removes as f64) < h.old_lines
+            || (adds as f64) < h.new_lines
+            || line.starts_with('\\'))
         {
             break;
         }
@@ -663,7 +669,10 @@ pub fn parse(s: &str) -> Result<Vec<Patch>, ()> {
 fn only_win_line_endings(s: &str) -> bool {
     s.contains("\r\n")
         && !s.starts_with('\n')
-        && !s.as_bytes().windows(2).any(|w| w[1] == b'\n' && w[0] != b'\r')
+        && !s
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[1] == b'\n' && w[0] != b'\r')
 }
 fn only_unix_line_endings(s: &str) -> bool {
     !s.contains("\r\n") && s.contains('\n')

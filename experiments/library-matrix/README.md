@@ -147,6 +147,9 @@ directory name after `--` to select a particular run. For a partial run, use
   the installation. It retains jsdiff's linked components. Measure it in both a shared
   process and isolated processes. A change of direction warrants investigating data
   representation and garbage collection before making compiler claims.
+* **JMESPath sort diagnostic.** Elm evaluates each sort key once. Use the
+  [separate matrix and JS control](libraries/jmespath/CONTRACT.md#elm-sort-control)
+  to compare the same key schedule alongside npm. The standard search case has no sort.
 * **Cross-language checks.** With the [other builders](../COMPARATORS.md) installed,
   build the same libraries with `--language all`, then run `npm run stress:check`.
   This compares the common operation-script interface across all nine families and writes

@@ -12,6 +12,8 @@ The matrix uses the synchronous Myers differ and unified patch operations from t
 | `applyPatch` | Source string `before`, unified diff text, a structured patch or an array of them in `patch` | Patched text or `false` |
 | `reversePatch` | Structured patch object or array in `patch` | Reversed object or reversed array |
 
+The Rust port uses separate enums for tokenization and changes. It preserves the Myers search and stores diagonals in an offset vector and change histories in an arena. These storage choices affect costs even when the edit scripts match.
+
 ## Options
 
 The text operations accept `options.ignoreCase` and `options.oneChangePerToken`. Line tokenization also accepts `stripTrailingCr`, `ignoreWhitespace`, `newlineIsToken` and `ignoreNewlineAtEof`. `diffArrays` accepts `oneChangePerToken` and `ignoreCase`. With `ignoreCase`, npm compares two unequal elements by `toLowerCase()`, so the elements must be strings: for numbers, booleans and null that call throws, and arrays holding them are outside the domain under `ignoreCase`.

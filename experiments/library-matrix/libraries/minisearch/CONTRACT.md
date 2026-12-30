@@ -227,6 +227,8 @@ place.
   `toJSON`): depth first from the view's node, **each node's keys from the most recently inserted
   to the oldest** (the iterator pops a snapshot of the keys from its end); a leaf yields the term
   spelled by the labels on the path.
+- **Size** (`termCount`) counts entries by iteration. Cache a nonzero count until the next
+  invalidating operation. Maintaining the count during insertion and deletion skips that traversal.
 - **Fuzzy** (`fuzzyGet(query, maxDistance)`): a depth-first walk over each node's keys **oldest
   first**, keeping a Levenshtein matrix of `(query.length + 1)` columns and
   `query.length + 1 + maxDistance` rows in a `Uint8Array` (every store reduced modulo 256)

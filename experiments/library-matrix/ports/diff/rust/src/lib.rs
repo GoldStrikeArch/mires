@@ -7,7 +7,7 @@ mod utf16;
 mod words;
 
 use alloc::{string::String, vec::Vec};
-use diff::{Options, ADD, CHARS, JSON, LINES, REMOVE, WORDS};
+use diff::{Kind, Options, Tokens};
 use mires::{js_bindings, js_export, throw_value, JsValue};
 use patch::{Hunk, Patch};
 
@@ -107,18 +107,18 @@ fn canonical(v: JsValue) -> JsValue {
     }
     o
 }
-fn doc(v: JsValue, mode: u8) -> String {
-    if mode == JSON && !v.is_string() {
+fn doc(v: JsValue, mode: Tokens) -> String {
+    if mode == Tokens::Json && !v.is_string() {
         text(pretty(canonical(v), JsValue::null(), 2))
     } else {
         text(v)
     }
 }
-fn write_change(kind: u8, count: usize, value: JsValue) -> JsValue {
+fn write_change(kind: Kind, count: usize, value: JsValue) -> JsValue {
     let o = obj();
     number(o, "count", count);
-    prop(o, "added", JsValue::erase(kind == ADD));
-    prop(o, "removed", JsValue::erase(kind == REMOVE));
+    prop(o, "added", JsValue::erase(kind == Kind::Add));
+    prop(o, "removed", JsValue::erase(kind == Kind::Remove));
     prop(o, "value", value);
     o
 }
@@ -147,7 +147,7 @@ fn array_diff(a: JsValue, b: JsValue, o: &Options) -> JsValue {
             set(
                 value,
                 j,
-                if c.kind == REMOVE {
+                if c.kind == Kind::Remove {
                     at(a, old + j)
                 } else {
                     at(b, new + j)
@@ -155,10 +155,10 @@ fn array_diff(a: JsValue, b: JsValue, o: &Options) -> JsValue {
             )
         }
         set(out, i, write_change(c.kind, c.count, value));
-        if c.kind != ADD {
+        if c.kind != Kind::Add {
             old += c.count
         }
-        if c.kind != REMOVE {
+        if c.kind != Kind::Remove {
             new += c.count
         }
     }
@@ -348,10 +348,10 @@ pub fn matrix_run(input: JsValue) -> JsValue {
         "diffArrays" => array_diff(a, b, &o),
         "diffChars" | "diffWords" | "diffLines" | "diffJson" => {
             let mode = match op.as_str() {
-                "diffWords" => WORDS,
-                "diffLines" => LINES,
-                "diffJson" => JSON,
-                _ => CHARS,
+                "diffWords" => Tokens::Words,
+                "diffLines" => Tokens::Lines,
+                "diffJson" => Tokens::Json,
+                _ => Tokens::Chars,
             };
             let changes = diff::changes(
                 mode,

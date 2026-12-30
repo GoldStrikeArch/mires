@@ -80,6 +80,9 @@ func (n *node) delete(label []uint16) {
 // SearchableMap is the radix tree MiniSearch's index is.
 type SearchableMap struct {
 	root *node
+	// knownSize is _size, unset by every change. MiniSearch tests it with if (this._size), so 0 is
+	// both unset and empty, and an empty map is counted again.
+	knownSize int
 }
 
 func newSearchableMap() *SearchableMap {
@@ -113,6 +116,7 @@ func (m *SearchableMap) has(key []uint16) bool {
 
 // fetch is the value of key, created (an empty termData) when there is none.
 func (m *SearchableMap) fetch(key []uint16) *termData {
+	m.knownSize = 0
 	n := createPath(m.root, key)
 	data := n.leaf()
 	if data == nil {
@@ -182,6 +186,7 @@ func trackDown(n *node, key []uint16) (*node, []step) {
 // delete removes key (remove): delete its leaf, then clean up an emptied node or merge a node left
 // with a single edge into its parent.
 func (m *SearchableMap) delete(key []uint16) {
+	m.knownSize = 0
 	n, path := trackDown(m.root, key)
 	if n == nil {
 		return
@@ -274,21 +279,12 @@ func (m *SearchableMap) atPrefix(prefix []uint16) []termEntry {
 	return nil
 }
 
-// size is the number of terms.
+// size is the number of terms, counted by iterating.
 func (m *SearchableMap) size() int {
-	return m.root.size()
-}
-
-func (n *node) size() int {
-	total := 0
-	for _, e := range n.entries {
-		if e.isLeaf() {
-			total++
-		} else {
-			total += e.child.size()
-		}
+	if m.knownSize == 0 {
+		m.knownSize = len(m.entries())
 	}
-	return total
+	return m.knownSize
 }
 
 // fuzzyMatch is a term within the edit distance of a fuzzy query, with its value and distance.

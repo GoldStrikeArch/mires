@@ -14,9 +14,11 @@ open Host
 type 'v node = { mutable entries : 'v entry list }
 and 'v entry = Leaf of 'v | Edge of Text.t * 'v node
 
-type 'v t = { root : 'v node }
+(* [known_size] is MiniSearch's [_size], unset by every change. It is tested with [if (this._size)],
+   so 0 stands for both unset and empty, and an empty map is counted again. *)
+type 'v t = { root : 'v node; mutable known_size : int }
 
-let create () = { root = { entries = [] } }
+let create () = { root = { entries = [] }; known_size = 0 }
 let empty_text = Text.of_string ""
 
 (* [key.startsWith(prefix, at)]. *)
@@ -100,6 +102,7 @@ let rec create_path node key pos =
 
 (* [fetch(key, initial)]: the value at [key], set to [initial ()] first when there is none. *)
 let fetch map key initial =
+  map.known_size <- 0;
   let node = create_path map.root key 0 in
   match leaf node with
   | Some value -> value
@@ -141,6 +144,7 @@ let rec cleanup path =
 (* [delete(key)] ([remove]): delete the leaf, then clean up or merge on the way back up. Neither
    happens at the root, whose path is empty. *)
 let delete map key =
+  map.known_size <- 0;
   match track_down map.root key 0 [] with
   | None, _ -> ()
   | Some node, path -> (
@@ -189,14 +193,10 @@ let prefix_entries map prefix =
   in
   match track map.root 0 with None -> [] | Some node -> collect node.entries prefix []
 
-(* [size]: the number of keys. *)
+(* [size]: the number of keys, counted by iterating. *)
 let size map =
-  let rec count total = function
-    | [] -> total
-    | Leaf _ :: older -> count (total + 1) older
-    | Edge (_, child) :: older -> count (count total child.entries) older
-  in
-  count 0 map.root.entries
+  if map.known_size = 0 then map.known_size <- List.length (entries map);
+  map.known_size
 
 (* [fuzzyGet(query, maxDistance)]: every key within [max_distance] (Levenshtein, over code units)
    of [query], with its value and distance, in the order the walk meets them: depth first, each
