@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_xterm",
+  "boundary": "matrix_run(input: Input) -> Output: derived FromJs/ToJs codecs read the parameter object and build the result object; scripted strings cross as JS strings and are read by code unit."
+}

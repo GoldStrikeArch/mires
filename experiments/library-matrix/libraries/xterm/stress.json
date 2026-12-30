@@ -1,0 +1,62 @@
+{
+ "cases": [
+  {
+   "id": "output-50mb",
+   "note": "50 MB of logs, full-screen frames, unicode and long lines in 64 kB reads, with about 100 resizes of 1,000 rows of scrollback",
+   "input": {
+    "cols": 120,
+    "rows": 40,
+    "scrollback": 1000,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 31,
+    "schedule": [
+     "log",
+     "log",
+     "unicode",
+     "frame",
+     "log",
+     "log",
+     "long",
+     "unicode",
+     "frame",
+     "long"
+    ],
+    "bytes": 50000000,
+    "chunk": 65536,
+    "resizeEvery": 400,
+    "detail": false
+   }
+  },
+  {
+   "id": "reflow",
+   "note": "about 130 resizes of 10,000 rows of scrollback filled with wrapped lines and wide characters",
+   "input": {
+    "cols": 100,
+    "rows": 40,
+    "scrollback": 10000,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 32,
+    "schedule": [
+     "long",
+     "unicode",
+     "long",
+     "log"
+    ],
+    "bytes": 4000000,
+    "chunk": 65536,
+    "resizeEvery": 30,
+    "detail": false
+   }
+  }
+ ]
+}

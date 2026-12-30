@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "elm",
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Hybrid: run(input) in the JS host sends the input through the `request` port and returns what comes back through `response`. Main.elm decodes the input with Json.Decode, runs the generator and the terminal on persistent data and encodes the result with Json.Encode."
+}
