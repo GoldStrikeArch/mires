@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "The input is read in place through a dart:js_interop extension type (ints, bools and a JSArray of strings); the result is a JS object of JSArrays of numbers, strings and bools and, with detail, of documents and steps as plain JS objects."
+}

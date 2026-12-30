@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "The input is read through *js.Object into Go ints, bools and strings. Text is a Go string with its count of UTF-16 units inside the port and becomes JS strings in the result, which is built from JS arrays and objects; with detail, documents and steps are converted from the port's Value types. run is published on js.Module.exports for the generated facade."
+}

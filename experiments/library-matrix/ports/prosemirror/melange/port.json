@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "The input is read in place through a Js.t object type (no conversion); the result is a JS object of arrays of numbers, strings and booleans and, with detail, of documents and steps converted from the port's Json variant."
+}
