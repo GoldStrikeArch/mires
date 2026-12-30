@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The input is read through a class type and its strings become OCaml strings. The result is a JS object made with object%js; strings and arrays are converted."
+}

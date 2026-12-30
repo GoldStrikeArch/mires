@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "The input is read in place through a Js.t object type; the result is a JS object of arrays, numbers, strings and booleans made with mel.obj."
+}

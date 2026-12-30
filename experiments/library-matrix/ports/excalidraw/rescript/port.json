@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "The input record is the corpus object itself. The result is a record of arrays, numbers and strings; with detail, the elements are records of the same shape as the reference's."
+}

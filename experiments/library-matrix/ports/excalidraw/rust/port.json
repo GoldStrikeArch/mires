@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_excalidraw",
+  "boundary": "The input object is read into a Rust struct and the result is written from one, both by mires' derived codecs."
+}

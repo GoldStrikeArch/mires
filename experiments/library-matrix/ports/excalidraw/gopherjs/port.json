@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "The input is read through *js.Object into a Go struct; the result is a JS object of arrays of numbers and strings and, with detail, of elements as plain JS objects. run is published on js.Module.exports for the generated facade."
+}

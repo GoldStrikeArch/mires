@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "cases": [
+    {
+      "id": "big-scene",
+      "note": "20,000 shapes; 160 actions: hit tests, selections, moves of ten steps, undo and redo",
+      "input": {
+        "seed": 201,
+        "shapes": 20000,
+        "steps": 160,
+        "spread": 20000,
+        "marquee": 1500,
+        "moves": 10,
+        "prefix": "e",
+        "weights": [
+          40,
+          10,
+          16,
+          6,
+          3,
+          0,
+          0,
+          0,
+          3,
+          3,
+          1,
+          11,
+          7
+        ],
+        "detail": false
+      }
+    },
+    {
+      "id": "reorder-group",
+      "note": "3,000 shapes; 500 actions, mostly box selections, grouping and z-order moves",
+      "input": {
+        "seed": 202,
+        "shapes": 3000,
+        "steps": 500,
+        "spread": 5000,
+        "marquee": 2500,
+        "moves": 2,
+        "prefix": "e",
+        "weights": [
+          6,
+          30,
+          2,
+          0,
+          0,
+          14,
+          6,
+          32,
+          0,
+          0,
+          0,
+          6,
+          4
+        ],
+        "detail": false
+      }
+    }
+  ]
+}
