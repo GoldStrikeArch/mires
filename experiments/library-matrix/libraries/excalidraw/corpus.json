@@ -1,0 +1,733 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "empty",
+      "input": {
+        "seed": 1,
+        "shapes": 0,
+        "steps": 0,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "empty-scene-actions",
+      "input": {
+        "seed": 2,
+        "shapes": 0,
+        "steps": 12,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          1
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "one-element",
+      "input": {
+        "seed": 3,
+        "shapes": 1,
+        "steps": 12,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "from-empty-by-create",
+      "input": {
+        "seed": 4,
+        "shapes": 0,
+        "steps": 24,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          3,
+          0,
+          0,
+          2,
+          1
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "long-indices",
+      "input": {
+        "seed": 22,
+        "shapes": 2,
+        "steps": 120,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          20,
+          0,
+          0,
+          1,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "click-every-shape",
+      "input": {
+        "seed": 5,
+        "shapes": 40,
+        "steps": 150,
+        "spread": 500,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "click-crowded",
+      "input": {
+        "seed": 6,
+        "shapes": 60,
+        "steps": 120,
+        "spread": 150,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "marquee",
+      "input": {
+        "seed": 7,
+        "shapes": 40,
+        "steps": 30,
+        "spread": 500,
+        "marquee": 600,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "drag",
+      "input": {
+        "seed": 8,
+        "shapes": 20,
+        "steps": 20,
+        "spread": 400,
+        "marquee": 500,
+        "moves": 4,
+        "prefix": "e",
+        "weights": [
+          1,
+          1,
+          3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "resize-one",
+      "input": {
+        "seed": 9,
+        "shapes": 16,
+        "steps": 50,
+        "spread": 400,
+        "marquee": 1,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          2,
+          0,
+          0,
+          3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "resize-many",
+      "input": {
+        "seed": 10,
+        "shapes": 16,
+        "steps": 30,
+        "spread": 400,
+        "marquee": 700,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          0,
+          2,
+          0,
+          3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "rotate",
+      "input": {
+        "seed": 11,
+        "shapes": 16,
+        "steps": 30,
+        "spread": 400,
+        "marquee": 600,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          2,
+          0,
+          1,
+          3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "group-ungroup",
+      "input": {
+        "seed": 12,
+        "shapes": 24,
+        "steps": 60,
+        "spread": 400,
+        "marquee": 600,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          2,
+          4,
+          1,
+          0,
+          0,
+          4,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "reorder",
+      "input": {
+        "seed": 13,
+        "shapes": 24,
+        "steps": 60,
+        "spread": 400,
+        "marquee": 500,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          5,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "reorder-groups",
+      "input": {
+        "seed": 14,
+        "shapes": 30,
+        "steps": 80,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          2,
+          3,
+          0,
+          0,
+          0,
+          2,
+          0,
+          5,
+          0,
+          0,
+          1,
+          1,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "few-shapes-many-reorders",
+      "input": {
+        "seed": 15,
+        "shapes": 4,
+        "steps": 400,
+        "spread": 400,
+        "marquee": 300,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          9,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "restyle-remove",
+      "input": {
+        "seed": 16,
+        "shapes": 20,
+        "steps": 40,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          2,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          4,
+          1,
+          0,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "undo-redo",
+      "input": {
+        "seed": 17,
+        "shapes": 20,
+        "steps": 120,
+        "spread": 400,
+        "marquee": 300,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          0,
+          2,
+          2,
+          1,
+          0,
+          1,
+          0,
+          1,
+          1,
+          1,
+          1,
+          7,
+          5
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "remove-everything",
+      "input": {
+        "seed": 18,
+        "shapes": 12,
+        "steps": 50,
+        "spread": 400,
+        "marquee": 900,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          1,
+          0
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "non-ascii-ids",
+      "input": {
+        "seed": 19,
+        "shapes": 12,
+        "steps": 50,
+        "spread": 400,
+        "marquee": 500,
+        "moves": 3,
+        "prefix": "é😀-漢",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "mixed-dense",
+      "input": {
+        "seed": 20,
+        "shapes": 80,
+        "steps": 200,
+        "spread": 500,
+        "marquee": 300,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "mixed-sparse",
+      "input": {
+        "seed": 21,
+        "shapes": 150,
+        "steps": 200,
+        "spread": 3000,
+        "marquee": 900,
+        "moves": 3,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": false
+      }
+    },
+    {
+      "id": "bom-id",
+      "input": {
+        "seed": 1,
+        "shapes": 1,
+        "steps": 0,
+        "spread": 400,
+        "marquee": 400,
+        "moves": 3,
+        "prefix": "\ufeffscene",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": true
+      }
+    },
+    {
+      "id": "bench-small",
+      "input": {
+        "seed": 101,
+        "shapes": 60,
+        "steps": 140,
+        "spread": 1000,
+        "marquee": 500,
+        "moves": 5,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": false
+      }
+    },
+    {
+      "id": "bench-medium",
+      "input": {
+        "seed": 102,
+        "shapes": 240,
+        "steps": 220,
+        "spread": 2000,
+        "marquee": 800,
+        "moves": 5,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": false
+      }
+    },
+    {
+      "id": "bench-large",
+      "input": {
+        "seed": 103,
+        "shapes": 700,
+        "steps": 340,
+        "spread": 3500,
+        "marquee": 1200,
+        "moves": 6,
+        "prefix": "e",
+        "weights": [
+          30,
+          10,
+          16,
+          10,
+          5,
+          7,
+          3,
+          8,
+          4,
+          5,
+          2,
+          10,
+          6
+        ],
+        "detail": false
+      }
+    }
+  ]
+}

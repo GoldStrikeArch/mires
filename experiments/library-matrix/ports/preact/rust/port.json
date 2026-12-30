@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_preact",
+  "dependencies": { "mires-web": "workspace:ecosystem/mires-web" },
+  "boundary": "input fields are read through js_bindings; DOM calls go through mires-web and, where it has no API, js_bindings on its handles; the rows return as JS arrays."
+}

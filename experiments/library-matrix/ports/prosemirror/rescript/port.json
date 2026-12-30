@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "rescript": { "warnings": { "number": "-30" } },
+  "boundary": "The input record is the corpus object itself and attributes are JS objects typed as dict<JSON.t>, so nothing is converted on the way in. The result is a record of arrays, numbers, strings and booleans; with detail, documents and steps are written out as JSON.t values."
+}

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "scalajs",
+  "boundary": "The input is read in place through a @js.native facade; the result is a js.Dynamic literal of numbers, booleans, strings and arrays. With `detail` the documents and steps are converted from the port's Json enum to JS values."
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "input is read as a typed JS object; rows, texts and hashes come back as JS values. DOM calls go through host.ml and page.ml over js_of_ocaml's Dom_html; every other module is plain OCaml, shared with the Melange port."
+}

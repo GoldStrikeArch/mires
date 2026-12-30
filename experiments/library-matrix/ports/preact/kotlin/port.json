@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "kotlin",
+  "boundary": "External declarations view the DOM and the input; attributes are assigned through Reflect. The output rows are Kotlin arrays, which are JS arrays."
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "Sources are the caller's JavaScript strings and positions UTF-16 units throughout; parsing, the typed AST and the walk are OCaml, acorn's own lookahead regular expressions run on the host's RegExp, and run builds the result object."
+}

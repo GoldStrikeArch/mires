@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "library": "react-grid-layout",
+  "language": "rust",
+  "react": true,
+  "entry": "src/lib.rs",
+  "crateName": "matrix_react_grid_layout",
+  "dependencies": { "mires-react": "workspace:ecosystem/mires-react", "mires-web": "workspace:ecosystem/mires-web" },
+  "boundary": "mires-react components and hooks render through the bundled React; mires-web drives the page, and the rows return as JS arrays."
+}

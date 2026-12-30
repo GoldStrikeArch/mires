@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_acorn",
+  "boundary": "run(input: JsValue): the parameters decode through #[derive(FromJs)], which copies each source text to a Rust UTF-8 String; the result is built from JsObject and JsArray handles."
+}

@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "library": "zod",
+  "language": "elm",
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "elmJson": {
+    "type": "application",
+    "source-directories": ["src"],
+    "elm-version": "0.19.2",
+    "dependencies": { "direct": { "elm/core": "1.0.5", "elm/json": "1.1.4", "elm/regex": "1.0.0" }, "indirect": {} },
+    "test-dependencies": { "direct": {}, "indirect": {} }
+  },
+  "boundary": "Hybrid: the JS host sends the input through the `request` port, answers URL and RegExp requests that Elm cannot handle directly, and returns the value of the `response` port. Elm reads the untyped values with Json.Decode, builds the schema, parses and encodes the result."
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "run(input *js.Object). Each source is copied into a Go string (UTF-8, lone surrogates as three bytes) and offsets are converted back to UTF-16 through a table; results are built as JS objects. The host's BigInt, parseInt and RegExp are called where acorn calls them."
+}

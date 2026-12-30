@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "zod",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "The values are the caller's JavaScript objects, held as *js.Object and checked by their runtime type where they are read; parsed objects and arrays are new JavaScript ones."
+}

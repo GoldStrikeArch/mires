@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "run(input *js.Object): fields are read with Get into a Go config struct; scripted strings are read into []uint16 by charCodeAt. The result is built as host objects, set key by key in the contract's order. Published on js.Module.exports."
+}

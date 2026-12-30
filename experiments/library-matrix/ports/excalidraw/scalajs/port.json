@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "scalajs",
+  "boundary": "The input is read in place through a @js.native facade; the result is a js.Dynamic literal of numbers, booleans, strings and arrays."
+}

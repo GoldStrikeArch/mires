@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "excalidraw",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface; the result is a JS object of numbers, booleans, strings and arrays."
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "run(input): the input is typed as a record with @as string variants for the encoding and the schedule, whose runtime representation is the JSON itself, so reading it converts nothing; scripted strings are JS strings. The result is a record with optional fields, built once, which is a plain JS object."
+}

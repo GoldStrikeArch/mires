@@ -1,0 +1,182 @@
+// Writes corpus.json: `node libraries/zod/make-corpus.mjs`.
+import { writeFileSync } from 'node:fs'
+import { eventDefs, events, eventsSchema, records, recordSchema } from './generate.mjs'
+
+const type = (name, extra = {}, ...checks) => ({ type: name, ...extra, ...(checks.length ? { checks } : {}) })
+const check = (name, value, extra = {}) => ({ check: name, ...(value === undefined ? {} : { value }), ...extra })
+const named = (name, fn, extra = {}) => ({ check: name, name: fn, ...extra })
+const str = (...checks) => type('string', {}, ...checks)
+const num = (...checks) => type('number', {}, ...checks)
+const bool = type('boolean')
+const object = (shape, extra = {}, ...checks) => type('object', { shape, ...extra }, ...checks)
+const array = (element, ...checks) => type('array', { element }, ...checks)
+const tuple = (items, extra = {}) => type('tuple', { items, ...extra })
+const union = (...options) => type('union', { options })
+const either = (discriminator, ...options) => type('discriminatedUnion', { discriminator, options })
+const both = (left, right, ...checks) => type('intersection', { left, right }, ...checks)
+const record = (key, value) => type('record', { key, value })
+const optional = (inner) => type('optional', { inner })
+const nullable = (inner) => type('nullable', { inner })
+const defaults = (inner, value, ...checks) => type('default', { inner, value }, ...checks)
+const caught = (inner, value) => type('catch', { inner, value })
+const literal = (...values) => type('literal', { values })
+const choice = (...values) => type('enum', { values })
+const pipe = (from, to) => type('pipe', { in: from, out: to })
+const transform = (name) => type('transform', { name })
+const ref = (name) => type('ref', { name })
+
+const cases = []
+const add = (id, schema, values, extra = {}) => cases.push({ id, input: { schema, ...extra, values, detail: true } })
+
+const everything = [null, true, false, 0, -1, 1.5, '', 'text', '12', 'true', [], ['a'], {}, { a: 1 }]
+
+add('empty', object({}), [])
+add('one-value', str(), ['hello'])
+for (const name of ['string', 'number', 'boolean', 'int', 'null', 'undefined', 'any', 'unknown', 'never', 'email', 'url', 'uuid']) add(`type-${name}`, type(name), everything)
+for (const name of ['string', 'number', 'boolean']) add(`coerce-${name}`, type(name, { coerce: true }), [...everything, 'Infinity', '-Infinity', 'NaN', '1e3', ' 7 ', [5], [1, 2], { valueOf: 3, toString: 4 }])
+
+add('text-length', str(check('minLength', 2), check('maxLength', 5)), ['', 'a', 'ab', 'abcde', 'abcdef', '🚀', '🚀🚀', '🚀🚀🚀🚀🚀', '🚀🚀🚀🚀🚀🚀', '東京', 'é', 'e\u0301', '\ud83d', '\ude80\ud83d', '\ud83d\ud83d\ude80', 7])
+add('text-exact-length', str(check('length', 3)), ['', 'ab', 'abc', 'abcd', '🚀🚀🚀', '🚀🚀', 'a🚀c', '🚀🚀🚀🚀', 'abcdefg'])
+const lengths = [{ length: 0 }, { length: 2 }, { length: 9 }, { length: '2' }, { length: '9' }, { length: 'x' }, { length: null }, { length: [5] }, { length: true }, { length: {} }, {}, { size: 3 }, [], [1, 2], [1, 2, 3, 4], 5, true, null]
+add('length-of-anything-text', str(check('minLength', 1), check('maxLength', 3)), lengths)
+add('length-of-anything-exact', str(check('length', 2), check('trim')), lengths)
+add('length-of-anything-number', num(check('maxLength', 1, { abort: true }), check('gt', 1), check('minLength', 3)), lengths)
+add('length-of-anything-array', array(num(), check('minLength', 2), check('maxLength', 3, { message: 'Long' }), check('length', 3)), lengths)
+add('length-of-anything-object', object({ length: optional(type('any')) }, {}, check('maxLength', 3)), lengths)
+add('length-without-primitive', str(check('minLength', 1)), [{ length: { toString: 1 } }])
+add('text-affixes', str(check('startsWith', 'ab'), check('endsWith', 'yz'), check('includes', '-🚀-')), ['ab-🚀-yz', 'ab', 'yz', '', 'x-🚀-x', 'abyz', 'ab"-🚀-"yz'])
+add('text-regex', str(check('regex', undefined, { pattern: '^[a-z]+/\\d{2}$', flags: 'i' }), check('regex', undefined, { pattern: 'a', flags: 'g' })), ['a/12', 'ABC/99', 'b/12', 'a/1', 'a', 'xa/00', ''])
+add('text-trim-lower', str(check('minLength', 3), check('trim'), check('toLowerCase'), check('maxLength', 6), check('regex', undefined, { pattern: '^[^A-Z]*$' })), ['  Hello  ', '\u00a0\ufeffABC\u2003', 'ÀÉÎ', 'ΑΣ', 'İstanbul', '  ', 'LONGERTEXT', '   LONGERTEXT', 'x'])
+add('text-messages', str(check('minLength', 2, { message: 'Too short' }), check('maxLength', 3, { message: 'Too long, stop', abort: true }), check('startsWith', 'a')), ['', 'a', 'abc', 'bbbb', 'b', 1])
+add('schema-message', type('string', { message: 'Name is required' }, check('minLength', 2), check('endsWith', '!', { message: 'Shout' })), [null, 'a', 'ab', 'ab!'])
+add('email', type('email', {}, check('maxLength', 24)), ['a@b.co', 'first.last+tag@sub.example.com', 'a@b', '@b.co', 'a b@c.de', '.a@b.co', 'a..b@c.de', 'ü@b.co', "o'neil@x.org", 'a-very-long-address-indeed@example.com', ''])
+add('url', type('url', {}, check('startsWith', 'https:')), ['https://example.com', ' https://example.com/a b ', 'https://exa\nmple.com/\tx', 'http://a.b', 'https:/x', 'mailto:a@b.co', 'nope', 'https://', '//a.b', 'https://münchen.example/ü?q=🚀#x', ''])
+add('uuid', type('uuid'), ['123e4567-e89b-42d3-a456-426614174000', '123E4567-E89B-42D3-A456-426614174000', '00000000-0000-0000-0000-000000000000', 'ffffffff-ffff-ffff-ffff-ffffffffffff', '123e4567-e89b-92d3-a456-426614174000', '123e4567-e89b-42d3-c456-426614174000', '123e4567e89b42d3a456426614174000'])
+add('format-abort', type('email', { abort: true, message: 'Bad address' }, check('minLength', 40), named('refine', 'noSpaces')), ['nobody', 'a b', 'a@b.co'])
+
+add('number-bounds', num(check('gt', 0), check('lt', 10), check('gte', 1), check('lte', 9.5)), [0, 0.5, 1, 9.5, 9.75, 10, -3, 5])
+add('number-bounds-messages', num(check('gte', -1e21, { message: 'Low' }), check('lte', 1.5e300), check('gt', -0.000001), check('lt', 123456789012345680000)), [-1e22, 1.6e300, 0, -1, 5e-7])
+add('number-multiple', num(check('multipleOf', 0.07)), [0, 0.07, 0.14, 2.03, 0.1, -0.21, 7e20, 0.0700001])
+add('number-multiple-integer', num(check('multipleOf', 5), check('multipleOf', 0.01, { message: 'Two decimals' })), [10, 12, 12.345, 0.005, 2.5])
+add('int', type('int', {}, check('gte', 1), named('refine', 'even', { message: 'Must be even' })), [2, 3, 1.5, 9007199254740991, 9007199254740992, -9007199254740992, 0, -1, 1e300, '2'])
+
+add('literal', literal('a', 1, true, null, ''), ['a', 1, true, null, '', 'b', 0, false, '1', [], {}])
+add('literal-one', literal('only'), ['only', 'other', null])
+add('literal-message', type('literal', { values: [7], message: 'Lucky number only' }), [7, 8])
+add('enum', choice('red', 'green', 'blue'), ['red', 'pink', 1, null, 'toString'])
+add('enum-numeric-names', choice('b', '10', '2', 'a'), ['10', '2', 'c', 2])
+add('enum-one', choice('solo'), ['solo', 'duo'])
+
+add('array', array(num(check('gte', 0)), check('minLength', 1), check('maxLength', 3)), [[], [1], [1, 2, 3], [1, 2, 3, 4], [1, 'x', -1], [-1, 'x', null, 5], 'abc', { length: 2 }, null])
+add('array-exact', array(str(), check('length', 2, { message: 'A pair' })), [['a'], ['a', 'b'], ['a', 'b', 'c'], [1, 2]])
+add('array-caps', array(str(), check('maxLength', 4), check('length', 3), check('maxLength', 1), named('superRefine', 'uniqueItems')), [['a'], ['a', 'a'], ['a', 'a', 1], ['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'd', 'e', 'f']])
+add('array-refined-first', array(num(), named('refine', 'notEmpty'), check('maxLength', 1)), [[], [1], [1, 2], ['x', 'y']])
+add('array-unique', array(str(), named('superRefine', 'uniqueItems')), [['a', 'b', 'a', 'a'], [], ['a', 1, 'a']])
+add('array-nested', array(array(array(num()))), [[[[1], [2, 3]], []], [[[1, 'x']], 5, [[null]]]])
+
+add('tuple', tuple([str(), num(), bool]), [['a', 1, true], ['a', 1], ['a', 1, true, 2], [1, 'a', null], [], 'abc', { 0: 'a' }])
+add('tuple-rest', tuple([str()], { rest: num(check('gt', 0)) }), [['a'], ['a', 1, 2], ['a', 1, 'x', 0], [], [1, 2]])
+add('tuple-optional', tuple([str(), optional(num()), optional(str())]), [['a'], ['a', 1], ['a', 1, 'b'], ['a', 'x'], [], ['a', 1, 2, 3], ['a', null, 'b']])
+add('tuple-defaults', tuple([str(), defaults(num(), 5), optional(str())]), [['a'], ['a', 1], ['a', 1, 'b'], [2]])
+add('tuple-optional-then-required', tuple([optional(str()), num()]), [['a', 1], ['a'], []])
+add('tuple-union-tail', tuple([str(), union(str(), type('undefined'))]), [['a'], ['a', 'b'], ['a', 1]])
+add('tuple-messages', tuple([str()], { message: 'One word' }), [[], ['a'], ['a', 'b'], 3])
+add('tuple-transform-tail', tuple([str(), pipe(optional(str()), transform('wrap'))]), [['a'], ['a', 'b']])
+
+const person = { name: str(check('minLength', 1)), age: optional(num()), city: nullable(str()) }
+const people = [{ name: 'Ann', city: null }, { name: 'Bo', age: 3, city: 'Oslo', extra: 1 }, { name: '', age: 'x' }, { age: 1, zeta: true, alpha: false }, {}, null, [], 'x', { city: 'Rome', name: 'Cy', age: null }]
+for (const mode of ['strip', 'strict', 'loose']) add(`object-${mode}`, object(person, { mode }), people)
+add('object-catchall', object({ id: num() }, { catchall: str(check('maxLength', 3)) }), [{ id: 1 }, { id: 1, a: 'abc', b: 'abcd' }, { a: 1, id: 'x' }])
+add('object-catchall-optional', object({ id: num() }, { catchall: defaults(num(), 0) }), [{ id: 1, a: 2 }, { id: 1, b: null }])
+add('object-key-order', object({ b: num(), 10: num(), a: num(), 2: num() }, { mode: 'loose' }), [{ a: 1, b: 2, 2: 3, 10: 4, z: 5, 1: 6 }])
+add('object-inherited-names', object({ toString: optional(str()), constructor: optional(num()), hasOwnProperty: type('any') }, { mode: 'strict' }), [{}, { toString: 'x', constructor: 1, hasOwnProperty: 2 }, { valueOf: 1 }])
+add('object-presence', object({ any: type('any'), unknown: type('unknown'), undef: type('undefined'), opt: optional(type('any')), def: defaults(str(), 'd'), caught: caught(str(), 'c'), nul: nullable(optional(str())), opted: optional(defaults(num(), 4)), sized: pipe(defaults(str(), 'four'), transform('size')) }), [{}, { any: null, unknown: 1, opt: 2, def: 'x', caught: 5, nul: null, opted: 1, sized: 'ab' }, { def: 1, opted: 'x', sized: 3 }])
+add('object-absent-transform', object({ wrapped: transform('wrap'), optional: optional(pipe(str(), transform('upper'))), piped: pipe(optional(str()), transform('wrap')) }), [{}, { wrapped: 1, optional: 'a', piped: 'b' }])
+add('object-nested', object({ a: object({ b: object({ c: array(object({ d: num() })) }) }) }), [{ a: { b: { c: [{ d: 1 }, { d: 'x' }, {}] } } }, { a: { b: {} } }, { a: 1 }])
+add('object-refined', object({ password: str(check('minLength', 3)), confirm: str() }, { mode: 'strict' }, named('refine', 'passwordsMatch', { message: 'Passwords differ', path: ['confirm'] })), [{ password: 'abc', confirm: 'abc' }, { password: 'abc', confirm: 'abd' }, { password: 'a', confirm: 'b' }, { password: 1, confirm: 'b' }, { password: 'abc', confirm: 'x', more: 1 }])
+add('object-refine-chain', object({ start: num(), end: num() }, { message: 'Bad range' }, named('refine', 'endAfterStart', { abort: true }), named('refine', 'notEmpty', { message: 'never' })), [{ start: 1, end: 2 }, { start: 2, end: 1 }, 5])
+add('object-super-refined', object({ items: array(object({ qty: num(), price: num() })), total: num() }, {}, named('superRefine', 'totalMatches')), [{ items: [{ qty: 2, price: 1.5 }], total: 3 }, { items: [{ qty: 2, price: 1.5 }], total: 4 }, { items: [{ qty: 2 }], total: 4 }])
+
+add('record', record(str(), num()), [{}, { a: 1, b: 2 }, { a: 'x', 5: 1, b: null }, [], null, 'x', { constructor: 1, toString: 2 }])
+add('record-key-checks', record(str(check('minLength', 2), check('regex', undefined, { pattern: '^[a-z]+$' })), num()), [{ ab: 1 }, { a: 1, AB: 2, abc: 'x' }])
+add('record-enum', record(choice('x', 'y', '3'), num()), [{ x: 1, y: 2, 3: 3 }, { x: 1 }, { x: 1, y: 'a', 3: 3, z: 4, w: 5 }])
+add('record-literal-number', record(literal(1, 'one', true), str()), [{ 1: 'a', one: 'b' }, { 1: 5 }, { 2: 'x', 1: 'a', one: 'b' }])
+add('record-number-keys', record(num(check('gte', 2)), str()), [{ 2: 'a', 3.5: 'b' }, { 1: 'a' }, { x: 'a', '-4': 'b' }])
+add('record-int-union-keys', record(union(type('int'), choice('all')), bool), [{ 1: true, all: false }, { 1.5: true, other: true }])
+add('record-transformed-keys', record(pipe(str(), transform('upper')), num()), [{ a: 1, b: 2 }, { a: 1, A: 2 }, { a: 'x' }])
+add('record-optional-values', record(choice('a', 'b'), optional(num())), [{ a: 1 }, {}, { b: 'x' }])
+
+add('union', union(str(check('minLength', 3)), num(), object({ a: num() })), ['abc', 'ab', 5, { a: 1 }, { a: 'x' }, null])
+add('union-one-option', union(num(check('gt', 1))), [2, 1, 'x'])
+add('union-unaborted', union(str(check('minLength', 3)), str(check('minLength', 5)), num()), ['a', 'abc', 'abcdef', true])
+add('union-strict-objects', union(object({ a: num() }, { mode: 'strict' }), object({ a: num(), b: num() }, { mode: 'strict' })), [{ a: 1 }, { a: 1, b: 2 }, { a: 1, c: 3 }, { b: 1 }])
+add('union-message', type('union', { options: [str(), num()], message: 'Text or number' }), ['a', null])
+add('union-nested', union(union(str(), num()), array(union(bool, type('null')))), ['a', [true, null], [1], {}])
+add('union-optional-member', object({ a: union(optional(str()), num()), b: union(defaults(num(), 3), str()), c: union(type('undefined'), num()) }), [{}, { a: 1, b: 'x', c: 2 }, { a: null }])
+
+const circle = object({ kind: literal('circle'), r: num(check('gt', 0)) })
+const square = object({ kind: literal('square'), side: num() }, { mode: 'strict' })
+add('discriminated', either('kind', circle, square, object({ kind: choice('line', 'arc'), points: array(num()) })), [{ kind: 'circle', r: 1 }, { kind: 'circle', r: -1 }, { kind: 'square', side: 1, x: 2 }, { kind: 'arc', points: [1, 'x'] }, { kind: 'blob' }, {}, null, 'circle', []])
+add('discriminated-mixed-values', either('v', object({ v: literal(1) }), object({ v: literal(true) }), object({ v: literal('1') }), object({ v: type('null') })), [{ v: 1 }, { v: true }, { v: '1' }, { v: null }, { v: false }, { v: 0 }])
+add('discriminated-omittable', either('v', object({ v: optional(literal('a')), x: num() }), object({ v: optional(literal('b')), y: num() }), object({ v: nullable(literal('c')) })), [{ x: 1 }, { v: 'a', x: 1 }, { v: 'b' }, { v: null }, { v: 'z' }])
+add('discriminated-nested', either('kind', either('kind', circle, square), pipe(object({ kind: literal('raw'), value: str() }), transform('wrap')), ref('other')), [{ kind: 'circle', r: 2 }, { kind: 'raw', value: 'x' }, { kind: 'other', n: 1 }, { kind: 'raw' }, { kind: 'none' }], { defs: { other: object({ kind: literal('other'), n: num() }) } })
+add('discriminated-message', type('discriminatedUnion', { discriminator: 'kind', options: [circle], message: 'Unknown shape' }), [{ kind: 'x' }, 1])
+add('discriminated-duplicate', either('kind', circle, circle), [{ kind: 'circle', r: 1 }])
+add('discriminated-missing-field', either('kind', object({ a: num() })), [{ a: 1 }])
+add('discriminated-open-field', either('kind', object({ kind: str() })), [{ kind: 'x' }])
+
+add('intersection', both(object({ a: num() }), object({ b: str() })), [{ a: 1, b: 'x' }, { a: 'x' }, {}, null])
+add('intersection-strict', both(object({ a: num() }, { mode: 'strict' }), object({ b: str() }, { mode: 'strict' })), [{ a: 1, b: 'x' }, { a: 1, b: 'x', c: 1 }, { a: 1, b: 'x', c: 1, d: 2 }, { b: 'x' }])
+add('intersection-strict-and-record', both(object({ a: num() }, { mode: 'strict' }), record(str(check('startsWith', 'x_')), num())), [{ a: 1, x_b: 2 }, { a: 1, y: 2, x_b: 3 }, { a: 1, y: 2, z: 3 }])
+add('intersection-records', both(record(str(check('startsWith', 'a')), num()), record(str(check('endsWith', 'z')), num())), [{ az: 1 }, { ab: 1, cz: 2 }, { b: 1, a: 1 }])
+add('intersection-merge', both(object({ a: object({ x: num() }), list: array(object({ p: num() })) }, { mode: 'loose' }), object({ a: object({ y: num() }), list: array(object({ q: num() })) })), [{ a: { x: 1, y: 2 }, list: [{ p: 1, q: 2 }], more: 'm' }, { a: { x: 1 }, list: [] }])
+add('intersection-checked', both(object({ a: num() }, { mode: 'strict' }), object({ b: num() }), named('refine', 'notEmpty')), [{ a: 1, b: 2 }, { a: 1, b: 2, c: 3 }, {}])
+add('intersection-unmergable', both(object({ a: array(pipe(str(), transform('size'))) }), object({ a: array(str()) })), [{ a: ['x'] }])
+add('intersection-unmergable-after-failure', both(str(check('minLength', 5)), pipe(str(), transform('upper'))), ['abc'])
+
+add('optional-nullable', nullable(optional(str())), ['a', null, 1])
+add('default-values', array(object({ list: defaults(array(num()), [1, 2]), map: defaults(record(str(), num()), { z: 1 }), nested: defaults(optional(num()), 7), text: defaults(str(), 'é🚀', check('minLength', 5)) })), [[{}, { list: [], map: {} }, { list: ['x'], text: 'short' }, { text: 'longer' }]])
+add('catch-values', object({ a: caught(num(check('gt', 0)), -1), b: caught(object({ x: num() }), { x: 0 }), c: caught(union(str(), num()), null) }), [{ a: 5, b: { x: 1 }, c: 's' }, { a: 0, b: { x: 'q' }, c: true }, {}])
+add('transforms', object({ size: pipe(str(check('minLength', 1)), transform('size')), cents: pipe(num(), transform('cents')), upper: pipe(str(), transform('upper')), list: pipe(str(), pipe(transform('split'), array(str(check('minLength', 1))))), number: pipe(str(), pipe(transform('toNumber'), num(check('lt', 100)))) }), [{ size: '🚀é', cents: 1.005, upper: 'straße', list: 'a,b,,c', number: '42' }, { size: '', cents: -0.015, upper: 'ŉ', list: '', number: 'x' }, { size: 'a', cents: 2.675, upper: '', list: 'z', number: '1e3' }, { number: '' }])
+add('transform-object', pipe(object({ first: str(), last: str() }), transform('fullName')), [{ first: 'Ada', last: 'Lovelace' }, { first: 'Ada' }, { first: '名', last: '🚀' }])
+add('pipe-strict', pipe(object({ a: num() }, { mode: 'strict' }), transform('wrap')), [{ a: 1 }, { a: 1, b: 2 }, { a: 'x', b: 2 }])
+add('pipe-numbers', pipe(type('string', { coerce: true }), pipe(type('number', { coerce: true }), type('int', {}, check('lte', 10)))), ['5', 5, 'x', 5.5, 11, null, [3]])
+
+const tree = { tree: object({ value: num(), children: array(ref('tree')) }, { mode: 'strict' }) }
+add('recursive-tree', ref('tree'), [{ value: 1, children: [] }, { value: 1, children: [{ value: 2, children: [{ value: 'x', children: 5 }] }, { value: 3, children: [], extra: 1 }] }, 3], { defs: tree })
+add('recursive-list', object({ head: optional(ref('node')) }), [{}, { head: { v: 1, next: { v: 2, next: { v: 3 } } } }, { head: { v: 1, next: { v: 2, next: { v: 'x' } } } }], { defs: { node: object({ v: num(), next: optional(ref('node')) }) } })
+add('recursive-json', ref('json'), [null, 1, 'x', [1, [2, [null, { a: [{}] }]]], { a: { b: { c: [true] } } }], { defs: eventDefs })
+add('recursive-shared-visits', both(object({ a: ref('json') }), object({ a: ref('json'), b: union(ref('tree'), ref('json')) })), [{ a: { x: [1] }, b: { value: 1, children: [{ value: 2, children: [] }] } }, { a: [{}], b: { value: 1, children: 2 } }], { defs: { ...eventDefs, ...tree } })
+add('recursive-mutual', ref('a'), [{ b: { a: null } }, { b: { a: { b: { a: null } } } }, { b: { a: { b: null } } }], { defs: { a: object({ b: ref('b') }), b: object({ a: nullable(ref('a')) }) } })
+add('recursive-presence', object({ a: ref('word'), b: optional(ref('word')) }), [{ a: 'x' }, { a: null, b: 'y' }, { a: 'x', b: null }], { defs: { word: union(str(), nullable(ref('word'))) } })
+add('recursive-transform', ref('t'), [{ v: 'ab', kids: [{ v: 'c', kids: [] }] }, { v: 'ab', kids: [{ v: 5, kids: [] }] }], { defs: { t: object({ v: pipe(str(), transform('size')), kids: array(ref('t')) }) } })
+
+add('non-ascii-keys', object({ 'ключ': num(), '🚀': str(), 'a b': num() }, { mode: 'strict' }), [{ 'ключ': 1, '🚀': 'x', 'a b': 2 }, { 'ключ': 'x', 'é': 1, '"quoted"': 2 }])
+add('proto-key', array(union(object({ a: num() }, { mode: 'strict' }), record(str(), type('any')))), [[JSON.parse('{"__proto__":{"x":1},"a":1}')]])
+add('proto-key-loose', object({ a: num() }, { mode: 'loose' }), [JSON.parse('{"__proto__":{"x":1},"a":1,"b":2}'), JSON.parse('{"__proto__":1}')])
+add('records', recordSchema, records(11, 60))
+add('events', eventsSchema, events(12, 120), { defs: eventDefs })
+
+// An unpaired UTF-16 unit and the replacement character are different JavaScript strings.
+const textUnits = ['\udc00', '\ud800', '\ufffd', '😀']
+add('string-surrogate-digest', str(), ['\ud800', '\ud811a', '\ud83d', '𐀀', '\udbff', '\udc00'])
+add('literal-surrogate', literal('\ufffd'), textUnits)
+add('enum-surrogate', choice('\ufffd'), textUnits)
+for (const op of ['includes', 'startsWith', 'endsWith']) {
+  add('surrogate-' + op.toLowerCase(), str(check(op, '\ufffd')), [...textUnits, 'a\ufffd', '\ufffda'])
+}
+add('empty-message', type('number', { message: '' }), ['hi'])
+add('bom-message', type('number', { message: '\ufeffhi' }), ['hi'])
+for (const flags of ['s', 'u', 'y']) {
+  add('regex-flag-' + flags, str({ check: 'regex', pattern: '^.$', flags }), ['a', '\n', '😀', 'ab'])
+}
+add('regex-line-terminator', str({ check: 'regex', pattern: '\n' }), ['a', '\n'])
+add('regex-sticky', str({ check: 'regex', pattern: 'a', flags: 'y' }), ['ba', 'ab', 'a', 'a'])
+
+const bench = (id, input) => cases.push({ id, input })
+bench('bench-small', { schema: recordSchema, values: records(21, 100), repeat: 6 })
+bench('bench-medium', { schema: recordSchema, values: records(22, 400), repeat: 9 })
+bench('bench-large', { schema: recordSchema, values: records(23, 1000), repeat: 16 })
+bench('bench-union', { schema: eventsSchema, defs: eventDefs, values: events(24, 1500), repeat: 7 })
+
+writeFileSync(new URL('./corpus.json', import.meta.url), `{"schema":1,"library":"zod","cases":[\n${cases.map((entry) => JSON.stringify(entry)).join(',\n')}\n]}\n`)

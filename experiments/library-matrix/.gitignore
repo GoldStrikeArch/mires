@@ -1,0 +1,5 @@
+# Generated from pinned npm packages during reference preparation.
+/libraries/acorn/corpus.json
+/libraries/acorn/restricted/acorn.mjs
+/libraries/excalidraw/upstream.mjs
+/libraries/excalidraw/upstream-restricted.mjs

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "run(input): the input is read in place through a class type; scripted strings, titles and combined text stay Js.js_string values, and generated output is written to a Uint8Array. The result is a plain JS object built once with Js.Unsafe.obj."
+}

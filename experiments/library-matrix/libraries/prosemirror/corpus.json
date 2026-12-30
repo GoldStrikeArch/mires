@@ -1,0 +1,404 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "cases": [
+    {
+      "id": "empty",
+      "note": "no blocks: createAndFill makes the smallest valid document",
+      "input": {
+        "seed": 1,
+        "salt": 0,
+        "blocks": 0,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "one-block",
+      "note": "one block, no edits",
+      "input": {
+        "seed": 4,
+        "salt": 0,
+        "blocks": 1,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "one-edit",
+      "note": "one edit of a filled empty document",
+      "input": {
+        "seed": 2,
+        "salt": 0,
+        "blocks": 0,
+        "edits": 1,
+        "undo": 1,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "expressions",
+      "note": "content expressions and the automata they compile to",
+      "input": {
+        "seed": 1,
+        "salt": 0,
+        "blocks": 1,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [
+          "",
+          "  ",
+          "paragraph",
+          "paragraph+",
+          "inline*",
+          "block+",
+          "(paragraph | heading) horizontal_rule?",
+          "heading{2}",
+          "heading{1,3} paragraph*",
+          "heading{2,} code_block",
+          "paragraph{0,2}",
+          "(text|image)*",
+          "list_item+ paragraph",
+          "paragraph block*",
+          "  heading   paragraph?  ",
+          "((paragraph))+ (heading+ | table)",
+          "hard_break image?",
+          "text*",
+          "paragraph* heading{0,1} blockquote",
+          "heading{2}{2}",
+          "paragraph? paragraph? heading",
+          "(block | list_item){1,2}"
+        ],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "expression-errors",
+      "note": "content expressions that do not parse or can never be filled",
+      "input": {
+        "seed": 1,
+        "salt": 0,
+        "blocks": 1,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [
+          "nope",
+          "paragraph)",
+          "(paragraph",
+          "()",
+          "+",
+          "paragraph text",
+          "image",
+          "heading image+",
+          "text+",
+          "inline{2}",
+          "heading{a}",
+          "heading{1",
+          "heading{1 2}",
+          "heading{1,2,3}",
+          "|",
+          "é",
+          "para graph"
+        ],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "error-paths",
+      "note": "invalid calls, slices and JSON, by message",
+      "input": {
+        "seed": 5,
+        "salt": 0,
+        "blocks": 2,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": true,
+        "detail": true
+      }
+    },
+    {
+      "id": "astral-text",
+      "note": "text with astral characters: positions are UTF-16 units",
+      "input": {
+        "seed": 6,
+        "salt": 0,
+        "blocks": 5,
+        "edits": 30,
+        "undo": 10,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "typing-session",
+      "note": "a short session with every step in the output",
+      "input": {
+        "seed": 11,
+        "salt": 0,
+        "blocks": 4,
+        "edits": 60,
+        "undo": 20,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "undo-everything",
+      "note": "the whole history undone and redone",
+      "input": {
+        "seed": 12,
+        "salt": 0,
+        "blocks": 6,
+        "edits": 120,
+        "undo": 1000,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "rebase-one",
+      "note": "one round of two authors with one edit each",
+      "input": {
+        "seed": 13,
+        "salt": 0,
+        "blocks": 3,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 1,
+        "burst": 1,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "rebase-rounds",
+      "note": "rounds of concurrent editing on a small document, so that edits collide",
+      "input": {
+        "seed": 14,
+        "salt": 0,
+        "blocks": 4,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 6,
+        "burst": 12,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "rebase-long",
+      "note": "long bursts on a small document: many steps are dropped",
+      "input": {
+        "seed": 15,
+        "salt": 0,
+        "blocks": 3,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 3,
+        "burst": 80,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "session-a",
+      "note": "every operation, with its rejections",
+      "input": {
+        "seed": 21,
+        "salt": 0,
+        "blocks": 12,
+        "edits": 500,
+        "undo": 100,
+        "rounds": 2,
+        "burst": 20,
+        "expressions": [],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "session-b",
+      "note": "every operation, another seed",
+      "input": {
+        "seed": 22,
+        "salt": 0,
+        "blocks": 8,
+        "edits": 900,
+        "undo": 400,
+        "rounds": 2,
+        "burst": 40,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "session-c",
+      "note": "a long session on a document that starts empty",
+      "input": {
+        "seed": 23,
+        "salt": 0,
+        "blocks": 0,
+        "edits": 1500,
+        "undo": 700,
+        "rounds": 1,
+        "burst": 60,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "session-d",
+      "note": "a larger document",
+      "input": {
+        "seed": 24,
+        "salt": 0,
+        "blocks": 400,
+        "edits": 400,
+        "undo": 200,
+        "rounds": 1,
+        "burst": 60,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "salted",
+      "note": "the session of session-b with other letters",
+      "input": {
+        "seed": 22,
+        "salt": 977,
+        "blocks": 8,
+        "edits": 900,
+        "undo": 400,
+        "rounds": 2,
+        "burst": 40,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "negative-seed",
+      "note": "a seed above 2^31 as a negative int32",
+      "input": {
+        "seed": -77,
+        "salt": 0,
+        "blocks": 10,
+        "edits": 300,
+        "undo": 60,
+        "rounds": 2,
+        "burst": 25,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "expression-whitespace",
+      "note": "ECMAScript separators U+FEFF, U+2028 and U+2029, and non-separator U+0085",
+      "input": {
+        "seed": 1,
+        "salt": 0,
+        "blocks": 0,
+        "edits": 0,
+        "undo": 0,
+        "rounds": 0,
+        "burst": 0,
+        "expressions": [
+          "paragraph\ufeffparagraph",
+          "paragraph\u2028paragraph",
+          "paragraph\u2029paragraph",
+          "paragraph\u0085paragraph"
+        ],
+        "probe": false,
+        "detail": true
+      }
+    },
+    {
+      "id": "bench-small",
+      "note": "a page: 40 blocks and 500 edits",
+      "input": {
+        "seed": 31,
+        "salt": 0,
+        "blocks": 40,
+        "edits": 500,
+        "undo": 150,
+        "rounds": 1,
+        "burst": 20,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "bench-medium",
+      "note": "an article: 80 blocks and 2000 edits",
+      "input": {
+        "seed": 32,
+        "salt": 0,
+        "blocks": 80,
+        "edits": 2000,
+        "undo": 500,
+        "rounds": 2,
+        "burst": 40,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    },
+    {
+      "id": "bench-large",
+      "note": "a chapter: 300 blocks and 4500 edits",
+      "input": {
+        "seed": 33,
+        "salt": 0,
+        "blocks": 300,
+        "edits": 4500,
+        "undo": 1500,
+        "rounds": 4,
+        "burst": 100,
+        "expressions": [],
+        "probe": false,
+        "detail": false
+      }
+    }
+  ]
+}

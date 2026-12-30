@@ -1,0 +1,1824 @@
+{
+ "schema": 1,
+ "library": "xterm",
+ "cases": [
+  {
+   "id": "empty",
+   "note": "no output at all",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "empty-write",
+   "note": "a zero-length write",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     ""
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "one-character",
+   "note": "one printable character",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "A"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "lines-and-wrap",
+   "note": "line feeds, carriage returns, autowrap and wrapped rows",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "one\r\ntwo\r\n",
+     "a line that is longer than twenty columns wraps\r\n",
+     "x\by\n\n\u000bz\f."
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "scrollback-trim",
+   "note": "more lines than the scrollback keeps",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "line 0\r\n",
+     "line 1\r\n",
+     "line 2\r\n",
+     "line 3\r\n",
+     "line 4\r\n",
+     "line 5\r\n",
+     "line 6\r\n",
+     "line 7\r\n",
+     "line 8\r\n",
+     "line 9\r\n",
+     "line 10\r\n",
+     "line 11\r\n",
+     "line 12\r\n",
+     "line 13\r\n",
+     "line 14\r\n",
+     "line 15\r\n",
+     "line 16\r\n",
+     "line 17\r\n",
+     "line 18\r\n",
+     "line 19\r\n",
+     "line 20\r\n",
+     "line 21\r\n",
+     "line 22\r\n",
+     "line 23\r\n",
+     "line 24\r\n",
+     "line 25\r\n",
+     "line 26\r\n",
+     "line 27\r\n",
+     "line 28\r\n",
+     "line 29\r\n"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "no-wrap",
+   "note": "DECAWM off keeps overwriting the last column; wide characters are dropped there",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[?7labcdefghijklmnopqrstuvwxyz",
+     "\r\nabcdefghijklmnopqrs\u00e7\u00ab\u00af\u00e6\u009c\u00ab",
+     "\u001b[?7h"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "sgr",
+   "note": "every simple attribute and its reset",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[1m1",
+     "\u001b[2m2",
+     "\u001b[3m3",
+     "\u001b[4m4",
+     "\u001b[5m5",
+     "\u001b[7m7",
+     "\u001b[8m8",
+     "\u001b[9m9",
+     "\u001b[21m21",
+     "\u001b[53m53",
+     "\u001b[22m.",
+     "\u001b[23m.",
+     "\u001b[24m.",
+     "\u001b[25m.",
+     "\u001b[27m.",
+     "\u001b[28m.",
+     "\u001b[29m.",
+     "\u001b[39m.",
+     "\u001b[49m.",
+     "\u001b[55m.",
+     "\u001b[59m.",
+     "\r\n\u001b[31;42mA\u001b[97;105mB\u001b[mC\u001b[0;1;4mD\u001b[100mE\u001b[;;mF"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "sgr-colors",
+   "note": "256-colour and truecolor in semicolon and colon forms, underline styles and colours",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[38;5;196ma\u001b[48;5;17mb\u001b[38;2;1;2;3mc\u001b[48;2;250;128;7md\u001b[38:5:99me\u001b[48:2::9:8:7mf\u001b[38:2:9:8:7mg",
+     "\u001b[0m\u001b[4:3mh\u001b[58:5:130mi\u001b[58:2::1:2:3mj\u001b[58;2;4;5;6mk\u001b[4:0ml\u001b[4:9mm\u001b[59mn",
+     "\u001b[0;38mo\u001b[48;5mp\u001b[38;7mq\u001b[38;2;5mr\u001b[38;5;300ms\u001b[38;5;1;4mt\u001b[38;2;1;2;3;7mu\u001b[4:mv\u001b[1:2:3mw"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "cursor-moves",
+   "note": "relative and absolute movement, defaults and clamping",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[3;5Ha\u001b[2Ab\u001b[Bc\u001b[3Cd\u001b[4De\u001b[Ef\u001b[2Fg\u001b[10Gh\u001b[5di\u001b[2ej\u001b[3ak\u001b[4`l\u001b[2;2fm\u001b[99;99Hn\u001b[Ho\u001b[;7Hp\u001b[4;Hq\u001b[0;0Hr"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "erase",
+   "note": "EL, ED, ECH in every form, with a coloured background",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "0234567890123456789\r\n",
+     "1234567890123456789\r\n",
+     "2234567890123456789\r\n",
+     "3234567890123456789\r\n",
+     "4234567890123456789\r\n",
+     "5234567890123456789",
+     "\u001b[44m\u001b[2;5H\u001b[K\u001b[3;5H\u001b[1K\u001b[4;5H\u001b[2K\u001b[5;5H\u001b[3X",
+     "\u001b[6;10H\u001b[J\u001b[2;3H\u001b[1J"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "erase-all",
+   "note": "ED 2 and ED 3 with scrollback",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "row 0\r\n",
+     "row 1\r\n",
+     "row 2\r\n",
+     "row 3\r\n",
+     "row 4\r\n",
+     "row 5\r\n",
+     "row 6\r\n",
+     "row 7\r\n",
+     "row 8\r\n",
+     "row 9\r\n",
+     "row 10\r\n",
+     "row 11\r\n",
+     "\u001b[2J",
+     "after",
+     "\u001b[3J",
+     "!"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "erase-above-at-the-edge",
+   "note": "ED 1 with the cursor in the last column clears the wrap flag of a scrollback row",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "row 0 is long enough to wrap\r\n",
+     "row 1 is long enough to wrap\r\n",
+     "row 2 is long enough to wrap\r\n",
+     "row 3 is long enough to wrap\r\n",
+     "row 4 is long enough to wrap\r\n",
+     "row 5 is long enough to wrap\r\n",
+     "row 6 is long enough to wrap\r\n",
+     "row 7 is long enough to wrap\r\n",
+     "row 8 is long enough to wrap\r\n",
+     "row 9 is long enough to wrap\r\n",
+     "row 10 is long enough to wrap\r\n",
+     "row 11 is long enough to wrap\r\n",
+     "row 12 is long enough to wrap\r\n",
+     "row 13 is long enough to wrap\r\n",
+     "\u001b[3;20H\u001b[1J"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "erase-protected",
+   "note": "DECSCA with selective and plain erase",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "ab\u001b[1\"qCD\u001b[0\"qef\u001b[1\"qGH\u001b[2\"qij",
+     "\u001b[?K",
+     "\u001b[1G\u001b[?K",
+     "\u001b[?2J",
+     "\r\n\u001b[1\"qkeep\u001b[\"q drop\u001b[1G\u001b[?1K\u001b[?0J",
+     "\u001b[2K"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "insert-delete-characters",
+   "note": "ICH, DCH and IRM next to wide characters",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "abcdefghij\u001b[4G\u001b[2@\u001b[7G\u001b[3P",
+     "\r\n\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u001b[4G\u001b[@\u001b[2G\u001b[P",
+     "\r\n\u00e6\u00bc\u00a2\u00e5\u00ad\u0097\u00e6\u00bc\u00a2\u00e5\u00ad\u0097\u00e6\u00bc\u00a2\u00e5\u00ad\u0097\u00e6\u00bc\u00a2\u00e5\u00ad\u0097\u00e6\u00bc\u00a2\u00e5\u00ad\u0097\u001b[3G\u001b[@\u001b[4h>>\u00e7\u00ab\u00af\u001b[4l",
+     "\r\nabc\u001b[2G\u001b[99@\r\nabc\u001b[2G\u001b[99P"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "insert-delete-lines",
+   "note": "IL and DL inside and outside a scroll region",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "aaaaa\r\n",
+     "bbbbb\r\n",
+     "ccccc\r\n",
+     "ddddd\r\n",
+     "eeeee\r\n",
+     "fffff",
+     "\u001b[2;3H\u001b[L",
+     "\u001b[4;1H\u001b[2M",
+     "\u001b[2;4r\u001b[3;1H\u001b[M\u001b[L\u001b[5;1H\u001b[LX"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "scroll-region",
+   "note": "DECSTBM with line feeds, index, reverse index, SU, SD",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "aaaaa\r\n",
+     "bbbbb\r\n",
+     "ccccc\r\n",
+     "ddddd\r\n",
+     "eeeee\r\n",
+     "fffff",
+     "\u001b[2;5r\u001b[5;1H\n\nin",
+     "\u001b[2;1H\u001bM\u001bM",
+     "\u001b[S\u001b[2T",
+     "\u001bD\u001bE.",
+     "\u001b[r\u001b[?6h\u001b[2;4r\u001b[Horigin\u001b[9;1Hlow\u001b[?6l",
+     "\u001b[5;2r\u001b[0;99r"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "scroll-columns",
+   "note": "SL, SR, DECIC and DECDC",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "a123456789\r\n",
+     "b123456789\r\n",
+     "c123456789\r\n",
+     "d123456789\r\n",
+     "e123456789\r\n",
+     "f123456789\r\n",
+     "\u001b[2 @",
+     "\u001b[ A",
+     "\u001b[2;4H\u001b[2'}\u001b[3'~",
+     "\u001b[2;3r\u001b[5;1H\u001b[ @"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "tabs",
+   "note": "HT, HTS, TBC, CHT and CBT",
+   "input": {
+    "cols": 40,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "a\tb\tc\td\r\n",
+     "\u001b[5G\u001bH\u001b[3g\t|\r\u001b[5G\u001bH\r\tx",
+     "\r\n\u001b[7G\u001bH\r\t\ty\u001b[7G\u001b[g\r\u001b[2Iz\u001b[Zw\u001b[9Z."
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "charsets",
+   "note": "line drawing and national sets, shifts and locking shifts",
+   "input": {
+    "cols": 30,
+    "rows": 6,
+    "scrollback": 40,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b(0lqqk\r\nx\u001b(Bab\u001b(0x\r\nmqqj\u001b(B",
+     "\r\n\u001b)0\u000eqqq\u000fqqq\u001b*A\u001bn#\u001b+4\u001bo#[\u001b(B\u000f",
+     "\u001b(A#@[\\]^_`{|}~\r\n",
+     "\u001b(C#@[\\]^_`{|}~\r\n",
+     "\u001b(5#@[\\]^_`{|}~\r\n",
+     "\u001b(R#@[\\]^_`{|}~\r\n",
+     "\u001b(Q#@[\\]^_`{|}~\r\n",
+     "\u001b(K#@[\\]^_`{|}~\r\n",
+     "\u001b(Y#@[\\]^_`{|}~\r\n",
+     "\u001b(E#@[\\]^_`{|}~\r\n",
+     "\u001b(6#@[\\]^_`{|}~\r\n",
+     "\u001b(Z#@[\\]^_`{|}~\r\n",
+     "\u001b(H#@[\\]^_`{|}~\r\n",
+     "\u001b(7#@[\\]^_`{|}~\r\n",
+     "\u001b(=#@[\\]^_`{|}~\r\n",
+     "\u001b(4#@[\\]^_`{|}~\r\n",
+     "\u001b(<#@[\\]^_`{|}~\r\n",
+     "\u001b%G~\u001b-0\u001b~q\u001b.0\u001b}q\u001b/0\u001b|q",
+     "\u001b[?2hq\u000f"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "save-restore",
+   "note": "DECSC and DECRC keep position, attributes and charset",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "ab\u001b[1;31m\u001b(0\u001b7\u001b[4;4H\u001b[mq\u001b(Bq\u001b8q",
+     "\u001b[5;5H\u001b[s\u001b[H.\u001b[u:",
+     "\r\n\r\n\r\n\r\n\u001b8!"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "alternate-screen",
+   "note": "modes 1049, 1047, 1048 and 47",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "shell\r\nprompt",
+     "\u001b[?1049hfull \u001b[44mscreen",
+     "\u001b[2;2Hx",
+     "\u001b[?1049l$",
+     "\u001b[?47halt\u001b[?47l",
+     "\u001b[?1048h\u001b[?1047h?\u001b[?1047l\u001b[?1048l#"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "modes",
+   "note": "every tracked mode switched on, with queries",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[?1;6;7;12;45;66;1004;2004;2026h\u001b[4;20h\u001b[?1003h\u001b[?1006h\u001b[?25l",
+     "\u001b[?1$p",
+     "\u001b[?3$p",
+     "\u001b[?6$p",
+     "\u001b[?7$p",
+     "\u001b[?8$p",
+     "\u001b[?9$p",
+     "\u001b[?12$p",
+     "\u001b[?25$p",
+     "\u001b[?45$p",
+     "\u001b[?47$p",
+     "\u001b[?66$p",
+     "\u001b[?67$p",
+     "\u001b[?1000$p",
+     "\u001b[?1002$p",
+     "\u001b[?1003$p",
+     "\u001b[?1004$p",
+     "\u001b[?1005$p",
+     "\u001b[?1006$p",
+     "\u001b[?1015$p",
+     "\u001b[?1016$p",
+     "\u001b[?1047$p",
+     "\u001b[?1048$p",
+     "\u001b[?1049$p",
+     "\u001b[?2004$p",
+     "\u001b[?2026$p",
+     "\u001b[?5$p",
+     "\u001b[2$p",
+     "\u001b[4$p",
+     "\u001b[12$p",
+     "\u001b[20$p",
+     "\u001b[21$p",
+     "a\nb",
+     "\u001b[5 q"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "reverse-wraparound",
+   "note": "backspace over a wrapped row, narrow and wide",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[?45habcdefghijklmnopqrstuvw\b\b\b\b\bX",
+     "\r\nabcdefghijklmnopqrs\u00e7\u00ab\u00af\b\b\b\bY",
+     "\u001b[?45l\r\b"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "reports",
+   "note": "DSR, DA, DECRQSS",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "abc\u001b[5n\u001b[6n\u001b[?6n\u001b[?15n\u001b[c\u001b[>c\u001b[1c\u001b[>1c",
+     "\u001b[2;4r",
+     "\u001bP$qm\u001b\\",
+     "\u001bP$qr\u001b\\",
+     "\u001bP$q\"q\u001b\\",
+     "\u001bP$q\"p\u001b\\",
+     "\u001bP$q q\u001b\\",
+     "\u001bP$qzz\u001b\\",
+     "\u001b[1\"q\u001bP$q\"q\u001b\\",
+     "\u001bP$qr\u0018\u001b[18t\u001b[22;0;0t"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "titles-and-links",
+   "note": "OSC 0, 1, 2 and 8 with both terminators, links across rows, resets",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b]0;both\u0007\u001b]1;icon\u001b\\\u001b]2;t\u00c3\u00adtle \u00e7\u00ab\u00af\u00e6\u009c\u00ab \u00f0\u009f\u0098\u0080\u0007",
+     "\u001b]8;;https://a.test/x;y\u0007plain link that wraps over\u001b]8;;\u0007 off",
+     "\r\n\u001b]8;id=k;https://b.test\u0007one\u001b]8;;\u0007 \u001b]8;x=1:id=k;https://b.test\u0007two\r\nthree\u001b]8;;\u0007",
+     "\u001b]8;id=;https://c.test\u0007q\u001b]8;z;\u0007r\u001b]8\u0007s",
+     "\u001b]2;never\u0018\u001b]x;1\u0007\u001b]\u0007\u001b]2\u0007",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n",
+     "\r\n"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "links-in-regions",
+   "note": "markers move with inserted, deleted and cleared rows",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b]8;id=0;u0\u0007row 0\u001b]8;;\u0007\r\n",
+     "\u001b]8;id=1;u1\u0007row 1\u001b]8;;\u0007\r\n",
+     "\u001b]8;id=2;u2\u0007row 2\u001b]8;;\u0007\r\n",
+     "\u001b]8;id=3;u3\u0007row 3\u001b]8;;\u0007\r\n",
+     "\u001b]8;id=4;u4\u0007row 4\u001b]8;;\u0007",
+     "\u001b[2;1H\u001b[L",
+     "\u001b[4;1H\u001b[M",
+     "\u001b[1;1H\u001b[2T",
+     "\u001b[4;1H\u001b[J",
+     "\u001b[S"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [
+     [
+      12,
+      6
+     ],
+     [
+      30,
+      8
+     ],
+     [
+      20,
+      3
+     ]
+    ],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "unicode",
+   "note": "CJK, emoji, joiners, combining marks, a wide character at the margin",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u00e6\u0097\u00a5\u00e6\u009c\u00ac\u00e8\u00aa\u009e\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e3\u0082\u00a8\u00e3\u0083\u009f\u00e3\u0083\u00a5\u00e3\u0083\u00ac\u00e3\u0083\u00bc\u00e3\u0082\u00bf\r\n",
+     "e\u00cc\u0081 n\u00cc\u0083 Z\u00cd\u0091\u00cd\u00ab\u00cd\u0083 \u00e0\u00b8\u00aa\u00e0\u00b8\u00a7\u00e0\u00b8\u00b1\u00e0\u00b8\u00aa\u00e0\u00b8\u0094\u00e0\u00b8\u00b5\r\n",
+     "\u00f0\u009f\u0091\u00a9\u00e2\u0080\u008d\u00f0\u009f\u0092\u00bb \u00e2\u009d\u00a4\u00ef\u00b8\u008f \u00f0\u009f\u0087\u00ab\u00f0\u009f\u0087\u00b7 \u00f0\u009f\u0091\u008d\u00f0\u009f\u008f\u00bd \u00f0\u00a0\u0080\u008b\u00f0\u00a0\u00ae\u00b7\r\n",
+     "nineteen characters\u00cc\u0081\u00e6\u00bc\u00a2\r\n",
+     "\u00cc\u0081start \u00ed\u0095\u009c\u00ea\u00b5\u00ad\u00ec\u0096\u00b4 \u00d8\u00a7\u00d9\u0084\u00d8\u00b9\u00d8\u00b1\u00d8\u00a8\u00d9\u008a\u00d8\u00a9"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "unicode-overwrite",
+   "note": "overwriting either half of a wide character",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u001b[2Gx\u001b[5Gyz\u001b[7G\u00e6\u00bc\u00a2",
+     "\r\n\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u001b[3G\u001b[K",
+     "\r\n\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u001b[2G\u001b[2X\u001b[7G\u001b[1K",
+     "\r\ne\u00cc\u0081e\u00cc\u0081e\u00cc\u0081\u001b[2Gx\u001b[3G\u00cc\u0082"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "split-everywhere",
+   "note": "one byte per write: sequences and characters cut at every point",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[1;38;2;10;20;30m\u00c3\u00a9\u00e7\u00ab\u00af\u00f0\u009f\u0098\u0080\u001b[0m\u001b]2;t\u00c3\u00a9\u0007\u001b]8;;u\u0007x\u001b]8;;\u001b\\\u001bP$qm\u001b\\\u001b[?1049h\u001b(0q\u001b[2;3H\u00c3\u00a9\u001b[3b"
+    ],
+    "split": 1,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "split-in-threes",
+   "note": "the same text in pieces of three bytes, twice",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u00e6\u0097\u00a5\u00e6\u009c\u00ac\u00e8\u00aa\u009e e\u00cc\u0081 \u00f0\u009f\u0098\u0080 \u00f0\u00a0\u0080\u008b \u00c3\u00a9 \u001b[7mok\u001b[m\r\n"
+    ],
+    "split": 3,
+    "repeat": 2,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "invalid-utf8",
+   "note": "stray continuation bytes, overlong forms, surrogates, truncated sequences, a BOM",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "a\u0080\u00bfb",
+     "\u00c0\u00afc\u00c1\u0081",
+     "\u00e0\u0080\u00afd\u00e0\u00a0",
+     "e\u00ed\u00a0\u0080f",
+     "\u00f0\u0080\u0080\u0080g\u00f4\u0090\u0080\u0080",
+     "h\u00f8\u0088\u00fe\u00ff",
+     "\u00ef\u00bb\u00bfi",
+     "\u00e7",
+     "\u00ab",
+     "j\u00e7\u00ab\u00af",
+     "\u00f0\u009f",
+     "\u0098\u0080k\u00f0",
+     "\u009f\u0098l\u00c3",
+     "\u00a9m\u00c3",
+     "n",
+     "\u00f0\u009f\u0098",
+     "\u0080"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "invalid-utf8-bytewise",
+   "note": "the same bytes one per write",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "a\u0080\u00bfb\u00c0\u00afc\u00e0\u0080\u00afd\u00e0\u00a0e\u00ed\u00a0\u0080f\u00f0\u0080\u0080\u0080g\u00f4\u0090\u0080\u0080h\u00f8\u0088\u00fe\u00ff\u00ef\u00bb\u00bfi\u00f0\u009f\u0098l\u00c3n\u00f0\u009f\u0098\u0080"
+    ],
+    "split": 1,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "utf16",
+   "note": "string input: BMP, astral pairs, a BOM",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf16",
+    "writes": [
+     "na\u00efve \u7aef\u672b \ud83d\ude00\r\n",
+     "\ufeffbom e\u0301 \ud83d\udc69\u200d\ud83d\udcbb\r\n",
+     "\u001b[35m\ud840\udc0b\u001b[m"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "utf16-split-pairs",
+   "note": "surrogate pairs cut between writes",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf16",
+    "writes": [
+     "a\ud83d\ude00\ud840\udc0b\u00e9\u7aef "
+    ],
+    "split": 1,
+    "repeat": 3,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "utf16-lone-surrogates",
+   "note": "unpaired surrogates pass through as single cells",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf16",
+    "writes": [
+     "a\ud83db",
+     "\ude00c",
+     "d\ud83d",
+     "e",
+     "\ud83d",
+     "\ud83d\ude00",
+     "\ud83d",
+     "\u001b[1m!"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": false
+   }
+  },
+  {
+   "id": "repeat",
+   "note": "REP after narrow, wide, combined and no character",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "ab\u001b[3b",
+     "\r\n\u00e7\u00ab\u00af\u001b[2b",
+     "\r\ne\u00cc\u0081\u001b[4b",
+     "\r\n\u001b[5b.\u001b[25b",
+     "x\u001b[1;1H\u001b[2b"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "parameter-limits",
+   "note": "missing, huge and surplus parameters",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[99999999999Cx\u001b[2147483647Dy\u001b[4294967297Bz\u001b[2147483647;2147483647Hw",
+     "\u001b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32;33;34;35;36m!",
+     "\u001b[4:1:2:3:4:5:6:7:8:9:10:11:12:13:14:15:16:17:18:19:20:21:22:23:24:25:26:27:28:29:30:31:32:33:34mx",
+     "\u001b[2147483647Ay\u001b[2;2H\u001b[2147483647X\u001b[2147483647P\u001b[2147483647@",
+     "\u001b[;;;H.\u001b[:1m,\u001b[2147483647d\u001b[2147483647G\u001b[2147483647a\u001b[2147483647e-"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "malformed",
+   "note": "unknown finals, controls inside sequences, cancelled and nested sequences",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[5yA\u001b[=1zB\u001b[?1 xC\u001b[1;?2mD",
+     "\u001b[3\r1mE\u001b[4\u0018mF\u001b[4\u001amG\u001b\u001b[7mH",
+     "\u001bzI\u001b#3J\u001b FK\u00c2\u009b1mL",
+     "\u001b_apc\u001b\\M\u001b^pm\u00c2\u009cN\u001bXsos\u001b\\O",
+     "\u001bPq#1~~\u0007\u001b\\P\u001bP1;2|tail",
+     "more\u001b\\Q\u0000\u007f\u000e\u000f",
+     "\u001b[!!!pR\u001b[<<1mS"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "resets",
+   "note": "DECSTR, RIS and DECALN",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "\u001b[1;31m\u001b[2;4r\u001b[?6h\u001b[4habc\u001b[!pdef",
+     "\u001b[?1049h\u001b#8\u001b[2;2H\u001b[7m\u001b#8",
+     "x\u001b]2;t\u0007\u001b]8;id=1;u\u0007l\u001bcfresh\u001b]8;id=1;u\u0007m",
+     "\u001b[?25l\u001b(0q\u001bc\u001b[20hq\nq"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "reflow",
+   "note": "narrower, wider, taller and shorter, again and again",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 30,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "The first paragraph is long enough to wrap over several rows of the screen.\r\n",
+     "\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e3\u0082\u00a8\u00e3\u0083\u009f\u00e3\u0083\u00a5\u00e3\u0083\u00ac\u00e3\u0083\u00bc\u00e3\u0082\u00bf\u00e3\u0081\u00af\u00e6\u0096\u0087\u00e5\u00ad\u0097\u00e3\u0082\u0092\u00e7\u0094\u00bb\u00e9\u009d\u00a2\u00e3\u0081\u00ab\u00e4\u00b8\u00a6\u00e3\u0081\u00b9\u00e3\u0081\u00be\u00e3\u0081\u0099\u00e3\u0080\u0082e\u00cc\u0081e\u00cc\u0081e\u00cc\u0081 mixed \u00f0\u009f\u0098\u0080 text\r\n",
+     "short\r\n",
+     "\u001b[4:3;58:5:9mstyled words that wrap as well\u001b[m and end here\r\n",
+     "last line without an end, also wrapped"
+    ],
+    "split": 0,
+    "repeat": 2,
+    "sizes": [
+     [
+      12,
+      6
+     ],
+     [
+      31,
+      6
+     ],
+     [
+      8,
+      10
+     ],
+     [
+      44,
+      3
+     ],
+     [
+      20,
+      6
+     ],
+     [
+      4,
+      4
+     ],
+     [
+      80,
+      12
+     ],
+     [
+      20,
+      6
+     ]
+    ],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "reflow-with-cursor-line",
+   "note": "narrower, wider, taller and shorter, again and again",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 30,
+    "reflowCursorLine": true,
+    "encoding": "utf8",
+    "writes": [
+     "The first paragraph is long enough to wrap over several rows of the screen.\r\n",
+     "\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e3\u0082\u00a8\u00e3\u0083\u009f\u00e3\u0083\u00a5\u00e3\u0083\u00ac\u00e3\u0083\u00bc\u00e3\u0082\u00bf\u00e3\u0081\u00af\u00e6\u0096\u0087\u00e5\u00ad\u0097\u00e3\u0082\u0092\u00e7\u0094\u00bb\u00e9\u009d\u00a2\u00e3\u0081\u00ab\u00e4\u00b8\u00a6\u00e3\u0081\u00b9\u00e3\u0081\u00be\u00e3\u0081\u0099\u00e3\u0080\u0082e\u00cc\u0081e\u00cc\u0081e\u00cc\u0081 mixed \u00f0\u009f\u0098\u0080 text\r\n",
+     "short\r\n",
+     "\u001b[4:3;58:5:9mstyled words that wrap as well\u001b[m and end here\r\n",
+     "last line without an end, also wrapped"
+    ],
+    "split": 0,
+    "repeat": 2,
+    "sizes": [
+     [
+      12,
+      6
+     ],
+     [
+      31,
+      6
+     ],
+     [
+      8,
+      10
+     ],
+     [
+      44,
+      3
+     ],
+     [
+      20,
+      6
+     ],
+     [
+      4,
+      4
+     ],
+     [
+      80,
+      12
+     ],
+     [
+      20,
+      6
+     ]
+    ],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "reflow-trims-scrollback",
+   "note": "narrowing pushes rows out of a short scrollback",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 4,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "The first paragraph is long enough to wrap over several rows of the screen.\r\n",
+     "\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e3\u0082\u00a8\u00e3\u0083\u009f\u00e3\u0083\u00a5\u00e3\u0083\u00ac\u00e3\u0083\u00bc\u00e3\u0082\u00bf\u00e3\u0081\u00af\u00e6\u0096\u0087\u00e5\u00ad\u0097\u00e3\u0082\u0092\u00e7\u0094\u00bb\u00e9\u009d\u00a2\u00e3\u0081\u00ab\u00e4\u00b8\u00a6\u00e3\u0081\u00b9\u00e3\u0081\u00be\u00e3\u0081\u0099\u00e3\u0080\u0082e\u00cc\u0081e\u00cc\u0081e\u00cc\u0081 mixed \u00f0\u009f\u0098\u0080 text\r\n",
+     "short\r\n",
+     "\u001b[4:3;58:5:9mstyled words that wrap as well\u001b[m and end here\r\n",
+     "last line without an end, also wrapped"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [
+     [
+      7,
+      5
+     ],
+     [
+      40,
+      9
+     ],
+     [
+      5,
+      2
+     ],
+     [
+      30,
+      6
+     ]
+    ],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "resize-alternate-screen",
+   "note": "the alternate screen does not reflow; the hidden one does",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "The first paragraph is long enough to wrap over several rows of the screen.\r\n",
+     "\u00e7\u00ab\u00af\u00e6\u009c\u00ab\u00e3\u0082\u00a8\u00e3\u0083\u009f\u00e3\u0083\u00a5\u00e3\u0083\u00ac\u00e3\u0083\u00bc\u00e3\u0082\u00bf\u00e3\u0081\u00af\u00e6\u0096\u0087\u00e5\u00ad\u0097\u00e3\u0082\u0092\u00e7\u0094\u00bb\u00e9\u009d\u00a2\u00e3\u0081\u00ab\u00e4\u00b8\u00a6\u00e3\u0081\u00b9\u00e3\u0081\u00be\u00e3\u0081\u0099\u00e3\u0080\u0082e\u00cc\u0081e\u00cc\u0081e\u00cc\u0081 mixed \u00f0\u009f\u0098\u0080 text\r\n",
+     "short\r\n",
+     "\u001b[4:3;58:5:9mstyled words that wrap as well\u001b[m and end here\r\n",
+     "last line without an end, also wrapped",
+     "\u001b[?1049h\u001b[Hfull screen program with a line that wraps"
+    ],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [
+     [
+      10,
+      5
+     ],
+     [
+      30,
+      9
+     ],
+     [
+      20,
+      2
+     ]
+    ],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "resize-rows",
+   "note": "rows only: blank rows are dropped, scrollback comes back",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [
+     "a\r\nb\r\nc"
+    ],
+    "split": 0,
+    "repeat": 3,
+    "sizes": [
+     [
+      20,
+      4
+     ],
+     [
+      20,
+      2
+     ],
+     [
+      20,
+      1
+     ],
+     [
+      20,
+      12
+     ]
+    ],
+    "salt": 1,
+    "schedule": [],
+    "bytes": 0,
+    "chunk": 4096,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "generated-log",
+   "note": "one round of generated log output",
+   "input": {
+    "cols": 60,
+    "rows": 12,
+    "scrollback": 40,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 11,
+    "schedule": [
+     "log"
+    ],
+    "bytes": 1200,
+    "chunk": 90,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "generated-frame",
+   "note": "one round of generated frame output",
+   "input": {
+    "cols": 60,
+    "rows": 12,
+    "scrollback": 40,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 11,
+    "schedule": [
+     "frame"
+    ],
+    "bytes": 1200,
+    "chunk": 90,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "generated-unicode",
+   "note": "one round of generated unicode output",
+   "input": {
+    "cols": 60,
+    "rows": 12,
+    "scrollback": 40,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 11,
+    "schedule": [
+     "unicode"
+    ],
+    "bytes": 1200,
+    "chunk": 90,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "generated-long",
+   "note": "one round of generated long output",
+   "input": {
+    "cols": 60,
+    "rows": 12,
+    "scrollback": 40,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 11,
+    "schedule": [
+     "long"
+    ],
+    "bytes": 1200,
+    "chunk": 90,
+    "resizeEvery": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "generated-mixed-resizes",
+   "note": "all kinds with frequent resizes and tiny chunks",
+   "input": {
+    "cols": 50,
+    "rows": 14,
+    "scrollback": 60,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 5,
+    "schedule": [
+     "log",
+     "log",
+     "unicode",
+     "frame",
+     "log",
+     "log",
+     "long",
+     "unicode",
+     "frame",
+     "long"
+    ],
+    "bytes": 60000,
+    "chunk": 40,
+    "resizeEvery": 1,
+    "detail": false
+   }
+  },
+  {
+   "id": "generated-mixed-cursor-line",
+   "note": "the same with the cursor line reflowed",
+   "input": {
+    "cols": 50,
+    "rows": 14,
+    "scrollback": 60,
+    "reflowCursorLine": true,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 6,
+    "schedule": [
+     "log",
+     "log",
+     "unicode",
+     "frame",
+     "log",
+     "log",
+     "long",
+     "unicode",
+     "frame",
+     "long"
+    ],
+    "bytes": 60000,
+    "chunk": 700,
+    "resizeEvery": 2,
+    "detail": false
+   }
+  },
+  {
+   "id": "fuzz-1",
+   "note": "random sequences on 20x6 with 10 rows of scrollback",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 1,
+    "schedule": [
+     "fuzz"
+    ],
+    "bytes": 4000,
+    "chunk": 60,
+    "resizeEvery": 3,
+    "detail": true
+   }
+  },
+  {
+   "id": "fuzz-2",
+   "note": "random sequences on 8x1 with 0 rows of scrollback",
+   "input": {
+    "cols": 8,
+    "rows": 1,
+    "scrollback": 0,
+    "reflowCursorLine": true,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 2,
+    "schedule": [
+     "fuzz"
+    ],
+    "bytes": 4000,
+    "chunk": 60,
+    "resizeEvery": 3,
+    "detail": true
+   }
+  },
+  {
+   "id": "fuzz-3",
+   "note": "random sequences on 12x4 with 3 rows of scrollback",
+   "input": {
+    "cols": 12,
+    "rows": 4,
+    "scrollback": 3,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 3,
+    "schedule": [
+     "fuzz"
+    ],
+    "bytes": 20000,
+    "chunk": 60,
+    "resizeEvery": 3,
+    "detail": false
+   }
+  },
+  {
+   "id": "fuzz-4",
+   "note": "random sequences on 40x10 with 100 rows of scrollback",
+   "input": {
+    "cols": 40,
+    "rows": 10,
+    "scrollback": 100,
+    "reflowCursorLine": true,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 10,
+    "schedule": [
+     "fuzz"
+    ],
+    "bytes": 20000,
+    "chunk": 60,
+    "resizeEvery": 3,
+    "detail": false
+   }
+  },
+  {
+   "id": "fuzz-5",
+   "note": "random sequences on 20x6 with 10 rows of scrollback",
+   "input": {
+    "cols": 20,
+    "rows": 6,
+    "scrollback": 10,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 47,
+    "schedule": [
+     "fuzz"
+    ],
+    "bytes": 60000,
+    "chunk": 60,
+    "resizeEvery": 3,
+    "detail": false
+   }
+  },
+  {
+   "id": "fuzz-6",
+   "note": "random sequences on 80x24 with 200 rows of scrollback",
+   "input": {
+    "cols": 80,
+    "rows": 24,
+    "scrollback": 200,
+    "reflowCursorLine": true,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 12,
+    "schedule": [
+     "fuzz"
+    ],
+    "bytes": 100000,
+    "chunk": 60,
+    "resizeEvery": 3,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "200 kB of mixed output, a few resizes",
+   "input": {
+    "cols": 80,
+    "rows": 24,
+    "scrollback": 1000,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 21,
+    "schedule": [
+     "log",
+     "log",
+     "unicode",
+     "frame",
+     "log",
+     "log",
+     "long",
+     "unicode",
+     "frame",
+     "long"
+    ],
+    "bytes": 200000,
+    "chunk": 4096,
+    "resizeEvery": 50,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "1.5 MB of mixed output, about ten resizes",
+   "input": {
+    "cols": 80,
+    "rows": 24,
+    "scrollback": 1000,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 22,
+    "schedule": [
+     "log",
+     "log",
+     "unicode",
+     "frame",
+     "log",
+     "log",
+     "long",
+     "unicode",
+     "frame",
+     "long"
+    ],
+    "bytes": 1500000,
+    "chunk": 4096,
+    "resizeEvery": 100,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "6.5 MB of mixed output, about forty resizes",
+   "input": {
+    "cols": 80,
+    "rows": 24,
+    "scrollback": 1000,
+    "reflowCursorLine": false,
+    "encoding": "utf8",
+    "writes": [],
+    "split": 0,
+    "repeat": 1,
+    "sizes": [],
+    "salt": 23,
+    "schedule": [
+     "log",
+     "log",
+     "unicode",
+     "frame",
+     "log",
+     "log",
+     "long",
+     "unicode",
+     "frame",
+     "long"
+    ],
+    "bytes": 6500000,
+    "chunk": 4096,
+    "resizeEvery": 100,
+    "detail": false
+   }
+  }
+ ]
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The input is read in place through a class type; the content expressions become OCaml strings and the text of documents stays in JS strings. The result is a JS object of arrays of numbers, strings and booleans and, with detail, of documents and steps converted from the port's Json variant."
+}

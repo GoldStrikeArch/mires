@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "input is a record; rows, texts and hashes come back as JS values. DOM calls go through typed externals."
+}

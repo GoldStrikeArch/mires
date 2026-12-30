@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "run(input): the input is read in place through a Js.t object type; scripted strings, titles and combined text stay JS strings, and generated output is written to a Uint8Array. The result is a plain JS object built once with Js.Dict."
+}

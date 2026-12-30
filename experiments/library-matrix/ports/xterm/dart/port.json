@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "run(input: Input) with dart:js_interop extension types: scripted strings become Dart Strings (UTF-16, no copy), the result is built as a JS object. main() publishes run on globalThis.__matrixExports for the generated facade."
+}

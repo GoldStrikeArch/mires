@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "xterm",
+  "language": "scalajs",
+  "boundary": "run(input: Input) reads the JSON input in place through a @js.native facade trait; scripted strings are JS strings. The result is built as js.Dictionary and js.Array. Exported with @JSExportTopLevel(\"run\") as a native ES module export."
+}

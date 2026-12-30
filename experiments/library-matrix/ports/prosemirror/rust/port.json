@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "prosemirror",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_prosemirror",
+  "boundary": "Reads the parameters through mires-js as numbers, booleans and strings and returns a JS object of numbers, booleans, strings and arrays; with `detail` the documents and steps are converted from the port's Json enum to JS values."
+}

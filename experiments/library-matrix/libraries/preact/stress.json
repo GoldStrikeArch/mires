@@ -1,0 +1,78 @@
+{
+ "cases": [
+  {
+   "id": "rows-10k-shuffle",
+   "note": "10,000 keyed rows: shuffles and edits",
+   "input": {
+    "seed": 31,
+    "salt": 0,
+    "rows": 10000,
+    "depth": 0,
+    "breadth": 0,
+    "text": "ab",
+    "repeat": 3,
+    "script": [
+     "create",
+     "shuffle",
+     "edit",
+     "shuffle",
+     "select",
+     "shuffle",
+     "clear"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "rows-10k-edit",
+   "note": "10,000 keyed rows: edits, inserts, drops, swaps and selections",
+   "input": {
+    "seed": 32,
+    "salt": 0,
+    "rows": 10000,
+    "depth": 0,
+    "breadth": 0,
+    "text": "ab",
+    "repeat": 2,
+    "script": [
+     "create",
+     "edit",
+     "insert",
+     "select",
+     "swap",
+     "drop",
+     "update",
+     "select",
+     "append",
+     "remove",
+     "reverse"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "tree-7k",
+   "note": "7,381 branches with hooks and context: state, effects, theme changes",
+   "input": {
+    "seed": 33,
+    "salt": 0,
+    "rows": 10,
+    "depth": 5,
+    "breadth": 9,
+    "text": "ab",
+    "repeat": 24,
+    "script": [
+     "bump",
+     "theme",
+     "toggle",
+     "bump",
+     "mix",
+     "theme",
+     "render",
+     "toggle"
+    ],
+    "detail": false
+   }
+  }
+ ]
+}

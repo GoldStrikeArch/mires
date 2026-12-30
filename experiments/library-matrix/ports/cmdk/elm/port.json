@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "cmdk",
+  "language": "elm",
+  "react": true,
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Hybrid. Elm owns the menu's state and scheduled work, the scores, the order, the next selection, the commands and the driver's choices; the JS host holds the React components, a copy of the state for their snapshots, and the DOM, and asks Elm through one pair of ports."
+}

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "scalajs",
+  "boundary": "Native facades view the DOM and the input; attributes are assigned through a bracket-access facade. The output rows are js.Arrays."
+}

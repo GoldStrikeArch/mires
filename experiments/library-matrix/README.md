@@ -1,6 +1,6 @@
 # Library × compiler matrix
 
-The matrix compares defined API subsets of 25 JavaScript libraries across nine compiled languages. It checks exact output against each pinned npm release and measures production bundle size and time against that reference. A further workload, Explorer, links each language's own IndexedDB, search, Markdown, compression and chart ports into an offline application. The `pilot` program exercises the harness, `react-pilot` checks React in Chrome and Firefox, and `floor` measures each language's runtime overhead.
+The matrix compares defined API subsets of 33 JavaScript libraries across nine compiled languages. It checks exact output against each pinned npm release and measures production bundle size and time against that reference. A further workload, Explorer, links each language's own IndexedDB, search, Markdown, compression and chart ports into an offline application. The `pilot` program exercises the harness, `react-pilot` checks React in Chrome and Firefox, and `floor` measures each language's runtime overhead.
 
 | Language id | Family | Production variant built here |
 | --- | --- | --- |
@@ -23,6 +23,59 @@ See the [setup and review guide](../README.md). Run `npm run matrix` for a fresh
 `build/library-matrix/report/`. The [checked-in matrix](MATRIX.md) is historical.
 
 The browser workloads use real host APIs. In the Elm rows, Elm implements the library logic for `idb`, `ky`, `uplot`, `workbox` and `explorer`, while each port's `js/index.js` executes only the documented I/O primitives (IndexedDB events, Fetch, service-worker caches and the Canvas context). The source and bundle figures in the report include the JavaScript host. Each workload's `CONTRACT.md` describes its API coverage and additional verifiers. [IndexedDB](libraries/idb/CONTRACT.md) · [Ky](libraries/ky/CONTRACT.md) · [uPlot](libraries/uplot/CONTRACT.md) · [Workbox](libraries/workbox/CONTRACT.md) · [Explorer](libraries/explorer/CONTRACT.md)
+
+## Parsers, document models and interactive applications
+
+Each contract links to port notes with language-specific differences. All eight workloads
+use the same nine compiler families as the rest of the matrix. The Rust ports use the
+workspace compiler and, where needed, the workspace React and web crates.
+
+| Contract | Program exercised | Check in |
+| --- | --- | --- |
+| [Acorn](libraries/acorn/CONTRACT.md) | Parse scripts and modules, report tokens, locations, trees and errors | Node |
+| [Excalidraw](libraries/excalidraw/CONTRACT.md) | Select, drag, resize, reorder and undo edits to a scene | Node |
+| [ProseMirror](libraries/prosemirror/CONTRACT.md) | Build documents, apply and invert steps, map selections and rebase edits | Node |
+| [xterm.js](libraries/xterm/CONTRACT.md) | Write terminal sequences, resize and reflow a headless screen | Node |
+| [Zod](libraries/zod/CONTRACT.md) | Build schemas, validate records and report values and issues | Node |
+| [cmdk](libraries/cmdk/CONTRACT.md) | Search and update a React command palette | Chrome and Firefox |
+| [Preact](libraries/preact/CONTRACT.md) | Render trees, dispatch events and reconcile updates | Chrome and Firefox |
+| [React Grid Layout](libraries/react-grid-layout/CONTRACT.md) | Drag, resize and reflow a responsive grid | Chrome and Firefox |
+
+After the [toolchain setup](#builders-and-toolchain-setup), run `npm ci` here to prepare the
+pinned npm references. This generates the Acorn corpus from its [case lists](libraries/acorn/corpus/make.mjs)
+and installed bundles, and prepares the restricted adapters. See the [third-party notices](libraries/THIRD-PARTY-NOTICES.md).
+
+```sh
+libs=acorn,cmdk,excalidraw,preact,prosemirror,react-grid-layout,xterm,zod
+node tools/build.mjs --library "$libs" --language all
+node tools/qualify.mjs check --library acorn,excalidraw,prosemirror,xterm,zod --environments node
+node tools/qualify.mjs check --library cmdk,preact,react-grid-layout --environments node,chrome,firefox
+node libraries/zod/verify.mjs
+```
+
+Node checks the runtime guard for the three browser libraries. Their output must match the
+reference in each browser. Keep the published npm adapter as the oracle. Each workload also
+has a restricted JS control for work outside the shared scope. The optional `--matched`
+controls isolate narrower choices in the Elm ports of cmdk, Excalidraw and Zod, and listener
+cleanup in the Rust grid. These controls do not imply equal allocation or identical host APIs.
+
+```sh
+node tools/check-restricted.mjs node acorn,excalidraw,prosemirror,xterm,zod
+node tools/check-restricted.mjs chrome cmdk,preact,react-grid-layout
+node tools/check-restricted.mjs firefox cmdk,preact,react-grid-layout
+node tools/check-restricted.mjs node --matched
+node tools/check-restricted.mjs chrome --matched
+node tools/check-restricted.mjs firefox --matched
+```
+
+Add `--stress` to the control checks to compare the large inputs. The optional
+`tools/stress.mjs` runner uses the selected ports' parity receipts. Keep these measurements
+separate from the Zed workloads below. For example, after checking the relevant ports, run
+
+```sh
+node tools/stress.mjs --library prosemirror --language rust --out ../../build/documents.json
+node tools/stress.mjs --library cmdk --language elm --environment chrome --suite corpus --case bench-small --matched --out ../../build/palette.json
+```
 
 ## Runtime regression gate
 

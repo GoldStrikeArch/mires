@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "acorn",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "run(input: Input) with a dart:js_interop extension type: the source texts become Dart Strings (the same JS strings); the result is built from JSObject and JSArray. main() publishes run on globalThis.__matrixExports for the generated facade."
+}
