@@ -3975,20 +3975,24 @@ impl<'a> ScopePlanner<'a> {
                 .chain(bridge.bridge_ops.iter())
                 .copied()
                 .collect();
+            let empty_local_cells = BTreeSet::new();
             let mut sunk_past_move = false;
             for &(sb, so) in child.slice_ops.iter().chain(bridge.bridge_ops.iter()) {
-                if let Some(sop) = func.blocks[sb].op(so) {
-                    sop.kind.for_each_use(|u| {
-                        for &(mb, mo) in &self.cell_facts.move_locs[u] {
-                            if !combined_ops.contains(&(mb, mo)) {
-                                let strictly_after = ctx.an.doms.dominates(parent.anchor_block, mb)
-                                    && (mb != parent.anchor_block || mo > parent.anchor_oi);
-                                if !strictly_after {
-                                    sunk_past_move = true;
-                                }
-                            }
-                        }
-                    });
+                if super::common::op_sinks_past_move_or_mut(
+                    func,
+                    &ctx.an.doms,
+                    &ctx.an.du,
+                    &combined_ops,
+                    &empty_local_cells,
+                    (sb, so),
+                    (parent.anchor_block, parent.anchor_oi),
+                    &self.cell_facts.move_locs,
+                    &self.cell_facts.val_mut_locs,
+                    &self.cell_facts.cell_stores,
+                    &self.cell_facts.cell_mut_locs,
+                ) {
+                    sunk_past_move = true;
+                    break;
                 }
             }
             if sunk_past_move {
@@ -6456,21 +6460,19 @@ impl<'a> ScopeSliceBuilder<'a> {
             if (sb, so) == (self.bi, self.anchor_oi) {
                 continue;
             }
-            let mut bad_move = false;
-            if let Some(sop) = ctx.func.blocks[sb].op(so) {
-                sop.kind.for_each_use(|u| {
-                    for &(mb, mo) in &self.cell_facts.move_locs[u] {
-                        if !self.slice_set.contains(&(mb, mo)) {
-                            let strictly_after = ctx.an.doms.dominates(self.bi, mb)
-                                && (mb != self.bi || mo > self.anchor_oi);
-                            if !strictly_after {
-                                bad_move = true;
-                            }
-                        }
-                    }
-                });
-            }
-            if bad_move {
+            if super::common::op_sinks_past_move_or_mut(
+                ctx.func,
+                &ctx.an.doms,
+                &ctx.an.du,
+                &self.slice_set,
+                &self.local_cells_in_slice,
+                (sb, so),
+                (self.bi, self.anchor_oi),
+                &self.cell_facts.move_locs,
+                &self.cell_facts.val_mut_locs,
+                &self.cell_facts.cell_stores,
+                &self.cell_facts.cell_mut_locs,
+            ) {
                 return Err("safety-sunk-past-move");
             }
         }

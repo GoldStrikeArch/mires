@@ -904,17 +904,21 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
       return { $b: scalar.buf, $o: p.$o * size + scalar.phase };
     }
   }
+  const isField = typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined;
+  const targetBuf = isField
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
   if (globalThis.__rt._bv !== null && globalThis.__rt._bv.set_cl !== undefined) {
-    globalThis.__rt._bv.set_cl(p.$b, cl === undefined ? false : cl);
+    globalThis.__rt._bv.set_cl(targetBuf, cl === undefined ? false : cl);
   }
-  if (fm !== undefined && p.$b !== null && typeof p.$b === "object") {
+  if (fm !== undefined && targetBuf !== null && typeof targetBuf === "object") {
     if (globalThis.__rt._fm_of === null) globalThis.__rt._fm_of = new WeakMap();
-    globalThis.__rt._fm_of.set(p.$b, fm);
+    globalThis.__rt._fm_of.set(targetBuf, fm);
   }
-  if (typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined) {
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $s: size };
+  if (isField) {
+    return { $b: targetBuf, $o: 0, $s: size };
   }
-  return { $b: p.$b, $o: p.$o * size, $s: size };
+  return { $b: targetBuf, $o: p.$o * size, $s: size };
 };
 
 // Aliasing byte views over wider scalar buffers (`u16/i16/u32/i32/u64/i64/u128/i128/f32/f64/char`).

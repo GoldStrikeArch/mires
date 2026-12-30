@@ -4318,7 +4318,6 @@ fn is_enum_adt(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 const DISCR_PARAM_ENTRY: u8 = 1;
-const DISCR_PARAM_NON_ENTRY: u8 = 2;
 
 pub(super) fn resolve_discr_place(
     func: &Func,
@@ -4898,7 +4897,8 @@ pub(super) fn compute_discr_aliases(
     }
 
     if changed {
-        for _ in 1..8 {
+        let mut converged = false;
+        for _ in 1..32 {
             let mut iter_changed = false;
             for &(bid, oi) in &prop_ops {
                 iter_changed |= step_discr_alias_op(
@@ -4915,8 +4915,12 @@ pub(super) fn compute_discr_aliases(
                 iter_changed |= step_discr_alias_term(func, &func.blocks[bid].term, &mut alias).0;
             }
             if !iter_changed {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return None;
         }
     }
 
@@ -5059,11 +5063,12 @@ fn find_discr_load_loc_with(
 struct DomDiscrArmCtx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
+    interns: Option<&'a Interns>,
     cfg: &'a crate::opt::cfg::Cfg,
     def_op: &'a IndexVec<ValueId, DefLoc>,
     copy_src: &'a IndexVec<ValueId, Option<ValueId>>,
+    param_flags: &'a IndexVec<ValueId, u8>,
     place: &'a DiscrPlace,
-    place_depth: u16,
     alias: &'a IndexVec<ValueId, DiscrAlias>,
     value_root_clobbered_anywhere: bool,
     peeled_enum: TypeId,
@@ -5135,8 +5140,22 @@ fn try_fold_switch_arm_discriminants(
                         !ctx.value_root_clobbered_anywhere || *inner_base == ctx.outer_base
                     }
                 };
+                // `DiscrAlias` is a may-alias lattice (joins `Unrelated` with `ValAt` for clobber
+                // detection) and therefore cannot prove must-alias. Require exact `DiscrPlace`
+                // equality so a phi merging this enum with `None` or another enum is never folded.
+                let must_same_place = *inner_base == ctx.outer_base
+                    || resolve_discr_place_fast(
+                        ctx.func,
+                        ctx.table,
+                        ctx.interns,
+                        ctx.def_op,
+                        ctx.param_flags,
+                        *inner_base,
+                    )
+                    .as_ref()
+                        == Some(ctx.place);
                 if inner_fresh
-                    && alias[*inner_base] == DiscrAlias::ValAt(ctx.place_depth)
+                    && must_same_place
                     && ctx.table.peeled(ctx.func.values[*inner_base].ty) == ctx.peeled_enum
                 {
                     let rdef = ctx.func.values[res];
@@ -5215,7 +5234,6 @@ struct DomDiscrSwitchCand {
     outer_base: ValueId,
     outer_load_oi: usize,
     place: DiscrPlace,
-    place_depth: u16,
     scrut_ty: TypeId,
     scrut_bytes: u8,
 }
@@ -5269,9 +5287,9 @@ fn collect_dom_discr_candidates(
         else {
             continue;
         };
-        let Some(place_depth) = u16::try_from(place.fields.len()).ok() else {
+        if u16::try_from(place.fields.len()).is_err() {
             continue;
-        };
+        }
         let outer_load_oi = match place.root {
             DiscrRoot::DerefParam(_) | DiscrRoot::Cell(_) => {
                 let Some((load_bb, load_oi)) = find_discr_load_loc_fast(func, def_op, outer_base)
@@ -5291,7 +5309,6 @@ fn collect_dom_discr_candidates(
             outer_base,
             outer_load_oi,
             place,
-            place_depth,
             scrut_ty: *scrut_ty,
             scrut_bytes,
         });
@@ -5459,30 +5476,16 @@ fn precheck_dom_discr_candidates(func: &Func, table: &TypeTable) -> Option<usize
     (discr_count >= 2 && any_matching_other_discr).then_some(discr_count)
 }
 
-enum InnerDiscrPlace {
-    Exact(DiscrPlace),
-    Wildcard,
-}
-
 struct InnerDiscr {
     bb: RBlockId,
     res: ValueId,
-    inner_base: ValueId,
     peeled_enum: TypeId,
     peeled_scrut_ty: TypeId,
-    place: InnerDiscrPlace,
-}
-
-#[inline]
-fn inner_place_matches(outer: &DiscrPlace, inner: &InnerDiscrPlace) -> bool {
-    match inner {
-        InnerDiscrPlace::Wildcard => true,
-        InnerDiscrPlace::Exact(p) => p.root == outer.root && p.fields == outer.fields,
-    }
+    place: DiscrPlace,
 }
 
 /// Resolves inner `OpKind::Discriminant` places matching any candidate outer switch's
-/// `(peeled_enum, peeled_scrut_ty)` and retains only outer switches with a place-compatible
+/// `(peeled_enum, peeled_scrut_ty)` and retains only outer switches with an exact-place-matching
 /// inner discriminant in another block.
 fn filter_cand_switches_by_inner_places(
     f: &Func,
@@ -5517,22 +5520,14 @@ fn filter_cand_switches_by_inner_places(
         {
             continue;
         }
-        let place =
-            match resolve_discr_place_fast(f, table, interns, def_op, param_flags, inner_base) {
-                Some(p)
-                    if !matches!(
-                        p.root,
-                        DiscrRoot::Value(v) if param_flags[v] == DISCR_PARAM_NON_ENTRY
-                    ) =>
-                {
-                    InnerDiscrPlace::Exact(p)
-                }
-                _ => InnerDiscrPlace::Wildcard,
-            };
+        let Some(place) =
+            resolve_discr_place_fast(f, table, interns, def_op, param_flags, inner_base)
+        else {
+            continue;
+        };
         inner_discrs.push(InnerDiscr {
             bb: db,
             res,
-            inner_base,
             peeled_enum: pe,
             peeled_scrut_ty: ps,
             place,
@@ -5545,7 +5540,7 @@ fn filter_cand_switches_by_inner_places(
             inner.bb != cand.sw_bb
                 && inner.peeled_enum == pe
                 && inner.peeled_scrut_ty == ps
-                && inner_place_matches(&cand.place, &inner.place)
+                && inner.place == cand.place
         })
     });
     inner_discrs
@@ -5581,11 +5576,6 @@ pub(super) fn fold_dominating_discriminants(
     reset_index_vec(&mut scratch.val_flags, n_values, 0);
     for &p in &func.blocks[RBlockId(0)].params {
         scratch.val_flags[p] = DISCR_PARAM_ENTRY;
-    }
-    for block in func.blocks.iter().skip(1) {
-        for &p in &block.params {
-            scratch.val_flags[p] = DISCR_PARAM_NON_ENTRY;
-        }
     }
 
     let mut all_discrs: Vec<(RBlockId, ValueId, ValueId)> = Vec::with_capacity(discr_count);
@@ -5674,14 +5664,14 @@ pub(super) fn fold_dominating_discriminants(
             continue;
         }
 
-        // Skip `compute_discr_aliases` and clobber scans when no place-compatible `Discriminant`
+        // Skip `compute_discr_aliases` and clobber scans when no exact-place `Discriminant`
         // op in another reachable block is dominated by any eligible arm of this outer switch.
         let has_dominated_match = inner_discrs.iter().any(|inner| {
             inner.bb != sw_bb
                 && doms.is_reachable(inner.bb)
                 && inner.peeled_enum == peeled_enum
                 && inner.peeled_scrut_ty == peeled_scrut_ty
-                && inner_place_matches(&cand.place, &inner.place)
+                && inner.place == cand.place
                 && eligible_arms
                     .iter()
                     .any(|&(target_bb, _)| doms.dominates(target_bb, inner.bb))
@@ -5708,7 +5698,7 @@ pub(super) fn fold_dominating_discriminants(
             if inner.bb == sw_bb || !doms.is_reachable(inner.bb) {
                 continue;
             }
-            if alias[inner.inner_base] == DiscrAlias::ValAt(cand.place_depth)
+            if inner.place == cand.place
                 && inner.peeled_enum == peeled_enum
                 && inner.peeled_scrut_ty == peeled_scrut_ty
                 && f.values[inner.res].carrier == Carrier::Baseline
@@ -5731,11 +5721,12 @@ pub(super) fn fold_dominating_discriminants(
         let arm_ctx = DomDiscrArmCtx {
             func: f,
             table,
+            interns,
             cfg: cfg_ref,
             def_op,
             copy_src,
+            param_flags,
             place: &cand.place,
-            place_depth: cand.place_depth,
             alias: &alias,
             value_root_clobbered_anywhere,
             peeled_enum,

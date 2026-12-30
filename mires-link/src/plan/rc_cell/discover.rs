@@ -3474,6 +3474,51 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
                 | None => {}
             }
         }
+        // Transitively expand pruned NativeRc / Rc / DropGlue callees (up to 6 hops) so multi-hop
+        // chains such as `drop_in_place::<Rc<str>>` -> `<Rc<str> as Drop>::drop` ->
+        // `<Global as NativeRcOps>::rc_drop` -> `std::rc::mires_rc_drop` are always discovered
+        // even when `filter_live_for_repr` pruned intermediate hook bodies.
+        let mut hook_queue: Vec<(JsName, u8)> = pruned_native_rc_hooks
+            .iter()
+            .cloned()
+            .map(|k| (k, 0))
+            .collect();
+        while let Some((hook_name, depth)) = hook_queue.pop() {
+            if depth >= 6 {
+                continue;
+            }
+            let Some(item) = self.table.get(&hook_name) else {
+                continue;
+            };
+            let is_rc_or_drop_chain = match item.jir.semantic() {
+                Some(BodySemantic::Standard(op)) => {
+                    op.is_native_rc()
+                        || classify_rc_cell_std_op(op)
+                            .is_some_and(|c| matches!(c, RcCellStdOp::Rc(_)))
+                }
+                Some(BodySemantic::DropGlue { ty, .. }) => {
+                    item.jir.interns().is_some_and(|interns| {
+                        matches!(
+                            interns
+                                .types
+                                .get(interns.types.peeled(ty))
+                                .map(|d| d.candidate()),
+                            Some(RepresentationCandidate::Rc | RepresentationCandidate::Arc)
+                        )
+                    })
+                }
+                Some(BodySemantic::Ordinary) => item.refs.len() <= 4,
+                _ => false,
+            };
+            if !is_rc_or_drop_chain {
+                continue;
+            }
+            for r in &item.refs {
+                if !self.live.contains(r) && pruned_native_rc_hooks.insert(r.clone()) {
+                    hook_queue.push((r.clone(), depth + 1));
+                }
+            }
+        }
         for hook_name in &pruned_native_rc_hooks {
             if self.existing_bodies.contains_key(hook_name)
                 || self.existing_ssa_bodies.contains_key(hook_name)
@@ -3492,20 +3537,97 @@ impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
             if sig.abi.spread.is_some() {
                 continue;
             }
-            if let Some(BodySemantic::Standard(op)) = body_ref.semantic() {
-                if op.is_native_rc()
-                    || matches!(
-                        op,
-                        StandardOperation::RcPtrEq | StandardOperation::RcSameAlloc
-                    )
-                {
-                    if let Some(RcCellStdOp::Rc(spec)) = classify_rc_cell_std_op(op) {
-                        self.register_rc_std_op(hook_name, sig, interns, spec);
+            match body_ref.semantic() {
+                Some(BodySemantic::Standard(op)) => {
+                    if op.is_native_rc()
+                        || matches!(
+                            op,
+                            StandardOperation::RcDrop
+                                | StandardOperation::RcPtrEq
+                                | StandardOperation::RcSameAlloc
+                        )
+                    {
+                        if let Some(RcCellStdOp::Rc(spec)) = classify_rc_cell_std_op(op) {
+                            self.register_rc_std_op(hook_name, sig, interns, spec);
+                        }
                     }
                 }
+                Some(BodySemantic::DropGlue { ty, .. }) => {
+                    if matches!(
+                        interns
+                            .types
+                            .get(interns.types.peeled(ty))
+                            .map(|d| d.candidate()),
+                        Some(RepresentationCandidate::Rc | RepresentationCandidate::Arc)
+                    ) {
+                        self.register_drop_glue(hook_name, ty, sig, interns);
+                    }
+                }
+                _ => {}
             }
         }
         self.register_rc_forwarding_wrappers();
+        // Catch any remaining `RcDrop` / `NativeRcDrop` / `DropGlue` items in `self.table` for
+        // already-discovered `rc_candidates` that may become directly referenced after Phase O
+        // inlining (e.g. `Vec<Rc<str>>::drop` inlining into a caller and exposing
+        // `std::rc::mires_rc_drop`).
+        if !self.rc_candidates.is_empty() {
+            let discovered_rc_tys: BTreeSet<TypeId> = self.rc_candidates.keys().copied().collect();
+            let mut extra_drops: Vec<(JsName, Option<RcStdOpSpec>, Option<TypeId>)> = Vec::new();
+            for (name, item) in self.table {
+                if self.supported_rc_items.contains_key(name)
+                    || self.existing_bodies.contains_key(name)
+                    || self.existing_ssa_bodies.contains_key(name)
+                {
+                    continue;
+                }
+                let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns())
+                else {
+                    continue;
+                };
+                let Some(sig) = body_ref.fn_signature() else {
+                    continue;
+                };
+                if sig.abi.spread.is_some() {
+                    continue;
+                }
+                match body_ref.semantic() {
+                    Some(BodySemantic::Standard(
+                        op @ (StandardOperation::RcDrop | StandardOperation::NativeRcDrop),
+                    )) => {
+                        if let Some(RcCellStdOp::Rc(spec)) = classify_rc_cell_std_op(op) {
+                            if let Some(&arg0) = sig.arguments.first() {
+                                let rc_ty = deref_unpeeled(&interns.types, arg0);
+                                if discovered_rc_tys.contains(&rc_ty) {
+                                    extra_drops.push((name.clone(), Some(spec), None));
+                                }
+                            }
+                        }
+                    }
+                    Some(BodySemantic::DropGlue { ty, .. }) if discovered_rc_tys.contains(&ty) => {
+                        extra_drops.push((name.clone(), None, Some(ty)));
+                    }
+                    _ => {}
+                }
+            }
+            for (name, spec, drop_ty) in extra_drops {
+                let Some(item) = self.table.get(&name) else {
+                    continue;
+                };
+                let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns())
+                else {
+                    continue;
+                };
+                let Some(sig) = body_ref.fn_signature() else {
+                    continue;
+                };
+                if let Some(spec) = spec {
+                    self.register_rc_std_op(&name, sig, interns, spec);
+                } else if let Some(ty) = drop_ty {
+                    self.register_drop_glue(&name, ty, sig, interns);
+                }
+            }
+        }
     }
 
     /// Recognizes single-block pure forwarding wrappers (such as

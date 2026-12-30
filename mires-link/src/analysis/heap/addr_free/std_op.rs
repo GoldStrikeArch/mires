@@ -624,6 +624,7 @@ pub(crate) const fn host_intrinsic_addr_free_arg_mode(
         H::Undefined
         | H::Null
         | H::StrictEq
+        | H::SameCaptureIdentity
         | H::Add
         | H::BigIntRange
         | H::Erase
@@ -778,7 +779,8 @@ const fn host_intrinsic_value_copies_arg(intrinsic: HostIntrinsic, arg_idx: usiz
         | H::Init
         | H::Once
         | H::ImportChunk
-        | H::NoMemo => false,
+        | H::NoMemo
+        | H::SameCaptureIdentity => false,
     }
 }
 

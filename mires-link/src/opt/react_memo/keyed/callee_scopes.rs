@@ -1432,19 +1432,19 @@ impl<'a> Form1ScopePlanner<'a> {
                     }
                 }
             }
-            let mut bad_move = false;
-            if let Some(sop) = func.blocks[sb].op(so) {
-                sop.kind.for_each_use(|u| {
-                    for &(mb, mo) in &sctx.mut_info.move_locs[u] {
-                        if !self.slice_set.contains(&(mb, mo))
-                            && !(doms.dominates(bi, mb) && (mb != bi || mo > anchor_oi))
-                        {
-                            bad_move = true;
-                        }
-                    }
-                });
-            }
-            if bad_move {
+            if super::super::common::op_sinks_past_move_or_mut(
+                func,
+                doms,
+                sctx.du,
+                &self.slice_set,
+                &self.local_cells,
+                (sb, so),
+                (bi, anchor_oi),
+                &sctx.mut_info.move_locs,
+                &sctx.mut_info.val_mut_locs,
+                &sctx.mut_info.cell_stores,
+                &sctx.mut_info.cell_mut_locs,
+            ) {
                 return None;
             }
         }

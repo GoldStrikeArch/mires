@@ -539,6 +539,9 @@ impl<'a> JsCx<'a> {
                 jsast::AssignTarget::ident(name),
                 value,
             )]),
+            JsPlace::Field { base, name } if name == jsast::PROTO_KEY => {
+                Ok(vec![jsast::expr_stmt(value::define_proto_prop(base, value))])
+            }
             JsPlace::Field { base, name } => Ok(vec![jsast::assign_prop_stmt(base, name, value)]),
             JsPlace::Elem { base, index }
                 if matches!(&index, Expr::Str(k) if k == jsast::PROTO_KEY) =>

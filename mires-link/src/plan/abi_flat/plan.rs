@@ -4935,6 +4935,9 @@ fn evaluate_initial_candidate<'a>(
         Some(BodySemantic::Standard(StandardOperation::SliceSortCmp)) => Some(0usize),
         _ => None,
     };
+    if item_intercepted_standard && slice_sort_allowed_param.is_none() {
+        return InitialCandidate::Decline(BoundaryDecline::NonCallReference);
+    }
     let mut eval_res = if slice_sort_allowed_param.is_some() {
         EvaluatedResult {
             result: None,

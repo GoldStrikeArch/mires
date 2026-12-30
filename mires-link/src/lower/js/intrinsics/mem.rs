@@ -1885,10 +1885,6 @@ impl Intrinsic<'_, '_> {
     /// same slot (`write_via_move`, `StoreThrough`, `SetField`, or `CellStore`) with zero
     /// intervening reads, calls, or aliasing uses of the result, so transferring the JS object
     /// reference directly without `clone_value` is 100% sound.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fail-closed same-block overwrite and replaceable-slot verifier for read_via_copy clone elision"
-    )]
     fn can_elide_overwritten_read_via_copy(
         &self,
         pointee: TypeId,
@@ -2016,31 +2012,10 @@ impl Intrinsic<'_, '_> {
                             value::kind(table, parent_peeled),
                             Some(TypeKind::Array { .. } | TypeKind::Slice(_))
                         ),
-                        Proj::Field { .. } => match value::kind(table, parent_peeled) {
-                            Some(
-                                TypeKind::Tuple(_)
-                                | TypeKind::Adt {
-                                    kind: AdtKind::Struct { .. },
-                                    ..
-                                },
-                            ) => true,
-                            Some(TypeKind::Adt {
-                                kind: AdtKind::Enum { .. },
-                                ..
-                            }) => matches!(
-                                table.enum_repr(parent_peeled),
-                                Some(
-                                    EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag {
-                                        fieldless: false,
-                                    }) | EnumRepr::Specialized(
-                                        mires_object::jir::types::SpecializedEnumRepr::IntTag {
-                                            fieldless: false,
-                                        }
-                                    )
-                                )
-                            ),
-                            _ => false,
-                        },
+                        // `write_via_move` on a named/tuple field routes through
+                        // `write_indirect(SlotKey::Field)` -> `__rt._put`, which overwrites the
+                        // existing object in place rather than rebinding `base.field = v`.
+                        Proj::Field { .. } => false,
                         _ => false,
                     }
                 }

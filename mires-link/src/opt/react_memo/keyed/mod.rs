@@ -272,6 +272,7 @@ struct FuncMutInfo {
     cell_uses: IndexVec<CellId, Vec<(RBlockId, usize)>>,
     cell_drop_locs: IndexVec<CellId, Vec<(RBlockId, usize, bool)>>,
     cell_mutated_in_place: IndexVec<CellId, bool>,
+    cell_mut_locs: IndexVec<CellId, Vec<(RBlockId, usize)>>,
     val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>>,
     mutable_box: MutableBoxAnalysis,

@@ -277,6 +277,7 @@ fn run_with_options_impl(
                     rsc_client_specifiers,
                     rsc_local_dirs,
                 },
+                Some(&profile_session),
             );
             let _write_scope = crate::profile::scope("link.write_out");
             if let Err(err) = fs::write(path, program.as_bytes()) {
@@ -302,6 +303,7 @@ fn run_with_options_impl(
                     rsc_client_specifiers,
                     rsc_local_dirs,
                 },
+                Some(&profile_session),
             );
             print!("{program}");
             if should_skip_cli_exit_cleanup(&dcx, caches) {
@@ -335,6 +337,10 @@ enum LinkInputs {
     },
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal emit forwarding LinkRunOptions and explicit per-link LinkProfileSession"
+)]
 fn emit(
     dcx: &Sink,
     opts: &Opts,
@@ -343,6 +349,7 @@ fn emit(
     path: Option<&Path>,
     crate_name: &str,
     run_opts: LinkRunOptions<'_>,
+    profile_session: Option<&crate::profile::LinkProfileSession>,
 ) -> String {
     resolve_with_inputs(
         dcx,
@@ -358,6 +365,7 @@ fn emit(
             rsc_split: run_opts.rsc_split,
             rsc_client_specifiers: run_opts.rsc_client_specifiers,
             rsc_local_dirs: run_opts.rsc_local_dirs,
+            profile_session,
         },
     )
 }
@@ -2658,7 +2666,13 @@ fn ordered_items<'a>(
 }
 
 impl FinalizedProgram<'_> {
-    fn emit(self, dcx: &Sink, sources: &BTreeMap<String, String>, label: &str) -> String {
+    fn emit(
+        self,
+        dcx: &Sink,
+        sources: &BTreeMap<String, String>,
+        label: &str,
+        profile_session: Option<&crate::profile::LinkProfileSession>,
+    ) -> String {
         let Self {
             table,
             opts,
@@ -2793,6 +2807,8 @@ impl FinalizedProgram<'_> {
                     (opts.optimization_report(), &report_table)
                 {
                     let parents = materialize_parents(&reachable, &parent_idx);
+                    let cost_profile_json =
+                        profile_session.and_then(crate::profile::LinkProfileSession::snapshot_json);
                     crate::report::write(&crate::report::ReportInput {
                         dcx,
                         opts: &opts,
@@ -2806,6 +2822,7 @@ impl FinalizedProgram<'_> {
                         parents: &parents,
                         dedup: &dedup,
                         lane: Some(&lane_run),
+                        cost_profile_json: cost_profile_json.as_deref(),
                         pruned_dropped_items,
                         pruned_dropped_bytes,
                     });
@@ -2883,6 +2900,7 @@ fn resolve(
             rsc_split: crate::env::RscSplitMode::Off,
             rsc_client_specifiers: &empty_specs,
             rsc_local_dirs: &[],
+            profile_session: None,
         },
     )
 }
@@ -2974,6 +2992,7 @@ fn resolve_with_rsc_mode_and_specs(
             rsc_split,
             rsc_client_specifiers,
             rsc_local_dirs,
+            profile_session: None,
         },
     )
 }
@@ -2987,6 +3006,7 @@ struct ResolveTarget<'a> {
     rsc_split: crate::env::RscSplitMode,
     rsc_client_specifiers: &'a BTreeSet<String>,
     rsc_local_dirs: &'a [PathBuf],
+    profile_session: Option<&'a crate::profile::LinkProfileSession>,
 }
 
 /// Whether partitioned ThinLTO linking is active for `opts`, honoring `MIRES_THIN_LTO=on|off`
@@ -3013,11 +3033,12 @@ fn resolve_with_inputs(
     }) else {
         return String::new();
     };
+    let profile_session = target.profile_session;
     deduped
         .select_lane(dcx)
         .run(dcx)
         .finalize(dcx, target.label)
-        .emit(dcx, sources, target.label)
+        .emit(dcx, sources, target.label, profile_session)
 }
 
 fn write_sidecar_reports(

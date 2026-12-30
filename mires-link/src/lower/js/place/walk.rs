@@ -623,6 +623,13 @@ impl<'a> JsCx<'a> {
                             signed,
                         }) => SlotAccess::DirectByte { signed: *signed },
                         _ if indirect => SlotAccess::IndirectAggregate,
+                        _ if self.utf16_str_enabled()
+                            && crate::analysis::utf16_str::is_u16_ty(table, pointee)
+                            && !self.ptr_world_of_expr(&value).is_world2_linear()
+                            && !self.ptr_world_of_expr(&value).needs_w2_guard() =>
+                        {
+                            SlotAccess::DirectU16
+                        }
                         _ => SlotAccess::DirectScalar(pointee),
                     }
                 } else if indirect {

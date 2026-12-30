@@ -280,6 +280,7 @@ impl ByteViewHazard {
     pub(crate) const SCALAR_BYTE_VIEWS: u8 = 1 << 1;
     pub(crate) const RAW_ALLOC_CANDIDATE: u8 = 1 << 2;
     pub(crate) const HAS_CATCH_UNWIND_CHECKS: u8 = 1 << 3;
+    pub(crate) const BYTE_UNSCALE_CAST: u8 = 1 << 4;
 
     #[inline]
     pub(crate) const fn new() -> Self {
@@ -325,6 +326,11 @@ impl ByteViewHazard {
     }
 
     #[inline]
+    pub(crate) const fn byte_unscale_cast(self) -> bool {
+        self.has(Self::BYTE_UNSCALE_CAST)
+    }
+
+    #[inline]
     pub(crate) fn merge(&mut self, other: Self) {
         self.bits |= other.bits;
     }
@@ -333,13 +339,14 @@ impl ByteViewHazard {
         match kind {
             CastHazardKind::RawByteDeref => self.set(Self::RAW_BYTE_DEREFS),
             CastHazardKind::ScalarByteView => self.set(Self::SCALAR_BYTE_VIEWS),
+            CastHazardKind::ByteUnscaleCast => self.set(Self::BYTE_UNSCALE_CAST),
         }
     }
 
     pub(crate) fn into_plan(self) -> ByteViewPlan {
         if self.raw_byte_derefs() || self.raw_alloc_candidate() {
             ByteViewPlan::RawByteDerefs
-        } else if self.scalar_byte_views() {
+        } else if self.scalar_byte_views() || self.byte_unscale_cast() {
             ByteViewPlan::DirectInline
         } else {
             ByteViewPlan::ProxyFreeElideScalar
@@ -386,6 +393,7 @@ pub(crate) fn collect_unsize_vtable_keys(
 pub(super) enum CastHazardKind {
     RawByteDeref,
     ScalarByteView,
+    ByteUnscaleCast,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -3691,12 +3691,24 @@ fn repr_body_str_adts(item: &LinkItem) -> Vec<TypeId> {
         return out;
     };
     for &t in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
-        let mut p = ci.types.peeled(t);
-        if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
-            ci.types.get(p).map(|d| &d.kind)
+        // Peel outer `&`/`*` without peeling transparent newtype wrappers first so newtype-erased
+        // `Rc<str>` / `Arc<str>` still resolves as its nominal `TypeKind::Adt` rather than its
+        // underlying `RawPointer` to `RcInner<str>`.
+        let unpeeled_inner = match ci.types.get(ci.types.peeled(t)).map(|d| &d.kind) {
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                *pointee
+            }
+            _ => t,
+        };
+        let p = if ci
+            .types
+            .get(unpeeled_inner)
+            .is_some_and(|d| matches!(d.kind, TypeKind::Adt { .. }))
         {
-            p = ci.types.peeled(*pointee);
-        }
+            unpeeled_inner
+        } else {
+            ci.types.peeled(unpeeled_inner)
+        };
         if ty_carries_js_str(&ci.types, p)
             && !is_owned_string(&ci.types, p)
             && ci

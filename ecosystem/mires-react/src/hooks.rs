@@ -742,33 +742,6 @@ fn make_subscribe_js_fn<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'st
 
 #[cfg(mires)]
 #[inline(always)]
-fn same_boxed_subscriber_val(prev_box: JsValue, next_val: JsValue) -> bool {
-    let cmp: JsFn<(JsValue, JsValue), bool> = mires::js_once(|| {
-        mires::js!(
-            r#"(() => (prevBox, nextVal) => {
-  if (!prevBox || typeof prevBox.$b !== "number" || prevBox.$b === -2) {
-    return false;
-  }
-  const a = prevBox.$v;
-  if (Object.is(a, nextVal)) return true;
-  if (Array.isArray(a) && Array.isArray(nextVal)) {
-    const n = a.length;
-    if (n !== nextVal.length) return false;
-    for (let i = 0; i < n; i++) {
-      if (!Object.is(a[i], nextVal[i])) return false;
-    }
-    return true;
-  }
-  return false;
-})()"#
-        )
-        .read()
-    });
-    cmp.call2(prev_box, next_val)
-}
-
-#[cfg(mires)]
-#[inline(always)]
 fn use_cached_capturing_subscribe_js<
     Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static,
 >(
@@ -776,18 +749,19 @@ fn use_cached_capturing_subscribe_js<
 ) -> JsValue {
     let ref_obj = react_use_ref(JsValue::null());
     let prev = mires::js_prop_get(ref_obj, "current");
-    let raw_next = mires::opaque_into_js(subscribe);
     if !prev.is_null() && !prev.is_undefined() {
         let prev_box_val = mires::js_slot_get(prev, 0);
-        if same_boxed_subscriber_val(prev_box_val, raw_next) {
-            drop(core::mem::ManuallyDrop::into_inner(
-                mires::opaque_from_js::<Sub>(raw_next),
-            ));
-            return mires::js_slot_get(prev, 1);
+        if prev_box_val.is_object() {
+            let prev_box = HostBox::<Sub>::from_value_unchecked(prev_box_val);
+            if matches!(
+                prev_box
+                    .try_with_ref(|prev_sub| mires::same_capture_identity(prev_sub, &subscribe)),
+                Ok(true)
+            ) {
+                return mires::js_slot_get(prev, 1);
+            }
         }
     }
-    let subscribe: Sub =
-        core::mem::ManuallyDrop::into_inner(mires::opaque_from_js::<Sub>(raw_next));
     let next_box = HostBox::new(subscribe);
     let sub_box = next_box.clone();
     let js_fn = JsFn::new(move |on_store_change: JsValue| -> JsValue {
@@ -819,10 +793,11 @@ fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static
         use_stable_js_fn(move || make_subscribe_js_fn(subscribe))
     } else {
         // Capturing closures (and `fn` pointers) reuse their cached JS subscriber wrapper only
-        // when every captured upvar is identical by strict `Object.is` (avoiding property probes
-        // or duck-typing on arbitrary host objects and `Proxy` instances), and allocate a fresh
-        // JS wrapper whenever any captured value changes so React unsubscribes and re-subscribes
-        // cleanly.
+        // when every captured upvar matches via type-directed identity (`Object.is` for host
+        // handles and scalars with zero property probes or `Proxy` traps, and allocation identity
+        // for statically typed `Rc`/`Arc` captures across both dev and release builds), and
+        // allocate a fresh JS wrapper whenever any captured value changes so React unsubscribes
+        // and re-subscribes cleanly.
         #[cfg(mires)]
         {
             use_cached_capturing_subscribe_js(subscribe)
@@ -839,10 +814,10 @@ fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static
 /// Non-capturing `subscribe` closures and function items (`size_of::<Sub>() == 0`) reuse a single
 /// ref-cached JS wrapper across renders to avoid unsubscribe/resubscribe churn on global stores.
 /// Capturing `subscribe` closures (and function pointers) compare captured upvars shallowly in
-/// `O(1)` (`Object.is`, pointer/Rc identity, and native strings) against the previous render,
-/// reusing the cached JS wrapper when captures are unchanged (e.g. a stable `Rc<Store>` handle)
-/// and allocating a fresh JS wrapper whenever any capture changes (e.g. a switched room or key)
-/// so React unsubscribes and re-subscribes cleanly.
+/// `O(1)` (`Object.is` on host handles and scalars, plus `Rc`/`Arc` allocation identity) against
+/// the previous render, reusing the cached JS wrapper when captures are unchanged (e.g. a stable
+/// `Rc<Store>` handle) and allocating a fresh JS wrapper whenever any capture changes (e.g. a
+/// switched room or key) so React unsubscribes and re-subscribes cleanly.
 ///
 /// Snapshot getters update synchronously during render before React reads the snapshot; returned
 /// values are compared by `PartialEq` and cached by handle identity so React's `Object.is` check

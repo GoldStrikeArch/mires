@@ -968,25 +968,33 @@ impl<'a> KeyedSitePlanner<'a> {
         let doms = &self.cfg.doms;
         let bi = self.site.block;
         let anchor_oi = self.site.op_idx;
-        for &(sb, so) in &self.slice_set {
+        let mut all_sunk = self.slice_set.clone();
+        for sr in &self.sunk_regions {
+            for &bb in &sr.body_blocks {
+                let blk = &self.func.blocks[bb];
+                let max_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
+                for oi in 0..max_oi {
+                    all_sunk.insert((bb, oi));
+                }
+            }
+        }
+        for &(sb, so) in &all_sunk {
             if (sb, so) == (bi, anchor_oi) {
                 continue;
             }
-            let mut bad_move = false;
-            if let Some(sop) = self.func.blocks[sb].op(so) {
-                sop.kind.for_each_use(|u| {
-                    for &(mb, mo) in &self.mut_info.move_locs[u] {
-                        if !self.slice_set.contains(&(mb, mo)) {
-                            let strictly_after =
-                                doms.dominates(bi, mb) && (mb != bi || mo > anchor_oi);
-                            if !strictly_after {
-                                bad_move = true;
-                            }
-                        }
-                    }
-                });
-            }
-            if bad_move {
+            if super::super::common::op_sinks_past_move_or_mut(
+                self.func,
+                doms,
+                self.du,
+                &all_sunk,
+                &self.local_cells_in_slice,
+                (sb, so),
+                (bi, anchor_oi),
+                &self.mut_info.move_locs,
+                &self.mut_info.val_mut_locs,
+                &self.mut_info.cell_stores,
+                &self.mut_info.cell_mut_locs,
+            ) {
                 return Err("safety-sunk-past-move");
             }
         }

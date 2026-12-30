@@ -2726,6 +2726,8 @@ iso_specs=(
 	"iso_dyn_two|BdTwo|h0/2,h1/2,h2/22,h3/32"
 	"iso_dyn_form|BdForm|h0/false,false,h1/false,false,h2/true,false,h3/true,true"
 	"iso_dyn_rules|BdRules|h0/,h1/,h2/a big,h3/a big"
+	"iso_list_reorder|Scores|30,10,20,,20,10,30,,30,10,20,,20,10,30,"
+	"iso_value_read_too_late|TodoFooter|t1|t2|t3|t4|add|2 left,t1|t2|t3|t4|t5|add|2 left,t1|t2|t3|t4|t5|t6|add|2 left,t1|t2|t3|t4|t5|t6|t7|add|2 left"
 )
 
 for spec in "${iso_specs[@]}"; do
@@ -2967,6 +2969,75 @@ pub fn BdRules() -> Element {
 }
 EOF
 			;;
+		iso_list_reorder)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+#[component(export)]
+pub fn Scores() -> Element {
+    let (flipped, set_flipped) = use_state(|| false);
+    let (items, _) = use_state(|| vec![30_u32, 10, 20]);
+    let mut lis: Vec<Element> = Vec::new();
+    for s in items.get() {
+        lis.push(rsx! { <li key={s}>{s}","</li> });
+    }
+    if flipped.get() {
+        lis.reverse();
+    }
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set_flipped.update(|v| !v)}>"flip"</button>
+            <ol>{lis}</ol>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_value_read_too_late)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+#[derive(Clone, PartialEq)]
+pub struct Todo {
+    id: u32,
+    title: String,
+    done: bool,
+}
+#[component(export)]
+pub fn TodoFooter() -> Element {
+    let (todos, set) = use_state(|| {
+        (1..5_u32)
+            .map(|i| Todo {
+                id: i,
+                title: format!("t{i}|"),
+                done: i % 2 == 0,
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut list = todos.get();
+    let mut rows: Vec<Element> = list
+        .iter()
+        .map(|t| rsx! { <li key={t.id}>{t.title.clone()}</li> })
+        .collect();
+    list.retain(|t| !t.done);
+    rows.push(rsx! { <li key="add">"add|"</li> });
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|v| {
+                let mut v = v.clone();
+                let i = v.len() as u32 + 1;
+                v.push(Todo { id: i, title: format!("t{i}|"), done: true });
+                v
+            })}>"+"</button>
+            <div>
+                <ul>{rows}</ul>
+                <p>{list.len() as u32}" left"</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
 	esac
 	for profile in dev release-fast release-speed release-size; do
 		"$cargo_mires" build \
@@ -3062,6 +3133,17 @@ const ISO_CASES = [
   ["iso_dyn_two", "BdTwo", ["h0/2", "h1/2", "h2/22", "h3/32"]],
   ["iso_dyn_form", "BdForm", ["h0/false,false", "h1/false,false", "h2/true,false", "h3/true,true"]],
   ["iso_dyn_rules", "BdRules", ["h0/", "h1/", "h2/a big", "h3/a big"]],
+  ["iso_list_reorder", "Scores", ["30,10,20,", "20,10,30,", "30,10,20,", "20,10,30,"]],
+  [
+    "iso_value_read_too_late",
+    "TodoFooter",
+    [
+      "t1|t2|t3|t4|add|2 left",
+      "t1|t2|t3|t4|t5|add|2 left",
+      "t1|t2|t3|t4|t5|t6|add|2 left",
+      "t1|t2|t3|t4|t5|t6|t7|add|2 left",
+    ],
+  ],
 ];
 
 for (const [isoName, compName, expected] of ISO_CASES) {
@@ -3084,6 +3166,222 @@ for (const [isoName, compName, expected] of ISO_CASES) {
   }
 }
 console.log("ISOLATED_PARITY_OK");
+EOF
+
+echo "==> Building isolated use_sync_external_store capture-identity crate across all 4 profiles"
+sync_id_dir="$tmp/iso_sync_store_identity"
+mkdir -p "$sync_id_dir/src"
+cat >"$sync_id_dir/Cargo.toml" <<EOF
+[package]
+name = "iso_sync_store_identity"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+EOF
+cp "$root/Cargo.lock" "$sync_id_dir/Cargo.lock"
+cat >"$sync_id_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use std::rc::Rc;
+use mires::{js_export, JsFn, JsValue};
+use mires_react::{use_state, use_sync_external_store, Callback};
+
+fn listen(key: JsValue, notify: Callback<()>) -> Option<Box<dyn FnOnce()>> {
+    let sub: JsFn<(JsValue, JsValue), JsValue> = mires::js!(globalThis.__miresSyncListen).read();
+    let cb: JsFn<(), ()> = JsFn::new(move || notify.emit(()));
+    let unsub: JsFn<(), ()> = sub.call2(key, cb.as_value()).read();
+    Some(Box::new(move || unsub.call0()))
+}
+
+fn read(key: JsValue) -> i32 {
+    let f: JsFn<(JsValue,), i32> = mires::js!(globalThis.__miresSyncRead).read();
+    f.call1(key)
+}
+
+#[js_export]
+pub fn direct(key: JsValue) -> i32 {
+    use_sync_external_store(
+        move |notify| listen(key, notify),
+        move || read(key),
+        None::<fn() -> i32>,
+    )
+    .get()
+}
+
+#[js_export]
+pub fn stable_rc(key: JsValue) -> i32 {
+    let (state, _) = use_state(move || Rc::new(key));
+    let shared = state.get();
+    let key = *shared;
+    use_sync_external_store(
+        move |notify| listen(*shared, notify),
+        move || read(key),
+        None::<fn() -> i32>,
+    )
+    .get()
+}
+
+#[js_export]
+pub fn stable_string() -> i32 {
+    let sub = String::from("room");
+    use_sync_external_store(
+        move |notify| listen(JsValue::erase(sub.as_str()), notify),
+        || read(JsValue::erase("room")),
+        None::<fn() -> i32>,
+    )
+    .get()
+}
+EOF
+
+for profile in dev release-fast release-speed release-size; do
+	"$cargo_mires" build \
+		--manifest-path "$sync_id_dir/Cargo.toml" \
+		--profile "$profile" \
+		--message-format json \
+		--out-dir "$sync_id_dir/out-$profile" \
+		--target-dir "$target_dir" \
+		--mires-root "$root" >"$sync_id_dir/report-$profile.json"
+done
+
+TMP_DIR="$tmp" HARNESS_DIR="$harness_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import moduleApi from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const tmpDir = process.env.TMP_DIR;
+const harnessDir = process.env.HARNESS_DIR;
+moduleApi.register(pathToFileURL(path.join(harnessDir, "loader.mjs")).href, { data: { harnessDir } });
+const { __withInstance, __flushEffects } = await import(pathToFileURL(path.join(harnessDir, "react.mjs")).href);
+
+function mountHook(renderFn) {
+  let latest = null;
+  let dirty = false;
+  let active = false;
+  const inst = {
+    hooks: [],
+    cleanups: [],
+    unmounted: false,
+    onUpdate() {
+      if (active) dirty = true;
+      else render();
+    },
+  };
+  function render() {
+    active = true;
+    try {
+      let passes = 0;
+      do {
+        dirty = false;
+        latest = __withInstance(inst, renderFn);
+        __flushEffects();
+        passes += 1;
+        if (passes > 16) throw new Error("exceeded 16 rerender passes");
+      } while (dirty);
+    } finally {
+      active = false;
+    }
+    return latest;
+  }
+  return {
+    render,
+    unmount() {
+      inst.unmounted = true;
+      for (const fn of inst.cleanups) fn();
+      inst.cleanups.length = 0;
+    },
+    get value() { return latest; },
+  };
+}
+
+for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) {
+  const report = JSON.parse(fs.readFileSync(path.join(tmpDir, "iso_sync_store_identity", `report-${profile}.json`), "utf8"));
+  const mod = await import(`${pathToFileURL(report.program).href}?syncid=${profile}`);
+
+  // 1. Connect-notify store with stable Rc capture: must attach ONCE (not loop/resubscribe).
+  {
+    const key = {};
+    let attaches = 0;
+    let detaches = 0;
+    let value = 0;
+    globalThis.__miresSyncRead = () => value;
+    globalThis.__miresSyncListen = (k, notify) => {
+      assert.equal(k, key, `${profile}: connect-notify store identity changed`);
+      if (++attaches <= 4) {
+        value += 1;
+        notify();
+      }
+      return () => { detaches += 1; };
+    };
+    const m = mountHook(() => mod.stableRc(key));
+    m.render();
+    assert.equal(m.value, 1, `${profile}: stableRc connect-notify rendered value`);
+    assert.equal(attaches, 1, `${profile}: stableRc connect-notify must attach once`);
+    m.unmount();
+    assert.equal(detaches, 1, `${profile}: stableRc connect-notify detach count`);
+  }
+
+  // 2. Stable JsValue, stable Rc, stable String, distinct Arrays, and distinct Proxy arrays (0 traps).
+  const check = (label, hook, first, last) => {
+    let attaches = 0;
+    let detaches = 0;
+    let traps = 0;
+    const listeners = new Map();
+    const values = new Map();
+    globalThis.__miresSyncListen = (k, f) => {
+      attaches += 1;
+      listeners.set(k, f);
+      return () => {
+        detaches += 1;
+        listeners.delete(k);
+      };
+    };
+    globalThis.__miresSyncRead = (k) => values.get(k) || 0;
+    const makeProxy = () =>
+      new Proxy([], {
+        ownKeys(target) { traps += 1; return Reflect.ownKeys(target); },
+        get(target, k) { traps += 1; return Reflect.get(target, k); },
+        getPrototypeOf(target) { traps += 1; return Reflect.getPrototypeOf(target); },
+      });
+    const firstKey = first === "__PROXY__" ? makeProxy() : first;
+    const lastKey = last === "__PROXY__" ? makeProxy() : last;
+    let key = firstKey;
+    const m = mountHook(() => hook(key));
+    for (let i = 0; i < 3; i += 1) m.render();
+    const stableAttaches = attaches;
+    key = lastKey;
+    m.render();
+    values.set(lastKey, 9);
+    listeners.get(lastKey)?.();
+    assert.equal(m.value, 9, `${profile} [${label}]: updated snapshot`);
+    assert.equal(listeners.has(lastKey), true, `${profile} [${label}]: subscribed to last key`);
+    if (firstKey !== lastKey) {
+      assert.equal(listeners.has(firstKey), false, `${profile} [${label}]: unsubscribed from first key`);
+    } else {
+      assert.equal(stableAttaches, 1, `${profile} [${label}]: unchanged key must keep 1 subscription`);
+      assert.equal(attaches, 1, `${profile} [${label}]: total attaches must stay 1`);
+    }
+    assert.equal(traps, 0, `${profile} [${label}]: capture equality must not invoke Proxy traps`);
+    m.unmount();
+    assert.equal(attaches, detaches, `${profile} [${label}]: attaches === detaches`);
+    assert.equal(listeners.size, 0, `${profile} [${label}]: no leaked listeners`);
+  };
+
+  const k1 = {};
+  check("stable JsValue", mod.direct, k1, k1);
+  const k2 = {};
+  check("stable Rc", mod.stableRc, k2, k2);
+  check("stable String", () => mod.stableString(), "room", "room");
+  check("distinct arrays", mod.direct, [1, 2], [1, 2]);
+  check("distinct proxy arrays", mod.direct, "__PROXY__", "__PROXY__");
+}
+console.log("SYNC_STORE_IDENTITY_PARITY_OK");
 EOF
 
 echo "==> Building compiled SSR nested use_id() bailout crate across all 4 profiles"

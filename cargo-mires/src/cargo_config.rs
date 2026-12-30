@@ -582,6 +582,182 @@ pub(crate) fn parse_workspace_manifest_toml(toml_text: &str) -> Option<ParsedWor
     })
 }
 
+/// Minimal package/lib metadata extracted fail-closed from a `Cargo.toml` manifest for
+/// `--bin` leaf-replay dependency stamping.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ParsedPackageManifestSummary {
+    pub(crate) saw_package: bool,
+    pub(crate) package_name: Option<String>,
+    pub(crate) lib_name: Option<String>,
+    pub(crate) explicit_build_script: bool,
+}
+
+/// Fail-closed TOML parser for `[package]` (`name`, `build`) and `[lib]` (`name`) in `Cargo.toml`,
+/// supporting quoted keys (`"name" = "domain"`, `'name' = 'domain'`), quoted/spaced headers,
+/// dotted keys (`lib."name" = "domain"`), inline tables (`lib = { "name" = "domain" }`), and
+/// multiline strings.
+pub(crate) fn parse_package_manifest_summary_toml(
+    toml_text: &str,
+) -> Option<ParsedPackageManifestSummary> {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Section {
+        Root,
+        Package,
+        Lib,
+        Other,
+    }
+
+    let mut scanner = TomlScanner::new(toml_text);
+    let mut section = Section::Root;
+    let mut out = ParsedPackageManifestSummary::default();
+
+    let parse_table_inline_fields = |scanner: &mut TomlScanner<'_>,
+                                     target_is_package: bool,
+                                     out: &mut ParsedPackageManifestSummary|
+     -> Option<()> {
+        scanner.skip_hws();
+        if scanner.peek() != Some(b'{') {
+            return None;
+        }
+        scanner.pos += 1;
+        loop {
+            scanner.skip_ws_and_comments();
+            if scanner.peek() == Some(b'}') {
+                scanner.pos += 1;
+                return Some(());
+            }
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if scanner.peek() != Some(b'=') {
+                return None;
+            }
+            scanner.pos += 1;
+            scanner.skip_hws();
+            if path.len() == 1 && path[0] == "name" {
+                let s = scanner.parse_string()?;
+                if target_is_package {
+                    out.saw_package = true;
+                    out.package_name = Some(s);
+                } else {
+                    out.lib_name = Some(s);
+                }
+            } else if target_is_package && path.len() == 1 && path[0] == "build" {
+                if scanner.starts_with(b"false") {
+                    scanner.skip_value(0)?;
+                } else {
+                    out.explicit_build_script = true;
+                    scanner.skip_value(0)?;
+                }
+            } else {
+                scanner.skip_value(0)?;
+            }
+            scanner.skip_ws_and_comments();
+            match scanner.peek() {
+                Some(b',') => scanner.pos += 1,
+                Some(b'}') => {
+                    scanner.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    };
+
+    loop {
+        scanner.skip_ws_and_comments();
+        let Some(b) = scanner.peek() else {
+            break;
+        };
+
+        if b == b'[' {
+            let is_array = scanner.starts_with(b"[[");
+            scanner.pos += if is_array { 2 } else { 1 };
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if is_array {
+                if !scanner.starts_with(b"]]") {
+                    return None;
+                }
+                scanner.pos += 2;
+            } else {
+                if scanner.peek() != Some(b']') {
+                    return None;
+                }
+                scanner.pos += 1;
+            }
+            scanner.skip_line_tail()?;
+
+            section = if !is_array && path.len() == 1 && path[0] == "package" {
+                out.saw_package = true;
+                Section::Package
+            } else if !is_array && path.len() == 1 && path[0] == "lib" {
+                Section::Lib
+            } else {
+                Section::Other
+            };
+        } else {
+            let path = scanner.parse_dotted_key()?;
+            scanner.skip_hws();
+            if scanner.peek() != Some(b'=') {
+                return None;
+            }
+            scanner.pos += 1;
+            scanner.skip_hws();
+
+            match section {
+                Section::Package => {
+                    if path.len() == 1 && path[0] == "name" {
+                        out.package_name = Some(scanner.parse_string()?);
+                    } else if path.len() == 1 && path[0] == "build" {
+                        let start = scanner.pos;
+                        scanner.skip_value(0)?;
+                        if scanner.bytes[start..scanner.pos].trim_ascii() != b"false" {
+                            out.explicit_build_script = true;
+                        }
+                    } else {
+                        scanner.skip_value(0)?;
+                    }
+                }
+                Section::Lib => {
+                    if path.len() == 1 && path[0] == "name" {
+                        out.lib_name = Some(scanner.parse_string()?);
+                    } else {
+                        scanner.skip_value(0)?;
+                    }
+                }
+                Section::Root => {
+                    if path.len() == 1 && path[0] == "package" {
+                        out.saw_package = true;
+                        parse_table_inline_fields(&mut scanner, true, &mut out)?;
+                    } else if path.len() == 1 && path[0] == "lib" {
+                        parse_table_inline_fields(&mut scanner, false, &mut out)?;
+                    } else if path.len() == 2 && path[0] == "package" && path[1] == "name" {
+                        out.saw_package = true;
+                        out.package_name = Some(scanner.parse_string()?);
+                    } else if path.len() == 2 && path[0] == "package" && path[1] == "build" {
+                        out.saw_package = true;
+                        let start = scanner.pos;
+                        scanner.skip_value(0)?;
+                        if scanner.bytes[start..scanner.pos].trim_ascii() != b"false" {
+                            out.explicit_build_script = true;
+                        }
+                    } else if path.len() == 2 && path[0] == "lib" && path[1] == "name" {
+                        out.lib_name = Some(scanner.parse_string()?);
+                    } else {
+                        scanner.skip_value(0)?;
+                    }
+                }
+                Section::Other => {
+                    scanner.skip_value(0)?;
+                }
+            }
+            scanner.skip_line_tail()?;
+        }
+    }
+
+    Some(out)
+}
+
 struct TomlScanner<'a> {
     bytes: &'a [u8],
     pos: usize,

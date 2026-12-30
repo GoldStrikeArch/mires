@@ -2719,3 +2719,227 @@ fn metadata_cache_handles_quoted_toml_workspace_members_symlinked_manifest_and_d
         .unwrap()
         .contains("v5-fresh-after-dir-race"));
 }
+
+#[test]
+fn metadata_cache_tracks_src_workspace_member_and_glob_edge_cases() {
+    use crate::metadata::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+    use std::time::{Duration, SystemTime};
+
+    // 1. Workspace member nested inside `src/` (`members = ["src/common"]`) must still track
+    //    auto-target discovery in the root package's `src/bin/`.
+    {
+        let guard = crate::util::TempDirGuard::create_unique(
+            &std::env::temp_dir(),
+            "cargo-mires-meta-src-member",
+        )
+        .unwrap();
+        let ws = guard.path();
+        let common_dir = ws.join("src").join("common");
+        fs::create_dir_all(ws.join("src").join("bin")).unwrap();
+        fs::create_dir_all(common_dir.join("src")).unwrap();
+        let ws_toml = ws.join("Cargo.toml");
+        let common_toml = common_dir.join("Cargo.toml");
+        fs::write(
+            &ws_toml,
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\nresolver = \"2\"\nmembers = [\"src/common\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            &common_toml,
+            "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src").join("lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(common_dir.join("src").join("lib.rs"), "pub fn c() {}\n").unwrap();
+
+        let target_dir = ws.join("target");
+        let make_json = |tag: &str| {
+            serde_json::json!({
+                "packages": [
+                    {
+                        "id": format!("alpha 0.1.0 ({tag})"),
+                        "name": "alpha",
+                        "version": "0.1.0",
+                        "edition": "2021",
+                        "manifest_path": ws_toml,
+                        "targets": [{ "name": "alpha", "kind": ["lib"], "crate_types": ["lib"] }],
+                        "metadata": {}
+                    },
+                    {
+                        "id": format!("common 0.1.0 ({tag})"),
+                        "name": "common",
+                        "version": "0.1.0",
+                        "edition": "2021",
+                        "manifest_path": common_toml,
+                        "targets": [{ "name": "common", "kind": ["lib"], "crate_types": ["lib"] }],
+                        "metadata": {}
+                    }
+                ],
+                "workspace_members": [format!("alpha 0.1.0 ({tag})"), format!("common 0.1.0 ({tag})")],
+                "workspace_default_members": [format!("alpha 0.1.0 ({tag})")],
+                "target_directory": target_dir,
+                "workspace_root": ws
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        let no_env = std::collections::BTreeMap::new();
+        let default_home = guard.path().join("cargo-home");
+        let flags = vec!["--no-deps".to_owned()];
+        let req = MetadataCacheRequest {
+            manifest_path: Some(&ws_toml),
+            target_dir_override: None,
+            flags: &flags,
+            need_dep_graph: false,
+            allow_create_target_dir: true,
+        };
+        let mut calls = 0usize;
+        let t0 = SystemTime::now() + Duration::from_secs(10);
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            t0,
+            || {
+                calls += 1;
+                Ok(make_json("v1"))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        // Creating `src/bin/extra.rs` MUST invalidate even though `src/common` is a workspace member!
+        fs::write(
+            ws.join("src").join("bin").join("extra.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            t0 + Duration::from_secs(5),
+            || {
+                calls += 1;
+                Ok(make_json("v2-extra-bin"))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls, 2,
+            "adding src/bin/extra.rs when src/common is a workspace member must invalidate cache"
+        );
+    }
+
+    // 2. Glob edge cases: caret character class (`crates/[^ab]/sub`), recursive `**` over a plain
+    //    `target/` directory without `CACHEDIR.TAG` (`crates/**/sub` -> `crates/target/b/sub`),
+    //    and leading whitespace in member pattern (` crates/*/sub`).
+    for (label, pattern, rootdir, pending) in [
+        ("caret", "crates/[^ab]/sub", "crates", "b"),
+        ("recursive-target", "crates/**/sub", "crates", "target/b"),
+        ("leading-space", " crates/*/sub", " crates", "b"),
+    ] {
+        let guard = crate::util::TempDirGuard::create_unique(
+            &std::env::temp_dir(),
+            &format!("cargo-mires-meta-glob-{label}"),
+        )
+        .unwrap();
+        let ws = guard.path();
+        let alpha_dir = ws.join(rootdir).join("a").join("sub");
+        let pending_dir = pending
+            .split('/')
+            .fold(ws.join(rootdir), |acc, seg| acc.join(seg));
+        fs::create_dir_all(alpha_dir.join("src")).unwrap();
+        fs::create_dir_all(&pending_dir).unwrap();
+
+        let ws_toml = ws.join("Cargo.toml");
+        let alpha_toml = alpha_dir.join("Cargo.toml");
+        fs::write(
+            &ws_toml,
+            format!("[workspace]\nresolver = \"2\"\nmembers = [\"{pattern}\"]\n"),
+        )
+        .unwrap();
+        fs::write(
+            &alpha_toml,
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(alpha_dir.join("src").join("lib.rs"), "pub fn a() {}\n").unwrap();
+
+        let target_dir = ws.join("target");
+        let make_json = |tag: &str| {
+            serde_json::json!({
+                "packages": [{
+                    "id": format!("alpha 0.1.0 ({tag})"),
+                    "name": "alpha",
+                    "version": "0.1.0",
+                    "edition": "2021",
+                    "manifest_path": alpha_toml,
+                    "targets": [{ "name": "alpha", "kind": ["lib"], "crate_types": ["lib"] }],
+                    "metadata": {}
+                }],
+                "workspace_members": [format!("alpha 0.1.0 ({tag})")],
+                "workspace_default_members": [format!("alpha 0.1.0 ({tag})")],
+                "target_directory": target_dir,
+                "workspace_root": ws
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        let no_env = std::collections::BTreeMap::new();
+        let default_home = guard.path().join("cargo-home");
+        let flags = vec!["--no-deps".to_owned()];
+        let req = MetadataCacheRequest {
+            manifest_path: Some(&ws_toml),
+            target_dir_override: None,
+            flags: &flags,
+            need_dep_graph: false,
+            allow_create_target_dir: true,
+        };
+        let mut calls = 0usize;
+        let t0 = SystemTime::now() + Duration::from_secs(10);
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            t0,
+            || {
+                calls += 1;
+                Ok(make_json("v1"))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1, "{label}: initial populate");
+
+        let beta_dir = pending_dir.join("sub");
+        fs::create_dir_all(beta_dir.join("src")).unwrap();
+        fs::write(
+            beta_dir.join("Cargo.toml"),
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(beta_dir.join("src").join("lib.rs"), "pub fn b() {}\n").unwrap();
+
+        let _ = load_or_run_cargo_metadata_with(
+            &req,
+            Some(ws),
+            &no_env,
+            Some(&default_home),
+            t0 + Duration::from_secs(5),
+            || {
+                calls += 1;
+                Ok(make_json("v2-beta"))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls, 2,
+            "{label}: adding new workspace member matching `{pattern}` must invalidate cache"
+        );
+    }
+}

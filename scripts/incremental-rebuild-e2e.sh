@@ -456,6 +456,78 @@ if [ "$val_own2" != "64" ]; then
 fi
 echo "  PASS [ownlib]: default --bin rebuild picks up src/lib.rs edits ($val_own1 -> $val_own2)"
 
+echo "==> Checking opt-in leaf-replay invalidation for quoted [lib] \"name\" with env! and include_bytes!"
+quoted_lib_proj="$tmp/proj-quoted-lib"
+mkdir -p "$quoted_lib_proj/src"
+cp "$root/Cargo.lock" "$quoted_lib_proj/Cargo.lock"
+cat >"$quoted_lib_proj/Cargo.toml" <<EOF
+[package]
+name = "qalpha"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+"name" = "domain"
+
+[dependencies]
+mires = { path = "$root/mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+EOF
+cat >"$quoted_lib_proj/src/main.rs" <<'EOF'
+#[mires::js_export(name = "run_check")]
+pub fn run_check(bias: u32) -> u32 {
+    bias.wrapping_add(domain::get_val())
+}
+fn main() {
+    let _ = domain::get_val();
+}
+EOF
+cat >"$quoted_lib_proj/src/lib.rs" <<'EOF'
+pub fn get_val() -> u32 {
+    u32::from(env!("QALPHA_N").as_bytes()[0] - b'0') * 10
+        + u32::from(include_bytes!("../n.txt")[0] - b'0')
+}
+EOF
+printf '1\n' >"$quoted_lib_proj/n.txt"
+t_qlib="$tmp/target-qlib"
+run_qlib_build() {
+	local out_dir="$1"
+	local env_n="$2"
+	local use_leaf="$3"
+	rm -rf "$out_dir"
+	(
+		cd "$quoted_lib_proj"
+		if [ "$use_leaf" = "1" ]; then
+			MIRES_DAEMON_DISABLE=1 MIRES_LEAF_FASTPATH=1 QALPHA_N="$env_n" "$cargo_mires" build \
+				--manifest-path "$quoted_lib_proj/Cargo.toml" --bin qalpha \
+				--profile dev --mires-root "$root" \
+				--target-dir "$t_qlib" --out-dir "$out_dir" >/dev/null
+		else
+			MIRES_DAEMON_DISABLE=1 MIRES_NO_LEAF_FASTPATH=1 QALPHA_N="$env_n" "$cargo_mires" build \
+				--manifest-path "$quoted_lib_proj/Cargo.toml" --bin qalpha \
+				--profile dev --mires-root "$root" \
+				--target-dir "$t_qlib" --out-dir "$out_dir" >/dev/null
+		fi
+	)
+	run_js_check "$out_dir/qalpha.mjs"
+}
+val_q1=$(run_qlib_build "$tmp/out-qlib-1" 1 1)
+val_q1b=$(run_qlib_build "$tmp/out-qlib-1b" 1 1)
+val_q2=$(run_qlib_build "$tmp/out-qlib-2" 2 1)
+printf '2\n' >"$quoted_lib_proj/n.txt"
+val_q3=$(run_qlib_build "$tmp/out-qlib-3" 2 1)
+val_q3_clean=$(run_qlib_build "$tmp/out-qlib-3-clean" 2 0)
+# bias=42: 42+11=53, 42+21=63, 42+22=64
+if [ "$val_q1" != "53" ] || [ "$val_q1b" != "53" ] || [ "$val_q2" != "63" ] || [ "$val_q3" != "64" ] || [ "$val_q3_clean" != "64" ]; then
+	echo "FAIL [quoted-lib leaf-replay]: expected 53/53/63/64/64, got $val_q1/$val_q1b/$val_q2/$val_q3/$val_q3_clean" >&2
+	exit 1
+fi
+echo "  PASS [quoted-lib leaf-replay]: env! + include_bytes! invalidation ($val_q1 -> $val_q2 -> $val_q3)"
+
 echo "==> Checking default-mode simultaneous different-features builds sharing target dir"
 feat_proj="$tmp/proj-feat"
 mkdir -p "$feat_proj/src"

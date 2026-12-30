@@ -13194,8 +13194,13 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 BTreeSet::new()
             };
             let (count, _) = self.cell_store_counts[ci];
-            if count > 1
-                && !cell_is_mutually_exclusive_init_only(func, &self.reached, CellId(ci as u32))
+            if cell_def.preserve_identity
+                || (count > 1
+                    && !cell_is_mutually_exclusive_init_only(
+                        func,
+                        &self.reached,
+                        CellId(ci as u32),
+                    ))
             {
                 if let Some((_, map_ty)) = map::collection_kind_of(self.types, cell_def.ty) {
                     self.audit.disqualified_maps.insert(map_ty);

@@ -1223,12 +1223,72 @@ impl SlotUseScan {
     }
 }
 
+/// Whether evaluating `expr` allocates a fresh mutable JS container (`[...]`, `{...}`, `new ...`,
+/// arrow closure) or calls arbitrary code. Such an expression must never be duplicated into
+/// multiple slot-deref sites or write targets (doing so turns `[0][0] = x` into a write to a
+/// throwaway array and folds subsequent reads back to `0`).
+fn expr_allocates_fresh(expr: &Expr) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 {
+                return;
+            }
+            match expr {
+                Expr::Array(_)
+                | Expr::Object(_)
+                | Expr::New { .. }
+                | Expr::Arrow(..)
+                | Expr::Call(..)
+                | Expr::Raw(_) => {
+                    self.0 = true;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut f = Finder(false);
+    f.visit_expr(expr);
+    f.0
+}
+
+fn stmts_contain_loop(stmts: &[Stmt]) -> bool {
+    struct LoopFinder(bool);
+    impl Visit for LoopFinder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.0 || matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            if matches!(stmt, Stmt::While(..) | Stmt::LoopForever(_)) {
+                self.0 = true;
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut f = LoopFinder(false);
+    for s in stmts {
+        f.visit_stmt(s);
+        if f.0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Rewrites every `var.$b[var.$o]` read and `var.$b[var.$o] = rhs` / `op= rhs` write target inside
 /// `stmt` / `expr` to `buf[off]`.
 struct SlotDerefRewriter<'a> {
     var: &'a str,
     buf: &'a Expr,
     off: &'a Expr,
+    allow_const_array_fold: bool,
     rewrote: usize,
 }
 
@@ -1245,12 +1305,14 @@ impl VisitMut for SlotDerefRewriter<'_> {
         }
         match expr {
             Expr::Index(obj, idx) if is_slot_deref_parts(obj, idx, self.var) => {
-                if let (Expr::Array(items), Expr::Num(n)) = (self.buf, self.off) {
-                    if *n == 0.0 && items.len() == 1 {
-                        if let Some(sole) = items[0].as_value() {
-                            *expr = sole.clone();
-                            self.rewrote += 1;
-                            return;
+                if self.allow_const_array_fold {
+                    if let (Expr::Array(items), Expr::Num(n)) = (self.buf, self.off) {
+                        if *n == 0.0 && items.len() == 1 {
+                            if let Some(sole) = items[0].as_value() {
+                                *expr = sole.clone();
+                                self.rewrote += 1;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1292,10 +1354,21 @@ impl VisitMut for SlotDerefRewriter<'_> {
 }
 
 fn rewrite_slot_derefs_stmt(stmt: &mut Stmt, var: &str, buf: &Expr, off: &Expr) -> usize {
+    rewrite_slot_derefs_stmt_with(stmt, var, buf, off, false)
+}
+
+fn rewrite_slot_derefs_stmt_with(
+    stmt: &mut Stmt,
+    var: &str,
+    buf: &Expr,
+    off: &Expr,
+    allow_const_array_fold: bool,
+) -> usize {
     let mut rw = SlotDerefRewriter {
         var,
         buf,
         off,
+        allow_const_array_fold,
         rewrote: 0,
     };
     rw.visit_stmt_mut(stmt);
@@ -1303,10 +1376,21 @@ fn rewrite_slot_derefs_stmt(stmt: &mut Stmt, var: &str, buf: &Expr, off: &Expr) 
 }
 
 fn rewrite_slot_derefs_expr(expr: &mut Expr, var: &str, buf: &Expr, off: &Expr) -> usize {
+    rewrite_slot_derefs_expr_with(expr, var, buf, off, false)
+}
+
+fn rewrite_slot_derefs_expr_with(
+    expr: &mut Expr,
+    var: &str,
+    buf: &Expr,
+    off: &Expr,
+    allow_const_array_fold: bool,
+) -> usize {
     let mut rw = SlotDerefRewriter {
         var,
         buf,
         off,
+        allow_const_array_fold,
         rewrote: 0,
     };
     rw.visit_expr_mut(expr);
@@ -3532,7 +3616,26 @@ fn fuse_local_slot_offset_derefs_in_block(
             continue;
         }
 
-        if deps_written || heap_blocked {
+        let buf_allocates_fresh =
+            expr_allocates_fresh(&matched.buf) || expr_allocates_fresh(&matched.base_off);
+        let can_fold_single_const_array_read = total_scan.deref_writes == 0
+            && total_scan.deref_reads == 1
+            && matched.delta.is_none()
+            && !stmts_contain_loop(&block[idx + 1..=last_use])
+            && matches!(
+                (&matched.buf, &matched.base_off),
+                (Expr::Array(items), Expr::Num(n))
+                    if *n == 0.0
+                        && items.len() == 1
+                        && items[0]
+                            .as_value()
+                            .is_some_and(|sole| !expr_allocates_fresh(sole))
+            );
+
+        if deps_written
+            || heap_blocked
+            || (buf_allocates_fresh && !can_fold_single_const_array_read)
+        {
             // Scalar-replacement fallback: snapshot `(buf, total_off)` into local registers
             // `($sb, $so)` right at `block[idx]` and rewrite every `v.$b[v.$o]` in
             // `block[idx + 1 ..= last_use]` to `$sb[$so]`. Sound across arbitrary intervening
@@ -3651,16 +3754,33 @@ fn fuse_local_slot_offset_derefs_in_block(
         let total_off = matched.total_off(inline_delta_init.as_ref(), proven_num_locals);
         let mut rewrote_count = 0usize;
         for stmt in &mut block[idx + 1..last_use] {
-            rewrote_count += rewrite_slot_derefs_stmt(stmt, &v, &matched.buf, &total_off);
+            rewrote_count += rewrite_slot_derefs_stmt_with(
+                stmt,
+                &v,
+                &matched.buf,
+                &total_off,
+                can_fold_single_const_array_read,
+            );
         }
         if killed_at == Some(last_use) {
             if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs)) = &mut block[last_use]
             {
-                rewrote_count += rewrite_slot_derefs_expr(rhs, &v, &matched.buf, &total_off);
+                rewrote_count += rewrite_slot_derefs_expr_with(
+                    rhs,
+                    &v,
+                    &matched.buf,
+                    &total_off,
+                    can_fold_single_const_array_read,
+                );
             }
         } else {
-            rewrote_count +=
-                rewrite_slot_derefs_stmt(&mut block[last_use], &v, &matched.buf, &total_off);
+            rewrote_count += rewrite_slot_derefs_stmt_with(
+                &mut block[last_use],
+                &v,
+                &matched.buf,
+                &total_off,
+                can_fold_single_const_array_read,
+            );
         }
         debug_assert_eq!(rewrote_count, total_scan.total_derefs());
 
@@ -4430,6 +4550,10 @@ fn fuse_post_loop_slot_offset_derefs_in_block(block: &mut [Stmt], ctx: &SlotFuse
                 continue;
             };
             matched.simplify_zero_base_off(zero_off_bases, hoisted_aliases);
+            if expr_allocates_fresh(&matched.buf) || expr_allocates_fresh(&matched.base_off) {
+                idx += 1;
+                continue;
+            }
 
             // No read of `v` or `break` exiting this loop may precede the definition at `idx`.
             if count_ident_reads_stmts(&loop_body[..idx], &v) > 0
@@ -6758,8 +6882,11 @@ pub(in super::super) fn sink_cold_slot_allocs(
                         }) =>
                 {
                     match_plain_2field_slot(rhs).and_then(|(b, o)| {
-                        (!expr_has_side_effect(b) && !expr_has_side_effect(o))
-                            .then(|| (d.clone(), b.clone(), o.clone()))
+                        (!expr_has_side_effect(b)
+                            && !expr_has_side_effect(o)
+                            && !expr_allocates_fresh(b)
+                            && !expr_allocates_fresh(o))
+                        .then(|| (d.clone(), b.clone(), o.clone()))
                     })
                 }
                 _ => None,

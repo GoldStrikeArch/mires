@@ -1820,9 +1820,19 @@ fn commit_rc_candidates(
     final_rc_counted_drop_noop: &BTreeSet<TypeId>,
     outcome: &mut ReprOutcome,
 ) {
-    let mut rc_items_by_ty: BTreeMap<TypeId, Vec<(JsName, &SupportedRcItem)>> = BTreeMap::new();
+    let mut reachable_rc_tys: BTreeSet<TypeId> = BTreeSet::new();
     for name in final_reachable {
         if let Some(info) = discovery.supported_rc_items.get(name) {
+            reachable_rc_tys.insert(info.rc_ty);
+        }
+    }
+    // Once an `rc_ty` commits to `rcfree` or `rc_counted`, commit EVERY discovered
+    // `supported_rc_items` entry for `rc_ty` (not just the `final_reachable` subset) so no hook
+    // or forwarding wrapper exposed later (e.g. via `SpecFromIterNested`/`Map::fold` or Phase O
+    // inlining) can fall through to an unreplaced baseline `RcInner` body.
+    let mut rc_items_by_ty: BTreeMap<TypeId, Vec<(JsName, &SupportedRcItem)>> = BTreeMap::new();
+    for (name, info) in &discovery.supported_rc_items {
+        if reachable_rc_tys.contains(&info.rc_ty) {
             rc_items_by_ty
                 .entry(info.rc_ty)
                 .or_default()

@@ -585,4 +585,210 @@ EOF
 	cd "$consumer_dir"
 	env -u CARGO -u RUSTC node "$consumer_dir/run.mjs"
 )
+
+echo "==> [npm-consumer-e2e] 5/5: Verify --npm selective staging (import.meta.url), symlink dedup, and CJS namespace exports"
+# 5a. Selective --out-dir . staging preserves import.meta.url sibling access and leaves source helpers untouched.
+pkg_url_dir="$tmp/npm_package_url"
+mkdir -p "$pkg_url_dir/src"
+cat >"$pkg_url_dir/Cargo.toml" <<EOF
+[package]
+name = "alpha_url"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+cp "$root/Cargo.lock" "$pkg_url_dir/Cargo.lock"
+cat >"$pkg_url_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires::prelude::*;
+js_bindings! {
+    module = "./helper.mjs";
+    #[js(call = "value")]
+    fn read_helper() -> u32;
+}
+js_bindings! {
+    module = "./shared.mjs";
+    #[js(call = "next")]
+    fn read_shared() -> u32;
+}
+#[js_export]
+pub fn answer() -> u32 {
+    read_helper() * 10 + read_shared()
+}
+EOF
+echo '{"offset":0}' >"$pkg_url_dir/data.json"
+echo '{"name":"alpha_url","version":"0.1.0","type":"module"}' >"$pkg_url_dir/package.json"
+cat >"$pkg_url_dir/shared.mjs" <<'EOF'
+import { readFileSync } from "node:fs";
+export function next() {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8"));
+  return pkg.name === "alpha_url" ? 12 : 15;
+}
+EOF
+echo 'export function value() { return 0; }' >"$pkg_url_dir/helper.mjs"
+for mode in native-overlay staged-overlay separate; do
+	out_rel="."
+	if [ "$mode" = "staged-overlay" ]; then
+		echo 'import cfg from "./data.json"; export function value() { return cfg.offset; }' >"$pkg_url_dir/helper.mjs"
+	elif [ "$mode" = "separate" ]; then
+		out_rel="./dist"
+	fi
+	cp "$pkg_url_dir/helper.mjs" "$pkg_url_dir/helper.backup"
+	(
+		cd "$pkg_url_dir"
+		"$cargo_mires" build \
+			--manifest-path "$pkg_url_dir/Cargo.toml" \
+			--npm \
+			--verify \
+			--out-dir "$out_rel" \
+			--target-dir "$target_dir" \
+			--mires-root "$root" >/dev/null
+		cmp "$pkg_url_dir/helper.backup" "$pkg_url_dir/helper.mjs"
+		got=$(node --input-type=module -e "import { answer } from '$out_rel/alpha_url.mjs'; console.log(answer());")
+		if [ "$got" != "12" ]; then
+			echo "npm-consumer-e2e.sh: npm-package-url ($mode) expected 12, got $got" >&2
+			exit 1
+		fi
+	)
+done
+echo "NPM_PACKAGE_URL_STAGING_OK"
+
+# 5b. Symlinked local module aliases deduplicate to one stateful module instance.
+pkg_alias_dir="$tmp/npm_alias_state"
+mkdir -p "$pkg_alias_dir/src"
+cat >"$pkg_alias_dir/Cargo.toml" <<EOF
+[package]
+name = "alpha_alias"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+cp "$root/Cargo.lock" "$pkg_alias_dir/Cargo.lock"
+cat >"$pkg_alias_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires::prelude::*;
+js_bindings! {
+    module = "./helper.mjs";
+    #[js(call = "value")]
+    fn read_helper() -> u32;
+}
+js_bindings! {
+    module = "./shared.mjs";
+    #[js(call = "next")]
+    fn read_shared() -> u32;
+}
+#[js_export]
+pub fn answer() -> u32 {
+    read_helper() * 10 + read_shared()
+}
+EOF
+echo '{"offset":0}' >"$pkg_alias_dir/data.json"
+echo 'let n = 0; export function inc() { return ++n; }' >"$pkg_alias_dir/state.mjs"
+ln -s state.mjs "$pkg_alias_dir/alias.mjs"
+cat >"$pkg_alias_dir/shared.mjs" <<'EOF'
+import { inc as a } from "./alias.mjs";
+import { inc as b } from "./state.mjs";
+export function next() { return a() * 10 + b(); }
+EOF
+echo 'export function value() { return 0; }' >"$pkg_alias_dir/helper.mjs"
+for mode in native-overlay staged-overlay separate; do
+	out_rel="."
+	if [ "$mode" = "staged-overlay" ]; then
+		echo 'import cfg from "./data.json"; export function value() { return cfg.offset; }' >"$pkg_alias_dir/helper.mjs"
+	elif [ "$mode" = "separate" ]; then
+		out_rel="./dist"
+	fi
+	cp "$pkg_alias_dir/helper.mjs" "$pkg_alias_dir/helper.backup"
+	(
+		cd "$pkg_alias_dir"
+		"$cargo_mires" build \
+			--manifest-path "$pkg_alias_dir/Cargo.toml" \
+			--npm \
+			--verify \
+			--out-dir "$out_rel" \
+			--target-dir "$target_dir" \
+			--mires-root "$root" >/dev/null
+		cmp "$pkg_alias_dir/helper.backup" "$pkg_alias_dir/helper.mjs"
+		got=$(node --input-type=module -e "import { answer } from '$out_rel/alpha_alias.mjs'; console.log(answer());")
+		if [ "$got" != "12" ]; then
+			echo "npm-consumer-e2e.sh: npm-alias-state ($mode) expected 12, got $got" >&2
+			exit 1
+		fi
+	)
+done
+echo "NPM_SYMLINK_ALIAS_DEDUP_OK"
+
+# 5c. CommonJS namespace imports preserve bracket, defineProperty, and require re-exports.
+pkg_cjs_dir="$tmp/npm_cjs_namespace"
+mkdir -p "$pkg_cjs_dir/src"
+cat >"$pkg_cjs_dir/Cargo.toml" <<EOF
+[package]
+name = "alpha_cjs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+cp "$root/Cargo.lock" "$pkg_cjs_dir/Cargo.lock"
+cat >"$pkg_cjs_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires::prelude::*;
+js_bindings! {
+    module = "./helper.mjs";
+    #[js(call = "value")]
+    fn read_value() -> u32;
+}
+#[js_export]
+pub fn answer() -> u32 {
+    read_value()
+}
+EOF
+cat >"$pkg_cjs_dir/helper.mjs" <<'EOF'
+import * as data from "./data.cjs";
+export function value() { return data.known + (data.other ?? 0); }
+EOF
+for variant in dot bracket define reexport; do
+	echo 'exports.known = 10;' >"$pkg_cjs_dir/data.cjs"
+	case "$variant" in
+		dot) echo 'exports.other = 1;' >>"$pkg_cjs_dir/data.cjs" ;;
+		bracket) echo 'exports["other"] = 1;' >>"$pkg_cjs_dir/data.cjs" ;;
+		define) echo 'Object.defineProperty(exports, "other", { value: 1, enumerable: true });' >>"$pkg_cjs_dir/data.cjs" ;;
+		reexport)
+			echo 'module.exports = require("./sub.cjs");' >"$pkg_cjs_dir/data.cjs"
+			echo 'exports.known = 10; exports.other = 1;' >"$pkg_cjs_dir/sub.cjs"
+			;;
+	esac
+	(
+		cd "$pkg_cjs_dir"
+		out_rel="./out-$variant"
+		"$cargo_mires" build \
+			--manifest-path "$pkg_cjs_dir/Cargo.toml" \
+			--npm \
+			--verify \
+			--out-dir "$out_rel" \
+			--target-dir "$target_dir" \
+			--mires-root "$root" >/dev/null
+		got=$(node --input-type=module -e "import { answer } from '$out_rel/alpha_cjs.mjs'; console.log(answer());")
+		if [ "$got" != "11" ]; then
+			echo "npm-consumer-e2e.sh: npm-cjs-namespace ($variant) expected 11, got $got" >&2
+			exit 1
+		fi
+	)
+done
+echo "NPM_CJS_NAMESPACE_EXPORTS_OK"
+
 echo "=== CLEAN CONSUMER NPM TARBALL E2E PASSED ==="

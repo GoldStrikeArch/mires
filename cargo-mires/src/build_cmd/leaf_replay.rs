@@ -2149,138 +2149,19 @@ enum ParsedLocalDepManifest {
     Package(LocalDepPackage),
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else if ch == '"' {
-            in_double = true;
-        } else if ch == '\'' {
-            in_single = true;
-        } else if ch == '#' {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn parse_toml_string_literal(val: &str) -> Option<String> {
-    let trimmed = val.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        if inner.contains('"') || inner.contains('\\') {
-            return None;
-        }
-        return Some(inner.to_owned());
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        if inner.contains('\'') {
-            return None;
-        }
-        return Some(inner.to_owned());
-    }
-    None
-}
-
 fn parse_local_dep_manifest(manifest_path: &Path) -> Option<ParsedLocalDepManifest> {
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum Section {
-        Root,
-        Package,
-        Lib,
-        Other,
-    }
-
     let content = fs::read_to_string(manifest_path).ok()?;
-    let mut section = Section::Root;
-    let mut saw_package = false;
-    let mut pkg_name: Option<String> = None;
-    let mut lib_name: Option<String> = None;
-    let mut explicit_build_script = false;
-    let mut in_multiline: Option<&'static str> = None;
-
-    for raw_line in content.lines() {
-        if let Some(delim) = in_multiline {
-            if raw_line.contains(delim) {
-                in_multiline = None;
-            }
-            continue;
-        }
-        let no_comment = strip_toml_comment(raw_line);
-        let trimmed = no_comment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.matches("\"\"\"").count() % 2 == 1 {
-            in_multiline = Some("\"\"\"");
-            continue;
-        }
-        if trimmed.matches("'''").count() % 2 == 1 {
-            in_multiline = Some("'''");
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            section = match trimmed {
-                "[package]" => {
-                    saw_package = true;
-                    Section::Package
-                }
-                "[lib]" => Section::Lib,
-                _ => Section::Other,
-            };
-            continue;
-        }
-        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        match (section, key) {
-            (Section::Root, "package.build") | (Section::Package, "build") => {
-                if val != "false" {
-                    explicit_build_script = true;
-                }
-            }
-            (Section::Root, "package.name") | (Section::Package, "name") => {
-                if let Some(name) = parse_toml_string_literal(val) {
-                    saw_package = true;
-                    pkg_name = Some(name);
-                }
-            }
-            (Section::Root, "lib.name") | (Section::Lib, "name") => {
-                if let Some(name) = parse_toml_string_literal(val) {
-                    lib_name = Some(name);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !saw_package {
+    let summary = crate::cargo_config::parse_package_manifest_summary_toml(&content)?;
+    if !summary.saw_package {
         return Some(ParsedLocalDepManifest::VirtualWorkspace);
     }
-    let raw_crate = lib_name.or(pkg_name)?;
+    let raw_crate = summary.lib_name.or(summary.package_name)?;
     let crate_name = raw_crate.replace('-', "_");
     if crate_name.is_empty() {
         return None;
     }
     let pkg_dir = manifest_path.parent()?.to_path_buf();
-    let has_build_script = explicit_build_script || pkg_dir.join("build.rs").is_file();
+    let has_build_script = summary.explicit_build_script || pkg_dir.join("build.rs").is_file();
     Some(ParsedLocalDepManifest::Package(LocalDepPackage {
         pkg_dir,
         crate_name,

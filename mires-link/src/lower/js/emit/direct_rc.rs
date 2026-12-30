@@ -1147,7 +1147,7 @@ fn bind_direct_value_result(
 ) -> Res<()> {
     out.extend(prelude);
     if cx.plan.physical_slots.contains(&result) {
-        out.extend(cx.assign_physical_slot(result, val)?);
+        out.extend(cx.assign_physical_slot(result, val, false)?);
         return Ok(());
     }
     if cx.is_inline(result) {

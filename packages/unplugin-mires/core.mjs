@@ -2023,6 +2023,8 @@ export function indexEmittedFiles(report) {
     path: programPath,
     sourceMap: report.source_map ? path.resolve(report.source_map) : null,
     kind: "entry",
+    chunkName: null,
+    isInternalPart: false,
     isLocalAsset: false,
     refreshEligible: true,
   });
@@ -2063,6 +2065,8 @@ export function indexEmittedFiles(report) {
         path: runtimePath,
         sourceMap: null,
         kind: "runtime",
+        chunkName: null,
+        isInternalPart: false,
         isLocalAsset: false,
         refreshEligible: false,
       });
@@ -2389,6 +2393,8 @@ export function createMiresBuildSession(options = {}, meta = {}) {
           path: assetPath,
           sourceMap: null,
           kind: "local-asset",
+          chunkName: null,
+          isInternalPart: false,
           isLocalAsset: true,
           refreshEligible: false,
         });
@@ -2793,6 +2799,8 @@ export function createMiresBuildSession(options = {}, meta = {}) {
         path: candidate,
         sourceMap: null,
         kind: "local-asset",
+        chunkName: null,
+        isInternalPart: false,
         isLocalAsset: true,
         refreshEligible: false,
       });

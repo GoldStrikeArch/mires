@@ -1055,6 +1055,7 @@ pub(super) fn classify_opaque_host_intrinsic(intrinsic: HostIntrinsic) -> Option
         | H::IsNull
         | H::Truthy
         | H::StrictEq
+        | H::SameCaptureIdentity
         | H::Add
         | H::IsBoolean
         | H::IsNumber

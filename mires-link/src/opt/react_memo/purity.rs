@@ -1011,6 +1011,7 @@ fn tracked_host_op_does_not_escape(
                     | HostIntrinsic::IsNull
                     | HostIntrinsic::Truthy
                     | HostIntrinsic::StrictEq
+                    | HostIntrinsic::SameCaptureIdentity
                     | HostIntrinsic::IsBoolean
                     | HostIntrinsic::IsNumber
                     | HostIntrinsic::IsBigInt
@@ -1950,6 +1951,7 @@ impl RenderAuditCtx<'_> {
             | HostIntrinsic::IsNull
             | HostIntrinsic::Truthy
             | HostIntrinsic::StrictEq
+            | HostIntrinsic::SameCaptureIdentity
             | HostIntrinsic::Add
             | HostIntrinsic::IsBoolean
             | HostIntrinsic::IsNumber
@@ -2333,6 +2335,7 @@ fn check_host_intrinsic_args_readonly_no_host(
         | HostIntrinsic::IsNull
         | HostIntrinsic::Truthy
         | HostIntrinsic::StrictEq
+        | HostIntrinsic::SameCaptureIdentity
         | HostIntrinsic::Add
         | HostIntrinsic::IsBoolean
         | HostIntrinsic::IsNumber

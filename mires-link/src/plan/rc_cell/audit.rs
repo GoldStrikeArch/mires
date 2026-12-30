@@ -8580,6 +8580,7 @@ fn classify_host_intrinsic_effect(intrinsic: HostIntrinsic) -> HostCallEffect {
         | HostIntrinsic::IsObject
         | HostIntrinsic::IsError
         | HostIntrinsic::IsInteger
+        | HostIntrinsic::SameCaptureIdentity
         | HostIntrinsic::Erase
         | HostIntrinsic::Read
         | HostIntrinsic::ObjLit
@@ -8686,6 +8687,7 @@ fn is_repr_opaque_host_payload(interns: &Interns, payload: &HostPayload) -> bool
                 | HostIntrinsic::IsNull
                 | HostIntrinsic::Truthy
                 | HostIntrinsic::StrictEq
+                | HostIntrinsic::SameCaptureIdentity
                 | HostIntrinsic::Add
                 | HostIntrinsic::IsBoolean
                 | HostIntrinsic::IsNumber

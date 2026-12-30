@@ -1221,10 +1221,7 @@ impl FlatResult {
         }
     }
 
-    pub fn is_by_value_ref(&self) -> bool {
-        matches!(self.kind, FlatResultKind::ByValueRef { .. })
-    }
-
+    #[cfg(test)]
     pub fn is_by_value_opt_ref(&self) -> bool {
         matches!(self.kind, FlatResultKind::ByValueOptRef(_))
     }

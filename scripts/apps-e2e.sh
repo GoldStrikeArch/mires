@@ -234,6 +234,7 @@ for app in "${APPS[@]}"; do
 			if [ "$build_rc" -eq 124 ]; then
 				fail_tag="TIMEOUT(${BUILD_TIMEOUT_SECS}s)"
 				echo "    ERROR: build timed out after ${BUILD_TIMEOUT_SECS}s" >&2
+				tail -n 25 "$build_err_file" >&2 || true
 			elif grep -q "Proof(Witness)" "$build_err_file" 2>/dev/null; then
 				fail_tag="FAIL(WITNESS)"
 				echo "    ERROR: JS-AST witness invariant failed:" >&2

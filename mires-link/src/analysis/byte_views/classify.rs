@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{CastKind, DropGlue};
+use mires_object::jir::semantic::{BinaryOp, CastKind, DropGlue};
 use mires_object::jir::types::{
     FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
@@ -33,6 +33,7 @@ pub(super) struct CastHits<'a> {
     pub(super) non_scalar_scales: Vec<(ValueId, u64, TypeId)>,
     pub(super) scalar_scales: Vec<(ValueId, u64, TypeId, ScalarView)>,
     pub(super) direct_alloc_sites: Vec<(ValueId, DirectAllocKind, &'a [ValueId])>,
+    pub(super) byte_unscale_casts: Vec<(ValueId, u64)>,
 }
 
 /// Kind of direct raw-allocator call outside `in_stdlib_alloc`.
@@ -414,7 +415,163 @@ impl<'a> ByteViewFuncCx<'a> {
                 hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
             }
         }
+
+        if !cast_hits.byte_unscale_casts.is_empty() && !hazards.byte_unscale_cast() {
+            // Every `direct_alloc_sites` result is already accounted for: non-escaping sites are
+            // clean fresh allocations, and escaping sites force `RAW_ALLOC_CANDIDATE` or
+            // `RAW_BYTE_DEREFS` in `scan_func_raw_allocs` (neither can remain `ProxyFreeElideScalar`).
+            let alloc_results: BTreeSet<ValueId> = cast_hits
+                .direct_alloc_sites
+                .iter()
+                .map(|&(res, _, _)| res)
+                .collect();
+            let mut scale_sizes = BTreeMap::new();
+            for &(val, elem_size, _) in &cast_hits.non_scalar_scales {
+                scale_sizes.insert(val, elem_size);
+            }
+            for &(val, elem_size, _, _) in &cast_hits.scalar_scales {
+                scale_sizes.insert(val, elem_size);
+            }
+            for &(src, to_size) in &cast_hits.byte_unscale_casts {
+                if !self.byte_unscale_source_is_clean(src, to_size, &alloc_results, &scale_sizes) {
+                    if self.debug {
+                        eprintln!(
+                            "[bv] {} ({}): byte_unscale_cast_may_refuse (size={to_size})",
+                            self.item.name.as_str(),
+                            self.item.debug_path
+                        );
+                    }
+                    hazards.set(ByteViewHazard::BYTE_UNSCALE_CAST);
+                    break;
+                }
+            }
+        }
         direct_alloc_escape_flags
+    }
+
+    /// Returns `true` only when a user-code 1-byte pointer cast to a `to_size`-byte target is
+    /// statically proven to originate exclusively from clean non-escaping raw-alloc calls,
+    /// matching-width `scale` / `scale_scalar` casts, or constant null/dangling pointers (so
+    /// `__rt.unscale` can never materialize an `_unscale_refuse_view` Proxy at runtime).
+    fn byte_unscale_source_is_clean(
+        &self,
+        src: ValueId,
+        to_size: u64,
+        clean_allocs: &BTreeSet<ValueId>,
+        scale_sizes: &BTreeMap<ValueId, u64>,
+    ) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut work = vec![src];
+        while let Some(v) = work.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            if clean_allocs.contains(&v) || scale_sizes.get(&v).is_some_and(|&sz| sz == to_size) {
+                continue;
+            }
+            let Some(op) = self.def_map.get(v).copied().flatten() else {
+                // Non-entry block param: trace all incoming reachable edges; entry param fails closed.
+                let Some((target_bid, param_idx)) =
+                    self.func.blocks.iter_enumerated().find_map(|(bid, b)| {
+                        (bid != RBlockId(0) && self.reached.contains(&bid))
+                            .then(|| b.params.iter().position(|&p| p == v).map(|idx| (bid, idx)))
+                            .flatten()
+                    })
+                else {
+                    return false;
+                };
+                let mut found_edge = false;
+                for (bid, block) in self.func.blocks.iter_enumerated() {
+                    if !self.reached.contains(&bid) {
+                        continue;
+                    }
+                    for (t, args) in block.term.edges() {
+                        if t == target_bid {
+                            let Some(&arg) = args.get(param_idx) else {
+                                return false;
+                            };
+                            found_edge = true;
+                            work.push(arg);
+                        }
+                    }
+                }
+                if !found_edge {
+                    return false;
+                }
+                continue;
+            };
+            match &op.kind {
+                OpKind::Const(_) => {}
+                OpKind::Copy(u)
+                | OpKind::Move(u)
+                | OpKind::Cast { v: u, .. }
+                | OpKind::Field { base: u, .. } => work.push(*u),
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l,
+                    ..
+                } => work.push(*l),
+                OpKind::Aggregate { fields, .. } if !fields.is_empty() => {
+                    for &f in fields {
+                        work.push(f);
+                    }
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if matches!(
+                        self.interns.str(*name),
+                        Some("transmute" | "offset" | "arith_offset")
+                    ) && !args.is_empty() =>
+                {
+                    work.push(args[0]);
+                }
+                OpKind::CellLoad(cell) => {
+                    if self.cell_has_view[*cell] {
+                        return false;
+                    }
+                    let mut found_store = false;
+                    for (bid, block) in self.func.blocks.iter_enumerated() {
+                        if !self.reached.contains(&bid) {
+                            continue;
+                        }
+                        for sop in block.all_ops() {
+                            if let OpKind::CellStore { cell: c, v: sv } = sop.kind {
+                                if c == *cell {
+                                    found_store = true;
+                                    work.push(sv);
+                                }
+                            }
+                        }
+                    }
+                    if !found_store {
+                        return false;
+                    }
+                }
+                OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
+            }
+        }
+        true
     }
 
     /// Checks whether an `unscale_uninit` cast's source pointer comes from a function-local cell
@@ -1505,6 +1662,34 @@ pub(super) fn classify_cast(
             kind: CastHazardKind::ScalarByteView,
             reason: "byte_to_pod_scalars",
         });
+    }
+
+    // User/crate byte-sequence or 1-byte pointer -> wider type (`__rt.unscale`, which may
+    // materialize an `_unscale_refuse_view` Proxy on non-alloc / non-scaled byte buffers).
+    // Byte slices, byte arrays, `PodFlat` structs, and `str` are never fresh `alloc()` returns;
+    // 1-byte scalar pointers (`*u8` / `*i8`) are checked against clean `direct_alloc_sites` and
+    // matching-width `scale` origins in `check_escape_hazards`.
+    if !in_stdlib_alloc
+        && to_size.is_some_and(|s| s > 1)
+        && !pod_flat.is_some_and(|pf| pf.contains(table, to_p))
+    {
+        if (from_p != eff_from && eff_from_byte_signed.is_some())
+            || matches!(value::kind(table, from_p), Some(TypeKind::Str))
+        {
+            return Some(CastHazard {
+                kind: CastHazardKind::ByteUnscaleCast,
+                reason: "byte_seq_to_wide",
+            });
+        }
+        if from_size == Some(1)
+            && !table.is_indirect(from_p)
+            && is_byte_int(table, from_p)
+            && !table.crosses_transparent_union(fp)
+        {
+            if let Some(sz) = to_size {
+                hits.byte_unscale_casts.push((v, sz));
+            }
+        }
     }
 
     if to_size == Some(1) && !table.is_indirect(to_p) {

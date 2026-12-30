@@ -510,7 +510,18 @@ impl LaneRun {
             .any(|outcome| outcome.is_jir() && !outcome.refs_equal())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no-profile convenience wrapper used by sidecar shape tests"
+        )
+    )]
     pub(crate) fn render(&self) -> String {
+        self.render_with_cost_profile(None)
+    }
+
+    pub(crate) fn render_with_cost_profile(&self, cost_profile_json: Option<&str>) -> String {
         let mut out = String::with_capacity(128 * self.outcomes.len() + 128);
         let slice_iterator_would_lower: u64 = self
             .outcomes
@@ -605,8 +616,8 @@ impl LaneRun {
             );
         }
         out.push(']');
-        if crate::profile::enabled() {
-            let _ = write!(out, ",\"cost_profile\":{}", crate::profile::json());
+        if let Some(cost_profile) = cost_profile_json {
+            let _ = write!(out, ",\"cost_profile\":{cost_profile}");
         }
         out.push_str("}\n");
         out

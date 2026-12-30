@@ -1887,15 +1887,27 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         let t_wide = is_wide_scalar_ty(table, tp);
         let f_zst = table.is_zst(fp);
         let t_zst = table.is_zst(tp);
+        let is_byte_seq = |ty: TypeId| match table.get(ty).map(|d| &d.kind) {
+            Some(TypeKind::Slice(el)) | Some(TypeKind::Array { element: el, .. }) => {
+                is_byte_scalar_ty(table, *el)
+            }
+            Some(TypeKind::Str) => true,
+            _ => false,
+        };
+        let f_byte_seq = is_byte_seq(fp);
+        let t_byte_seq = is_byte_seq(tp);
         if ty_is_w2_byte_slice_raw_ptr(table, from) {
             if ty_is_w2_byte_slice_raw_ptr(table, to) {
                 return;
             }
-            if ty_is_thin_raw_ptr(table, to) && ty_is_linear_storable_pointee(table, tp) {
+            if ty_is_thin_raw_ptr(table, to) {
                 self.uf.add_flag(node, |f| {
                     f.join_byte_view(ComponentByteView::RawByteDerefs);
                     f.set(ComponentFlags::TOUCHES_RAW_BYTES);
                     f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, t_wide);
+                    if !ty_is_linear_storable_pointee(table, tp) {
+                        f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
+                    }
                 });
                 return;
             }
@@ -1938,6 +1950,23 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                 if both_linear {
                     f.set(ComponentFlags::HAS_W2_DEMAND);
                 } else {
+                    f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
+                }
+            });
+        } else if (f_byte_seq && !t_byte_seq && !t_zst) || (t_byte_seq && !f_byte_seq && !f_zst) {
+            // Byte-slice / byte-array / `str` pointer cast to or from a non-byte, non-ZST type
+            // (e.g. collapsed `*mut [u8] -> *mut Struct` or `*mut [u8; N] -> *mut T`), which may
+            // lower to `__rt.unscale` / `_unscale_refuse_view` or byte-view Proxies and must
+            // never stay `ProxyFreeElideScalar`.
+            let both_linear = ty_is_linear_storable_pointee(table, fp)
+                && ty_is_linear_storable_pointee(table, tp);
+            self.uf.add_flag(node, |f| {
+                f.join_byte_view(ComponentByteView::RawByteDerefs);
+                f.set(ComponentFlags::TOUCHES_RAW_BYTES);
+                f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, f_byte_seq && t_wide);
+                if both_linear && t_byte_seq {
+                    f.set(ComponentFlags::HAS_W2_DEMAND);
+                } else if !both_linear {
                     f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
                 }
             });

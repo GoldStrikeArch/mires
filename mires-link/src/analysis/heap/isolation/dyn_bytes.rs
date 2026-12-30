@@ -146,12 +146,12 @@ pub(super) fn is_tier_a_byte_retype_cast(
         // to `window` + optional `byte_sign` (never `unscale`/`unscale_1_ind`/`retype`).
         return false;
     }
-    let target_pt = if let Some(TypeKind::Array { element, .. }) = value::kind(table, to_peeled) {
-        *element
-    } else {
-        to_pointee
-    };
-    let target_peeled = table.peeled(target_pt);
+    let mut target_pt = to_pointee;
+    let mut target_peeled = to_peeled;
+    while let Some(TypeKind::Array { element, .. }) = value::kind(table, target_peeled) {
+        target_pt = *element;
+        target_peeled = table.peeled(target_pt);
+    }
     if from_elem == target_peeled || table.is_zst(target_peeled) {
         return false;
     }

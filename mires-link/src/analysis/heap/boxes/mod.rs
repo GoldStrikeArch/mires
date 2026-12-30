@@ -25,7 +25,7 @@ use super::{
     RawAllocReach, TrackedSet, ZstKey,
 };
 
-pub use direct_copy::direct_ref_copy_one_casts_with_pod_flat;
+pub use direct_copy::direct_ref_copy_one_casts_with_plans;
 pub(crate) use field_refs::path_uses_value;
 pub(super) use field_refs::{
     apply_pending_field_slot_borrows, canonicalize_field_ref_deps, compute_safe_field_ref_params,
@@ -868,9 +868,30 @@ impl BoxScanAcc {
             && !self.boxed.all_non_adt_boxed
             && self.boxed.boxed_non_adt_keys.is_empty();
         if can_prune_identity_free_defs {
-            self.boxed
-                .boxed_defs
-                .retain(|def| self.needs_weakmap_box.contains(def));
+            // A boxed plain struct that is also mutated via a slot/reference write (for example
+            // `Cell<Vec<T>>::set` / `Cell<String>::replace` via `mem::replace(&mut *cell.get(), v)`)
+            // can be written through a 1-element `__rt.box(obj)` wrapper; pruning it would let
+            // `can_direct_plain_store` / `plain_box_only` clobber the temporary `[obj]` array
+            // instead of overwriting `obj` in place.
+            let slot_mutated = &self.slot_mutated;
+            let embeds = &self.adt_inline_embeds;
+            self.boxed.boxed_defs.retain(|def| {
+                if self.needs_weakmap_box.contains(def) {
+                    return true;
+                }
+                let is_slot_mut = slot_mutated.all_adts_boxed
+                    || slot_mutated.boxed_defs.contains(def)
+                    || slot_mutated
+                        .boxed_defs
+                        .iter()
+                        .any(|&u_def| embeds.may_embed(u_def, *def));
+                if is_slot_mut {
+                    self.needs_weakmap_box.insert(*def);
+                    true
+                } else {
+                    false
+                }
+            });
         }
 
         // Map-key-only immutable `from_ref(&T)`: every concrete type unsized to a principal in
@@ -965,10 +986,31 @@ impl BoxScanAcc {
             }
         }
 
+        let mut raw_field_projected_defs = self.raw_field_projected.boxed_defs;
+        // Any ADT whose raw pointer was written through (`needs_weakmap_box` ∩ `slot_mutated`,
+        // such as `Cell<Vec<T>>::take` or std's stdout `Cell<Vec<u8>>`) may arrive at
+        // `StoreThrough` wrapped in a 1-element `__rt.box(obj)` slot; keeping it in
+        // `raw_field_projected_defs` ensures `can_direct_plain_store` returns `false` so
+        // `write_indirect` overwrites `obj` in place instead of clobbering the temporary `[obj]`
+        // array, without enabling WeakMap `_track_field`/`_track_elem` overhead.
+        for &def in &self.needs_weakmap_box {
+            let is_slot_mut = self.slot_mutated.all_adts_boxed
+                || self.slot_mutated.boxed_defs.contains(&def)
+                || self
+                    .slot_mutated
+                    .boxed_defs
+                    .iter()
+                    .any(|&u_def| self.adt_inline_embeds.may_embed(u_def, def));
+            if is_slot_mut {
+                raw_field_projected_defs.insert(def);
+            }
+        }
+
         let plain_box_only = can_prune_identity_free_defs
             && !raw_alloc_reachable
             && !self.has_identity_only_raw_ptrs
             && self.boxed.boxed_defs.is_empty()
+            && raw_field_projected_defs.is_empty()
             && !self.boxed.all_arrays_boxed
             && self.boxed.boxed_array_elems.is_empty();
         let any_boxed = self.boxed.any_boxed();
@@ -987,7 +1029,6 @@ impl BoxScanAcc {
             );
         }
         let (boxed_defs, boxed_non_adt_keys, boxed_array_elems) = self.boxed.into_tracked();
-        let mut raw_field_projected_defs = self.raw_field_projected.boxed_defs;
         // Mirror boxed `NonAdtBoxKey::Tuple` keys into `raw_field_projected_defs` under the
         // reserved synthetic `TUPLE_BOX_DEF_CRATE_ID` namespace so `solve_unboxed_box_types`
         // stays fail-closed for `Box<Tuple, Global>` identically in Monolithic and ThinLTO.

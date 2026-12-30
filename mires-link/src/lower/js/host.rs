@@ -1602,6 +1602,7 @@ fn host_marker(
         HostIntrinsic::SlotSet => return lower_slot_set(cx, op, args),
         HostIntrinsic::PropGet => return lower_prop_get(cx, op, args),
         HostIntrinsic::PropSet => return lower_prop_set(cx, op, args),
+        HostIntrinsic::SameCaptureIdentity => return lower_same_capture_identity(cx, args),
         HostIntrinsic::VecArr => {
             let [vec_id] = args else {
                 return wrong("takes one Vec argument");
@@ -1908,6 +1909,7 @@ fn is_pure_non_throwing_between_assign(
                     | HostIntrinsic::IsFunction
                     | HostIntrinsic::Truthy
                     | HostIntrinsic::StrictEq
+                    | HostIntrinsic::SameCaptureIdentity
                     | HostIntrinsic::Callback0
                     | HostIntrinsic::Callback1
                     | HostIntrinsic::Callback2
@@ -2786,6 +2788,308 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Lowers `mires.host.arrlit(v0, v1, ...)` to a pure-AST JS array literal `[v0, v1, ...]`.
+fn lower_same_capture_identity(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let [a_ref, b_ref] = args else {
+        return Err(decline(
+            OpClass::Host,
+            "`mires.host.samecaptureidentity` takes two reference arguments",
+        ));
+    };
+    let ref_ty = cx.ty_of(*a_ref)?;
+    let Some(pointee_ty) = value::pointee_of(cx.table, ref_ty) else {
+        return Err(decline(
+            OpClass::Host,
+            "`mires.host.samecaptureidentity` expects `&T` arguments",
+        ));
+    };
+    if cx.table.is_zst(pointee_ty) {
+        return Ok(jsast::boolean(true));
+    }
+    let walk_a = cx.pointee_place(*a_ref)?;
+    let val_a = cx.read_place(&walk_a.place);
+    let walk_b = cx.pointee_place(*b_ref)?;
+    let val_b = cx.read_place(&walk_b.place);
+    Ok(emit_capture_identity_eq(cx, pointee_ty, val_a, val_b, 0))
+}
+
+fn emit_object_is(a: Expr, b: Expr) -> Expr {
+    jsast::method_call(jsast::id("Object"), "is", vec![a, b])
+}
+
+fn emit_capture_identity_eq(cx: &mut JsCx<'_>, ty: TypeId, a: Expr, b: Expr, depth: u8) -> Expr {
+    let table = cx.table;
+    if table.is_zst(ty) {
+        return jsast::boolean(true);
+    }
+    if depth >= 4 {
+        return emit_object_is(a, b);
+    }
+    if let Some(desc) = table.get(ty) {
+        if matches!(
+            desc.candidate(),
+            mires_object::jir::types::RepresentationCandidate::Rc
+                | mires_object::jir::types::RepresentationCandidate::Arc
+        ) {
+            return emit_rc_capture_identity_eq(cx, ty, a, b);
+        }
+        if desc.boundary_kind() != mires_object::jir::types::BoundaryKind::None {
+            return emit_object_is(a, b);
+        }
+    }
+    if let Some(inner) = table.transparent_field(ty) {
+        return emit_capture_identity_eq(cx, inner.ty, a, b, depth + 1);
+    }
+    let peeled = table.peeled(ty);
+    if cx
+        .flat_fields_plan()
+        .is_some_and(|p| p.get(table, ty).is_some() || p.get(table, peeled).is_some())
+    {
+        return emit_object_is(a, b);
+    }
+    let fields: Vec<(mires_object::jir::types::FieldKey, TypeId)> =
+        match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Closure { upvars, .. }) => (0..upvars.len())
+                .filter_map(|i| {
+                    let fd = table.field(peeled, None, mires_object::jir::FieldIdx(i as u32))?;
+                    (!table.is_zst(fd.ty)).then_some((fd.key, fd.ty))
+                })
+                .collect(),
+            Some(TypeKind::Tuple(elems)) => (0..elems.len())
+                .filter_map(|i| {
+                    let fd = table.field(peeled, None, mires_object::jir::FieldIdx(i as u32))?;
+                    (!table.is_zst(fd.ty)).then_some((fd.key, fd.ty))
+                })
+                .collect(),
+            Some(TypeKind::Adt {
+                kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
+                ..
+            }) => {
+                let mut non_zst = fields
+                    .iter()
+                    .filter(|f| !table.is_zst(f.ty))
+                    .map(|f| (f.key, f.ty));
+                match (non_zst.next(), non_zst.next()) {
+                    (Some(sole), None) => vec![sole],
+                    _ => return emit_object_is(a, b),
+                }
+            }
+            _ => return emit_object_is(a, b),
+        };
+    if fields.is_empty() {
+        return jsast::boolean(true);
+    }
+    if fields.len() == 1 {
+        let (key, f_ty) = fields[0];
+        let fa = value::field_expr(cx.interns, a, key);
+        let fb = value::field_expr(cx.interns, b, key);
+        return emit_capture_identity_eq(cx, f_ty, fa, fb, depth + 1);
+    }
+    let mut seq = Vec::new();
+    let a_id = cx.bind_atom_seq(&mut seq, a);
+    let b_id = cx.bind_atom_seq(&mut seq, b);
+    let mut acc: Option<Expr> = None;
+    for (key, f_ty) in fields {
+        let fa = value::field_expr(cx.interns, a_id.to_expr(), key);
+        let fb = value::field_expr(cx.interns, b_id.to_expr(), key);
+        let cmp = emit_capture_identity_eq(cx, f_ty, fa, fb, depth + 1);
+        acc = Some(match acc {
+            None => cmp,
+            Some(prev) => jsast::binary(BinOp::And, prev, cmp),
+        });
+    }
+    let result = acc.unwrap_or_else(|| jsast::boolean(true));
+    super::ptr::sequenced_vec(seq, result)
+}
+
+fn emit_rc_capture_identity_eq(cx: &mut JsCx<'_>, rc_ty: TypeId, a: Expr, b: Expr) -> Expr {
+    let table = cx.table;
+    if let Some(rc_inline) = super::call::native_rc::rc_cell_committed_op(table, cx.plans, rc_ty) {
+        let (a_inner, b_inner) = if rc_inline.rc_direct {
+            (a, b)
+        } else {
+            let ptr_field = super::call::native_rc::rc_ptr_field_name(table, cx.interns, rc_ty);
+            (
+                jsast::member(a, ptr_field.clone()),
+                jsast::member(b, ptr_field),
+            )
+        };
+        if matches!(
+            rc_inline.rc_payload,
+            Some(crate::plan::rc_cell::RcPayloadKind::Slice { .. })
+        ) {
+            let mut seq = Vec::new();
+            let a_id = cx.bind_atom_seq(&mut seq, a_inner);
+            let b_id = cx.bind_atom_seq(&mut seq, b_inner);
+            let eq = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    emit_object_is(
+                        mires_jsast::ptr::slot_buf(a_id.to_expr()),
+                        mires_jsast::ptr::slot_buf(b_id.to_expr()),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        mires_jsast::ptr::slot_off(a_id.to_expr()),
+                        mires_jsast::ptr::slot_off(b_id.to_expr()),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    mires_jsast::ptr::slot_len(a_id.into_expr()),
+                    mires_jsast::ptr::slot_len(b_id.into_expr()),
+                ),
+            );
+            return super::ptr::sequenced_vec(seq, eq);
+        }
+        return emit_object_is(a_inner, b_inner);
+    }
+    let is_committed_native =
+        cx.heap().native_rc_enabled() && cx.heap().is_native_rc_ty(table, rc_ty);
+    if is_committed_native {
+        let (a_inner, b_inner) = if table.is_indirect(rc_ty) {
+            let ptr_field = super::call::native_rc::rc_ptr_field_name(table, cx.interns, rc_ty);
+            (
+                jsast::member(a, ptr_field.clone()),
+                jsast::member(b, ptr_field),
+            )
+        } else {
+            (a, b)
+        };
+        let pointee_unsized = table
+            .get(rc_ty)
+            .and_then(|d| match &d.kind {
+                TypeKind::Adt { args, .. } => args.first().copied(),
+                _ => None,
+            })
+            .is_some_and(|pt| {
+                table
+                    .get(table.peeled(pt))
+                    .is_some_and(|d| !d.layout.is_sized())
+            });
+        if !pointee_unsized {
+            return emit_object_is(a_inner, b_inner);
+        }
+        // Unsized `NativeRc` (`Rc<[T]>`, `Rc<str>`, `Rc<dyn Trait>`): `{ $p: cell, $m: meta }`.
+        let mut seq = Vec::new();
+        let a_id = cx.bind_atom_seq(&mut seq, a_inner);
+        let b_id = cx.bind_atom_seq(&mut seq, b_inner);
+        let eq = jsast::binary(
+            BinOp::And,
+            emit_object_is(
+                jsast::member(a_id.to_expr(), mires_jsast::ptr::PTR),
+                jsast::member(b_id.to_expr(), mires_jsast::ptr::PTR),
+            ),
+            emit_object_is(
+                jsast::member(a_id.into_expr(), mires_jsast::ptr::META),
+                jsast::member(b_id.into_expr(), mires_jsast::ptr::META),
+            ),
+        );
+        return super::ptr::sequenced_vec(seq, eq);
+    }
+
+    // Baseline `Rc<T>` / `Arc<T>` (dev builds or `MIRES_NATIVE_RC=0`): walk statically typed
+    // wrapper fields (`Rc.ptr` -> `NonNull.pointer` -> `*const RcInner<T>`) and compare the
+    // underlying allocation pointer without ever touching arbitrary host/user objects.
+    let mut cur_ty = rc_ty;
+    let mut cur_a = a;
+    let mut cur_b = b;
+    for _ in 0..4 {
+        if table.pointer_form(cur_ty).is_some() {
+            break;
+        }
+        if let Some(tf) = table.transparent_field(cur_ty) {
+            cur_ty = tf.ty;
+            continue;
+        }
+        let Some(TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
+            ..
+        }) = table.get(cur_ty).map(|d| &d.kind)
+        else {
+            break;
+        };
+        let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
+        let (Some(f), None) = (non_zst.next(), non_zst.next()) else {
+            break;
+        };
+        cur_a = value::field_expr(cx.interns, cur_a, f.key);
+        cur_b = value::field_expr(cx.interns, cur_b, f.key);
+        cur_ty = f.ty;
+    }
+    let mut seq = Vec::new();
+    let pa = cx.bind_atom_seq(&mut seq, cur_a);
+    let pb = cx.bind_atom_seq(&mut seq, cur_b);
+    let is_obj = |e: Expr| {
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::StrictNe, e.clone(), jsast::null()),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, e),
+                jsast::string("object"),
+            ),
+        )
+    };
+    let same_slot = |sa: Expr, sb: Expr| {
+        jsast::binary(
+            BinOp::Or,
+            emit_object_is(sa.clone(), sb.clone()),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, is_obj(sa.clone()), is_obj(sb.clone())),
+                jsast::binary(
+                    BinOp::And,
+                    emit_object_is(
+                        mires_jsast::ptr::slot_buf(sa.clone()),
+                        mires_jsast::ptr::slot_buf(sb.clone()),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        mires_jsast::ptr::slot_off(sa),
+                        mires_jsast::ptr::slot_off(sb),
+                    ),
+                ),
+            ),
+        )
+    };
+    let eq = match table.pointer_form(cur_ty) {
+        Some(mires_object::jir::types::PointerForm::Slot) => {
+            same_slot(pa.into_expr(), pb.into_expr())
+        }
+        Some(mires_object::jir::types::PointerForm::FatSlice) => jsast::binary(
+            BinOp::And,
+            same_slot(pa.to_expr(), pb.to_expr()),
+            jsast::binary(
+                BinOp::StrictEq,
+                mires_jsast::ptr::slot_len(pa.into_expr()),
+                mires_jsast::ptr::slot_len(pb.into_expr()),
+            ),
+        ),
+        Some(mires_object::jir::types::PointerForm::FatDyn) => {
+            let p_eq = same_slot(
+                jsast::member(pa.to_expr(), mires_jsast::ptr::PTR),
+                jsast::member(pb.to_expr(), mires_jsast::ptr::PTR),
+            );
+            let m_eq = emit_object_is(
+                jsast::member(pa.to_expr(), mires_jsast::ptr::META),
+                jsast::member(pb.to_expr(), mires_jsast::ptr::META),
+            );
+            jsast::binary(
+                BinOp::Or,
+                emit_object_is(pa.to_expr(), pb.to_expr()),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::And, is_obj(pa.into_expr()), is_obj(pb.into_expr())),
+                    jsast::binary(BinOp::And, p_eq, m_eq),
+                ),
+            )
+        }
+        _ => emit_object_is(pa.into_expr(), pb.into_expr()),
+    };
+    super::ptr::sequenced_vec(seq, eq)
+}
+
 fn lower_arr_lit(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let mut seen_cse = BTreeSet::new();
     let elems = args
@@ -5951,6 +6255,7 @@ fn bstr_out_unconditional_exec_loc(
                                     | HostIntrinsic::Read
                                     | HostIntrinsic::Add
                                     | HostIntrinsic::StrictEq
+                                    | HostIntrinsic::SameCaptureIdentity
                                     | HostIntrinsic::BadRead
                                     | HostIntrinsic::Throw
                                     | HostIntrinsic::Invoke
@@ -6027,6 +6332,7 @@ fn op_unconditional_bstr_out_uses(cx: &JsCx<'_>, cand_op: &Op, key: BstrOutKey) 
             | HostIntrinsic::Erase
             | HostIntrinsic::Add
             | HostIntrinsic::StrictEq
+            | HostIntrinsic::SameCaptureIdentity
             | HostIntrinsic::BadRead
             | HostIntrinsic::Throw,
         ) => args.iter().filter(|&&a| check_arg(a)).count(),

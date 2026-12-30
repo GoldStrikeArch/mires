@@ -23,7 +23,7 @@ use crate::cargo_config::{
 use crate::error::Result;
 use crate::util::{canonicalize_clean, update_hasher_os_str, write_file_atomic};
 
-const META_CACHE_SCHEMA: u32 = 5;
+const META_CACHE_SCHEMA: u32 = 6;
 const META_CACHE_DIR_NAME: &str = "mires-meta-cache";
 const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
 const MAX_GLOB_WATCH_DIRS: usize = 512;
@@ -241,6 +241,11 @@ enum StampExpectation {
     Dir,
     DirOrAbsent,
     AutoTargetDir,
+    /// Directory is BOTH a tracked directory (e.g. ancestor of a workspace member glob such as
+    /// `members = ["src/common"]`) AND a package's `src/` auto-target root. Emits both a `Dir`
+    /// stamp and an `AutoTargetDir` stamp so additions to either `src/` or `src/bin/*` invalidate.
+    DirAndAutoTargetDir,
+    DirOrAbsentAndAutoTargetDir,
 }
 
 #[derive(Debug, Deserialize)]
@@ -571,12 +576,27 @@ fn insert_expectation(
     path: PathBuf,
     exp: StampExpectation,
 ) {
-    // Prefer stricter expectations (File > Dir > AutoTargetDir > FileOrAbsent/DirOrAbsent)
-    // when duplicated (e.g. if a workspace member lives inside another member's `src/`).
+    // Prefer stricter expectations when duplicated, and combine `Dir`/`DirOrAbsent` with
+    // `AutoTargetDir` so a package's `src/` that is also an ancestor of a workspace member
+    // (e.g. `members = ["src/common"]`) watches both `src/` entries and `src/bin/*` auto-targets.
     map.entry(path)
         .and_modify(|existing| {
             *existing = match (*existing, exp) {
                 (StampExpectation::File, _) | (_, StampExpectation::File) => StampExpectation::File,
+                (StampExpectation::DirAndAutoTargetDir, _)
+                | (_, StampExpectation::DirAndAutoTargetDir)
+                | (StampExpectation::Dir, StampExpectation::AutoTargetDir)
+                | (StampExpectation::AutoTargetDir, StampExpectation::Dir)
+                | (StampExpectation::Dir, StampExpectation::DirOrAbsentAndAutoTargetDir)
+                | (StampExpectation::DirOrAbsentAndAutoTargetDir, StampExpectation::Dir) => {
+                    StampExpectation::DirAndAutoTargetDir
+                }
+                (StampExpectation::DirOrAbsentAndAutoTargetDir, _)
+                | (_, StampExpectation::DirOrAbsentAndAutoTargetDir)
+                | (StampExpectation::DirOrAbsent, StampExpectation::AutoTargetDir)
+                | (StampExpectation::AutoTargetDir, StampExpectation::DirOrAbsent) => {
+                    StampExpectation::DirOrAbsentAndAutoTargetDir
+                }
                 (StampExpectation::Dir, _) | (_, StampExpectation::Dir) => StampExpectation::Dir,
                 (StampExpectation::AutoTargetDir, _) | (_, StampExpectation::AutoTargetDir) => {
                     StampExpectation::AutoTargetDir
@@ -700,7 +720,8 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
     if i >= p.len() {
         return None;
     }
-    let negate = matches!(p[i], '!' | '^');
+    // Match Cargo's `glob` crate semantics: `[!...]` negates, while `[^...]` matches literal `^`.
+    let negate = p[i] == '!';
     if negate {
         i += 1;
     }
@@ -742,7 +763,7 @@ fn watch_workspace_member_globs(
     let mut dir_budget = MAX_GLOB_WATCH_DIRS;
     let mut work: Vec<(PathBuf, Vec<&str>)> = Vec::new();
     for pat in &patterns {
-        let trimmed = pat.trim().trim_end_matches(['/', '\\']);
+        let trimmed = pat.trim_end_matches(['/', '\\']);
         if trimmed.is_empty() || trimmed == "." {
             continue;
         }
@@ -797,10 +818,13 @@ fn watch_workspace_member_globs(
                 let entry = entry.ok()?;
                 let name = entry.file_name();
                 let name_str = name.to_str()?;
-                if name_str == ".git" || name_str == "target" {
+                if name_str == ".git" {
                     continue;
                 }
                 let child = entry.path();
+                if name_str == "target" && child.join("CACHEDIR.TAG").is_file() {
+                    continue;
+                }
                 if fs::metadata(&child).is_ok_and(|m| m.is_dir()) {
                     work.push((child, segs.clone()));
                 }
@@ -928,7 +952,7 @@ fn collect_pre_run_stamps(
     // `UNIX_EPOCH` as `before_run` so `is_settled` is false and `racy_entries` is always recorded).
     let mut stamps = Vec::with_capacity(watched.len());
     for (path, expectation) in watched {
-        stamps.push(capture_stamp(path, expectation, UNIX_EPOCH)?);
+        capture_stamps_into(&mut stamps, path, expectation, UNIX_EPOCH)?;
     }
     Some(stamps)
 }
@@ -1048,18 +1072,32 @@ fn any_stamp_potentially_racy(
         return true;
     };
     let wall_key = (wall_since_epoch.as_secs(), wall_since_epoch.subsec_nanos());
-    let mut snapshotted: BTreeMap<PathBuf, &PathStamp> = BTreeMap::new();
+    let stamp_tag = |kind: &StampKind| -> u8 {
+        match kind {
+            StampKind::Absent => 0,
+            StampKind::File { .. } => 1,
+            StampKind::Dir { .. } => 2,
+            StampKind::AutoTargetDir { .. } => 3,
+        }
+    };
+    let mut snapshotted: BTreeMap<(PathBuf, u8), &PathStamp> = BTreeMap::new();
     for s in pre_stamps {
-        snapshotted.insert(s.path.clone(), s);
+        let tag = stamp_tag(&s.kind);
+        snapshotted.insert((s.path.clone(), tag), s);
         let canon = canonicalize_clean(&s.path);
-        snapshotted.entry(canon).or_insert(s);
+        snapshotted.entry((canon, tag)).or_insert(s);
     }
 
     stamps.iter().any(|stamp| {
+        let tag = stamp_tag(&stamp.kind);
         let pre_match = snapshotted
-            .get(&stamp.path)
+            .get(&(stamp.path.clone(), tag))
             .copied()
-            .or_else(|| snapshotted.get(&canonicalize_clean(&stamp.path)).copied());
+            .or_else(|| {
+                snapshotted
+                    .get(&(canonicalize_clean(&stamp.path), tag))
+                    .copied()
+            });
         let was_snapshotted = pre_match.is_some();
         match &stamp.kind {
             StampKind::File {
@@ -1232,9 +1270,49 @@ fn collect_stamps(
 
     let mut stamps = Vec::with_capacity(watched.len());
     for (path, expectation) in watched {
-        stamps.push(capture_stamp(path, expectation, before_run)?);
+        capture_stamps_into(&mut stamps, path, expectation, before_run)?;
     }
     Some(stamps)
+}
+
+fn capture_stamps_into(
+    out: &mut Vec<PathStamp>,
+    path: PathBuf,
+    expectation: StampExpectation,
+    before_run: SystemTime,
+) -> Option<()> {
+    match expectation {
+        StampExpectation::DirAndAutoTargetDir => {
+            out.push(capture_stamp(
+                path.clone(),
+                StampExpectation::Dir,
+                before_run,
+            )?);
+            out.push(capture_stamp(
+                path,
+                StampExpectation::AutoTargetDir,
+                before_run,
+            )?);
+            Some(())
+        }
+        StampExpectation::DirOrAbsentAndAutoTargetDir => {
+            out.push(capture_stamp(
+                path.clone(),
+                StampExpectation::DirOrAbsent,
+                before_run,
+            )?);
+            out.push(capture_stamp(
+                path,
+                StampExpectation::AutoTargetDir,
+                before_run,
+            )?);
+            Some(())
+        }
+        other => {
+            out.push(capture_stamp(path, other, before_run)?);
+            Some(())
+        }
+    }
 }
 
 fn capture_stamp(
@@ -1301,9 +1379,11 @@ fn capture_stamp(
                 path,
                 kind: StampKind::Absent,
             }),
-            StampExpectation::File | StampExpectation::Dir | StampExpectation::AutoTargetDir => {
-                None
-            }
+            StampExpectation::File
+            | StampExpectation::Dir
+            | StampExpectation::AutoTargetDir
+            | StampExpectation::DirAndAutoTargetDir
+            | StampExpectation::DirOrAbsentAndAutoTargetDir => None,
         },
         Err(_) => None,
     }

@@ -4910,11 +4910,12 @@ impl<'a> JsCx<'a> {
         self.state
             .direct_ref_copy_casts
             .get_or_insert_with(|| {
-                crate::analysis::heap::direct_ref_copy_one_casts_with_pod_flat(
+                crate::analysis::heap::direct_ref_copy_one_casts_with_plans(
                     env.func,
                     env.table,
                     env.interns,
                     env.plans.pod_flat,
+                    env.plans.soa,
                 )
             })
             .contains(&value)

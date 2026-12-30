@@ -1880,6 +1880,7 @@ globalThis.__rt.ptr_is_null = (ptr, size = 1) => {
 // Compile-time knob folded to `false` by `mires-runtime` when whole-program
 // analysis proves no `{ ..., $w: ... }` array window slot can be constructed.
 globalThis.__rt._has_w = true;
+globalThis.__rt._untyped_raw_sym = Symbol("mires.untyped_raw");
 
 // offset_from(a, b): how many elements `a` is past `b`, for an *aggregate*
 // pointee. The thin case is `a.off - b.off` and the backend emits it inline;
@@ -2848,7 +2849,7 @@ globalThis.__rt._opaque_copy = (dst, src, count, effCl, plain) => {
       if (i === 0 && dst.$o === 0 && globalThis.__rt._uninit_owner !== null) {
         const own = globalThis.__rt._uninit_owner.get(dBuf);
         if (own !== undefined && own.size === sSc) {
-          if (plain || globalThis.__rt._boxes === null) own.buf[own.off] = val;
+          if (plain) own.buf[own.off] = val;
           else globalThis.__rt._put(own.buf, own.off, val, globalThis.__rt._blk_get(own.buf) !== undefined);
         }
       }
@@ -2875,7 +2876,7 @@ globalThis.__rt._opaque_copy = (dst, src, count, effCl, plain) => {
       const tok = sMap.get(src.$o + i * dSc);
       const cl = typeof effCl === "function" ? effCl : (typeof tok.cl === "function" ? tok.cl : null);
       const v = cl !== null ? cl(tok.val) : tok.val;
-      if (plain || globalThis.__rt._boxes === null) dBuf[dBase + i] = v;
+      if (plain) dBuf[dBase + i] = v;
       else put(dBuf, dBase + i, v, dIsHeap);
     }
     return true;
@@ -2903,8 +2904,7 @@ globalThis.__rt._opaque_prop = (dBuf, dOff, sBuf, sOff, count) => {
       const own = globalThis.__rt._uninit_owner.get(dBuf);
       if (own !== undefined && own.size === tok.es) {
         const v = typeof tok.cl === "function" ? tok.cl(tok.val) : tok.val;
-        if (globalThis.__rt._boxes === null) own.buf[own.off] = v;
-        else globalThis.__rt._put(own.buf, own.off, v, globalThis.__rt._blk_get(own.buf) !== undefined);
+        globalThis.__rt._put(own.buf, own.off, v, globalThis.__rt._blk_get(own.buf) !== undefined);
       }
     }
   }
@@ -3075,6 +3075,66 @@ globalThis.__rt._copy_slow = (dst, src, count, clone, plain, overlap) => {
       }
     }
   }
+  if (
+    globalThis.__rt._unscale_refuse_of !== null &&
+    typeof dst === "object" && dst !== null &&
+    typeof src === "object" && src !== null &&
+    dst.$s === undefined && src.$s === undefined &&
+    dst.$w === undefined && src.$w === undefined
+  ) {
+    const dUr = dst.$b !== null && typeof dst.$b === "object" ? globalThis.__rt._unscale_refuse_of.get(dst.$b) : undefined;
+    const sUr = src.$b !== null && typeof src.$b === "object" ? globalThis.__rt._unscale_refuse_of.get(src.$b) : undefined;
+    const isByteUr = (ur) =>
+      ur !== undefined && ur.origScale === undefined && ur.msg === undefined &&
+      ur.buf !== null && typeof ur.buf === "object";
+    if (isByteUr(dUr) && isByteUr(sUr) && dUr.size === sUr.size && typeof dst.$o === "number" && typeof src.$o === "number") {
+      const nBytes = count * dUr.size;
+      const dBase = dUr.off + dst.$o * dUr.size;
+      const sBase = sUr.off + src.$o * sUr.size;
+      if (overlap && dUr.buf === sUr.buf && dBase > sBase) {
+        for (let k = nBytes - 1; k >= 0; k--) dUr.buf[dBase + k] = sUr.buf[sBase + k];
+      } else {
+        for (let k = 0; k < nBytes; k++) dUr.buf[dBase + k] = sUr.buf[sBase + k];
+      }
+      return;
+    }
+    const op = overlap ? "copy" : "copy_nonoverlapping";
+    if (isByteUr(sUr) && dUr === undefined && typeof src.$o === "number") {
+      const d = globalThis.__rt._run(dst, count, op);
+      if (typeof d.off === "number") {
+        const sz = sUr.size;
+        for (let i = 0; i < count; i++) {
+          const raw = new Uint8Array(sz);
+          const sBase = sUr.off + (src.$o + i) * sz;
+          for (let k = 0; k < sz; k++) raw[k] = sUr.buf[sBase + k];
+          d.buf[d.off + i] = { [globalThis.__rt._untyped_raw_sym]: raw };
+        }
+        return;
+      }
+    }
+    if (isByteUr(dUr) && sUr === undefined && typeof dst.$o === "number") {
+      const s = globalThis.__rt._run(src, count, op);
+      if (typeof s.off === "number") {
+        const sz = dUr.size;
+        let allRaw = true;
+        for (let i = 0; i < count; i++) {
+          const el = s.buf[s.off + i];
+          if (el === null || typeof el !== "object" || !(el[globalThis.__rt._untyped_raw_sym] instanceof Uint8Array) || el[globalThis.__rt._untyped_raw_sym].length !== sz) {
+            allRaw = false;
+            break;
+          }
+        }
+        if (allRaw) {
+          for (let i = 0; i < count; i++) {
+            const raw = s.buf[s.off + i][globalThis.__rt._untyped_raw_sym];
+            const dBase = dUr.off + (dst.$o + i) * sz;
+            for (let k = 0; k < sz; k++) dUr.buf[dBase + k] = raw[k];
+          }
+          return;
+        }
+      }
+    }
+  }
   let effCl = clone, fromNs = false;
   if (clone === undefined && globalThis.__rt._bv !== null) {
     const r = globalThis.__rt._bv.prep_copy_pair(dst, src, count);
@@ -3135,7 +3195,7 @@ globalThis.__rt._copy_slow = (dst, src, count, clone, plain, overlap) => {
       return;
     }
     const each = typeof effCl === "function" ? (fromNs ? (v) => (v === null || typeof v !== "object" ? v : effCl(v)) : effCl) : (v) => v;
-    if (plain || globalThis.__rt._boxes === null) {
+    if (plain) {
       globalThis.__rt._set_prop(d.buf, d.off, each(sv));
       return;
     }
@@ -3148,7 +3208,7 @@ globalThis.__rt._copy_slow = (dst, src, count, clone, plain, overlap) => {
     return;
   }
   const each = typeof effCl === "function" ? (fromNs ? (v) => (v === null || typeof v !== "object" ? v : effCl(v)) : effCl) : (v) => v;
-  if (plain || globalThis.__rt._boxes === null) {
+  if (plain) {
     if (down) { for (let i = s.n - 1; i >= 0; i--) d.buf[d.off + i] = each(s.buf[s.off + i]); }
     else { for (let i = 0; i < s.n; i++) d.buf[d.off + i] = each(s.buf[s.off + i]); }
     return;
@@ -5038,17 +5098,21 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
       return { $b: scalar.buf, $o: p.$o * size + scalar.phase };
     }
   }
+  const isField = typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined;
+  const targetBuf = isField
+    ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
+    : p.$b;
   if (globalThis.__rt._bv !== null && globalThis.__rt._bv.set_cl !== undefined) {
-    globalThis.__rt._bv.set_cl(p.$b, cl === undefined ? false : cl);
+    globalThis.__rt._bv.set_cl(targetBuf, cl === undefined ? false : cl);
   }
-  if (fm !== undefined && p.$b !== null && typeof p.$b === "object") {
+  if (fm !== undefined && targetBuf !== null && typeof targetBuf === "object") {
     if (globalThis.__rt._fm_of === null) globalThis.__rt._fm_of = new WeakMap();
-    globalThis.__rt._fm_of.set(p.$b, fm);
+    globalThis.__rt._fm_of.set(targetBuf, fm);
   }
-  if (typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined) {
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $s: size };
+  if (isField) {
+    return { $b: targetBuf, $o: 0, $s: size };
   }
-  return { $b: p.$b, $o: p.$o * size, $s: size };
+  return { $b: targetBuf, $o: p.$o * size, $s: size };
 };
 
 // Aliasing byte views over wider scalar buffers (`u16/i16/u32/i32/u64/i64/u128/i128/f32/f64/char`).

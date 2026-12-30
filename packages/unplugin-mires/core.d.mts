@@ -85,8 +85,10 @@ export interface MiresBuildReport {
   readonly manifest: Record<string, unknown> | null;
   readonly chunks: readonly MiresChunkArtifact[];
   readonly external_imports: readonly string[];
+  readonly extra_files?: readonly string[];
   readonly dep_files: readonly string[];
   readonly js_dir?: string | null;
+  readonly use_client?: "always" | "auto" | "off" | null;
   readonly elapsed_secs: number;
 }
 
@@ -244,6 +246,8 @@ export interface MiresEmittedEntry {
   readonly path: string;
   readonly sourceMap: string | null;
   readonly kind: "entry" | "chunk" | "shared" | "runtime" | "local-asset";
+  readonly chunkName: string | null;
+  readonly isInternalPart: boolean;
   readonly isLocalAsset: boolean;
   readonly refreshEligible: boolean;
 }

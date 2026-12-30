@@ -361,17 +361,22 @@ impl<'a> JsCx<'a> {
                     }
                 };
                 self.record_allocation_origin(result, &value);
-                prelude.extend(self.assign_physical_slice(result, value)?);
+                prelude.extend(self.assign_physical_slice(result, value, false)?);
                 return Ok(Some(prelude));
             }
-            let value = match &op.kind {
+            let (value, may_be_undef) = match &op.kind {
                 // A fat slice is a Copy value. Cloning its temporary JavaScript record would
                 // reintroduce precisely the allocation the lanes remove.
-                OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
-                _ => self.op_expr(op, result)?,
+                OpKind::Copy(source) | OpKind::Move(source) => (
+                    self.expr_of(*source)?,
+                    self.ssa_value_may_be_undef_dummy(*source),
+                ),
+                _ => (self.op_expr(op, result)?, self.op_may_be_undef_dummy(op)),
             };
             self.record_allocation_origin(result, &value);
-            return self.assign_physical_slice(result, value).map(Some);
+            return self
+                .assign_physical_slice(result, value, may_be_undef)
+                .map(Some);
         }
         if let Some(bv) = self.byte_view(result) {
             let off = match &op.kind {
@@ -380,7 +385,7 @@ impl<'a> JsCx<'a> {
             };
             let value = mires_jsast::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
             self.record_allocation_origin(result, &value);
-            return self.assign_physical_slot(result, value).map(Some);
+            return self.assign_physical_slot(result, value, false).map(Some);
         }
         if is_call_like {
             let (mut prelude, value) = match self.lower_call_like(op)? {
@@ -396,26 +401,74 @@ impl<'a> JsCx<'a> {
                 }
             };
             self.record_allocation_origin(result, &value);
-            prelude.extend(self.assign_physical_slot(result, value)?);
+            prelude.extend(self.assign_physical_slot(result, value, false)?);
             return Ok(Some(prelude));
         }
-        let value = match &op.kind {
-            OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
-            _ => self.op_expr(op, result)?,
+        let (value, may_be_undef) = match &op.kind {
+            OpKind::Copy(source) | OpKind::Move(source) => (
+                self.expr_of(*source)?,
+                self.ssa_value_may_be_undef_dummy(*source),
+            ),
+            _ => (self.op_expr(op, result)?, self.op_may_be_undef_dummy(op)),
         };
         self.record_allocation_origin(result, &value);
-        self.assign_physical_slot(result, value).map(Some)
+        self.assign_physical_slot(result, value, may_be_undef)
+            .map(Some)
+    }
+
+    /// Whether an SSA value may hold an inactive PEA `ConstTree::Unit` (`undefined`) dummy
+    /// reference at runtime (for example, a canonical `Option<&[T]>` payload `BlockParam` or a
+    /// field projected out of an inactive `ConstTree::Aggregate`).
+    pub(super) fn ssa_value_may_be_undef_dummy(&self, mut value: ValueId) -> bool {
+        for _ in 0..6 {
+            if self.plan.physical_slices.contains(&value)
+                || self.plan.physical_slots.contains(&value)
+            {
+                return false;
+            }
+            let Some(op) = self.def_of(value) else {
+                // Entry parameters are valid Rust references; non-entry `BlockParam`s may carry
+                // inactive `ConstTree::Unit` dummy values on dead-payload edges.
+                return !self.func.blocks[RBlockId(0)].params.contains(&value);
+            };
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) | OpKind::Cast { v: src, .. } => {
+                    value = *src;
+                }
+                _ => return self.op_may_be_undef_dummy(op),
+            }
+        }
+        true
+    }
+
+    fn op_may_be_undef_dummy(&self, op: &Op) -> bool {
+        match &op.kind {
+            OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Call { .. }
+            | OpKind::Host { .. } => false,
+            OpKind::Copy(src) | OpKind::Move(src) | OpKind::Cast { v: src, .. } => {
+                self.ssa_value_may_be_undef_dummy(*src)
+            }
+            _ => true,
+        }
     }
 
     /// Assigns the `buf`/`off`/`len` locals that physically carry one logical fat slice.
-    pub(super) fn assign_physical_slice(&mut self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
+    pub(super) fn assign_physical_slice(
+        &mut self,
+        result: ValueId,
+        value: Expr,
+        may_be_undef: bool,
+    ) -> Res<Vec<Stmt>> {
         let Some(name) = self.name_of(result) else {
             return Err(decline(
                 OpClass::Rvalue,
                 format!("physical slice {} has no name", result.0),
             ));
         };
-        if matches!(value, Expr::Undefined) {
+        let undef_stmts = || {
             let mut out = Vec::with_capacity(3);
             for suffix in ["$buf", "$off", "$len"] {
                 let mut lane_name = String::with_capacity(name.len() + suffix.len());
@@ -426,38 +479,62 @@ impl<'a> JsCx<'a> {
                     jsast::undefined(),
                 ));
             }
-            return Ok(out);
+            out
+        };
+        if matches!(value, Expr::Undefined) {
+            return Ok(undef_stmts());
         }
-        let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF, ptr::LEN]);
         let mut out = Vec::with_capacity(4);
-        if let Some(setup) = setup {
-            out.push(jsast::expr_stmt(setup));
-        }
+        let value = if may_be_undef {
+            self.bind_ident_or_temp(value, &mut out)
+        } else {
+            let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF, ptr::LEN]);
+            if let Some(setup) = setup {
+                out.push(jsast::expr_stmt(setup));
+            }
+            value
+        };
+        let mut assign_lanes = Vec::with_capacity(3);
         for (suffix, lane) in [
             ("$buf", ptr::slot_buf(value.clone())),
             ("$off", ptr::slot_off(value.clone())),
-            ("$len", ptr::slot_len(value)),
+            ("$len", ptr::slot_len(value.clone())),
         ] {
             let mut lane_name = String::with_capacity(name.len() + suffix.len());
             lane_name.push_str(name);
             lane_name.push_str(suffix);
-            out.push(jsast::assign_stmt(
+            assign_lanes.push(jsast::assign_stmt(
                 jsast::AssignTarget::ident(lane_name),
                 lane,
             ));
+        }
+        if may_be_undef {
+            let is_nullish = jsast::binary(
+                BinOp::Or,
+                jsast::binary(BinOp::StrictEq, value.clone(), jsast::undefined()),
+                jsast::binary(BinOp::StrictEq, value, jsast::null()),
+            );
+            out.push(jsast::if_else(is_nullish, undef_stmts(), assign_lanes));
+        } else {
+            out.extend(assign_lanes);
         }
         Ok(out)
     }
 
     /// Assigns the `buf`/`off` locals that physically carry one logical thin pointer.
-    pub(super) fn assign_physical_slot(&mut self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
+    pub(super) fn assign_physical_slot(
+        &mut self,
+        result: ValueId,
+        value: Expr,
+        may_be_undef: bool,
+    ) -> Res<Vec<Stmt>> {
         let Some(name) = self.name_of(result) else {
             return Err(decline(
                 OpClass::Rvalue,
                 format!("physical slot {} has no name", result.0),
             ));
         };
-        if matches!(value, Expr::Undefined) {
+        let undef_stmts = || {
             let mut out = Vec::with_capacity(2);
             for suffix in ["$buf", "$off"] {
                 let mut lane_name = String::with_capacity(name.len() + suffix.len());
@@ -468,24 +545,43 @@ impl<'a> JsCx<'a> {
                     jsast::undefined(),
                 ));
             }
-            return Ok(out);
+            out
+        };
+        if matches!(value, Expr::Undefined) {
+            return Ok(undef_stmts());
         }
-        let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF]);
         let mut out = Vec::with_capacity(3);
-        if let Some(setup) = setup {
-            out.push(jsast::expr_stmt(setup));
-        }
+        let value = if may_be_undef {
+            self.bind_ident_or_temp(value, &mut out)
+        } else {
+            let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF]);
+            if let Some(setup) = setup {
+                out.push(jsast::expr_stmt(setup));
+            }
+            value
+        };
+        let mut assign_lanes = Vec::with_capacity(2);
         for (suffix, lane) in [
             ("$buf", ptr::slot_buf(value.clone())),
-            ("$off", ptr::slot_off(value)),
+            ("$off", ptr::slot_off(value.clone())),
         ] {
             let mut lane_name = String::with_capacity(name.len() + suffix.len());
             lane_name.push_str(name);
             lane_name.push_str(suffix);
-            out.push(jsast::assign_stmt(
+            assign_lanes.push(jsast::assign_stmt(
                 jsast::AssignTarget::ident(lane_name),
                 lane,
             ));
+        }
+        if may_be_undef {
+            let is_nullish = jsast::binary(
+                BinOp::Or,
+                jsast::binary(BinOp::StrictEq, value.clone(), jsast::undefined()),
+                jsast::binary(BinOp::StrictEq, value, jsast::null()),
+            );
+            out.push(jsast::if_else(is_nullish, undef_stmts(), assign_lanes));
+        } else {
+            out.extend(assign_lanes);
         }
         Ok(out)
     }
@@ -2322,8 +2418,20 @@ impl<'a> JsCx<'a> {
             let target = self.read_place(&walk.place);
             return self.overwrite_indirect(walk.ty, target, value);
         }
+        let walk_peeled = self.table.peeled(walk.ty);
+        let walk_is_native_map_or_iter = self
+            .plans
+            .repr
+            .committed_collections
+            .is_some_and(|m| m.contains_key(&walk_peeled))
+            || self
+                .plans
+                .repr
+                .native_map_iters
+                .is_some_and(|iters| iters.contains(&walk_peeled));
         if inline_indirect_field_borrow
             && self.table.is_indirect(walk.ty)
+            && !walk_is_native_map_or_iter
             && matches!(walk.place, JsPlace::Field { .. } | JsPlace::Elem { .. })
         {
             // Preserve the existing JS object identity of borrowed indirect aggregate fields
@@ -2387,17 +2495,6 @@ impl<'a> JsCx<'a> {
                         super::super::ptr::IndirectDest::Slot {
                             base,
                             key: super::super::ptr::SlotKey::Index(index),
-                        },
-                        value,
-                    )?);
-                    return Ok(stmts);
-                }
-                super::super::place::JsPlace::Field { base, name } => {
-                    stmts.extend(self.write_indirect(
-                        walk.ty,
-                        super::super::ptr::IndirectDest::Slot {
-                            base,
-                            key: super::super::ptr::SlotKey::Field(name),
                         },
                         value,
                     )?);

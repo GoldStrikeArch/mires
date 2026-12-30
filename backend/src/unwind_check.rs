@@ -489,6 +489,7 @@ fn classify_marker_section(section: &str) -> MarkerUnwind {
                 | HostIntrinsic::IsNull
                 | HostIntrinsic::Truthy
                 | HostIntrinsic::StrictEq
+                | HostIntrinsic::SameCaptureIdentity
                 | HostIntrinsic::IsBoolean
                 | HostIntrinsic::IsNumber
                 | HostIntrinsic::IsBigInt

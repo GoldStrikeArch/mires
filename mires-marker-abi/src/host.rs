@@ -163,6 +163,9 @@ define_host_intrinsics! {
         Truthy => "truthy",
         /// `mires.host.stricteq`: `a === b`.
         StrictEq => "stricteq",
+        /// `mires.host.samecaptureidentity`: type-directed shallow capture equality (`Object.is`
+        /// on opaque/host values and scalars, allocation identity on `Rc`/`Arc` captures).
+        SameCaptureIdentity => "samecaptureidentity",
         /// `mires.host.add`: JavaScript `+` operator (`__rt.host_add(a, b)`).
         Add => "add",
         /// `mires.host.isboolean`: `typeof x === "boolean"`.

@@ -75,7 +75,7 @@ use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
 use crate::ptr_key::{InternsKey, TypeTableKey};
 
-pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
+pub use boxes::direct_ref_copy_one_casts_with_plans;
 pub use containers::{
     drop_targets_native_string, drop_targets_noop_native_vec,
     drop_targets_noop_native_vec_for_heap, drop_targets_noop_native_vec_with_rcfree,

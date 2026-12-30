@@ -2466,14 +2466,7 @@ impl<'a> JsCx<'a> {
                 OpClass::Place,
                 "escaping slot pointer to dynamically indexed FlatFields array element",
             )),
-            JsPlace::Utf16CodeUnit { str_expr, idx_expr } => Ok(ptr::slot(
-                jsast::array(vec![jsast::method_call(
-                    str_expr,
-                    "charCodeAt",
-                    vec![idx_expr],
-                )]),
-                jsast::num(0),
-            )),
+            JsPlace::Utf16CodeUnit { str_expr, idx_expr } => Ok(ptr::slot(str_expr, idx_expr)),
             JsPlace::TaggedIntPayload(_) => Err(decline(
                 OpClass::Place,
                 "escaping slot pointer to packed TaggedInt enum payload",

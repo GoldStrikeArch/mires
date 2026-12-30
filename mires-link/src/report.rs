@@ -25,6 +25,7 @@ pub(crate) struct ReportInput<'a> {
     pub(crate) parents: &'a HashMap<JsName, JsName>,
     pub(crate) dedup: &'a crate::link_dedup::DedupSummary,
     pub(crate) lane: Option<&'a crate::link::compile::LaneRun>,
+    pub(crate) cost_profile_json: Option<&'a str>,
     pub(crate) pruned_dropped_items: usize,
     pub(crate) pruned_dropped_bytes: usize,
 }
@@ -44,6 +45,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         parents,
         dedup,
         lane,
+        cost_profile_json,
         pruned_dropped_items,
         pruned_dropped_bytes,
     } = *input;
@@ -109,7 +111,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     operations::write_registry(&mut out, opts);
     out.push_str(",\n  \"jir_lane\": ");
     match lane {
-        Some(lane) => out.push_str(&lane.render()),
+        Some(lane) => out.push_str(&lane.render_with_cost_profile(cost_profile_json)),
         None => out.push_str("null"),
     }
     out.push_str(",\n  \"unit\": ");
@@ -371,6 +373,7 @@ mod tests {
                 pruned_dropped_items: 0,
                 pruned_dropped_bytes: 0,
                 lane: None,
+                cost_profile_json: None,
             });
             let json = fs::read_to_string(&report_path).unwrap();
             assert!(

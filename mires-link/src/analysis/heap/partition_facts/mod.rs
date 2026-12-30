@@ -228,7 +228,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 24;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 25;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -266,7 +266,8 @@ const FLAG_WEAK_GETRANDOM_FALLBACK: u64 = 1 << 31;
 const FLAG_FB_SATURATE_UNBOXED_BOX: u64 = 1 << 32;
 const FLAG_HAS_REACT_MEMO_ANCHOR: u64 = 1 << 33;
 const FLAG_FB_SATURATE_NATIVE_RC: u64 = 1 << 34;
-const ALL_VALID_FLAGS: u64 = (1u64 << 35) - 1;
+const FLAG_BV_BYTE_UNSCALE_CAST: u64 = 1 << 35;
+const ALL_VALID_FLAGS: u64 = (1u64 << 36) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -739,6 +740,10 @@ impl ItemHeapFact {
             .with_if(
                 ByteViewHazard::HAS_CATCH_UNWIND_CHECKS,
                 self.has_flag(FLAG_BV_CATCH_UNWIND_CHECKS),
+            )
+            .with_if(
+                ByteViewHazard::BYTE_UNSCALE_CAST,
+                self.has_flag(FLAG_BV_BYTE_UNSCALE_CAST),
             )
     }
 }

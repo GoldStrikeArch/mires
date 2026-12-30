@@ -445,13 +445,20 @@ deny_warn_json=$("$cargo_mires" build \
 	--target-dir "$tmp/target")
 
 echo "==> 6. Executing all compiled ecosystem bundles in Node.js"
-CSPRNG_JSON="$csprng_json" \
-GR02_DEF_JSON="$gr02_def_json" \
-GR02_OVR_JSON="$gr02_ovr_json" \
-TIME_URL_JSON="$time_url_json" \
-JSON_REGEX_JSON="$json_regex_json" \
-DENY_WARN_JSON="$deny_warn_json" \
-node --input-type=module <<'EOF'
+mkdir -p "$tmp/reports"
+printf '%s' "$csprng_json" >"$tmp/reports/csprng.json"
+printf '%s' "$gr02_def_json" >"$tmp/reports/gr02_def.json"
+printf '%s' "$gr02_ovr_json" >"$tmp/reports/gr02_ovr.json"
+printf '%s' "$time_url_json" >"$tmp/reports/time_url.json"
+printf '%s' "$json_regex_json" >"$tmp/reports/json_regex.json"
+printf '%s' "$deny_warn_json" >"$tmp/reports/deny_warn.json"
+node --input-type=module - \
+	"$tmp/reports/csprng.json" \
+	"$tmp/reports/gr02_def.json" \
+	"$tmp/reports/gr02_ovr.json" \
+	"$tmp/reports/time_url.json" \
+	"$tmp/reports/json_regex.json" \
+	"$tmp/reports/deny_warn.json" <<'EOF'
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import zlib from "node:zlib";
@@ -464,12 +471,13 @@ function measure(label, programPath) {
   );
 }
 
-const csprngReport = JSON.parse(process.env.CSPRNG_JSON);
-const gr02DefReport = JSON.parse(process.env.GR02_DEF_JSON);
-const gr02OvrReport = JSON.parse(process.env.GR02_OVR_JSON);
-const timeUrlReport = JSON.parse(process.env.TIME_URL_JSON);
-const jsonRegexReport = JSON.parse(process.env.JSON_REGEX_JSON);
-const denyWarnReport = JSON.parse(process.env.DENY_WARN_JSON);
+const readReport = (idx) => JSON.parse(fs.readFileSync(process.argv[idx], "utf8"));
+const csprngReport = readReport(2);
+const gr02DefReport = readReport(3);
+const gr02OvrReport = readReport(4);
+const timeUrlReport = readReport(5);
+const jsonRegexReport = readReport(6);
+const denyWarnReport = readReport(7);
 
 measure("csprng-zero (release-speed)", csprngReport.program);
 measure("gr02-default (release-speed)", gr02DefReport.program);
@@ -575,7 +583,7 @@ assert.deepEqual(normalized, {
 
 // 5. deny-warn
 const denyWarn = await import(denyWarnReport.program);
-assert.equal(denyWarn.add_clean(20, 22), 42);
+assert.equal(denyWarn.addClean(20, 22), 42);
 
 console.log("ECOSYSTEM_E2E_NODE_OK");
 EOF

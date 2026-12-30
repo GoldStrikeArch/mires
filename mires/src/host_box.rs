@@ -477,6 +477,31 @@ pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
     }
 }
 
+/// Type-directed shallow capture identity check used by React subscriber caching: compares
+/// closure upvars (and single-field transparent wrappers) via strict `Object.is` for host/opaque
+/// handles and scalars (never probing properties or triggering `Proxy` traps) while comparing
+/// statically typed `Rc<T>` / `Arc<T>` captures by allocation identity in both dev and release
+/// builds.
+#[doc(hidden)]
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
+)]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.samecaptureidentity"))]
+#[cfg_attr(mires, inline(never))]
+pub fn same_capture_identity<T: 'static>(a: &T, b: &T) -> bool {
+    #[cfg(mires)]
+    {
+        let _ = (a, b);
+        unreachable!("mires same_capture_identity marker is only meaningful to mires")
+    }
+    #[cfg(not(mires))]
+    {
+        core::ptr::eq(a, b)
+    }
+}
+
 /// Representation-opaque Rust-to-Rust carrier passing `value` through a `JsValue` envelope
 /// (e.g. React component props `{ __p }`). Unlike [`raw_into_js`], JavaScript must NEVER inspect
 /// the representation of the returned `JsValue`; it may only pass it back to [`opaque_from_js`]

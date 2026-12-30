@@ -934,22 +934,20 @@ pub(in super::super) fn classify_native_rc_pointee(
     }
 }
 
-/// Returns `true` iff `rc_ty` (`Rc<T>` / `Arc<T>`) is committed in Tier-0 (`rcfree`) or Tier-1
-/// (`rc_counted` / intrusive) `rc_cell_ops`, so `NativeRc` must never collide with its layout.
-pub(in super::super) fn is_rc_cell_committed(
+/// Returns the committed `RcCellInlineOp` for `rc_ty` (`Rc<T>` / `Arc<T>`) when committed in
+/// Tier-0 (`rcfree`) or Tier-1 (`rc_counted` / intrusive) `rc_cell_ops`.
+pub(in super::super) fn rc_cell_committed_op<'a>(
     table: &TypeTable,
-    plans: &WholeProgramPlans<'_>,
+    plans: &'a WholeProgramPlans<'a>,
     rc_ty: TypeId,
-) -> bool {
-    let Some(rc_cell_ops) = plans.repr.rc_cell_ops else {
-        return false;
-    };
+) -> Option<&'a crate::plan::rc_cell::RcCellInlineOp> {
+    let rc_cell_ops = plans.repr.rc_cell_ops?;
     if rc_cell_ops.is_empty() {
-        return false;
+        return None;
     }
     if let Some(drop_name) = plans.drop_glue.get(&rc_ty) {
-        if rc_cell_ops.contains_key(drop_name.as_str()) {
-            return true;
+        if let Some(inline) = rc_cell_ops.get(drop_name.as_str()) {
+            return Some(inline);
         }
     }
     for entry in plans.items.values() {
@@ -957,10 +955,20 @@ pub(in super::super) fn is_rc_cell_committed(
             continue;
         };
         if rc_cell_inline_target_ty(table, inline.op, entry) == Some(rc_ty) {
-            return true;
+            return Some(inline);
         }
     }
-    false
+    None
+}
+
+/// Returns `true` iff `rc_ty` (`Rc<T>` / `Arc<T>`) is committed in Tier-0 (`rcfree`) or Tier-1
+/// (`rc_counted` / intrusive) `rc_cell_ops`, so `NativeRc` must never collide with its layout.
+pub(in super::super) fn is_rc_cell_committed(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    rc_ty: TypeId,
+) -> bool {
+    rc_cell_committed_op(table, plans, rc_ty).is_some()
 }
 
 /// Returns `true` iff any committed `rc_cell_ops` `Rc<T>` / `Arc<T>` targets `pointee_ty`.
@@ -1346,16 +1354,41 @@ fn release_stmts_for(
     }
 }
 
-fn wrap_drop_with_release(
-    cell: &Expr,
-    intrusive_gc_keys: Option<&[String]>,
-    count_observed: bool,
-    tombstone_unsized: bool,
+fn dyn_cell_release_stmts(carrier: &Expr, cell: &Expr, count_observed: bool) -> Vec<Stmt> {
+    if !count_observed {
+        return Vec::new();
+    }
+    vec![
+        jsast::if_(
+            jsast::binary(
+                BinOp::Gt,
+                native_rc_cell_dec_weak(cell.clone()),
+                jsast::num(0),
+            ),
+            vec![jsast::if_(
+                jsast::not(jsast::member(
+                    jsast::member(carrier.clone(), ptr::META),
+                    VTABLE_DIRECT_FLAG,
+                )),
+                vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::RcTombstone,
+                    vec![cell.clone()],
+                ))],
+            )],
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::member(cell.clone(), RC_VAL),
+            jsast::undefined(),
+        ),
+    ]
+}
+
+fn wrap_drop_stmts_with_release(
+    release: Vec<Stmt>,
     drop_stmts: Vec<Stmt>,
     track_panic_unwind: bool,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Vec<Stmt> {
-    let release = release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized);
     if drop_stmts.is_empty() {
         return release;
     }
@@ -1366,8 +1399,7 @@ fn wrap_drop_with_release(
     if track_panic_unwind {
         let err_name = alloc_temp();
         let err_id = jsast::id(err_name.clone());
-        let mut handler =
-            release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized);
+        let mut handler = release.clone();
         handler.push(jsast::throw(err_id));
         body.push(Stmt::TryCatch {
             body: drop_stmts,
@@ -1380,6 +1412,19 @@ fn wrap_drop_with_release(
         body.extend(release);
     }
     body
+}
+
+fn wrap_drop_with_release(
+    cell: &Expr,
+    intrusive_gc_keys: Option<&[String]>,
+    count_observed: bool,
+    tombstone_unsized: bool,
+    drop_stmts: Vec<Stmt>,
+    track_panic_unwind: bool,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Vec<Stmt> {
+    let release = release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized);
+    wrap_drop_stmts_with_release(release, drop_stmts, track_panic_unwind, alloc_temp)
 }
 
 fn strip_zst_intrusive_expr(table: &TypeTable, interns: &Interns, ty: TypeId, expr: Expr) -> Expr {
@@ -1565,7 +1610,7 @@ fn build_native_rc_drop_stmts_with_options(
                 alloc_temp,
             ),
         },
-        NativeRcPointee::Dyn if dyn_noop => release_stmts_for(cell, None, count_observed, true),
+        NativeRcPointee::Dyn if dyn_noop => dyn_cell_release_stmts(carrier, cell, count_observed),
         NativeRcPointee::Dyn => {
             let m_name = alloc_temp();
             let m_id = jsast::id(m_name.clone());
@@ -1587,15 +1632,8 @@ fn build_native_rc_drop_stmts_with_options(
                     vec![jsast::expr_stmt(jsast::call(d_id, vec![receiver]))],
                 ),
             ];
-            wrap_drop_with_release(
-                cell,
-                None,
-                count_observed,
-                true,
-                call_drop,
-                track_unwind,
-                alloc_temp,
-            )
+            let release = dyn_cell_release_stmts(carrier, cell, count_observed);
+            wrap_drop_stmts_with_release(release, call_drop, track_unwind, alloc_temp)
         }
     };
     if zero_branch.is_empty() {
@@ -2039,12 +2077,21 @@ impl JsCx<'_> {
             let cloned = self.clone_value(elem_ty, e_id);
             let stmts = vec![
                 b_l,
-                jsast::const_(dst_name, jsast::array(Vec::new())),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident(dst_name),
+                    jsast::array(Vec::new()),
+                ),
                 jsast::if_(
                     jsast::binary(BinOp::Gt, l_id.clone(), jsast::num(0)),
                     vec![
-                        jsast::const_(sb_name, ptr::slot_buf(src_ref.clone())),
-                        jsast::const_(so_name, ptr::slot_off(src_ref)),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(sb_name),
+                            ptr::slot_buf(src_ref.clone()),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(so_name),
+                            ptr::slot_off(src_ref),
+                        ),
                         b_i,
                         jsast::while_(
                             jsast::binary(BinOp::Lt, i_id, l_id.clone()),
@@ -2076,8 +2123,14 @@ impl JsCx<'_> {
                         jsast::AssignTarget::ident(dst_name.clone()),
                         jsast::new(ctor.clone(), vec![l_id.clone()]),
                     ),
-                    jsast::const_(sb_name, ptr::slot_buf(src_ref.clone())),
-                    jsast::const_(so_name, ptr::slot_off(src_ref.clone())),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(sb_name),
+                        ptr::slot_buf(src_ref.clone()),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(so_name),
+                        ptr::slot_off(src_ref.clone()),
+                    ),
                     b_i,
                     jsast::while_(
                         jsast::binary(BinOp::Lt, i_id.clone(), l_id.clone()),
@@ -2114,8 +2167,14 @@ impl JsCx<'_> {
                         jsast::AssignTarget::ident(dst_name.clone()),
                         jsast::array(Vec::new()),
                     ),
-                    jsast::const_(sb_name, ptr::slot_buf(src_ref.clone())),
-                    jsast::const_(so_name, ptr::slot_off(src_ref.clone())),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(sb_name),
+                        ptr::slot_buf(src_ref.clone()),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(so_name),
+                        ptr::slot_off(src_ref.clone()),
+                    ),
                     b_i,
                     jsast::while_(
                         jsast::binary(BinOp::Lt, i_id.clone(), l_id.clone()),
@@ -3574,13 +3633,21 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let weak_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized { ty, field_keys, .. }) = self.classify_weak_ty(weak_ty)
+        let Some(NativeRcPointee::Sized {
+            ty,
+            zst,
+            field_keys,
+            ..
+        }) = self.classify_weak_ty(weak_ty)
         else {
             return Ok(None);
         };
         // Exact upstream accounting (`0028-native-rc.patch`): `strong = 0`, `weak = 1`.
         // If `data_fn` panics, `Weak::drop` decrements `$wc` from 1 to 0; on success,
         // `new_cyclic_init` converts this implicit weak ref into the strong-held weak count.
+        // For ZST arrays (`[u32; 0]`, `[(); 3]`), pre-populate `$v` with the single empty array
+        // buffer so pre-init `Weak::as_ptr`, live `Rc::as_ptr` / `&*r`, and post-drop `Weak::as_ptr`
+        // all share one identity.
         let cell = if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
             let mut props = Vec::with_capacity(keys.len() + 2);
             props.push((RC_STRONG.to_owned(), jsast::num(0)));
@@ -3590,7 +3657,13 @@ impl JsCx<'_> {
             }
             jsast::object(props)
         } else {
-            rc_cell_literal(0.0, 1.0, jsast::undefined())
+            let init_val = if zst {
+                self.empty_zst_array_buf_expr(ty)
+                    .unwrap_or_else(jsast::undefined)
+            } else {
+                jsast::undefined()
+            };
+            rc_cell_literal(0.0, 1.0, init_val)
         };
         Ok(Some(Lowered::value(self.wrap_native_rc_val(weak_ty, cell))))
     }
@@ -3682,19 +3755,45 @@ impl JsCx<'_> {
                 self.wrap_native_rc_val(rc_ty, c_id),
             )));
         }
-        let stored = if zst {
+        if zst {
             if !jsast::is_droppable(&val_expr) {
                 prelude.push(jsast::expr_stmt(val_expr));
             }
-            self.empty_zst_array_buf_expr(ty)
-                .unwrap_or_else(jsast::undefined)
+            if let Some(empty_buf) = self.empty_zst_array_buf_expr(ty) {
+                // Preserve the buffer already allocated in `c.$v` (or `c.$tp` if pre-init
+                // `Weak::as_ptr` ran) so `ptr::eq(before, Rc::as_ptr(&r))` stays true.
+                let fallback = jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(c_id.clone(), RC_TOMBSTONE),
+                        jsast::undefined(),
+                    ),
+                    jsast::member(c_id.clone(), RC_TOMBSTONE),
+                    empty_buf,
+                );
+                prelude.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(c_id.clone(), RC_VAL),
+                        jsast::undefined(),
+                    ),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::member(c_id.clone(), RC_VAL),
+                        fallback,
+                    )],
+                ));
+            } else {
+                prelude.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(c_id.clone(), RC_VAL),
+                    jsast::undefined(),
+                ));
+            }
         } else {
-            val_expr
-        };
-        prelude.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(c_id.clone(), RC_VAL),
-            stored,
-        ));
+            prelude.push(jsast::assign_stmt(
+                jsast::AssignTarget::member(c_id.clone(), RC_VAL),
+                val_expr,
+            ));
+        }
         if !zst && indirect && self.heap().ty_needs_box_tracking(self.table, ty) {
             prelude.push(jsast::expr_stmt(shim_call(
                 ShimHelper::RcBind,

@@ -1396,10 +1396,19 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
                 UnaryOp::Not | UnaryOp::Neg => true,
                 UnaryOp::PtrMetadata => {
                     is_guaranteed_exec
-                        || matches!(
+                        || (matches!(
                             peeled_desc(table, func.values[*v].ty).map(|d| &d.kind),
                             Some(TypeKind::Reference { .. })
-                        )
+                        ) && value_slot_is_non_null_ref(
+                            func,
+                            cfg,
+                            defs,
+                            ctx.entry_params,
+                            dom_anchor,
+                            *v,
+                            &[],
+                            0,
+                        ))
                 }
             }
         }
@@ -2210,10 +2219,19 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                 StandardOperation::StrLen | StandardOperation::StrIsAscii
             ) {
                 return is_guaranteed_exec
-                    || matches!(
+                    || (matches!(
                         peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
                         Some(TypeKind::Reference { .. })
-                    );
+                    ) && value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        entry_params,
+                        dom_anchor,
+                        recv,
+                        &[],
+                        0,
+                    ));
             }
             let place = resolve_safe_deref_place(func, table, defs, recv);
             if loop_fx.is_memory_clean() {
@@ -2821,75 +2839,152 @@ fn may_derive_from_val(
     }
 }
 
-/// Checks that a non-entry `BlockParam` of `TypeKind::Reference` never receives an uninitialized
-/// dummy constant (`ConstTree::Unit`, `Address(0)`, etc., such as an inactive `None` payload slot
-/// produced by PEA scalarizing `Option<&T>`) on any incoming CFG edge.
-fn ref_block_param_is_non_null(
+/// Checks that a reference value (or a nested struct/tuple field slot described by `field_path`,
+/// ordered outermost-last / innermost-first as collected while walking `OpKind::Field` upward) is
+/// guaranteed non-null and initialized at `dom_anchor` — specifically, never sourced from an
+/// uninitialized PEA dummy constant (`ConstTree::Unit` / `ConstTree::Aggregate([Unit, ...])` for
+/// inactive `Option<&T>` / `Option<StructWithRef<'a>>` payload slots) or an unchecked enum variant
+/// field.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive SSA non-null reference prover threading CFG, defs, and field projection stack"
+)]
+fn value_slot_is_non_null_ref(
     func: &Func,
     cfg: &Cfg,
     defs: &DefsTable,
     entry_params: &BTreeSet<ValueId>,
     dom_anchor: RBlockId,
-    param: ValueId,
+    val: ValueId,
+    field_path: &[u32],
     depth: u8,
 ) -> bool {
-    if depth >= 4 {
+    if depth >= 6 {
         return false;
     }
-    let Some((param_bb, pos)) = func.blocks.iter_enumerated().skip(1).find_map(|(bb, blk)| {
-        blk.params
-            .iter()
-            .position(|&p| p == param)
-            .map(|pos| (bb, pos))
-    }) else {
-        return false;
-    };
-    let mut saw_edge = false;
-    for pred in cfg.reachable_preds(param_bb) {
-        for (target, args) in func.blocks[pred].term.edges() {
-            if target != param_bb {
-                continue;
-            }
-            let Some(&arg) = args.get(pos) else {
+    let peeled = peel_copy_or_move(func, defs, val);
+    if entry_params.contains(&peeled) {
+        return true;
+    }
+    match def_kind(func, defs, peeled) {
+        None => {
+            let Some((param_bb, pos)) =
+                func.blocks.iter_enumerated().skip(1).find_map(|(bb, blk)| {
+                    blk.params
+                        .iter()
+                        .position(|&p| p == peeled)
+                        .map(|pos| (bb, pos))
+                })
+            else {
                 return false;
             };
-            saw_edge = true;
-            if arg == param {
-                continue;
+            let mut saw_edge = false;
+            for pred in cfg.reachable_preds(param_bb) {
+                for (target, args) in func.blocks[pred].term.edges() {
+                    if target != param_bb {
+                        continue;
+                    }
+                    let Some(&arg) = args.get(pos) else {
+                        return false;
+                    };
+                    saw_edge = true;
+                    if arg == peeled {
+                        continue;
+                    }
+                    if !value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        entry_params,
+                        dom_anchor,
+                        arg,
+                        field_path,
+                        depth + 1,
+                    ) {
+                        return false;
+                    }
+                }
             }
-            let peeled = peel_copy_or_move(func, defs, arg);
-            if entry_params.contains(&peeled) {
-                continue;
-            }
-            let ok = match def_kind(func, defs, peeled) {
-                None => ref_block_param_is_non_null(
+            saw_edge
+        }
+        Some(OpKind::BorrowView { root, .. }) => {
+            field_path.is_empty()
+                && match *root {
+                    Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
+                    Root::Value(_) => true,
+                }
+        }
+        Some(OpKind::SliceView { ptr, .. }) => {
+            field_path.is_empty()
+                && value_slot_is_non_null_ref(
                     func,
                     cfg,
                     defs,
                     entry_params,
                     dom_anchor,
-                    peeled,
+                    *ptr,
+                    &[],
                     depth + 1,
-                ),
-                Some(OpKind::BorrowView { root, .. }) => match *root {
-                    Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
-                    Root::Value(_) => true,
-                },
-                Some(
-                    OpKind::Deref(_)
-                    | OpKind::Field { .. }
-                    | OpKind::CellLoad(_)
-                    | OpKind::Call { .. },
-                ) => true,
-                // Fail closed on `OpKind::Const(_)` (e.g. `ConstTree::Unit` for inactive `Option<&T>`).
-                Some(_) => false,
-            };
-            if !ok {
-                return false;
-            }
+                )
         }
+        Some(OpKind::Field {
+            base,
+            variant: None,
+            field,
+        }) => {
+            let mut next_path = Vec::with_capacity(field_path.len() + 1);
+            next_path.extend_from_slice(field_path);
+            next_path.push(*field);
+            value_slot_is_non_null_ref(
+                func,
+                cfg,
+                defs,
+                entry_params,
+                dom_anchor,
+                *base,
+                &next_path,
+                depth + 1,
+            )
+        }
+        Some(OpKind::Aggregate {
+            variant: 0,
+            active_field: None,
+            fields,
+            ..
+        }) => {
+            let Some((&outer_field, rest)) = field_path.split_last() else {
+                return false;
+            };
+            let Some(&slot_val) = fields.get(outer_field as usize) else {
+                return false;
+            };
+            value_slot_is_non_null_ref(
+                func,
+                cfg,
+                defs,
+                entry_params,
+                dom_anchor,
+                slot_val,
+                rest,
+                depth + 1,
+            )
+        }
+        Some(OpKind::Deref(ptr)) => value_slot_is_non_null_ref(
+            func,
+            cfg,
+            defs,
+            entry_params,
+            dom_anchor,
+            *ptr,
+            &[],
+            depth + 1,
+        ),
+        Some(OpKind::CellLoad(cell)) => cell_initialized_before(func, cfg, *cell, dom_anchor),
+        Some(OpKind::Call { .. }) => true,
+        // Fail closed on `OpKind::Const(_)` (`ConstTree::Unit` / dummy `ConstTree::Aggregate`),
+        // downcast variant fields, raw-pointer casts, and unknown ops.
+        Some(_) => false,
     }
-    saw_edge
 }
 
 /// Whether dereferencing `(rr, rp)` speculatively before a loop is guaranteed non-null and
@@ -2921,24 +3016,8 @@ fn is_guaranteed_deref_place(
     if *mutable && func_has_drop {
         return false;
     }
-    let safe_root = if entry_params.contains(&root_val) {
-        true
-    } else {
-        let peeled = peel_copy_or_move(func, defs, root_val);
-        match def_kind(func, defs, peeled) {
-            None => {
-                ref_block_param_is_non_null(func, cfg, defs, entry_params, dom_anchor, peeled, 0)
-            }
-            Some(OpKind::BorrowView { root, .. }) => match *root {
-                Root::Cell(c) => cell_initialized_before(func, cfg, c, dom_anchor),
-                Root::Value(_) => true,
-            },
-            Some(
-                OpKind::Deref(_) | OpKind::Field { .. } | OpKind::CellLoad(_) | OpKind::Call { .. },
-            ) => true,
-            Some(_) => false,
-        }
-    };
+    let safe_root =
+        value_slot_is_non_null_ref(func, cfg, defs, entry_params, dom_anchor, root_val, &[], 0);
     safe_root
         && rp
             .iter()

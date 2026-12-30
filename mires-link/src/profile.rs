@@ -84,6 +84,21 @@ pub(crate) fn begin_link() -> LinkProfileSession {
 }
 
 impl LinkProfileSession {
+    /// Returns this link's current delta profile as a flat JSON object for the lane sidecar's
+    /// `cost_profile` field, or `None` when profiling was disabled at [`begin_link`].
+    pub(crate) fn snapshot_json(&self) -> Option<String> {
+        let baseline = self.baseline.as_ref()?;
+        let mut out = String::from("{");
+        for (index, (key, value)) in figures_since(baseline).into_iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{key}\":{value}");
+        }
+        out.push('}');
+        Some(out)
+    }
+
     /// Formats this link's delta profile as `mires-cost-profile: key=value\n` lines, or an empty
     /// string when profiling was disabled at [`begin_link`].
     pub(crate) fn finish_report(self) -> String {
@@ -225,28 +240,6 @@ impl Drop for Scope {
     }
 }
 
-/// Every figure as `(key, value)`, the value already a JSON number.
-fn figures() -> Vec<(String, String)> {
-    let mut figures = Vec::new();
-    for (name, (nanos, entries)) in aggregate_phases() {
-        figures.push((
-            format!("phase.{name}.ms"),
-            format!("{:.3}", nanos as f64 / 1e6),
-        ));
-        figures.push((format!("phase.{name}.calls"), entries.to_string()));
-    }
-    for (key, count) in KEYS.iter().zip(&COUNTS) {
-        figures.push(((*key).to_owned(), count.load(Ordering::Relaxed).to_string()));
-    }
-    let (shim_members, shim_closures) = crate::runtime_shim::shim_counts();
-    figures.push(("shim.members_parses".to_owned(), shim_members.to_string()));
-    figures.push(("shim.closure_calls".to_owned(), shim_closures.to_string()));
-    if let Some((key, kib)) = resident_kib() {
-        figures.push((key.to_owned(), kib.to_string()));
-    }
-    figures
-}
-
 /// Per-link delta figures relative to `baseline`.
 fn figures_since(baseline: &ProfileSnapshot) -> Vec<(String, String)> {
     let mut figures = Vec::new();
@@ -304,19 +297,6 @@ fn resident_kib() -> Option<(&'static str, u64)> {
         .ok()?;
     let rss = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
     Some(("rss_end_kb", rss))
-}
-
-/// The figures as one flat JSON object, for the lane sidecar's `cost_profile`.
-pub(crate) fn json() -> String {
-    let mut out = String::from("{");
-    for (index, (key, value)) in figures().into_iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "\"{key}\":{value}");
-    }
-    out.push('}');
-    out
 }
 
 #[cfg(test)]
@@ -402,7 +382,17 @@ mod tests {
             THREADS
         );
 
-        let rendered = json();
+        let empty_baseline = ProfileSnapshot {
+            phases: BTreeMap::new(),
+            counts: [0u64; KEYS.len()],
+            shim_members: 0,
+            shim_closures: 0,
+        };
+        let rendered = LinkProfileSession {
+            baseline: Some(empty_baseline),
+        }
+        .snapshot_json()
+        .expect("profile session with baseline renders json");
         assert!(
             rendered.contains(&format!("\"phase.{PHASE_A}.calls\":{}", THREADS * ITERS)),
             "json output missing phase A call count: {rendered}"

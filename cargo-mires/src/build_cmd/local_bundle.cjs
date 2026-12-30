@@ -305,68 +305,428 @@ function needsCjsFacade(filePath) {
   return !hasRuntimeEsmExport;
 }
 
-function extractStaticCjsExportNames(filePath) {
+function decodeJsStringToken(raw) {
+  if (raw.length < 2) return null;
+  const quote = raw[0];
+  let out = "";
+  for (let i = 1; i < raw.length - 1; i += 1) {
+    const ch = raw[i];
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    i += 1;
+    if (i >= raw.length - 1) return null;
+    const esc = raw[i];
+    if (esc === "n") out += "\n";
+    else if (esc === "r") out += "\r";
+    else if (esc === "t") out += "\t";
+    else if (esc === "b") out += "\b";
+    else if (esc === "f") out += "\f";
+    else if (esc === "v") out += "\v";
+    else if (esc === "0") out += "\0";
+    else if (esc === "x" && i + 2 < raw.length - 1) {
+      const hex = raw.slice(i + 1, i + 3);
+      const val = parseInt(hex, 16);
+      if (Number.isNaN(val)) return null;
+      out += String.fromCharCode(val);
+      i += 2;
+    } else if (esc === "u") {
+      if (raw[i + 1] === "{") {
+        const close = raw.indexOf("}", i + 2);
+        if (close === -1 || close >= raw.length - 1) return null;
+        const val = parseInt(raw.slice(i + 2, close), 16);
+        if (Number.isNaN(val)) return null;
+        out += String.fromCodePoint(val);
+        i = close;
+      } else if (i + 4 < raw.length - 1) {
+        const val = parseInt(raw.slice(i + 1, i + 5), 16);
+        if (Number.isNaN(val)) return null;
+        out += String.fromCharCode(val);
+        i += 4;
+      } else {
+        return null;
+      }
+    } else if (esc === "\n") {
+      // line continuation
+    } else if (esc === "\r") {
+      if (raw[i + 1] === "\n") i += 1;
+    } else if (esc === quote || esc === "\\" || esc === "'" || esc === '"') {
+      out += esc;
+    } else {
+      out += esc;
+    }
+  }
+  return out;
+}
+
+function tokenizeJsForCjsExports(src) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+  let prevAllowsRegex = true;
+
+  while (i < len) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && src[i + 1] === "/") {
+      i += 2;
+      while (i < len && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && src[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && prevAllowsRegex) {
+      const regexEnd = tryScanJsRegex(src, i);
+      if (regexEnd !== -1) {
+        tokens.push({ kind: "other", value: "/" });
+        prevAllowsRegex = false;
+        i = regexEnd;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (src[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      const decoded = decodeJsStringToken(src.slice(start, i));
+      tokens.push({ kind: "str", value: decoded });
+      prevAllowsRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      i += 1;
+      while (i < len) {
+        if (src[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === "`") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: "other", value: "`" });
+      prevAllowsRegex = false;
+      continue;
+    }
+    const code = src.charCodeAt(i);
+    if (isJsIdentStartChar(code)) {
+      const start = i;
+      i += 1;
+      while (i < len && isJsIdentPartChar(src.charCodeAt(i))) i += 1;
+      const ident = src.slice(start, i);
+      tokens.push({ kind: "id", value: ident });
+      prevAllowsRegex = REGEX_PREFIX_KEYWORDS.has(ident);
+      continue;
+    }
+    if (code >= 48 && code <= 57) {
+      i += 1;
+      while (i < len && (isJsIdentPartChar(src.charCodeAt(i)) || src[i] === ".")) i += 1;
+      tokens.push({ kind: "other", value: "0" });
+      prevAllowsRegex = false;
+      continue;
+    }
+    tokens.push({ kind: "p", value: ch });
+    prevAllowsRegex = ch !== ")" && ch !== "]";
+    i += 1;
+  }
+  return tokens;
+}
+
+function addCjsExportName(names, key) {
+  if (typeof key === "string" && key.length > 0 && key !== "default") {
+    names.add(key);
+  }
+}
+
+function matchExportsTarget(tokens, idx) {
+  const t0 = tokens[idx];
+  if (!t0 || t0.kind !== "id") return -1;
+  if (t0.value === "exports") return idx + 1;
+  if (
+    t0.value === "module" &&
+    tokens[idx + 1]?.kind === "p" &&
+    tokens[idx + 1].value === "." &&
+    tokens[idx + 2]?.kind === "id" &&
+    tokens[idx + 2].value === "exports"
+  ) {
+    return idx + 3;
+  }
+  return -1;
+}
+
+function matchRequireCall(tokens, idx) {
+  if (
+    tokens[idx]?.kind === "id" &&
+    tokens[idx].value === "require" &&
+    tokens[idx + 1]?.kind === "p" &&
+    tokens[idx + 1].value === "(" &&
+    tokens[idx + 2]?.kind === "str" &&
+    typeof tokens[idx + 2].value === "string" &&
+    tokens[idx + 3]?.kind === "p" &&
+    tokens[idx + 3].value === ")"
+  ) {
+    return { spec: tokens[idx + 2].value, next: idx + 4 };
+  }
+  return null;
+}
+
+function collectCjsExportsFromFile(filePath, names, visited, depth) {
+  if (depth >= 16) return;
+  const real = realpathOrResolve(filePath);
+  if (visited.has(real)) return;
+  visited.add(real);
   let raw;
   try {
-    raw = fs.readFileSync(filePath, "utf8");
+    raw = fs.readFileSync(real, "utf8");
   } catch {
-    return [];
+    return;
   }
-  const stripped = stripJsCommentsAndStrings(raw);
-  const names = new Set();
+  const tokens = tokenizeJsForCjsExports(raw);
 
-  // `exports.foo = ...` / `module.exports.foo = ...`
-  const propAssignRe = /\b(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g;
-  let m;
-  while ((m = propAssignRe.exec(stripped)) !== null) {
-    if (isValidJsIdentifier(m[1])) {
-      names.add(m[1]);
+  const followRequire = (spec) => {
+    if (!spec || (!spec.startsWith("./") && !spec.startsWith("../"))) return;
+    const baseDir = path.dirname(real);
+    const direct = path.resolve(baseDir, spec);
+    const candidates = [direct, `${direct}.cjs`, `${direct}.js`, `${direct}.cts`];
+    for (const cand of candidates) {
+      try {
+        if (fs.statSync(cand).isFile()) {
+          collectCjsExportsFromFile(cand, names, visited, depth + 1);
+          return;
+        }
+      } catch {
+        // ignore missing candidate
+      }
     }
-  }
+  };
 
-  // `module.exports = { foo, bar: ... }` — scan with balanced braces so nested `{}` in methods
-  // or nested object literals do not truncate the export object prematurely.
-  const objAssignStartRe = /\bmodule\.exports\s*=\s*\{/g;
-  while ((m = objAssignStartRe.exec(stripped)) !== null) {
-    const bodyStart = m.index + m[0].length;
-    let scanDepth = 1;
-    let scanIdx = bodyStart;
-    while (scanIdx < stripped.length && scanDepth > 0) {
-      const ch = stripped[scanIdx];
-      if (ch === "{") scanDepth += 1;
-      else if (ch === "}") scanDepth -= 1;
-      scanIdx += 1;
+  const scanObjectLiteral = (startIdx) => {
+    let idx = startIdx;
+    let braceDepth = 0;
+    let expectKey = true;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (tok.kind === "p" && tok.value === "}" && braceDepth === 0) {
+        return idx + 1;
+      }
+      if (tok.kind === "p" && (tok.value === "{" || tok.value === "(" || tok.value === "[")) {
+        braceDepth += 1;
+        expectKey = false;
+        idx += 1;
+        continue;
+      }
+      if (tok.kind === "p" && (tok.value === "}" || tok.value === ")" || tok.value === "]")) {
+        braceDepth = Math.max(0, braceDepth - 1);
+        idx += 1;
+        continue;
+      }
+      if (tok.kind === "p" && tok.value === "," && braceDepth === 0) {
+        expectKey = true;
+        idx += 1;
+        continue;
+      }
+      if (braceDepth === 0 && expectKey) {
+        if (
+          tok.kind === "p" &&
+          tok.value === "." &&
+          tokens[idx + 1]?.kind === "p" &&
+          tokens[idx + 1].value === "." &&
+          tokens[idx + 2]?.kind === "p" &&
+          tokens[idx + 2].value === "."
+        ) {
+          const req = matchRequireCall(tokens, idx + 3);
+          if (req) {
+            followRequire(req.spec);
+            idx = req.next;
+            expectKey = false;
+            continue;
+          }
+        }
+        let keyIdx = idx;
+        if (
+          tokens[keyIdx]?.kind === "id" &&
+          (tokens[keyIdx].value === "async" ||
+            tokens[keyIdx].value === "get" ||
+            tokens[keyIdx].value === "set") &&
+          tokens[keyIdx + 1] &&
+          !(
+            tokens[keyIdx + 1].kind === "p" &&
+            (tokens[keyIdx + 1].value === ":" ||
+              tokens[keyIdx + 1].value === "," ||
+              tokens[keyIdx + 1].value === "}" ||
+              tokens[keyIdx + 1].value === "(")
+          )
+        ) {
+          keyIdx += 1;
+        }
+        if (tokens[keyIdx]?.kind === "p" && tokens[keyIdx].value === "*") {
+          keyIdx += 1;
+        }
+        const keyTok = tokens[keyIdx];
+        const nextTok = tokens[keyIdx + 1];
+        if (
+          keyTok &&
+          (keyTok.kind === "id" || keyTok.kind === "str") &&
+          nextTok?.kind === "p" &&
+          (nextTok.value === ":" ||
+            nextTok.value === "," ||
+            nextTok.value === "}" ||
+            nextTok.value === "(")
+        ) {
+          addCjsExportName(names, keyTok.value);
+          idx = keyIdx + 1;
+          expectKey = false;
+          continue;
+        }
+        expectKey = false;
+      }
+      idx += 1;
     }
-    if (scanDepth !== 0) continue;
-    const body = stripped.slice(bodyStart, scanIdx - 1);
-    objAssignStartRe.lastIndex = scanIdx;
-    let depth = 0;
-    let token = "";
-    const parts = [];
-    for (let i = 0; i < body.length; i += 1) {
-      const ch = body[i];
-      if (ch === "{" || ch === "(" || ch === "[") {
-        depth += 1;
-        token += ch;
-      } else if (ch === "}" || ch === ")" || ch === "]") {
-        depth = Math.max(0, depth - 1);
-        token += ch;
-      } else if (ch === "," && depth === 0) {
-        parts.push(token);
-        token = "";
+    return idx;
+  };
+
+  const scanAssignSources = (startIdx) => {
+    let idx = startIdx;
+    let parenDepth = 0;
+    let atArgStart = true;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (tok.kind === "p" && tok.value === ")" && parenDepth === 0) {
+        return idx + 1;
+      }
+      if (tok.kind === "p" && tok.value === "{" && parenDepth === 0 && atArgStart) {
+        idx = scanObjectLiteral(idx + 1);
+        atArgStart = false;
+        continue;
+      }
+      if (parenDepth === 0 && atArgStart) {
+        const req = matchRequireCall(tokens, idx);
+        if (req) {
+          followRequire(req.spec);
+          idx = req.next;
+          atArgStart = false;
+          continue;
+        }
+      }
+      if (tok.kind === "p" && (tok.value === "(" || tok.value === "[" || tok.value === "{")) {
+        parenDepth += 1;
+        atArgStart = false;
+      } else if (tok.kind === "p" && (tok.value === ")" || tok.value === "]" || tok.value === "}")) {
+        parenDepth = Math.max(0, parenDepth - 1);
+        atArgStart = false;
+      } else if (tok.kind === "p" && tok.value === "," && parenDepth === 0) {
+        atArgStart = true;
       } else {
-        token += ch;
+        atArgStart = false;
       }
+      idx += 1;
     }
-    if (token.trim()) parts.push(token);
-    for (const part of parts) {
-      const keyMatch = part.trim().match(/^(?:(?:async|get|set)\s+)?(?:\*\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*[:,(]|\s*$)/);
-      if (keyMatch && isJsIdentName(keyMatch[1]) && keyMatch[1] !== "default") {
-        names.add(keyMatch[1]);
+    return idx;
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const prevIsDot = i > 0 && tokens[i - 1].kind === "p" && tokens[i - 1].value === ".";
+    if (prevIsDot) continue;
+    const tok = tokens[i];
+    if (tok.kind !== "id") continue;
+
+    if (tok.value === "exports" || tok.value === "module") {
+      const afterTarget = matchExportsTarget(tokens, i);
+      if (afterTarget === -1) continue;
+      const t = tokens[afterTarget];
+      if (
+        t?.kind === "p" &&
+        t.value === "." &&
+        tokens[afterTarget + 1]?.kind === "id" &&
+        tokens[afterTarget + 2]?.kind === "p" &&
+        tokens[afterTarget + 2].value === "="
+      ) {
+        addCjsExportName(names, tokens[afterTarget + 1].value);
+      } else if (
+        t?.kind === "p" &&
+        t.value === "[" &&
+        tokens[afterTarget + 1]?.kind === "str" &&
+        tokens[afterTarget + 2]?.kind === "p" &&
+        tokens[afterTarget + 2].value === "]" &&
+        tokens[afterTarget + 3]?.kind === "p" &&
+        tokens[afterTarget + 3].value === "="
+      ) {
+        addCjsExportName(names, tokens[afterTarget + 1].value);
+      } else if (tok.value === "module" && t?.kind === "p" && t.value === "=") {
+        const rhs = afterTarget + 1;
+        if (tokens[rhs]?.kind === "p" && tokens[rhs].value === "{") {
+          scanObjectLiteral(rhs + 1);
+        } else {
+          const req = matchRequireCall(tokens, rhs);
+          if (req) {
+            followRequire(req.spec);
+          } else if (
+            tokens[rhs]?.kind === "id" &&
+            tokens[rhs].value === "Object" &&
+            tokens[rhs + 1]?.kind === "p" &&
+            tokens[rhs + 1].value === "." &&
+            tokens[rhs + 2]?.kind === "id" &&
+            tokens[rhs + 2].value === "assign" &&
+            tokens[rhs + 3]?.kind === "p" &&
+            tokens[rhs + 3].value === "("
+          ) {
+            scanAssignSources(rhs + 4);
+          }
+        }
+      }
+    } else if (
+      tok.value === "Object" &&
+      tokens[i + 1]?.kind === "p" &&
+      tokens[i + 1].value === "." &&
+      tokens[i + 2]?.kind === "id" &&
+      tokens[i + 3]?.kind === "p" &&
+      tokens[i + 3].value === "("
+    ) {
+      const method = tokens[i + 2].value;
+      const afterTarget = matchExportsTarget(tokens, i + 4);
+      if (afterTarget === -1 || tokens[afterTarget]?.kind !== "p" || tokens[afterTarget].value !== ",") {
+        continue;
+      }
+      const argIdx = afterTarget + 1;
+      if (method === "defineProperty" && tokens[argIdx]?.kind === "str") {
+        addCjsExportName(names, tokens[argIdx].value);
+      } else if (
+        method === "defineProperties" &&
+        tokens[argIdx]?.kind === "p" &&
+        tokens[argIdx].value === "{"
+      ) {
+        scanObjectLiteral(argIdx + 1);
+      } else if (method === "assign") {
+        scanAssignSources(argIdx);
       }
     }
   }
+}
 
+function extractStaticCjsExportNames(filePath) {
+  const names = new Set();
+  collectCjsExportsFromFile(filePath, names, new Set(), 0);
   return Array.from(names).sort();
 }
 

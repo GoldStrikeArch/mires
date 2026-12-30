@@ -2050,15 +2050,25 @@ pub(crate) fn classify_pod_byte_dag_with_pod_flat(
     if desc.candidate().is_special_repr() {
         return None;
     }
-    if !matches!(
-        desc.kind,
-        TypeKind::Adt {
-            kind: AdtKind::Struct { .. },
-            ..
-        } | TypeKind::Tuple(_)
-            | TypeKind::Closure { .. }
-            | TypeKind::CoroutineClosure { .. }
-    ) {
+    let is_nested_array = matches!(
+        &desc.kind,
+        TypeKind::Array { element, .. }
+            if matches!(
+                table.get(table.peeled(*element)).map(|d| &d.kind),
+                Some(TypeKind::Array { .. })
+            )
+    );
+    if !is_nested_array
+        && !matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            } | TypeKind::Tuple(_)
+                | TypeKind::Closure { .. }
+                | TypeKind::CoroutineClosure { .. }
+        )
+    {
         return None;
     }
     let total_size = desc.layout.size()?;

@@ -11,6 +11,7 @@ use mires_object::jir::types::{AdtKind, PointerForm, TypeId, TypeKind, TypeTable
 use crate::analysis::intrinsic::IntrinsicId;
 use crate::lower::js::value;
 use crate::plan::pod_flat::PodFlatPlan;
+use crate::plan::soa_vec::SoaPlan;
 
 use super::zst_key_of;
 use crate::analysis::heap::ZstKey;
@@ -28,6 +29,18 @@ pub fn direct_ref_copy_one_casts_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     pod_flat: Option<&PodFlatPlan>,
+) -> BTreeSet<ValueId> {
+    direct_ref_copy_one_casts_with_plans(func, table, interns, pod_flat, None)
+}
+
+/// Variant of [`direct_ref_copy_one_casts_with_pod_flat`] that also excludes pointees committed
+/// to [`SoaVecPlan`] (whose element views live in SoA column slots rather than bare JS objects).
+pub fn direct_ref_copy_one_casts_with_plans(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&PodFlatPlan>,
+    soa_vec: Option<&SoaPlan>,
 ) -> BTreeSet<ValueId> {
     let has_candidate = func.blocks.iter().any(|block| {
         block.all_ops().any(|op| {
@@ -75,7 +88,7 @@ pub fn direct_ref_copy_one_casts_with_pod_flat(
     for (cand, &count) in good_uses.iter_enumerated() {
         if count > 0
             && !bad_uses[cand]
-            && is_eligible_direct_ref_copy_cast(func, table, pod_flat, cand, defs[cand])
+            && is_eligible_direct_ref_copy_cast(func, table, pod_flat, soa_vec, cand, defs[cand])
         {
             out.insert(cand);
         }
@@ -263,6 +276,7 @@ fn is_eligible_direct_ref_copy_cast(
     func: &Func,
     table: &TypeTable,
     pod_flat: Option<&PodFlatPlan>,
+    soa_vec: Option<&SoaPlan>,
     cand: ValueId,
     def: Option<&OpKind>,
 ) -> bool {
@@ -338,7 +352,10 @@ fn is_eligible_direct_ref_copy_cast(
                     }
             )
         )
-        || pod_flat.is_some_and(|pf| pf.contains(table, peeled)))
+        || pod_flat.is_some_and(|pf| pf.contains(table, peeled))
+        || soa_vec.is_some_and(|sv| {
+            sv.get(table, peeled).is_some() || sv.contains_sub_agg(table, peeled)
+        }))
 }
 
 #[derive(Default)]

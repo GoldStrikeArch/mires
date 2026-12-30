@@ -40,15 +40,41 @@ impl KeyLock {
         lock_parent: &Path,
         key: &str,
         timeout: Duration,
-        mut remove_stale: F,
+        remove_stale: F,
     ) -> Result<Self>
     where
         F: FnMut(&Path) -> std::io::Result<()>,
     {
+        let started = Instant::now();
+        Self::acquire_with_hooks(
+            lock_parent,
+            key,
+            timeout,
+            remove_stale,
+            is_lock_stale,
+            || started.elapsed(),
+            thread::sleep,
+        )
+    }
+
+    pub(super) fn acquire_with_hooks<F, S, E, W>(
+        lock_parent: &Path,
+        key: &str,
+        timeout: Duration,
+        mut remove_stale: F,
+        mut check_stale: S,
+        mut elapsed_fn: E,
+        mut sleep_fn: W,
+    ) -> Result<Self>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+        S: FnMut(&Path, &str) -> bool,
+        E: FnMut() -> Duration,
+        W: FnMut(Duration),
+    {
         fs::create_dir_all(lock_parent)
             .map_err(|err| io_err(format!("failed to create `{}`", lock_parent.display()), err))?;
         let lock_dir = lock_parent.join(key);
-        let started = Instant::now();
         let mut poll = KEY_LOCK_INITIAL_POLL;
         let mut logged_wait = false;
 
@@ -67,7 +93,7 @@ impl KeyLock {
                     let owner = fs::read_to_string(lock_dir.join("pid")).unwrap_or_default();
                     let owner_trimmed = owner.trim();
                     let mut stale_remove_err: Option<std::io::Error> = None;
-                    if is_lock_stale(&lock_dir, owner_trimmed) {
+                    if check_stale(&lock_dir, owner_trimmed) {
                         match remove_stale(&lock_dir) {
                             Ok(()) => continue,
                             Err(remove_err)
@@ -88,7 +114,7 @@ impl KeyLock {
                     } else {
                         format!(" by pid {owner_trimmed}")
                     };
-                    let elapsed = started.elapsed();
+                    let elapsed = elapsed_fn();
                     if elapsed >= timeout {
                         let detail = stale_remove_err
                             .map(|remove_err| {
@@ -107,7 +133,7 @@ impl KeyLock {
                         logged_wait = true;
                     }
                     let remaining = timeout.saturating_sub(elapsed);
-                    thread::sleep(poll.min(remaining));
+                    sleep_fn(poll.min(remaining));
                     poll = (poll * 2).min(KEY_LOCK_MAX_POLL);
                 }
                 Err(err) => {

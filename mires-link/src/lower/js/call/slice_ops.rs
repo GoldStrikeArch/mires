@@ -481,6 +481,8 @@ impl JsCx<'_> {
         let y_summary = self.ptr_summary_of_val(Some(*y_v));
         if x_summary.byte_view.raw_byte_derefs()
             || y_summary.byte_view.raw_byte_derefs()
+            || !x_summary.byte_view.elide_scale_scalar()
+            || !y_summary.byte_view.elide_scale_scalar()
             || x_summary.world.is_world2_linear()
             || y_summary.world.is_world2_linear()
             || x_summary.world.needs_w2_guard()

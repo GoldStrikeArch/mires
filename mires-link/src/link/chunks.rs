@@ -972,7 +972,10 @@ impl<'a> RscChunkIsolation<'a> {
                         insert_table_keys(table, &entry.plan.reachable, &mut non_client_reachable);
                     }
                     RscExportKind::Client => {
-                        if rsc_split && !entry.plan.roots.is_empty() {
+                        if rsc_split
+                            && !entry.plan.roots.is_empty()
+                            && !entry.bucket.label.eq_ignore_ascii_case("ssr")
+                        {
                             client_entry_chunks.insert(id);
                         }
                     }
@@ -1547,6 +1550,78 @@ fn is_react_server_specifier(spec: &str) -> bool {
     spec == "react-dom/server"
         || spec.starts_with("react-dom/server.")
         || spec.starts_with("react-dom/server/")
+}
+
+fn is_react_dom_server_export(name: &str) -> bool {
+    matches!(
+        name,
+        "preconnect" | "preload" | "preloadModule" | "preinit" | "preinitModule" | "prefetchDNS"
+    )
+}
+
+/// Extracts named import bindings from a single ESM `import { a, b as c } from "..."` item.
+/// Returns `None` for default imports, namespace imports, side-effect imports, or complex forms.
+fn extract_named_imports_from_js(js: &str) -> Option<Vec<String>> {
+    let tokens: Vec<Token> = jslex::Lexer::new(js)
+        .filter(|tok| !tok.is_trivia())
+        .collect();
+    let import_pos = tokens
+        .iter()
+        .position(|t| t.kind == TokenKind::Ident && t.text(js) == "import")?;
+    let brace_open = import_pos + 1;
+    if tokens.get(brace_open)?.text(js) != "{" {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut i = brace_open + 1;
+    while i < tokens.len() {
+        let tok_txt = tokens[i].text(js);
+        if tok_txt == "}" {
+            return (!names.is_empty()).then_some(names);
+        }
+        if tok_txt == "," {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind != TokenKind::Ident {
+            return None;
+        }
+        let exported = tok_txt.to_owned();
+        i += 1;
+        if tokens
+            .get(i)
+            .is_some_and(|t| t.kind == TokenKind::Ident && t.text(js) == "as")
+        {
+            i += 1;
+            if tokens.get(i)?.kind != TokenKind::Ident {
+                return None;
+            }
+            i += 1;
+        }
+        names.push(exported);
+    }
+    None
+}
+
+fn is_react_client_import_item(item: &LinkItem, spec: &str) -> bool {
+    if !is_react_client_specifier(spec) {
+        return false;
+    }
+    if spec == "react-dom" {
+        if let Some(SynthesizedItem::ExternImport { exported_name, .. }) = item.synthesized.as_ref()
+        {
+            if is_react_dom_server_export(exported_name) {
+                return false;
+            }
+        } else if !item.js.is_empty() {
+            if let Some(names) = extract_named_imports_from_js(&item.js) {
+                if names.iter().all(|n| is_react_dom_server_export(n)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn is_react_client_specifier(spec: &str) -> bool {
@@ -2188,7 +2263,7 @@ impl<'a> RscTaintAnalysis<'a> {
             if let Some(spec) = import_module_specifier(item) {
                 if is_react_server_specifier(&spec) {
                     server_seeds.push(name_str);
-                } else if is_react_client_specifier(&spec)
+                } else if is_react_client_import_item(item, &spec)
                     || matches_client_specifier(&spec, client_specifiers)
                 {
                     import_client_seeds.push(name_str);

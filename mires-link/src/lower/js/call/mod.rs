@@ -1399,13 +1399,7 @@ impl JsCx<'_> {
             if self
                 .abi_plan()
                 .and_then(|abi| abi.call_signature(*item))
-                .and_then(|sig| sig.result.as_ref())
-                .is_some_and(|result| {
-                    result.sentinel().is_some()
-                        || result.niche_product().is_some()
-                        || result.is_by_value_ref()
-                        || result.is_by_value_opt_ref()
-                })
+                .is_some_and(|sig| sig.result.is_some() || sig.params.iter().any(Option::is_some))
             {
                 return Ok(None);
             }

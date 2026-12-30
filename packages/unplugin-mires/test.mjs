@@ -7289,3 +7289,190 @@ test("Next.js Webpack and Turbopack keep secondary server/ssr chunks and dev err
     tmp.cleanup();
   }
 });
+
+test("core.d.mts exposes report.use_client, report.extra_files, chunkName, and isInternalPart under strict tsc", () => {
+  const tscBin = path.join(repoRoot, "node_modules", ".bin", "tsc");
+  if (!fs.existsSync(tscBin)) {
+    return;
+  }
+  const tmp = makeTempWorkspace("unplugin-mires-dts-");
+  try {
+    const coreMjsUrl = path.join(repoRoot, "packages", "unplugin-mires", "core.mjs");
+    fs.writeFileSync(
+      path.join(tmp.dir, "tsconfig.json"),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: "ES2022",
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+            strict: true,
+            noEmit: true,
+            skipLibCheck: false,
+          },
+          include: ["check-report.mts"],
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmp.dir, "check-report.mts"),
+      [
+        `import type { MiresBuildSession } from ${JSON.stringify(coreMjsUrl)};`,
+        "export async function inspectSession(session: MiresBuildSession): Promise<void> {",
+        "  const report = await session.ensureBuilt();",
+        "  const mode: 'auto' | 'always' | 'off' | null | undefined = report.use_client;",
+        "  const extras: readonly string[] | undefined = report.extra_files;",
+        "  void mode;",
+        "  void extras;",
+        "  for (const entry of session.getEmittedFiles().values()) {",
+        "    if (entry.kind === 'chunk') {",
+        "      const chunkName: string | null = entry.chunkName;",
+        "      const isInternal: boolean = entry.isInternalPart;",
+        "      void chunkName;",
+        "      void isInternal;",
+        "    }",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    const tscRes = spawnSync(tscBin, ["--noEmit", "-p", path.join(tmp.dir, "tsconfig.json")], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      tscRes.status,
+      0,
+      `tsc strict check on core.d.mts failed:\n${tscRes.stdout}\n${tscRes.stderr}`
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("real cargo-mires build keeps ssr chunk with react-dom preconnect off use-client across CLI, Next Webpack, and Turbopack", async () => {
+  const cargoMiresBin = path.join(
+    repoRoot,
+    "target",
+    "release",
+    process.platform === "win32" ? "cargo-mires.exe" : "cargo-mires"
+  );
+  if (!fs.existsSync(cargoMiresBin)) {
+    return;
+  }
+  const tmp = makeTempWorkspace("unplugin-mires-ssr-e2e-");
+  try {
+    fs.mkdirSync(path.join(tmp.dir, "src"), { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, "Cargo.lock"), path.join(tmp.dir, "Cargo.lock"));
+    fs.writeFileSync(
+      path.join(tmp.dir, "Cargo.toml"),
+      [
+        "[package]",
+        'name = "split_probe"',
+        'version = "0.1.0"',
+        'edition = "2021"',
+        "",
+        "[lib]",
+        'crate-type = ["cdylib", "rlib"]',
+        "",
+        "[dependencies]",
+        `mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }`,
+        "",
+        "[package.metadata.mires]",
+        "use-client = true",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmp.dir, "src", "lib.rs"),
+      [
+        "use mires::{js_bindings, js_export, JsValue};",
+        "js_bindings! {",
+        '    module = "react-dom";',
+        '    #[js(call = "preconnect")]',
+        "    fn preconnect(url: JsValue);",
+        "}",
+        "js_bindings! {",
+        '    module = "react";',
+        '    #[js(call = "useId")]',
+        "    fn use_id() -> JsValue;",
+        "}",
+        '#[js_export(client, chunk = "widget")]',
+        "pub fn client_hook() -> JsValue { use_id() }",
+        "#[js_export]",
+        "pub fn primary(n: i32) -> i32 { n + 1 }",
+        '#[js_export(chunk = "ssr")]',
+        "pub fn server_hint(url: JsValue) { preconnect(url); }",
+        '#[js_export(chunk = "logic")]',
+        "pub fn square(n: i32) -> i32 { n * n }",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const options = {
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      profile: "dev",
+      cargoMiresBin,
+      miresRoot: repoRoot,
+      devEsm: false,
+    };
+    const nextCfg = withMires({}, options);
+    const wp = nextCfg.webpack({ plugins: [] }, { dev: true, isServer: true, dir: tmp.dir });
+    const session = wp.plugins[0].session;
+    const report = await session.ensureBuilt();
+    const turbo = getMiresTurbopackConfig(options);
+    const rule = turbo.rules["*.mires-entry.mjs"].loaders[0];
+    const loader = require(
+      path.isAbsolute(rule.loader) ? rule.loader : path.resolve(tmp.dir, rule.loader)
+    );
+
+    for (const name of ["primary", "ssr", "logic", "widget"]) {
+      const file =
+        name === "primary"
+          ? report.program
+          : report.chunks.find((c) => c.name === name)?.path;
+      assert.ok(file, `missing chunk file for ${name}`);
+      const raw = fs.readFileSync(file, "utf8");
+      const webpack = await session.loadModule(file);
+      const aliasKey = name === "primary" ? "virtual:mires" : `virtual:mires/${name}`;
+      const resourcePath = path.resolve(tmp.dir, turbo.resolveAlias[aliasKey]);
+      let turboCode = null;
+      const syncResult = loader.call(
+        {
+          resourcePath,
+          getOptions: () => rule.options,
+          addDependency() {},
+          addContextDependency() {},
+          callback(err, code) {
+            if (err) throw err;
+            turboCode = code;
+          },
+        },
+        fs.readFileSync(resourcePath, "utf8")
+      );
+      if (typeof syncResult === "string") {
+        turboCode = syncResult;
+      }
+      const expectClient = name === "widget";
+      assert.equal(raw.startsWith('"use client"'), expectClient, `CLI ${name} use-client mismatch`);
+      assert.equal(
+        webpack.code.startsWith('"use client"'),
+        expectClient,
+        `Next Webpack ${name} use-client mismatch`
+      );
+      assert.equal(
+        turboCode.startsWith('"use client"'),
+        expectClient,
+        `Next Turbopack ${name} use-client mismatch`
+      );
+    }
+  } finally {
+    tmp.cleanup();
+  }
+});

@@ -2640,6 +2640,7 @@ pub(super) fn classify_call_host_mutation(
             | HostIntrinsic::IsNull
             | HostIntrinsic::Truthy
             | HostIntrinsic::StrictEq
+            | HostIntrinsic::SameCaptureIdentity
             | HostIntrinsic::Add
             | HostIntrinsic::IsBoolean
             | HostIntrinsic::IsNumber
@@ -3322,4 +3323,174 @@ pub(super) fn collect_host_mutations(
     }
 
     graph.solve(func.values.len(), func.cells.len())
+}
+
+/// Returns `true` when a mutation at `(mb, mo)` may execute along any path from `(sb, so)` to
+/// the downstream anchor `(bi, anchor_oi)` to which `(sb, so)` is being sunk.
+///
+/// - Intra-block (`sb == bi && so <= anchor_oi`): only mutations in the same block with
+///   `so <= mo < anchor_oi` can intervene.
+/// - Cross-block (`sb != bi`): a mutation can intervene if it lies in `sb` at/after `so`, in `bi`
+///   before `anchor_oi`, or in any block reachable from `sb`'s successors without crossing `bi`
+///   (including a back-edge returning to `sb`).
+pub(super) fn mut_may_lie_between(
+    func: &Func,
+    sb: RBlockId,
+    so: usize,
+    bi: RBlockId,
+    anchor_oi: usize,
+    mb: RBlockId,
+    mo: usize,
+) -> bool {
+    if sb == bi {
+        if so > anchor_oi {
+            return true;
+        }
+        return mb == sb && mo >= so && mo < anchor_oi;
+    }
+    if mb == sb && mo >= so {
+        return true;
+    }
+    if mb == bi && mo < anchor_oi {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut work = Vec::new();
+    func.blocks[sb].term.for_each_target(|t| {
+        if t.block != bi && visited.insert(t.block) {
+            work.push(t.block);
+        }
+    });
+    while let Some(cur) = work.pop() {
+        if cur == mb {
+            return true;
+        }
+        func.blocks[cur].term.for_each_target(|t| {
+            if t.block != bi && visited.insert(t.block) {
+                work.push(t.block);
+            }
+        });
+    }
+    false
+}
+
+/// Checks whether sinking `(sb, so)` to `(bi, anchor_oi)` would move any read of an SSA value or
+/// non-local `Cell` past an intervening move or in-place mutation (`val_mut_locs`, `cell_mut_locs`,
+/// or `cell_stores`) outside `exempt_ops`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared sinking safety check across scope and keyed memo planners"
+)]
+pub(super) fn op_sinks_past_move_or_mut(
+    func: &Func,
+    doms: &crate::jir::repr::Dominators,
+    du: &DefsAndUses,
+    exempt_ops: &BTreeSet<(RBlockId, usize)>,
+    local_cells: &BTreeSet<CellId>,
+    (sb, so): (RBlockId, usize),
+    (bi, anchor_oi): (RBlockId, usize),
+    move_locs: &IndexVec<ValueId, Vec<(RBlockId, usize)>>,
+    val_mut_locs: &IndexVec<ValueId, Vec<(RBlockId, usize)>>,
+    cell_stores: &IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>>,
+    cell_mut_locs: &IndexVec<CellId, Vec<(RBlockId, usize)>>,
+) -> bool {
+    let Some(sop) = func.blocks[sb].op(so) else {
+        return false;
+    };
+    let mut bad = false;
+    let check_cell = |c: CellId, bad: &mut bool| {
+        if *bad || local_cells.contains(&c) {
+            return;
+        }
+        for &(mb, mo, _) in &cell_stores[c] {
+            if !exempt_ops.contains(&(mb, mo))
+                && mut_may_lie_between(func, sb, so, bi, anchor_oi, mb, mo)
+            {
+                *bad = true;
+                return;
+            }
+        }
+        for &(mb, mo) in &cell_mut_locs[c] {
+            if !exempt_ops.contains(&(mb, mo))
+                && mut_may_lie_between(func, sb, so, bi, anchor_oi, mb, mo)
+            {
+                *bad = true;
+                return;
+            }
+        }
+    };
+    match &sop.kind {
+        OpKind::CellLoad(c)
+        | OpKind::BorrowView {
+            root: Root::Cell(c),
+            ..
+        }
+        | OpKind::RawView {
+            root: Root::Cell(c),
+            ..
+        } => check_cell(*c, &mut bad),
+        _ => {}
+    }
+    if bad {
+        return true;
+    }
+    sop.kind.for_each_use(|u| {
+        if bad {
+            return;
+        }
+        let mut cur = u;
+        for _ in 0..8 {
+            for &(mb, mo) in &move_locs[cur] {
+                if !exempt_ops.contains(&(mb, mo)) {
+                    let strictly_after = doms.dominates(bi, mb) && (mb != bi || mo > anchor_oi);
+                    if !strictly_after {
+                        bad = true;
+                        return;
+                    }
+                }
+            }
+            for &(mb, mo) in &val_mut_locs[cur] {
+                if !exempt_ops.contains(&(mb, mo))
+                    && mut_may_lie_between(func, sb, so, bi, anchor_oi, mb, mo)
+                {
+                    bad = true;
+                    return;
+                }
+            }
+            let Some((db, do_)) = du.defs[cur] else {
+                break;
+            };
+            let Some(dop) = func.blocks[db].op(do_) else {
+                break;
+            };
+            match &dop.kind {
+                OpKind::Copy(s)
+                | OpKind::Move(s)
+                | OpKind::Field { base: s, .. }
+                | OpKind::Deref(s)
+                | OpKind::BorrowView {
+                    root: Root::Value(s),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(s),
+                    ..
+                } => cur = *s,
+                OpKind::CellLoad(c)
+                | OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    check_cell(*c, &mut bad);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    });
+    bad
 }

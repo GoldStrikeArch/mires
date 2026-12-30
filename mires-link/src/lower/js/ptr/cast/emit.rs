@@ -2877,6 +2877,15 @@ impl<'a> JsCx<'a> {
             && element_size.is_some()
             && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
         {
+            // Nested POD arrays (e.g. `[[u8; 3]; 3]`, `[[u32; 2]; 2]` in `CloneToUninit`) are
+            // flattened across all dimensions on the forward `*mut [[T; N]; M] -> *mut u8` cast,
+            // so defer to `cast_pointer_aggregate_or_uninit` -> `PodUnbyteView` instead of
+            // emitting a single-layer `unscale(row_size)` over `_flatten_view`.
+            if matches!(value::kind(table, element), Some(TypeKind::Array { .. }))
+                && self.classify_pod_byte_dag(to).is_some()
+            {
+                return Ok(None);
+            }
             let scaled = ScaledSlotExpr::from_expr(value.clone());
             let target_size = element_size.unwrap_or(1);
             let mk = self.zero_factory(element);
@@ -3102,10 +3111,18 @@ impl<'a> JsCx<'a> {
             && self.pod_flat_layout(to).is_none()
         {
             if let Some((kind, size, dag)) = self.classify_pod_byte_dag(to) {
+                let is_nested_pod_array = matches!(
+                    value::kind(table, to),
+                    Some(TypeKind::Array { element, .. })
+                        if matches!(
+                            value::kind(table, table.peeled(*element)),
+                            Some(TypeKind::Array { .. })
+                        )
+                );
                 if kind == pod_codec::PodByteKind::HomogeneousBytes
                     || (kind == pod_codec::PodByteKind::PodScalars
                         && !skip_zero_factory
-                        && !elide_scale_scalar)
+                        && (!elide_scale_scalar || is_nested_pod_array))
                 {
                     return SlotExpr::from_expr(shim_call(
                         ShimHelper::PodUnbyteView,

@@ -788,6 +788,11 @@ console.log([1, 'two', { three: [3n] }], new Map([[1, 2]]));
     fn a_runaway_program_times_out_and_its_worker_goes_on() {
         let pool = Pool::new(NonZeroUsize::MIN);
         let pid = "console.log(require('node:process').pid);";
+        // Warm up the single worker process before starting the short timeout loop so cold Node
+        // startup under heavy parallel test load cannot consume the 500ms budget before `pid`
+        // prints.
+        let warm = pooled(&pool, Node::Stdin(pid), timeout());
+        assert!(warm.status.success(), "{}", lossy(&warm.stderr));
         for program in [
             "for (;;) {}",
             "(function again() { queueMicrotask(again); })();",
@@ -807,6 +812,7 @@ console.log([1, 'two', { three: [3n] }], new Map([[1, 2]]));
             let next = pooled(&pool, Node::Stdin(pid), timeout());
             assert!(next.status.success(), "{}", lossy(&next.stderr));
             // The program's thread was stopped and the same worker ran the next one.
+            assert_eq!(next.stdout, warm.stdout, "{program}");
             assert_eq!(next.stdout, output.stdout, "{program}");
         }
     }

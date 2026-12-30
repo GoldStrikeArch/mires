@@ -737,30 +737,43 @@ impl<'a> JsCx<'a> {
                 if !self.plan.physical_slices.is_empty()
                     && self.plan.physical_slices.contains(&value)
                 {
-                    let src = match copy.src {
-                        CopyOperand::Value(v) => self.expr_of(v)?,
-                        CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                    let (src, may_be_undef) = match copy.src {
+                        CopyOperand::Value(v) => {
+                            (self.expr_of(v)?, self.ssa_value_may_be_undef_dummy(v))
+                        }
+                        CopyOperand::Temp(_) => {
+                            (jsast::id(self.copy_operand_name(copy.src)?), true)
+                        }
                     };
-                    out.extend(self.assign_physical_slice(value, src)?);
+                    out.extend(self.assign_physical_slice(value, src, may_be_undef)?);
                     return Ok(());
                 }
                 if !self.plan.physical_slots.is_empty() && self.plan.physical_slots.contains(&value)
                 {
-                    let src = if let Some(bv) = self.byte_view(value) {
+                    let (src, may_be_undef) = if let Some(bv) = self.byte_view(value) {
                         match copy.src {
-                            CopyOperand::Value(v) => mires_jsast::ptr::slot(
-                                self.byte_view_base_expr(bv, value)?,
-                                self.byte_view_off_expr(v)?,
+                            CopyOperand::Value(v) => (
+                                mires_jsast::ptr::slot(
+                                    self.byte_view_base_expr(bv, value)?,
+                                    self.byte_view_off_expr(v)?,
+                                ),
+                                false,
                             ),
-                            CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                            CopyOperand::Temp(_) => {
+                                (jsast::id(self.copy_operand_name(copy.src)?), true)
+                            }
                         }
                     } else {
                         match copy.src {
-                            CopyOperand::Value(v) => self.expr_of(v)?,
-                            CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                            CopyOperand::Value(v) => {
+                                (self.expr_of(v)?, self.ssa_value_may_be_undef_dummy(v))
+                            }
+                            CopyOperand::Temp(_) => {
+                                (jsast::id(self.copy_operand_name(copy.src)?), true)
+                            }
                         }
                     };
-                    out.extend(self.assign_physical_slot(value, src)?);
+                    out.extend(self.assign_physical_slot(value, src, may_be_undef)?);
                     return Ok(());
                 }
             }

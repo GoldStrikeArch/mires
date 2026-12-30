@@ -347,10 +347,18 @@ impl<'a> BoxFuncScanner<'a> {
                     | RepresentationCandidate::Arc
             ) || crate::analysis::heap::is_global_weak_ty(table, ty)
             {
+                if let TypeKind::Adt { def, .. } = &desc.kind {
+                    if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
+                        self.acc.slot_mutated.boxed_defs.insert(*def);
+                    }
+                }
                 continue;
             }
             if desc.candidate() == RepresentationCandidate::Vec {
-                if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let TypeKind::Adt { def, args, .. } = &desc.kind {
+                    if table.is_indirect(peeled) && value::is_slot_pointee(table, peeled) {
+                        self.acc.slot_mutated.boxed_defs.insert(*def);
+                    }
                     if let Some(&elem) = args.first() {
                         stack.push(elem);
                     }

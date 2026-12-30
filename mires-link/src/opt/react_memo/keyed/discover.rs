@@ -3080,6 +3080,8 @@ pub(super) fn build_func_mut_info(
     let mut cell_drop_locs: IndexVec<CellId, Vec<(RBlockId, usize, bool)>> =
         IndexVec::from_elem(Vec::new(), n_cells);
     let mut cell_mutated_in_place: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
+    let mut cell_mut_locs: IndexVec<CellId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_cells);
     let mut val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), func.values.len());
     let mut cell_has_real_drop: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
@@ -3140,6 +3142,7 @@ pub(super) fn build_func_mut_info(
                         )
                     {
                         cell_mutated_in_place[*cell] = true;
+                        cell_mut_locs[*cell].push((b_idx, o_idx));
                     }
                 }
                 OpKind::BorrowView {
@@ -3204,6 +3207,11 @@ pub(super) fn build_func_mut_info(
     for (c, locs) in host_muts.cell_mut_locs.iter_enumerated() {
         if !locs.is_empty() {
             cell_mutated_in_place[c] = true;
+            for &loc in locs {
+                if !cell_mut_locs[c].contains(&loc) {
+                    cell_mut_locs[c].push(loc);
+                }
+            }
         }
     }
 
@@ -3215,6 +3223,7 @@ pub(super) fn build_func_mut_info(
         cell_uses,
         cell_drop_locs,
         cell_mutated_in_place,
+        cell_mut_locs,
         val_mut_locs,
         val_mut_fields: host_muts.val_mut_fields,
         mutable_box,
@@ -3664,8 +3673,9 @@ fn detect_inline_loop_accum_any(
             let Some(ak) = kind else {
                 continue;
             };
-            // Verify `res` is used inside `loop_blocks` and ALSO used outside `loop_blocks` in a
-            // block dominated by `header` (post-loop).
+            // Verify `res` is used inside `loop_blocks`, used outside `loop_blocks` in a block
+            // dominated by `header` (post-loop), and NEVER mutated in place after the loop exits
+            // (e.g. `lis.reverse()`, `lis.sort()`, `lis.push(...)`).
             let used_in_loop = du.uses[res]
                 .iter()
                 .any(|&(ub, _)| loop_blocks.contains(&ub));
@@ -3674,7 +3684,18 @@ fn detect_inline_loop_accum_any(
                     && cfg.doms.is_reachable(ub)
                     && cfg.doms.dominates(header, ub)
             });
-            if used_in_loop && used_post_loop {
+            if used_in_loop
+                && used_post_loop
+                && inline_loop_accum_post_loop_readonly(
+                    func,
+                    interns,
+                    cfg,
+                    &du,
+                    header,
+                    loop_blocks,
+                    res,
+                )
+            {
                 if candidate.is_some() {
                     return None; // ambiguous
                 }
@@ -3683,4 +3704,160 @@ fn detect_inline_loop_accum_any(
         }
     }
     candidate
+}
+
+/// Ensures an inline-loop accumulator `res` (`JsArray` or `Vec<Element>`) is never mutated in
+/// place after `loop_blocks` exit (e.g. `lis.reverse()`, `lis.sort()`, `lis.push(...)`), because
+/// inline-loop retention returns the cached array reference directly and an in-place post-loop
+/// mutation would both corrupt the cached array and make downstream `===` dep checks miss the
+/// reorder.
+fn inline_loop_accum_post_loop_readonly(
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    du: &DefsAndUses,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+    root: ValueId,
+) -> bool {
+    let mut visited_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut visited_cells: BTreeSet<crate::jir::repr::CellId> = BTreeSet::new();
+    let mut val_work: Vec<ValueId> = vec![root];
+    visited_vals.insert(root);
+
+    let is_post_loop = |bb: RBlockId| -> bool {
+        !loop_blocks.contains(&bb)
+            && cfg.doms.is_reachable(bb)
+            && !(cfg.doms.dominates(bb, header) && bb != header)
+    };
+
+    while let Some(cur) = val_work.pop() {
+        for &(ub, uo) in &du.uses[cur] {
+            let Some(op) = func.blocks[ub].op(uo) else {
+                continue;
+            };
+            // Track any pre-loop cell into which `cur` is stored so post-loop mutations through
+            // that cell (`lis.reverse()` via `BorrowView(Cell(c), mutable: true)`) are caught.
+            if let OpKind::CellStore { cell, v } = op.kind {
+                if v == cur {
+                    if is_post_loop(ub) {
+                        return false;
+                    }
+                    if visited_cells.insert(cell) {
+                        for (cbi, blk) in func.blocks.iter_enumerated() {
+                            if !is_post_loop(cbi) {
+                                continue;
+                            }
+                            for cop in blk.all_ops() {
+                                match &cop.kind {
+                                    OpKind::CellLoad(c) if *c == cell => {
+                                        if let Some(r) = cop.result {
+                                            if visited_vals.insert(r) {
+                                                val_work.push(r);
+                                            }
+                                        }
+                                    }
+                                    OpKind::BorrowView {
+                                        root: crate::jir::repr::Root::Cell(c),
+                                        mutable: false,
+                                        ..
+                                    } if *c == cell => {
+                                        if let Some(r) = cop.result {
+                                            if visited_vals.insert(r) {
+                                                val_work.push(r);
+                                            }
+                                        }
+                                    }
+                                    OpKind::BorrowView {
+                                        root: crate::jir::repr::Root::Cell(c),
+                                        mutable: true,
+                                        ..
+                                    }
+                                    | OpKind::RawView {
+                                        root: crate::jir::repr::Root::Cell(c),
+                                        ..
+                                    }
+                                    | OpKind::CellStore { cell: c, .. }
+                                        if *c == cell =>
+                                    {
+                                        return false;
+                                    }
+                                    OpKind::Drop {
+                                        root: crate::jir::repr::Root::Cell(c),
+                                        ..
+                                    } if *c == cell => {}
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !is_post_loop(ub) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::BorrowView { mutable: false, .. } => {
+                    if let Some(r) = op.result {
+                        if visited_vals.insert(r) {
+                            val_work.push(r);
+                        }
+                    }
+                }
+                OpKind::Drop { .. } => {}
+                OpKind::Call { semantic, args, .. } => {
+                    if let Some(hi) = call_host_intrinsic(op, interns) {
+                        match hi {
+                            HostIntrinsic::VecArr
+                            | HostIntrinsic::Erase
+                            | HostIntrinsic::OpaqueToJs
+                            | HostIntrinsic::RawToJs => {
+                                if let Some(r) = op.result {
+                                    if visited_vals.insert(r) {
+                                        val_work.push(r);
+                                    }
+                                }
+                            }
+                            HostIntrinsic::ArrLit
+                            | HostIntrinsic::ObjLit
+                            | HostIntrinsic::IsNull
+                            | HostIntrinsic::IsUndefined
+                            | HostIntrinsic::StrictEq => {}
+                            HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
+                                // Storing `cur` as the property/slot value (e.g. `props.children = cur`)
+                                // is read-only; mutating `cur` itself as receiver (`args[0]`) is not.
+                                if args.first() == Some(&cur) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    } else if matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            crate::jir::semantic::StandardOperation::VecLen
+                                | crate::jir::semantic::StandardOperation::VecIsEmpty
+                                | crate::jir::semantic::StandardOperation::VecAsSlice
+                                | crate::jir::semantic::StandardOperation::NativeVecAsSlice
+                        )
+                    ) {
+                        if let Some(r) = op.result {
+                            if visited_vals.insert(r) {
+                                val_work.push(r);
+                            }
+                        }
+                    } else if super::super::common::decode_extern_desc(op, interns).is_some_and(
+                        |d| matches!(d.name.as_str(), "jsx" | "jsxs" | "jsxDEV" | "createElement"),
+                    ) {
+                        // Passing the array to React JSX construction is read-only.
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }

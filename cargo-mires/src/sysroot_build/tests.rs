@@ -322,9 +322,12 @@ fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
     fs::write(stale_dir.join("pid"), std::process::id().to_string()).unwrap();
     fs::write(stale_dir.join("timestamp"), "1").unwrap();
 
-    // 1. Persistent removal failure must back off and time out instead of spinning forever.
+    // 1. Persistent removal failure must back off exponentially and time out deterministically
+    //    without depending on wall-clock scheduling jitter under heavy CI load.
     let mut attempts = 0usize;
-    let err = KeyLock::acquire_with_timeout_and_remover(
+    let virtual_elapsed = std::cell::Cell::new(Duration::ZERO);
+    let mut sleeps = Vec::new();
+    let err = KeyLock::acquire_with_hooks(
         &locks,
         "k-stuck-stale",
         Duration::from_millis(600),
@@ -335,6 +338,12 @@ fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
                 "simulated sharing violation",
             ))
         },
+        |_, _| true,
+        || virtual_elapsed.get(),
+        |dur| {
+            sleeps.push(dur);
+            virtual_elapsed.set(virtual_elapsed.get() + dur);
+        },
     )
     .err()
     .expect("persistent stale-lock removal failure must time out");
@@ -344,19 +353,25 @@ fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
         msg.contains("simulated sharing violation"),
         "expected removal failure context in error: {msg}"
     );
-    // Initial poll is 50ms -> 100ms -> 200ms -> 400ms, so 600ms allows ~4 retries on normal
-    // hosts while giving busy Windows CI VMs headroom to complete at least 2 attempts.
-    assert!(
-        (2..=10).contains(&attempts),
-        "expected bounded backoff attempts, got {attempts}"
+    // Initial poll is 50ms -> 100ms -> 200ms -> 250ms (clamped to remaining 600ms budget),
+    // yielding 5 attempts total (4 backoffs + final timeout check).
+    assert_eq!(
+        sleeps,
+        vec![
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(250),
+        ]
     );
+    assert_eq!(attempts, 5);
 
     // 2. Transient removal failure followed by success (or NotFound race) recovers cleanly.
     let mut transient_attempts = 0usize;
     let recovered = KeyLock::acquire_with_timeout_and_remover(
         &locks,
         "k-stuck-stale",
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         |dir| {
             transient_attempts += 1;
             if transient_attempts == 1 {
