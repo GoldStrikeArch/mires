@@ -283,7 +283,7 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
     .unwrap();
     let ssr_registry_cargo = fs::read_to_string(ssr_registry_dest.join("Cargo.toml")).unwrap();
     assert!(
-        ssr_registry_cargo.contains(r#"mires-react = { version = "0.2", features = ["ssr"] }"#),
+        ssr_registry_cargo.contains(r#"mires-react = { version = "0.3", features = ["ssr"] }"#),
         "vite-react --ssr without --mires-path must enable mires-react/ssr:\n{ssr_registry_cargo}"
     );
     let _ = fs::remove_dir_all(ssr_registry_dest.parent().unwrap());
@@ -346,7 +346,7 @@ fn init_preserves_existing_files_unless_forced() {
     assert!(dest.join("Cargo.toml").is_file());
     let cargo_toml = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("name = \"custom-name\""));
-    assert!(cargo_toml.contains("mires = \"0.2\""));
+    assert!(cargo_toml.contains("mires = \"0.3\""));
 
     let forced = scaffold_project(&ScaffoldCliOptions {
         mode: ScaffoldMode::Init,

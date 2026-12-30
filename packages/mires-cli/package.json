@@ -1,6 +1,6 @@
 {
   "name": "@mires/cli",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Prebuilt cargo-mires CLI binaries distributed via npm optionalDependencies (zero postinstall scripts)",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -29,12 +29,12 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@mires/cli-darwin-arm64": "0.2.2",
-    "@mires/cli-darwin-x64": "0.2.2",
-    "@mires/cli-linux-arm64-gnu": "0.2.2",
-    "@mires/cli-linux-x64-gnu": "0.2.2",
-    "@mires/cli-win32-arm64-msvc": "0.2.2",
-    "@mires/cli-win32-x64-msvc": "0.2.2"
+    "@mires/cli-darwin-arm64": "0.3.0",
+    "@mires/cli-darwin-x64": "0.3.0",
+    "@mires/cli-linux-arm64-gnu": "0.3.0",
+    "@mires/cli-linux-x64-gnu": "0.3.0",
+    "@mires/cli-win32-arm64-msvc": "0.3.0",
+    "@mires/cli-win32-x64-msvc": "0.3.0"
   },
   "scripts": {
     "test": "node --test test.mjs"

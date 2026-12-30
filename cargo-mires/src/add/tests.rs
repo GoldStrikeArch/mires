@@ -77,9 +77,9 @@ fn adds_mires_react_and_vite_to_existing_project_and_is_idempotent() {
     let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(cargo.contains("serde = \"1\""));
     assert!(cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"));
-    assert!(cargo.contains("mires = \"0.2\""));
-    assert!(cargo.contains("mires-react = \"0.2\""));
-    assert!(cargo.contains("mires-web = \"0.2\""));
+    assert!(cargo.contains("mires = \"0.3\""));
+    assert!(cargo.contains("mires-react = \"0.3\""));
+    assert!(cargo.contains("mires-web = \"0.3\""));
     assert!(cargo.contains("[lints.rust]"));
     assert!(cargo.contains("check-cfg = ['cfg(mires)']"));
     assert!(cargo.contains("[package.metadata.mires]"));
@@ -88,7 +88,7 @@ fn adds_mires_react_and_vite_to_existing_project_and_is_idempotent() {
         serde_json::from_str(&fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
     assert_eq!(pkg["dependencies"]["react"], "^19.0.0");
     assert_eq!(pkg["dependencies"]["react-dom"], "^19.0.0");
-    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.3.0");
     assert_eq!(pkg["devDependencies"]["@vitejs/plugin-react"], "^4.3.0");
 
     let vite_cfg = fs::read_to_string(root.join("vite.config.ts")).unwrap();
@@ -512,7 +512,7 @@ fn rejects_cjs_configs_atomically_and_supports_nextjs_and_esbuild() {
     let pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(esb_root.join("package.json")).unwrap()).unwrap();
     assert_eq!(pkg["devDependencies"]["esbuild"], "^0.25.0");
-    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.3.0");
     let _ = fs::remove_dir_all(&esb_root);
 }
 
@@ -1346,7 +1346,7 @@ fn nested_js_project_next_steps_cd_into_child_and_preserve_cwd_case() {
     );
     let child_pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(vite_app.join("package.json")).unwrap()).unwrap();
-    assert_eq!(child_pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(child_pkg["devDependencies"]["unplugin-mires"], "^0.3.0");
     let child_vite = fs::read_to_string(vite_app.join("vite.config.ts")).unwrap();
     assert!(child_vite.contains("crateDir: \"./rust\""), "{child_vite}");
 
@@ -1678,7 +1678,7 @@ fn discovers_single_child_js_app_and_rejects_ambiguous_children_atomically() {
     let web_pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join("web").join("package.json")).unwrap())
             .unwrap();
-    assert_eq!(web_pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(web_pkg["devDependencies"]["unplugin-mires"], "^0.3.0");
     assert_eq!(
         web_pkg["scripts"]["build"],
         r#"cargo mires types --manifest-path "../Cargo.toml" --js-dir . && tsc -b && vite build"#
@@ -1857,7 +1857,7 @@ fn explicit_js_dir_supports_sibling_app_bundlers_and_errors_cleanly() {
     let frontend_pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(frontend_dir.join("package.json")).unwrap())
             .unwrap();
-    assert_eq!(frontend_pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(frontend_pkg["devDependencies"]["unplugin-mires"], "^0.3.0");
     assert_eq!(
         frontend_pkg["scripts"]["typecheck"],
         r#"cargo mires types --manifest-path "../crate/Cargo.toml" --js-dir . && tsc --noEmit"#
@@ -2379,7 +2379,7 @@ fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_
     // 6. Multiline basic string with escaped newline, quotes, trailing comment, and idempotence.
     let ml_same = concat!(
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n",
-        "[dependencies]\nmires = \"0.2\"\n\n",
+        "[dependencies]\nmires = \"0.3\"\n\n",
         "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(mires)'] }\n\n",
         "[package.metadata.mires]\njs-dir = \"\"\"\nweb \\\n  app\"\"\" # keep\n",
     );
@@ -2822,9 +2822,9 @@ fn add_init_rust_onboards_js_only_vite_react_app_atomically_and_idempotently() {
         cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"),
         "{cargo}"
     );
-    assert!(cargo.contains("mires = \"0.2\""), "{cargo}");
-    assert!(cargo.contains("mires-react = \"0.2\""), "{cargo}");
-    assert!(cargo.contains("mires-web = \"0.2\""), "{cargo}");
+    assert!(cargo.contains("mires = \"0.3\""), "{cargo}");
+    assert!(cargo.contains("mires-react = \"0.3\""), "{cargo}");
+    assert!(cargo.contains("mires-web = \"0.3\""), "{cargo}");
     assert!(cargo.contains("js-dir = \"..\""), "{cargo}");
 
     let lib_rs = fs::read_to_string(app.join("rust").join("src").join("lib.rs")).unwrap();
@@ -2843,7 +2843,7 @@ fn add_init_rust_onboards_js_only_vite_react_app_atomically_and_idempotently() {
 
     let pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(app.join("package.json")).unwrap()).unwrap();
-    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.2");
+    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.3.0");
     assert_eq!(
         pkg["scripts"]["build"],
         "cargo mires types --manifest-path \"./rust/Cargo.toml\" --js-dir . && tsc -b && vite build"
