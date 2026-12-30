@@ -182,7 +182,7 @@ pub(super) enum HostBoxPayloadKey {
     },
     FnDef(DefinitionId),
     Dynamic {
-        principal: Option<DefinitionId>,
+        principal: Option<mires_object::jir::semantic::TraitRefKey>,
         auto: Vec<DefinitionId>,
     },
     Pattern(Box<Self>),

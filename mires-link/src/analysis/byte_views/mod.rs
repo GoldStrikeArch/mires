@@ -23,7 +23,6 @@ use std::sync::OnceLock;
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{CellId, Func, RBlockId, ValueId};
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::DefinitionId;
 use mires_object::jir::types::{TypeId, TypeTable};
 
 use crate::item::{JsName, LinkItem};
@@ -373,7 +372,7 @@ pub(crate) fn collect_unsize_vtable_keys(
     ty_table: &TypeTable,
     src_ty: TypeId,
     dst_ty: TypeId,
-    out: &mut BTreeSet<(TypeId, Option<DefinitionId>)>,
+    out: &mut BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)>,
 ) {
     let mut ignored = BTreeSet::new();
     collect_unsize_vtables_with(

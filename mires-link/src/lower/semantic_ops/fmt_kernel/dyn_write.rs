@@ -168,7 +168,7 @@ fn is_default_fmt_write_fmt_item(
                     TypeKind::Dynamic {
                         principal: Some(p),
                         ..
-                    } if p == trait_def
+                    } if p.def == trait_def
                 )
         }
         _ => false,
@@ -202,7 +202,7 @@ fn extract_vtable_info<'a>(
         }
         return Some(VtableInfo {
             concrete: vt.concrete,
-            trait_ref: vt.trait_ref,
+            trait_ref: vt.trait_def(),
             methods,
             interns: Some(vt_interns),
             has_trait_vptr,
@@ -216,7 +216,7 @@ fn extract_vtable_info<'a>(
         .and_then(|t| t.as_vtable())?;
     Some(VtableInfo {
         concrete: fact.concrete,
-        trait_ref: fact.trait_ref,
+        trait_ref: fact.trait_def(),
         methods: fact.methods.clone(),
         interns: link_item.jir.interns(),
         has_trait_vptr: false,
@@ -243,7 +243,7 @@ fn type_mentions_dyn_trait(types: &TypeTable, roots: &[TypeId], trait_def: Defin
         match &desc.kind {
             TypeKind::Dynamic {
                 principal: Some(p), ..
-            } if *p == trait_def => return true,
+            } if p.def == trait_def => return true,
             TypeKind::Tuple(elems) => {
                 for &elem in elems {
                     push(elem);
@@ -486,7 +486,7 @@ fn is_dyn_fmt_write_ty(types: &TypeTable, ty: TypeId, trait_def: DefinitionId) -
             Some(TypeKind::Dynamic {
                 principal: Some(p),
                 ..
-            }) if *p == trait_def
+            }) if p.def == trait_def
         )
 }
 

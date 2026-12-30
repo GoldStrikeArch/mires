@@ -17,7 +17,8 @@ use crate::jir::hash::Hash128;
 use crate::jir::interns::Interns;
 use crate::jir::origin::OriginTable;
 use crate::jir::semantic::{
-    Body, DefinitionId, FnBody, InlineHint, StaticBody, TypeId, VtableBody, VtableMethod,
+    Body, DefinitionId, FnBody, InlineHint, StaticBody, TraitRefKey, TypeId, VtableBody,
+    VtableMethod,
 };
 use crate::jir::types::RepresentationCandidate;
 
@@ -29,7 +30,7 @@ use self::scan::{
 };
 
 /// Wire schema version of [`ThinSummary`].
-pub const THIN_SUMMARY_FORMAT: u16 = 9;
+pub const THIN_SUMMARY_FORMAT: u16 = 10;
 
 /// Conservative bitset of whole-program facts for one JIR-S item.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -104,8 +105,19 @@ pub struct ThinCallEdge {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ThinVtableFact {
     pub concrete: TypeId,
-    pub trait_ref: Option<DefinitionId>,
+    pub trait_ref: Option<TraitRefKey>,
     pub methods: Vec<Option<JsName>>,
+}
+
+impl ThinVtableFact {
+    /// Returns the principal trait's [`DefinitionId`], if any.
+    #[must_use]
+    pub const fn trait_def(&self) -> Option<DefinitionId> {
+        match self.trait_ref {
+            Some(key) => Some(key.def),
+            None => None,
+        }
+    }
 }
 
 /// Function-only thin summary payload stored in [`ThinSummaryKind::Function`].

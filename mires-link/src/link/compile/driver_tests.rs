@@ -1435,7 +1435,9 @@ mod phase_state_tests {
                 id: DYN_TRAIT,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(trait_def),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_def,
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, align4),
@@ -1734,7 +1736,9 @@ mod phase_state_tests {
             let vt_body = Body::Vtable(VtableBody {
                 item: vt_id,
                 concrete: U32,
-                trait_ref: Some(trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 drop_in_place: None,
                 size: 4,
                 align: align4,
@@ -1883,8 +1887,18 @@ mod phase_state_tests {
             &mut scoped_rich.drop_glue,
         );
         assert_eq!(
-            scoped_rich.vtables.get(&(U32, Some(trait_def))),
-            full_vtables.get(&(U32, Some(trait_def)))
+            scoped_rich.vtables.get(&(
+                U32,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def
+                ))
+            )),
+            full_vtables.get(&(
+                U32,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def
+                ))
+            ))
         );
         assert_eq!(scoped_rich.drop_glue.get(&U32), full_drop_glue.get(&U32));
     }

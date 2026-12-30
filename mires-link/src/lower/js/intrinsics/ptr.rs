@@ -1623,7 +1623,9 @@ mod tests {
             id: DYN_TRAIT,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(def(24)),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                    24,
+                ))),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::default(),

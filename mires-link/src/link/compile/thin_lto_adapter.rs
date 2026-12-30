@@ -9618,7 +9618,9 @@ mod host_box_reentrancy_tests {
         interns.intern_type(mk_ty(
             7,
             TypeKind::Dynamic {
-                principal: Some(mk_crate_def(AUTH_CORE_CRATE, 700)),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    mk_crate_def(AUTH_CORE_CRATE, 700),
+                )),
                 auto: Vec::new(),
             },
         ));

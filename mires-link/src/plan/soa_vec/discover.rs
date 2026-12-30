@@ -216,8 +216,8 @@ fn collect_dyn_principals_in_types(
             if let Some(d) = desc {
                 if let TypeKind::Dynamic { principal, .. } = &d.kind {
                     match principal {
-                        Some(def) => {
-                            out.insert(*def);
+                        Some(key) => {
+                            out.insert(key.def);
                         }
                         None => {
                             all_have_principal = false;
@@ -252,7 +252,9 @@ fn direct_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 cur = *pointee;
             }
-            TypeKind::Dynamic { principal, .. } => return *principal,
+            TypeKind::Dynamic { principal, .. } => {
+                return principal.map(mires_object::jir::semantic::TraitRefKey::def)
+            }
             TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
@@ -525,7 +527,7 @@ fn collect_noop_drop_dyn_principals<F: std::borrow::Borrow<Func>, V: ReprBodyAud
                     .and_then(|sym| repr_bodies.get(sym))
                     .is_some_and(ReprBodyAudit::is_noop_drop_body),
             };
-            if let Some(def) = vb.trait_ref {
+            if let Some(def) = vb.trait_def() {
                 seen_principals.insert(def);
                 if !is_noop {
                     disqualified.insert(def);
@@ -556,7 +558,7 @@ fn collect_noop_drop_dyn_principals<F: std::borrow::Borrow<Func>, V: ReprBodyAud
         let Some(Body::Vtable(super_vb)) = super_item.jir.body() else {
             return BTreeSet::new();
         };
-        let Some(super_def) = super_vb.trait_ref else {
+        let Some(super_def) = super_vb.trait_def() else {
             return BTreeSet::new();
         };
         disqualified.insert(super_def);
@@ -763,11 +765,11 @@ pub(super) fn is_coinductively_drop_free(
                         continue;
                     }
                     if let TypeKind::Dynamic {
-                        principal: Some(def),
+                        principal: Some(key),
                         ..
                     } = &d.kind
                     {
-                        if noop_drop_dyn_principals.contains(def) {
+                        if noop_drop_dyn_principals.contains(&key.def) {
                             continue;
                         }
                     }
@@ -815,9 +817,9 @@ pub(super) fn is_coinductively_drop_free(
                 work.extend(upvars.iter().copied());
             }
             TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
-            } if noop_drop_dyn_principals.contains(def) => {}
+            } if noop_drop_dyn_principals.contains(&key.def) => {}
             TypeKind::Str => {}
             TypeKind::Bool
             | TypeKind::Char
@@ -1855,7 +1857,7 @@ fn expand_soa_non_intercepted_refs<F, V>(
     item: &LinkItem,
     func: &Func,
     interns: &Interns,
-    vtables: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::DefinitionId>), &JsName>,
+    vtables: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &JsName>,
     policy: PostOFuncRefPolicy<'_>,
     enqueue: &mut impl FnMut(&str),
 ) {

@@ -6603,7 +6603,9 @@ fn native_map_stdlib_weak_mutex_refcell_drain_and_copy_audit_rules() {
     interns.types.insert(mk_desc(
         30,
         TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: vec![],
         },
         0,
@@ -7564,7 +7566,9 @@ fn native_map_stdlib_weak_mutex_refcell_drain_and_copy_audit_rules() {
                 Body::Vtable(VtableBody {
                     item: vt_id,
                     concrete: hm_ty,
-                    trait_ref: Some(trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_def,
+                    )),
                     drop_in_place: None,
                     size: 24,
                     align: NonZeroU64::new(8).expect("non-zero"),
@@ -11873,7 +11877,9 @@ fn outer_dyn_coercion_unlocks_captured_host_and_std_maps_and_fails_closed() {
     let mut dyn_d = mk_desc(
         8,
         TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: vec![],
         },
         0,
@@ -12195,7 +12201,9 @@ fn outer_dyn_coercion_unlocks_captured_host_and_std_maps_and_fails_closed() {
             Body::Vtable(VtableBody {
                 item: vt_item_id,
                 concrete: closure_ty,
-                trait_ref: Some(trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 drop_in_place: None,
                 size: 28,
                 align: std::num::NonZeroU64::new(8).unwrap(),

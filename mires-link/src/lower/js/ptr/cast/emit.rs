@@ -4595,7 +4595,9 @@ mod tests {
             id: t_dyn_any,
             name: Some(s_dyn),
             kind: TypeKind::Dynamic {
-                principal: Some(def_any),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_any,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz1),

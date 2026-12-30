@@ -5620,7 +5620,9 @@ fn diff_virtual_intrinsics_runtime_and_standard_semantic() {
     let mut dyn_d = desc(
         dyn_trait,
         TypeKind::Dynamic {
-            principal: Some(dummy_def(640)),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                dummy_def(640),
+            )),
             auto: vec![],
         },
         0,
@@ -8796,7 +8798,9 @@ fn drop_glue_dynamic_and_ptr_metadata_match_ssa() {
     let mut dyn_d = desc(
         dyn_ty,
         TypeKind::Dynamic {
-            principal: Some(dummy_def(420)),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                dummy_def(420),
+            )),
             auto: Vec::new(),
         },
         0,

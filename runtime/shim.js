@@ -559,8 +559,21 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   return _slice_from_parts_slow(p, len, byte);
 };
 function _slice_from_parts_slow(p, len, byte) {
-  if (p === undefined && len === 0) {
-    return { $b: Object.freeze([]), $o: 0, $l: 0 };
+  if (p === undefined) {
+    let buf = globalThis.__rt._dangling_bufs[0];
+    if (buf === undefined) {
+      buf = Object.freeze([]);
+      globalThis.__rt._dangling_bufs[0] = buf;
+      globalThis.__rt._dangling_of.set(buf, globalThis.__rt._zst_addr);
+      _has_dangling = true;
+    }
+    return { $b: buf, $o: 0, $l: len };
+  }
+  if (p === null) {
+    return { $b: 0, $o: 0, $l: len };
+  }
+  if (typeof p === "object" && !("$b" in p)) {
+    return { $b: p, $o: 0, $l: len };
   }
   if (typeof p === "number") {
     if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && (p | 0) < 0) {
@@ -633,7 +646,15 @@ function _slice_from_parts_slow(p, len, byte) {
     return globalThis.__rt._bv.slice(p, len, byte);
   }
   if (typeof p.$o === "string" && p.$b !== null && typeof p.$b === "object") {
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $l: len };
+    if (
+      p.$o === "$v" &&
+      p.$b.$v === undefined &&
+      Object.prototype.hasOwnProperty.call(p.$b, "$rc") &&
+      p.$b.$tp !== undefined
+    ) {
+      return { $b: p.$b.$tp, $o: 0, $l: len };
+    }
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f, p.$ps), $o: 0, $l: len };
   }
   return { $b: p.$b, $o: p.$o, $l: len };
 }
@@ -4669,7 +4690,9 @@ globalThis.__rt.unref = (p) => {
 // array as its one element, a window slot already spans them, and a `Box<[E; N]>`
 // is a heap block keyed to `E`, which is the second shape.
 globalThis.__rt.unwindow_slice = (p, len) => {
-  if (len === 0 && (p === undefined || p === null)) return { $b: [], $o: 0, $l: 0 };
+  if (p === undefined || p === null) {
+    return globalThis.__rt.slice_from_parts(p === null ? 0 : p, len);
+  }
   if (typeof p === "number") return globalThis.__rt.slice_from_parts(p, len);
   if (len === 0 && p !== null && typeof p === "object" && p.$s !== undefined) {
     return globalThis.__rt.slice_from_parts(p, 0);
@@ -10942,6 +10965,7 @@ globalThis.__rt.unwindow = (p, width) => {
     if (n > 0) {
       return { $b: globalThis.__rt._flatten_view(buf, n), $o: off * n };
     }
+    if (held === undefined && width === 0) return p;
     if (buf.length === 0) return { $b: buf, $o: 0 };
     return { $b: held, $o: 0 };
   }

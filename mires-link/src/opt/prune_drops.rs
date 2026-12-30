@@ -458,7 +458,7 @@ fn discover_closed_world_dyn_drop_deps<S>(
                 ok = false;
                 break;
             };
-            if vb.trait_ref != Some(principal) {
+            if vb.trait_def() != Some(principal) {
                 ok = false;
                 break;
             }
@@ -600,7 +600,7 @@ impl<'a> DropPruner<'a> {
         match types.get(types.peeled(place_ty)).map(|d| &d.kind) {
             Some(TypeKind::Dynamic {
                 principal: Some(p), ..
-            }) => Some(*p),
+            }) => Some(p.def),
             _ => None,
         }
     }
@@ -630,7 +630,7 @@ impl<'a> DropPruner<'a> {
             Some(TypeKind::Dynamic {
                 principal: Some(p),
                 ..
-            }) if self.noop_dyn_drop_traits.contains(p)
+            }) if self.noop_dyn_drop_traits.contains(&p.def)
         ) {
             return true;
         }
@@ -657,7 +657,7 @@ impl<'a> DropPruner<'a> {
             Some(TypeKind::Dynamic {
                 principal: Some(p),
                 ..
-            }) if self.noop_dyn_drop_traits.contains(p)
+            }) if self.noop_dyn_drop_traits.contains(&p.def)
         )
     }
 
@@ -912,7 +912,7 @@ impl<'a> DropPruner<'a> {
                 }
                 TypeKind::Dynamic {
                     principal: Some(p), ..
-                } if self.noop_dyn_drop_traits.contains(p) => {}
+                } if self.noop_dyn_drop_traits.contains(&p.def) => {}
                 TypeKind::Adt {
                     kind: AdtKind::Union { .. } | AdtKind::Opaque,
                     ..
@@ -1692,7 +1692,7 @@ impl<'a> DropPruner<'a> {
                 }
                 TypeKind::Dynamic {
                     principal: Some(p), ..
-                } if self.noop_dyn_drop_traits.contains(p) => {}
+                } if self.noop_dyn_drop_traits.contains(&p.def) => {}
                 TypeKind::Adt {
                     kind: AdtKind::Union { .. } | AdtKind::Opaque,
                     ..
@@ -8257,7 +8257,9 @@ mod tests {
                 id: DYN_TY,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(TRAIT_DEF),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        TRAIT_DEF,
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap())
@@ -8534,7 +8536,9 @@ mod tests {
                         instantiation: 0,
                     },
                     concrete,
-                    trait_ref: Some(TRAIT_DEF),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        TRAIT_DEF,
+                    )),
                     drop_in_place: drop,
                     size: 4,
                     align: NonZeroU64::new(4).unwrap(),

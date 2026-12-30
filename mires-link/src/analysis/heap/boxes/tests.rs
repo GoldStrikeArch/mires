@@ -826,7 +826,9 @@ fn raw_dyn_global_dealloc_does_not_set_dyn_unref_and_custom_alloc_fails_closed()
         interns.types.insert(mk_desc(
             dyn_ty,
             TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -3747,7 +3749,7 @@ fn per_principal_dyn_unref_and_safe_immut_downcast_ref() {
             let mut d = mk_desc(
                 dty,
                 TypeKind::Dynamic {
-                    principal,
+                    principal: principal.map(mires_object::jir::semantic::TraitRefKey::non_generic),
                     auto: Vec::new(),
                 },
                 0,
@@ -5687,7 +5689,9 @@ fn raw_view_immut_dyn_downcast_field_proj_direct_and_zst_vs_fail_closed() {
             id: dyn_any_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(tr_any),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    tr_any,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
@@ -6125,7 +6129,9 @@ fn immut_dyn_any_downcast_to_native_rc_from_raw_avoids_dyn_unref_and_fails_close
             id: dyn_any_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(tr_any),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    tr_any,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, nz4),
@@ -6683,7 +6689,9 @@ fn dyn_unref_principals_isolates_per_instantiation_trait_objects_and_propagates_
             id: dty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(def_fn_trait),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn_trait,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz1),

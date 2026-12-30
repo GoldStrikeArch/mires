@@ -1034,7 +1034,7 @@ pub(super) fn populate_dev_vtables_and_drop_glues(
     let mut thin_vtables: Vec<(
         (
             mires_object::jir::types::TypeId,
-            Option<mires_object::jir::semantic::DefinitionId>,
+            Option<mires_object::jir::semantic::TraitRefKey>,
         ),
         &JsName,
     )> = Vec::new();

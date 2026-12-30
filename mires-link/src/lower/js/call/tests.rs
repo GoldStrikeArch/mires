@@ -2604,7 +2604,9 @@ fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() 
         id: t_dyn,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(principal),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                principal,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unknown(false),
@@ -2808,7 +2810,9 @@ fn vtable_eq_lowers_to_meta_strict_eq_and_records_vtable_ref() {
         id: t_dyn,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(principal),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                principal,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unknown(false),
@@ -3021,7 +3025,9 @@ fn virtual_call_vtable_pic_filters_by_arity_arg_and_return_signature() {
         id: t_dyn_fn,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(fn_trait),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                fn_trait,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unknown(false),
@@ -3137,7 +3143,9 @@ fn virtual_call_vtable_pic_filters_by_arity_arg_and_return_signature() {
                 instantiation: 0,
             },
             concrete: t_u32,
-            trait_ref: Some(fn_trait),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                fn_trait,
+            )),
             drop_in_place: None,
             size: 4,
             align: align4,
@@ -3921,7 +3929,9 @@ mod native_rc_tests {
             );
             w.dyn_trait = w.insert_plain(
                 TypeKind::Dynamic {
-                    principal: Some(w.dyn_principal),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        w.dyn_principal,
+                    )),
                     auto: Vec::new(),
                 },
                 LayoutFacts::unsized_layout(0, NonZeroU64::MIN).with_drop(DropKind::Own),
@@ -5339,7 +5349,9 @@ console.log('OK');\n"
                     instantiation: 0,
                 },
                 concrete,
-                trait_ref: Some(w.dyn_principal),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    w.dyn_principal,
+                )),
                 drop_in_place: Some(DirectItemRef {
                     item: ItemId {
                         definition: DefinitionId {
@@ -6410,5 +6422,347 @@ console.log('OK');\n"
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn virtual_call_unwraps_dispatch_from_dyn_struct_receivers() {
+        use crate::lower::js::call::Lowered;
+        use crate::lower::js::JsCx;
+        use mires_object::jir::semantic::{DefinitionId, TraitRefKey};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, StructMeta, TransparentField, TypeDescriptor, TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let s_ptr = interns.intern_str("ptr");
+        let s_phantom = interns.intern_str("phantom");
+        let s_alloc = interns.intern_str("alloc");
+        let s_strong = interns.intern_str("strong");
+        let s_value = interns.intern_str("value");
+        let s_rc = interns.intern_str("Rc");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_pin = interns.intern_str("Pin");
+        let s_box_custom = interns.intern_str("Box");
+
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let align8 = std::num::NonZeroU64::new(8).unwrap();
+
+        let t_unit = TypeId(0);
+        let t_u32 = TypeId(1);
+        let t_dyn = TypeId(2);
+        let t_rc_inner_dyn = TypeId(3);
+        let t_raw_rc_inner_dyn = TypeId(4);
+        let t_rc_dyn = TypeId(5);
+        let t_pin_rc_dyn = TypeId(6);
+        let t_raw_dyn = TypeId(7);
+        let t_box_custom_dyn = TypeId(8);
+
+        let principal = DefinitionId {
+            crate_id: 7,
+            local_hash: 42,
+        };
+        let make_indirect = |id: TypeId| {
+            let mut f = JsFacts::plain(id);
+            f.is_indirect = true;
+            f.needs_clone = true;
+            f.is_freeze = true;
+            f
+        };
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_u32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(TraitRefKey::non_generic(principal)),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, align8),
+            js: JsFacts::plain(t_dyn),
+        });
+        let mut rc_inner_js = make_indirect(t_rc_inner_dyn);
+        rc_inner_js.shape = mires_object::jir::types::JsShape::UnsizedTail(TransparentField {
+            field: mires_object::jir::FieldIdx(1),
+            ty: t_dyn,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_rc_inner_dyn,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: vec![t_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: t_dyn,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(4, align8),
+            js: rc_inner_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_raw_rc_inner_dyn,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_rc_inner_dyn,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: JsFacts {
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn),
+                ..JsFacts::plain(t_raw_rc_inner_dyn)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_rc_dyn,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: vec![t_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: t_raw_rc_inner_dyn,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_phantom),
+                            ty: t_unit,
+                            offset: 16,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: t_unit,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: make_indirect(t_rc_dyn),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_pin_rc_dyn,
+            name: Some(s_pin),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 102,
+                },
+                args: vec![t_rc_dyn],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_pin,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_rc_dyn,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: mires_object::jir::FieldIdx(0),
+                    ty: t_rc_dyn,
+                }),
+                peeled: t_rc_dyn,
+                ..make_indirect(t_pin_rc_dyn)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_raw_dyn,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_dyn,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: JsFacts {
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn),
+                ..JsFacts::plain(t_raw_dyn)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_box_custom_dyn,
+            name: Some(s_box_custom),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 103,
+                },
+                args: vec![t_dyn, t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box_custom,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: t_raw_dyn,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_alloc),
+                            ty: t_u32,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, align8),
+            js: make_indirect(t_box_custom_dyn),
+        });
+
+        let lower_virtual = |recv_ty: TypeId| -> String {
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                sig: Signature {
+                    arguments: vec![recv_ty, t_u32],
+                    result: t_u32,
+                    abi: AbiSignature::default(),
+                },
+                values: IndexVec::from(vec![
+                    ValueDef {
+                        ty: recv_ty,
+                        carrier: Carrier::Baseline,
+                        origin: OriginId(0),
+                    },
+                    ValueDef {
+                        ty: t_u32,
+                        carrier: Carrier::Baseline,
+                        origin: OriginId(0),
+                    },
+                    ValueDef {
+                        ty: t_u32,
+                        carrier: Carrier::Baseline,
+                        origin: OriginId(0),
+                    },
+                ]),
+                cells: IndexVec::new(),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: t_dyn,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                        },
+                    }],
+                    term: RTerm::Return(Some(ValueId(2))),
+                }]),
+            };
+            let opts = Opts::for_profile(Profile::Dev);
+            let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+            let summary = ItemSummary::synthetic_available(JsName::from("dispatch"), None);
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig::default(),
+            );
+            let op = &func.blocks[mires_jir_ssa::repr::RBlockId(0)].plain_ops[0];
+            let Lowered::Value(stmts, expr) = cx.lower_call_like(op).expect("virtual call lowers")
+            else {
+                panic!("expected Lowered::Value");
+            };
+            let mut out = String::new();
+            for s in stmts {
+                out.push_str(&jsast::stmt_to_string(&s));
+                out.push('\n');
+            }
+            out.push_str(&jsast::expr_to_string(&expr));
+            out
+        };
+
+        let rc_js = lower_virtual(t_rc_dyn);
+        assert!(
+            rc_js.contains(".ptr")
+                && rc_js.contains(".$m[3](")
+                && rc_js.contains("ptr: ")
+                && rc_js.contains(".$p")
+                && !rc_js.contains("__rt.unref("),
+            "Rc<dyn Trait> must unwrap `ptr` fat pointer without __rt.unref: {rc_js}"
+        );
+
+        let pin_rc_js = lower_virtual(t_pin_rc_dyn);
+        assert_eq!(
+            pin_rc_js, rc_js,
+            "Pin<Rc<dyn Trait>> must peel transparently and unwrap `Rc<dyn Trait>` identically"
+        );
+
+        let box_custom_js = lower_virtual(t_box_custom_dyn);
+        assert!(
+            box_custom_js.contains(".ptr")
+                && box_custom_js.contains(".$m[3](")
+                && box_custom_js.contains("__rt.unref(")
+                && box_custom_js.contains("alloc: "),
+            "Box<dyn Trait, CustomAlloc> must unwrap `ptr` with __rt.unref and preserve `alloc`: {box_custom_js}"
+        );
     }
 }

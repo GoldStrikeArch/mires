@@ -1877,9 +1877,9 @@ impl HeapPlan {
         matches!(
             table.get(peeled).map(|d| &d.kind),
             Some(TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
-            }) if self.is_noop_drop_dyn_principal(*def)
+            }) if self.is_noop_drop_dyn_principal(key.def)
         )
     }
 
@@ -3610,7 +3610,7 @@ struct HeapReachState<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
-    vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+    vtables: &'a BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>,
     drop_glue_by_ty: &'a BTreeMap<TypeId, JsName>,
     std_crate_ids: &'a BTreeSet<u64>,
     byte_views: ByteViewPlan,
@@ -3667,7 +3667,10 @@ pub(super) struct ReachOutcome {
     pub(super) reachable_jir: BTreeSet<JsName>,
     pub(super) reachable_non_rc_jir: BTreeSet<JsName>,
     pub(super) addr_taken_items: BTreeSet<JsName>,
-    visited_vtables: Vec<((TypeId, Option<DefinitionId>), JsName)>,
+    visited_vtables: Vec<(
+        (TypeId, Option<mires_object::jir::semantic::TraitRefKey>),
+        JsName,
+    )>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
     smi_arr_adt_contained: BTreeSet<TypeId>,
@@ -4805,7 +4808,14 @@ impl ReachOutcome {
             let reachable_vtables: Vec<((TypeId, Option<DefinitionId>), &LinkItem)> = self
                 .visited_vtables
                 .iter()
-                .filter_map(|(key, vname)| table.get(vname).map(|item| (*key, item)))
+                .filter_map(|((ty, key), vname)| {
+                    table.get(vname).map(|item| {
+                        (
+                            (*ty, key.map(mires_object::jir::semantic::TraitRefKey::def)),
+                            item,
+                        )
+                    })
+                })
                 .collect();
             let std_crate_ids = collect_std_crate_ids(table);
             self.solved_addr_free = addr_free::compute_addr_free_ref_params_with_vtables(
@@ -5325,7 +5335,7 @@ struct ReachInputs<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
     funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &'a BTreeMap<JsName, NativeBody>,
-    vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+    vtables: &'a BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>,
     drop_glue_by_ty: &'a BTreeMap<TypeId, JsName>,
     std_crate_ids: &'a BTreeSet<u64>,
     opts: &'a Opts,
@@ -5351,7 +5361,7 @@ struct JirReachEdgeCtx<'a> {
     disqualified_vecs: &'a BTreeSet<TypeId>,
     disqualified_rcs: &'a BTreeSet<TypeId>,
     std_crate_ids: &'a BTreeSet<u64>,
-    vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+    vtables: &'a BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>,
 }
 
 fn extract_jir_reach_edges<'a>(

@@ -659,7 +659,7 @@ impl<'a> JsCx<'a> {
             return Ok((value, base_ty));
         }
         match value::kind(self.table, base_ty) {
-            Some(TypeKind::Slice(_)) => {
+            Some(TypeKind::Slice(element)) => {
                 let len = ptr::slot_len(base.clone());
                 let len = if from_end {
                     let trimmed = from + to;
@@ -671,11 +671,12 @@ impl<'a> JsCx<'a> {
                 } else {
                     jsast::num(to.saturating_sub(from) as f64)
                 };
-                let value = ptr::fat_slice(
-                    ptr::slot_buf(base.clone()),
-                    offset(ptr::slot_off(base), jsast::num(from as f64)),
-                    len,
-                );
+                let off = if self.table.is_zst(*element) {
+                    ptr::slot_off(base.clone())
+                } else {
+                    offset(ptr::slot_off(base.clone()), jsast::num(from as f64))
+                };
+                let value = ptr::fat_slice(ptr::slot_buf(base), off, len);
                 Ok((value, base_ty))
             }
             Some(TypeKind::Array { length, .. }) => {

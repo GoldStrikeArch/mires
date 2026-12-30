@@ -6193,9 +6193,10 @@ pub(crate) fn hash_vtable_index(hasher: &mut Hasher128, vtables: &VtableIndex) {
     for (&(ty, principal), name) in vtables {
         hasher.write(&ty.0.to_le_bytes());
         match principal {
-            Some(def) => {
+            Some(key) => {
                 hasher.write(&[1]);
-                hash_def_id(hasher, def);
+                hash_def_id(hasher, key.def);
+                hasher.write(&key.args_hash.to_le_bytes());
             }
             None => hasher.write(&[0]),
         }
@@ -7584,9 +7585,10 @@ fn hash_type_kind(
         TypeKind::Dynamic { principal, auto } => {
             hasher.write(&[13]);
             match principal {
-                Some(def) => {
+                Some(key) => {
                     hasher.write(&[1]);
-                    hash_def_id(hasher, *def);
+                    hash_def_id(hasher, key.def);
+                    hasher.write(&key.args_hash.to_le_bytes());
                 }
                 None => hasher.write(&[0]),
             }
@@ -8197,7 +8199,8 @@ fn hash_non_fn_entry_partial<'a>(
                         match tv.trait_ref {
                             Some(tr) => {
                                 h.write(&[1]);
-                                hash_def_id(&mut h, tr);
+                                hash_def_id(&mut h, tr.def);
+                                h.write(&tr.args_hash.to_le_bytes());
                             }
                             None => h.write(&[0]),
                         }
@@ -8248,7 +8251,8 @@ fn hash_non_fn_entry_partial<'a>(
                     match vt.trait_ref {
                         Some(tr) => {
                             h.write(&[1]);
-                            hash_def_id(&mut h, tr);
+                            hash_def_id(&mut h, tr.def);
+                            h.write(&tr.args_hash.to_le_bytes());
                         }
                         None => h.write(&[0]),
                     }
@@ -8302,7 +8306,8 @@ fn hash_non_fn_entry_partial<'a>(
                 match tv.trait_ref {
                     Some(tr) => {
                         h.write(&[1]);
-                        hash_def_id(&mut h, tr);
+                        hash_def_id(&mut h, tr.def);
+                        h.write(&tr.args_hash.to_le_bytes());
                     }
                     None => h.write(&[0]),
                 }
@@ -16969,10 +16974,12 @@ mod tests {
         let vtable_body = Body::Vtable(VtableBody {
             item: mk_id(13),
             concrete: t_u32,
-            trait_ref: Some(DefinitionId {
-                crate_id: 7,
-                local_hash: 99,
-            }),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                DefinitionId {
+                    crate_id: 7,
+                    local_hash: 99,
+                },
+            )),
             drop_in_place: Some(DirectItemRef {
                 item: mk_id(12),
                 link_name: s_drop,

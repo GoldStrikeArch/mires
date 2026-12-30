@@ -620,9 +620,10 @@ impl<'a, R: InternResolver> CanonicalHasher<'a, R> {
                 self.hash_type_id(*concrete);
                 match trait_ref {
                     None => self.u8(0),
-                    Some(def) => {
+                    Some(key) => {
                         self.u8(1);
-                        self.hash_def_id(*def);
+                        self.hash_def_id(key.def);
+                        self.u128(key.args_hash);
                     }
                 }
                 match drop_in_place {
@@ -2719,7 +2720,7 @@ mod tests {
             Body::Vtable(VtableBody {
                 item: item_a,
                 concrete: TypeId(20),
-                trait_ref: Some(def),
+                trait_ref: Some(crate::jir::semantic::TraitRefKey::non_generic(def)),
                 drop_in_place: Some(DirectItemRef {
                     item: item_b,
                     link_name: ids.callee,
@@ -2752,6 +2753,13 @@ mod tests {
         assert_ne!(
             semantic_hash(&vtable_a, &pair.interns_a),
             semantic_hash(&vtable_diff, &pair.interns_a)
+        );
+        let mut vtable_diff_args = vtable_a.clone();
+        vtable_diff_args.as_vtable_mut().unwrap().trait_ref =
+            Some(crate::jir::semantic::TraitRefKey::new(def, 42));
+        assert_ne!(
+            semantic_hash(&vtable_a, &pair.interns_a),
+            semantic_hash(&vtable_diff_args, &pair.interns_a)
         );
 
         let fn_a = sample_fn_body(pair.ids_a, false);

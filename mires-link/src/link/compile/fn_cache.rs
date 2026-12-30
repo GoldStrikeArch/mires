@@ -933,7 +933,7 @@ struct CachedTypeNode {
     children: Vec<ChildType>,
     peeled: TypeId,
     adt_def: Option<DefinitionId>,
-    dyn_principal: Option<Option<DefinitionId>>,
+    dyn_principal: Option<Option<crate::jir::TraitRefKey>>,
     closure_or_fndef_item: Option<ItemId>,
     is_rc_or_arc: bool,
     struct_field_count: u32,
@@ -2064,7 +2064,7 @@ struct TypeClosure<'a> {
     visited_tys: Vec<TypeId>,
     peeled_tys: Vec<TypeId>,
     adt_defs: Vec<DefinitionId>,
-    dyn_principals: Vec<Option<DefinitionId>>,
+    dyn_principals: Vec<Option<crate::jir::TraitRefKey>>,
     closure_item_ids: Vec<ItemId>,
     non_adt_box_keys: Vec<NonAdtBoxKey>,
     non_adt_elem_keys: Vec<NonAdtElemKey>,
@@ -2156,7 +2156,7 @@ impl<'a> ClosureRef<'a, '_> {
     }
 
     #[inline]
-    fn dyn_principals(&self) -> &'a [Option<DefinitionId>] {
+    fn dyn_principals(&self) -> &'a [Option<crate::jir::TraitRefKey>] {
         match self {
             Self::Computed(c) => &c.dyn_principals,
             Self::Owned(c) => &c.dyn_principals,
@@ -6333,12 +6333,14 @@ fn hash_heap_slice(hasher: &mut Hasher128, input: &HeapSliceInput<'_, '_>) {
                 if use_base_heap {
                     for principal in input.closure.dyn_principals().iter().flatten() {
                         hasher.write(&[u8::from(
-                            env.base_heap_noop_drop_dyn_principals.contains(principal),
+                            env.base_heap_noop_drop_dyn_principals
+                                .contains(&principal.def),
                         )]);
                     }
                 } else {
                     for principal in input.closure.dyn_principals().iter().flatten() {
-                        hasher.write(&[u8::from(noop_drop_dyn_principals.contains(principal))]);
+                        hasher
+                            .write(&[u8::from(noop_drop_dyn_principals.contains(&principal.def))]);
                     }
                 }
             }
@@ -7110,8 +7112,8 @@ pub(crate) struct LinkPhaseEnvHash<'a> {
     rc_cell_by_direct_ty: LookupMap<TypeId, Vec<usize>>,
     rc_cell_by_pointee_ty: LookupMap<TypeId, Vec<(usize, TypeId)>>,
     rc_cell_unresolved: Vec<usize>,
-    non_fat_vtables_by_principal: BTreeMap<Option<DefinitionId>, Vec<(TypeId, &'a str)>>,
-    fat_vtables_by_principal: BTreeMap<Option<DefinitionId>, Vec<(TypeId, &'a str)>>,
+    non_fat_vtables_by_principal: BTreeMap<Option<crate::jir::TraitRefKey>, Vec<(TypeId, &'a str)>>,
+    fat_vtables_by_principal: BTreeMap<Option<crate::jir::TraitRefKey>, Vec<(TypeId, &'a str)>>,
     base_heap: &'a HeapPlan,
     base_heap_boxed_defs: LookupSet<DefinitionId>,
     base_heap_raw_proj_defs: LookupSet<DefinitionId>,
@@ -7304,17 +7306,19 @@ impl<'a> LinkPhaseEnvHash<'a> {
         hasher_write_u64_set(&mut h, &std_core_crates);
         let core_location_meta_hash = h.finish();
 
-        let group_vtables =
-            |vtables: &'a VtableIndex| -> BTreeMap<Option<DefinitionId>, Vec<(TypeId, &'a str)>> {
-                let mut map: BTreeMap<Option<DefinitionId>, Vec<(TypeId, &'a str)>> =
-                    BTreeMap::new();
-                for (&(concrete_ty, principal), vt_name) in vtables {
-                    map.entry(principal)
-                        .or_default()
-                        .push((concrete_ty, vt_name.as_str()));
-                }
-                map
-            };
+        let group_vtables = |vtables: &'a VtableIndex| -> BTreeMap<
+            Option<crate::jir::TraitRefKey>,
+            Vec<(TypeId, &'a str)>,
+        > {
+            let mut map: BTreeMap<Option<crate::jir::TraitRefKey>, Vec<(TypeId, &'a str)>> =
+                BTreeMap::new();
+            for (&(concrete_ty, principal), vt_name) in vtables {
+                map.entry(principal)
+                    .or_default()
+                    .push((concrete_ty, vt_name.as_str()));
+            }
+            map
+        };
         let non_fat_vtables_by_principal =
             group_vtables(str_region.vtables_for(false, base_vtables));
         let fat_vtables_by_principal = group_vtables(str_region.vtables_for(true, base_vtables));
@@ -7605,7 +7609,7 @@ impl<'a> LinkPhaseEnvHash<'a> {
     fn vtables_by_principal(
         &self,
         is_fat: bool,
-    ) -> &BTreeMap<Option<DefinitionId>, Vec<(TypeId, &'a str)>> {
+    ) -> &BTreeMap<Option<crate::jir::TraitRefKey>, Vec<(TypeId, &'a str)>> {
         if is_fat {
             &self.fat_vtables_by_principal
         } else {
@@ -9465,8 +9469,8 @@ fn hash_fn_lower_repr_and_indexes<'a>(
             } else {
                 hasher.write(&[0]);
             }
-            if let Some(p_def) = principal {
-                hash_vtable_pic_entries(hasher, vtable_pics, p_def);
+            if let Some(p_key) = principal {
+                hash_vtable_pic_entries(hasher, vtable_pics, p_key.def);
             }
         }
     }
@@ -9798,7 +9802,7 @@ pub(super) fn compute_fn_lower_key_with_scratch(
     if !is_fat && !closure_ref.dyn_principals().is_empty() {
         if let Some(pics) = lcx.vtable_pics {
             for principal in closure_ref.dyn_principals().iter().flatten() {
-                if let Some(entries) = pics.get(principal) {
+                if let Some(entries) = pics.get(&principal.def) {
                     for e in entries {
                         for m in e.methods.values() {
                             all_fn_names.push(m.name.as_str());
@@ -10467,9 +10471,10 @@ pub(super) fn compute_fn_lower_batch_env_digest(
             for (&(ty, principal), vt_name) in vtables {
                 h.write(&ty.0.to_le_bytes());
                 match principal {
-                    Some(d) => {
+                    Some(key) => {
                         h.write(&[1]);
-                        hash_def_id(&mut h, d);
+                        hash_def_id(&mut h, key.def);
+                        h.write(&key.args_hash.to_le_bytes());
                     }
                     None => h.write(&[0]),
                 }

@@ -250,7 +250,7 @@ impl SummaryFlags {
 pub(super) struct SummaryScan {
     pub(super) flags: SummaryFlags,
     pub(super) str_prov_sink_candidates: Vec<u32>,
-    pub(super) vtables_from_summary: BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
+    pub(super) vtables_from_summary: BTreeMap<(TypeId, Option<crate::jir::TraitRefKey>), JsName>,
     pub(super) drop_glue_from_summary: BTreeMap<TypeId, JsName>,
     pub(super) cha_slots: BTreeMap<DefinitionId, ChaVtableAccum>,
     pub(super) disqualified_traits: BTreeSet<DefinitionId>,
@@ -264,7 +264,7 @@ pub(super) struct ChunkScan {
     pub(super) str_prov_sink_candidates: Vec<u32>,
     pub(super) self_rec: Vec<u32>,
     pub(super) ref_edges: Vec<(u32, u32, bool)>,
-    pub(super) vtables: Vec<((TypeId, Option<DefinitionId>), u32)>,
+    pub(super) vtables: Vec<((TypeId, Option<crate::jir::TraitRefKey>), u32)>,
     pub(super) drop_glues: Vec<(TypeId, u32)>,
     pub(super) cha_vtables: Vec<(DefinitionId, u32)>,
     pub(super) disqualified_traits: Vec<DefinitionId>,
@@ -627,7 +627,7 @@ pub(super) fn scan_summary_chunk(
             chunk
                 .vtables
                 .push(((vtable.concrete, vtable.trait_ref), idx_u32));
-            if let Some(principal) = vtable.trait_ref {
+            if let Some(principal) = vtable.trait_def() {
                 chunk.cha_vtables.push((principal, idx_u32));
             }
             for method in vtable.methods.iter().flatten() {

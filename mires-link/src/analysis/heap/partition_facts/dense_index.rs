@@ -622,10 +622,18 @@ impl<'a> DenseHeapIndex<'a> {
         for &part in facts {
             let str_pool = &part.str_pool;
             for &(concrete, principal, vname_idx) in &part.vtables {
-                vtables.entry((concrete, principal)).or_insert_with(|| {
-                    let vname = str_pool[vname_idx as usize].as_str();
-                    name_to_item.get(vname).copied().unwrap_or(TARGET_NONE)
-                });
+                let vname = str_pool[vname_idx as usize].as_str();
+                let resolved = name_to_item.get(vname).copied().unwrap_or(TARGET_NONE);
+                vtables
+                    .entry((concrete, principal))
+                    .and_modify(|existing| {
+                        // Multiple distinct generic-trait vtables sharing `(concrete, def)`
+                        // fail closed for coarse `DefinitionId`-keyed `addr_free` queries.
+                        if *existing != resolved {
+                            *existing = TARGET_NONE;
+                        }
+                    })
+                    .or_insert(resolved);
             }
         }
 

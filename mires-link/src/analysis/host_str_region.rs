@@ -4111,7 +4111,9 @@ fn extract_dyn_principal(table: &TypeTable, ty: TypeId) -> Option<Option<Definit
         let peeled = table.peeled(cur);
         let desc = table.get(peeled)?;
         match &desc.kind {
-            TypeKind::Dynamic { principal, .. } => return Some(*principal),
+            TypeKind::Dynamic { principal, .. } => {
+                return Some(principal.map(mires_object::jir::semantic::TraitRefKey::def))
+            }
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 cur = *pointee;
             }
@@ -6653,7 +6655,12 @@ fn classify_dyn_downcast_ptr_cast(
         if has_direct_str_pointee(types, to) {
             return None;
         }
-        return is_valid_concrete_target(*tp).map(|concrete| (*principal, concrete));
+        return is_valid_concrete_target(*tp).map(|concrete| {
+            (
+                principal.map(mires_object::jir::semantic::TraitRefKey::def),
+                concrete,
+            )
+        });
     }
     // Unsized-tail ADT `dyn` downcast: `*const/*mut Outer<dyn Trait> -> *const/*mut Outer<T>`
     // (same struct `DefinitionId` with identical prefix fields, unsized tail `dyn Trait` -> `T`).
@@ -6697,7 +6704,12 @@ fn classify_dyn_downcast_ptr_cast(
     if has_direct_str_pointee(types, to) {
         return None;
     }
-    is_valid_concrete_target(tail_concrete).map(|concrete| (*principal, concrete))
+    is_valid_concrete_target(tail_concrete).map(|concrete| {
+        (
+            principal.map(mires_object::jir::semantic::TraitRefKey::def),
+            concrete,
+        )
+    })
 }
 
 fn is_erased_alloc_or_meta_ptr_cast(
@@ -10392,7 +10404,7 @@ impl FuncScanCx<'_> {
                                     }))
                                 });
                             if any_method_str {
-                                if let Some(principal) = vt.trait_ref {
+                                if let Some(principal) = vt.trait_def() {
                                     scan.str_concrete_unsizes
                                         .insert((principal, vci.types.peeled(vt.concrete)));
                                 } else {
@@ -12477,7 +12489,7 @@ fn collect_global_str_coupling(
                         {
                             c.all_vtable_drop_str_fns.insert(jn.clone());
                             c.vtable_drop_str_fns_by_principal
-                                .entry(vt.trait_ref)
+                                .entry(vt.trait_def())
                                 .or_default()
                                 .insert(jn.clone());
                             vt_str_drop = Some(jn);
@@ -12496,12 +12508,12 @@ fn collect_global_str_coupling(
                                 {
                                     c.all_vtable_method_str_fns.insert(jn.clone());
                                     c.vtable_method_str_fns_by_principal
-                                        .entry(vt.trait_ref)
+                                        .entry(vt.trait_def())
                                         .or_default()
                                         .insert(jn.clone());
                                     vt_str_methods.push(jn);
                                 }
-                                if let Some(principal) = vt.trait_ref {
+                                if let Some(principal) = vt.trait_def() {
                                     let slot_sig = method_item
                                         .and_then(|it| it.jir.fn_signature().zip(it.jir.interns()))
                                         .and_then(|(sig, ci)| {
@@ -12518,13 +12530,13 @@ fn collect_global_str_coupling(
                                 .str(*super_sym)
                                 .and_then(|s| table.get(&JsName::new(s.to_owned())))
                                 .and_then(|si| match si.jir.body() {
-                                    Some(Body::Vtable(svt)) => Some(svt.trait_ref),
+                                    Some(Body::Vtable(svt)) => Some(svt.trait_def()),
                                     _ => None,
                                 });
                             if let Some(sp) = super_p {
-                                c.vtable_super_edges.push((vt.trait_ref, sp));
+                                c.vtable_super_edges.push((vt.trait_def(), sp));
                             } else {
-                                c.vtable_super_edges.push((vt.trait_ref, None));
+                                c.vtable_super_edges.push((vt.trait_def(), None));
                                 vt_slot_sigs.insert(abs_slot, None);
                             }
                         }
@@ -12535,12 +12547,12 @@ fn collect_global_str_coupling(
                     let vt_idx = c.vtables.len();
                     let concrete_peeled = interns.types.peeled(vt.concrete);
                     c.vtables.push(VtableEntry {
-                        principal: vt.trait_ref,
+                        principal: vt.trait_def(),
                         str_methods: vt_str_methods,
                         str_drop: vt_str_drop,
                         slot_sigs: vt_slot_sigs,
                     });
-                    if let Some(principal) = vt.trait_ref {
+                    if let Some(principal) = vt.trait_def() {
                         c.vtable_by_principal_concrete
                             .entry((principal, concrete_peeled))
                             .or_default()
@@ -12618,7 +12630,7 @@ fn collect_global_str_coupling(
                         .str(vt_sym)
                         .and_then(|s| table.get(&JsName::new(s.to_owned())))
                         .and_then(|vi| match vi.jir.body() {
-                            Some(Body::Vtable(vt)) => Some(vt.trait_ref),
+                            Some(Body::Vtable(vt)) => Some(vt.trait_def()),
                             _ => None,
                         });
                     if is_str_static {
@@ -14683,7 +14695,9 @@ mod tests {
         interns.types.insert(mk_plain(
             t_dyn_fn,
             TypeKind::Dynamic {
-                principal: Some(def_fn),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -14699,7 +14713,9 @@ mod tests {
         interns.types.insert(mk_plain(
             t_dyn_debug,
             TypeKind::Dynamic {
-                principal: Some(def_debug),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_debug,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -14715,7 +14731,9 @@ mod tests {
         interns.types.insert(mk_plain(
             t_dyn_any,
             TypeKind::Dynamic {
-                principal: Some(def_any),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_any,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -15203,7 +15221,9 @@ mod tests {
             Body::Vtable(VtableBody {
                 item: mk_id(530),
                 concrete: t_clos_str,
-                trait_ref: Some(def_fn),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn,
+                )),
                 drop_in_place: Some(DirectItemRef {
                     item: clos_drop_id,
                     link_name: sym_clos_drop,
@@ -15222,7 +15242,9 @@ mod tests {
             Body::Vtable(VtableBody {
                 item: mk_id(531),
                 concrete: t_ref_str,
-                trait_ref: Some(def_debug),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_debug,
+                )),
                 drop_in_place: None,
                 size: 8,
                 align: std::num::NonZeroU64::new(4).unwrap(),
@@ -15238,7 +15260,9 @@ mod tests {
             Body::Vtable(VtableBody {
                 item: mk_id(532),
                 concrete: t_ref_str,
-                trait_ref: Some(def_any),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_any,
+                )),
                 drop_in_place: Some(DirectItemRef {
                     item: any_drop_id,
                     link_name: sym_any_drop,
@@ -21646,7 +21670,9 @@ mod tests {
             id: t_dyn_fn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(def(88)),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                    88,
+                ))),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
@@ -23506,7 +23532,9 @@ mod tests {
             id: t_dyn_fn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(def(99)),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                    99,
+                ))),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
@@ -26691,7 +26719,9 @@ mod tests {
         let vt_body = Body::Vtable(VtableBody {
             item: item(1, 600),
             concrete: t_string,
-            trait_ref: Some(def(1, 700)),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                1, 700,
+            ))),
             drop_in_place: Some(DirectItemRef {
                 item: id_drop_string,
                 link_name: s_drop_string,
@@ -27245,7 +27275,9 @@ mod tests {
         interns.types.insert(mk_plain(
             t_dyn_fn,
             TypeKind::Dynamic {
-                principal: Some(def_fn),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -27261,7 +27293,9 @@ mod tests {
         interns.types.insert(mk_plain(
             t_dyn_fn_mut,
             TypeKind::Dynamic {
-                principal: Some(def_fn_mut),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn_mut,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -27496,7 +27530,9 @@ mod tests {
             VtableBody {
                 item: item(2, 700),
                 concrete: t_clos_wf,
-                trait_ref: Some(def_fn),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn,
+                )),
                 drop_in_place: None,
                 size: 8,
                 align: NonZeroU64::new(4).unwrap(),
@@ -27774,7 +27810,9 @@ mod tests {
                 VtableBody {
                     item: item(2, 700),
                     concrete: t_clos_wf,
-                    trait_ref: Some(def_fn),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        def_fn,
+                    )),
                     drop_in_place: None,
                     size: 8,
                     align: NonZeroU64::new(4).unwrap(),
@@ -27893,7 +27931,9 @@ mod tests {
                 VtableBody {
                     item: item(2, 701),
                     concrete: t_clos_wf,
-                    trait_ref: Some(def_fn_mut),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        def_fn_mut,
+                    )),
                     drop_in_place: None,
                     size: 8,
                     align: NonZeroU64::new(4).unwrap(),
@@ -27909,7 +27949,9 @@ mod tests {
                 VtableBody {
                     item: item(2, 700),
                     concrete: t_clos_wf,
-                    trait_ref: Some(def_fn),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        def_fn,
+                    )),
                     drop_in_place: None,
                     size: 8,
                     align: NonZeroU64::new(4).unwrap(),
@@ -28309,7 +28351,9 @@ mod tests {
             id: t_dyn_any,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(def_any),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_any,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unknown(false),
@@ -29262,7 +29306,9 @@ mod tests {
             id: t_dyn_any,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(any_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    any_def,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz4),

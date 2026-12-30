@@ -3513,7 +3513,9 @@ mod scanner_slice_view_tests {
             id: t_dyn_any,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(any_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    any_def,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz4),

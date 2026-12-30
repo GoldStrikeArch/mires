@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
 use mires_object::index_vec::IndexVec;
-use mires_object::jir::semantic::DefinitionId;
 use mires_object::jir::summary::ItemClass;
 use mires_object::jir::types::TypeId;
 
@@ -361,7 +360,7 @@ pub(crate) struct ThinLtoIndexInput<'a> {
     pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
     pub(crate) work_names: &'a [JsName],
     pub(crate) cha_vtable_names: &'a BTreeSet<JsName>,
-    pub(crate) summary_vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
+    pub(crate) summary_vtables: &'a BTreeMap<(TypeId, Option<crate::jir::TraitRefKey>), JsName>,
     pub(crate) summary_drop_glues: &'a BTreeMap<TypeId, JsName>,
     pub(crate) any_missing_summary: bool,
 }

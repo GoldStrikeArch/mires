@@ -1442,7 +1442,9 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
     ) {
         let table = self.table();
         let trait_def = match table.get(table.peeled(receiver)).map(|d| &d.kind) {
-            Some(TypeKind::Dynamic { principal, .. }) => *principal,
+            Some(TypeKind::Dynamic { principal, .. }) => {
+                principal.map(mires_object::jir::semantic::TraitRefKey::def)
+            }
             _ => None,
         };
         for (ai, &arg) in args.iter().enumerate() {

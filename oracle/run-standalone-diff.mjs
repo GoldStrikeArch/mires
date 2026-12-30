@@ -89,9 +89,10 @@ if (caseFiles.length === 0) {
 const env = { ...process.env, MIRES_DAEMON_DISABLE: "1", CARGO_BUILD_JOBS: "2" };
 delete env.CARGO_INCREMENTAL;
 
-function execAsync(cmd, args, cwd) {
+function execAsync(cmd, args, cwd, extraEnv) {
+  const mergedEnv = extraEnv ? { ...env, ...extraEnv } : env;
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd, env, maxBuffer: 1 << 26 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd, env: mergedEnv, maxBuffer: 1 << 26 }, (err, stdout, stderr) => {
       resolve({
         ok: !err,
         stdout: (stdout || "").trim(),
@@ -101,33 +102,87 @@ function execAsync(cmd, args, cwd) {
   });
 }
 
+// Parse optional per-case header directives:
+//   // expect: <exact stdout>
+//   // js: <module evaluation expression>
+//   // panic: unwind[,full|short|message]
+//   // repr(<profile1,profile2|*>): [!]<literal | /regex/>
+function parseCaseDirectives(code) {
+  const expectMatch = code.match(/^\/\/ expect:\s*(.+)$/m);
+  const jsExprMatch = code.match(/^\/\/ js:\s*(.+)$/m);
+  const panicMatch = code.match(/^\/\/ panic:\s*([a-z0-9_-]+)(?:,([a-z0-9_-]+))?\s*$/m);
+  const reprChecks = [];
+  const reprRe = /^\/\/ repr\(([^)]+)\):\s*(.+)$/gm;
+  for (let m; (m = reprRe.exec(code)) !== null; ) {
+    const targetProfiles = m[1]
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let raw = m[2].trim();
+    const negated = raw.startsWith("!");
+    if (negated) raw = raw.slice(1).trim();
+    let matcher;
+    if (raw.startsWith("/") && raw.lastIndexOf("/") > 0) {
+      const lastSlash = raw.lastIndexOf("/");
+      const pattern = raw.slice(1, lastSlash);
+      const flags = raw.slice(lastSlash + 1);
+      const re = new RegExp(pattern, flags);
+      matcher = (text) => re.test(text);
+    } else {
+      matcher = (text) => text.includes(raw);
+    }
+    reprChecks.push({ targetProfiles, raw: m[2].trim(), negated, matcher });
+  }
+  return {
+    expect: expectMatch ? expectMatch[1].trim() : null,
+    jsExpr: jsExprMatch ? jsExprMatch[1].trim() : null,
+    panicMode: panicMatch ? panicMatch[1].trim() : null,
+    panicFmt: panicMatch && panicMatch[2] ? panicMatch[2].trim() : null,
+    reprChecks,
+  };
+}
+
 const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mires-standalone-diff-"));
 const nativeExpected = new Map();
 
 async function buildNative(name) {
   const code = readFileSync(path.join(casesDir, `${name}.rs`), "utf8");
-  const expectMatch = code.match(/^\/\/ expect:\s*(.+)$/m);
-  if (expectMatch) {
-    nativeExpected.set(name, expectMatch[1].trim());
+  const directives = parseCaseDirectives(code);
+  if (directives.expect !== null) {
+    nativeExpected.set(name, directives.expect);
     return;
   }
   const dir = path.join(tmpRoot, "native", name);
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "native.rs"), `${code}\nfn main() { show(); }\n`);
-  const binPath = path.join(dir, process.platform === "win32" ? "native.exe" : "native");
-  const build = await execAsync(
-    "rustc",
-    ["--edition=2021", "-O", "-Awarnings", "-o", binPath, "native.rs"],
-    dir
-  );
-  if (!build.ok) {
-    throw new Error(`native rustc failed for ${name}:\n${build.stderr}`);
+  const optBin = path.join(dir, process.platform === "win32" ? "native-opt.exe" : "native-opt");
+  const dbgBin = path.join(dir, process.platform === "win32" ? "native-dbg.exe" : "native-dbg");
+  const [optBuild, dbgBuild] = await Promise.all([
+    execAsync("rustc", ["--edition=2021", "-O", "-Awarnings", "-o", optBin, "native.rs"], dir),
+    execAsync("rustc", ["--edition=2021", "-Awarnings", "-o", dbgBin, "native.rs"], dir),
+  ]);
+  if (!optBuild.ok) {
+    throw new Error(`native rustc -O failed for ${name}:\n${optBuild.stderr}`);
   }
-  const run = await execAsync(binPath, [], dir);
-  if (!run.ok) {
-    throw new Error(`native binary failed for ${name}:\n${run.stderr}`);
+  if (!dbgBuild.ok) {
+    throw new Error(`native rustc (debug) failed for ${name}:\n${dbgBuild.stderr}`);
   }
-  nativeExpected.set(name, run.stdout);
+  const [optRun, dbgRun] = await Promise.all([
+    execAsync(optBin, [], dir),
+    execAsync(dbgBin, [], dir),
+  ]);
+  if (!optRun.ok) {
+    throw new Error(`native -O binary failed for ${name}:\n${optRun.stderr}`);
+  }
+  if (!dbgRun.ok) {
+    throw new Error(`native debug binary failed for ${name}:\n${dbgRun.stderr}`);
+  }
+  if (optRun.stdout !== dbgRun.stdout) {
+    throw new Error(
+      `invalid oracle for ${name}: native -O (${JSON.stringify(optRun.stdout)}) != native debug (${JSON.stringify(dbgRun.stdout)})`
+    );
+  }
+  nativeExpected.set(name, optRun.stdout);
 }
 
 async function checkCase(profile, name, slot) {
@@ -136,6 +191,7 @@ async function checkCase(profile, name, slot) {
   const outDir = path.join(dir, "out");
   mkdirSync(srcDir, { recursive: true });
   const code = readFileSync(path.join(casesDir, `${name}.rs`), "utf8");
+  const directives = parseCaseDirectives(code);
   writeFileSync(
     path.join(dir, "Cargo.toml"),
     `[package]
@@ -157,37 +213,58 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
     path.join(dir, "rust-toolchain.toml")
   );
   copyFileSync(path.join(repoRoot, "Cargo.lock"), path.join(dir, "Cargo.lock"));
-  const jsExprMatch = code.match(/^\/\/ js:\s*(.+)$/m);
   writeFileSync(
     path.join(srcDir, "lib.rs"),
-    jsExprMatch
+    directives.jsExpr
       ? `${code}\n`
       : `${code}\n#[mires::js_export(name = "run_case")]\npub fn run_case() { show(); }\n`
   );
 
-  const built = await execAsync(
-    cargoMires,
-    [
-      "build",
-      "--profile",
-      profile,
-      "--no-dev-esm",
-      "--out-dir",
-      outDir,
-      "--target-dir",
-      path.join(tmpRoot, `target-${slot}`),
-      "--mires-root",
-      repoRoot,
-    ],
-    dir
+  const activeReprChecks = directives.reprChecks.filter(
+    (c) => c.targetProfiles.includes("*") || c.targetProfiles.includes(profile)
   );
+  const buildArgs = [
+    "build",
+    "--profile",
+    profile,
+    "--no-dev-esm",
+    "--out-dir",
+    outDir,
+    "--target-dir",
+    path.join(tmpRoot, `target-${slot}`),
+    "--mires-root",
+    repoRoot,
+  ];
+  if (directives.panicMode) {
+    buildArgs.push("--panic", directives.panicMode);
+    if (directives.panicFmt) {
+      buildArgs.push("--panic-fmt", directives.panicFmt);
+    } else if (directives.panicMode === "unwind") {
+      buildArgs.push("--panic-fmt", "full");
+    }
+  }
+  const buildEnv = activeReprChecks.length > 0 ? { MIRES_EXPLAIN_REPR: "1" } : undefined;
+  const built = await execAsync(cargoMires, buildArgs, dir, buildEnv);
   if (!built.ok) {
     return `mires build failed (${profile}): ${built.stderr.slice(-500)}`;
   }
 
+  if (activeReprChecks.length > 0) {
+    const reprLines = built.stderr
+      .split("\n")
+      .filter((line) => /^\[(?:repr(?:\.decision)?|rc_cell(?:\.rc)?)\]/.test(line.trim()))
+      .join("\n");
+    for (const check of activeReprChecks) {
+      const matched = check.matcher(reprLines);
+      if (check.negated ? matched : !matched) {
+        return `repr pin failed (${profile}): expected ${JSON.stringify(check.raw)} in:\n${reprLines || "<no [repr]/[rc_cell] output>"}`;
+      }
+    }
+  }
+
   const modUrl = pathToFileURL(path.join(outDir, "case.mjs")).href;
-  const nodeEval = jsExprMatch
-    ? `const m = await import(${JSON.stringify(modUrl)}); console.log(${jsExprMatch[1].trim()});`
+  const nodeEval = directives.jsExpr
+    ? `const m = await import(${JSON.stringify(modUrl)}); console.log(${directives.jsExpr});`
     : `(await import(${JSON.stringify(modUrl)})).run_case()`;
   const js = await execAsync(process.execPath, ["--input-type=module", "-e", nodeEval], dir);
   const want = nativeExpected.get(name);

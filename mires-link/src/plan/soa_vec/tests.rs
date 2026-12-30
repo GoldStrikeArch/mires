@@ -11907,7 +11907,9 @@ fn soa_unlocks_struct_with_closed_world_noop_dyn_box_and_fails_closed_on_active_
         id: t_dyn_fn,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(fn_mut_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                fn_mut_def,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -12188,7 +12190,9 @@ fn soa_unlocks_struct_with_closed_world_noop_dyn_box_and_fails_closed_on_active_
                     instantiation: 0,
                 },
                 concrete: t_closure,
-                trait_ref: Some(fn_mut_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    fn_mut_def,
+                )),
                 drop_in_place,
                 size: 4,
                 align: std::num::NonZeroU64::new(4).unwrap(),

@@ -104,7 +104,7 @@ fn vtable_item(
         32,
         ThinSummaryKind::Vtable(ThinVtableFact {
             concrete,
-            trait_ref,
+            trait_ref: trait_ref.map(mires_object::jir::semantic::TraitRefKey::non_generic),
             methods: methods
                 .iter()
                 .map(|m| Some(JsName::new((*m).to_owned())))
@@ -1181,8 +1181,12 @@ fn cha_relevant_slice_vtable_and_drop_glue_indexes_and_heap_fast_paths() {
 
     // Summary indexes populated directly from S2.
     assert_eq!(
-        plan.vtables_from_summary
-            .get(&(TypeId(101), Some(trait_unique))),
+        plan.vtables_from_summary.get(&(
+            TypeId(101),
+            Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_unique
+            ))
+        )),
         Some(&JsName::new("vt_unique".to_owned()))
     );
     assert_eq!(
@@ -1700,7 +1704,9 @@ fn encode_virtual_caller_item(trait_def: DefinitionId) -> LinkItem {
         id: DYN_TY,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::zst(),
@@ -1804,7 +1810,9 @@ fn encode_vtable_item(
                     instantiation: u128::from(local_hash),
                 },
                 concrete: U32_TY,
-                trait_ref: Some(trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 drop_in_place: None,
                 size: 4,
                 align,

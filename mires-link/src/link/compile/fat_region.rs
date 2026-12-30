@@ -1200,9 +1200,10 @@ impl InstalledStrRegion {
                         for (&(ty, def), name) in vtables {
                             h.write(&ty.0.to_le_bytes());
                             match def {
-                                Some(d) => {
+                                Some(key) => {
                                     h.write(&[1]);
-                                    hash_def_id(&mut h, d);
+                                    hash_def_id(&mut h, key.def);
+                                    h.write(&key.args_hash.to_le_bytes());
                                 }
                                 None => h.write(&[0]),
                             }

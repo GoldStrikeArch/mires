@@ -1722,10 +1722,12 @@ fn monotone_len_vec_analysis_proves_closed_world_and_fails_closed_on_shrink_over
             id: DYN_FN,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(DefinitionId {
-                    crate_id: 99,
-                    local_hash: 9001,
-                }),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: 99,
+                        local_hash: 9001,
+                    },
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),

@@ -5255,7 +5255,9 @@ mod tests {
                 id: dty,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(principal),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        principal,
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts {
@@ -5911,7 +5913,15 @@ mod tests {
         );
 
         let mut vtables_rcfree = VtableIndex::new();
-        vtables_rcfree.insert((conc_ty, Some(trait_sub)), "VT_HANDLER_SUB".to_owned());
+        vtables_rcfree.insert(
+            (
+                conc_ty,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_sub,
+                )),
+            ),
+            "VT_HANDLER_SUB".to_owned(),
+        );
 
         let plans_rcfree = WholeProgramPlans {
             items: &items_rcfree,
@@ -6040,7 +6050,9 @@ mod tests {
                 id: tid,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(trait_def),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_def,
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap())

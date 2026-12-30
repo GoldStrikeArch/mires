@@ -30,7 +30,7 @@ use mires_object::jir::semantic::{
     VtableBody, VtableMethod,
 };
 
-use super::types::{definition_id, type_name, TypeCx};
+use super::types::{definition_id, trait_ref_key, type_name, TypeCx};
 use super::JirItem;
 use crate::cgu::CguCx;
 use crate::item::JsName;
@@ -345,18 +345,30 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 }
             });
         }
+        let trait_key = trait_ref.map(|trait_ref| trait_ref_key(tcx, trait_ref));
+        let instantiation = match trait_key {
+            Some(key) if key.args_hash != 0 => {
+                let mut hasher = mires_object::jir::hash::Hasher128::new();
+                hasher.write(b"mires.vtable.inst.v1\0");
+                hasher.write(&concrete.0.to_le_bytes());
+                hasher.write(&key.args_hash.to_le_bytes());
+                let digest = hasher.finish();
+                (u128::from(digest.hi) << 64) | u128::from(digest.lo)
+            }
+            _ => concrete.0,
+        };
         Ok(Body::Vtable(VtableBody {
             item: ItemId {
-                definition: trait_ref
-                    .map(|trait_ref| definition_id(tcx, trait_ref.def_id))
+                definition: trait_key
+                    .map(mires_object::jir::semantic::TraitRefKey::def)
                     .unwrap_or(DefinitionId {
                         crate_id: 0,
                         local_hash: 0,
                     }),
-                instantiation: concrete.0,
+                instantiation,
             },
             concrete,
-            trait_ref: trait_ref.map(|trait_ref| definition_id(tcx, trait_ref.def_id)),
+            trait_ref: trait_key,
             drop_in_place,
             size,
             align,

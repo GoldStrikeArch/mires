@@ -2184,14 +2184,29 @@ impl JsCx<'_> {
                 "a virtual call takes at least a receiver",
             ));
         };
-        let (setup, receiver) = self.reread(receiver.clone(), &[ptr::META, ptr::PTR]);
-        let data = jsast::member(receiver.clone(), ptr::PTR);
-        let data = if owned_virtual_receiver {
-            super::shim_call(mires_runtime::rt_helper::ShimHelper::Unref, vec![data])
+        let arg0_ty = arg_values.first().and_then(|&v| self.ty_of(v).ok());
+        let (mut prelude, receiver, data) = if !owned_virtual_receiver
+            && arg0_ty.is_some_and(|ty| self.is_dispatch_from_dyn_struct(ty))
+        {
+            self.lower_dispatch_from_dyn_struct_receiver(
+                receiver.clone(),
+                arg0_ty.expect("checked is_some_and"),
+                0,
+            )?
         } else {
-            data
+            let (setup, receiver) = self.reread(receiver.clone(), &[ptr::META, ptr::PTR]);
+            let data = jsast::member(receiver.clone(), ptr::PTR);
+            let data = if owned_virtual_receiver {
+                super::shim_call(mires_runtime::rt_helper::ShimHelper::Unref, vec![data])
+            } else {
+                data
+            };
+            (
+                setup.map(jsast::expr_stmt).into_iter().collect(),
+                receiver,
+                data,
+            )
         };
-        let mut prelude: Vec<Stmt> = setup.map(jsast::expr_stmt).into_iter().collect();
 
         if matches!(
             self.opts.profile(),
@@ -2332,7 +2347,9 @@ impl JsCx<'_> {
         let mut cur = self.table.peeled(ty);
         for _ in 0..4 {
             match &self.table.get(cur)?.kind {
-                mires_object::jir::types::TypeKind::Dynamic { principal, .. } => return *principal,
+                mires_object::jir::types::TypeKind::Dynamic { principal, .. } => {
+                    return principal.map(mires_object::jir::semantic::TraitRefKey::def)
+                }
                 mires_object::jir::types::TypeKind::Reference { pointee, .. }
                 | mires_object::jir::types::TypeKind::RawPointer { pointee, .. } => {
                     cur = self.table.peeled(*pointee);
@@ -2382,6 +2399,98 @@ impl JsCx<'_> {
                 )
         );
         Ok((self.expr_of(receiver)?, raw_dyn_ptr))
+    }
+
+    /// Returns `true` when `ty` (after transparent peeling) is a non-transparent `DispatchFromDyn`
+    /// struct wrapper such as un-erased `Rc<dyn Trait>`, `Arc<dyn Trait>`, `Pin<Rc<dyn Trait>>`,
+    /// or `Box<dyn Trait, CustomAlloc>` containing a single fat `dyn` pointer field.
+    fn is_dispatch_from_dyn_struct(&self, ty: crate::jir::types::TypeId) -> bool {
+        let peeled = self.table.peeled(ty);
+        self.table.is_indirect(peeled) && find_dispatch_dyn_field(self.table, peeled, 0).is_some()
+    }
+
+    /// Unwraps a non-transparent `DispatchFromDyn` struct receiver (`{ ptr: { $p, $m }, ... }`),
+    /// returning `(prelude_stmts, fat_ptr_expr, rebuilt_concrete_receiver)` so virtual dispatch
+    /// reads the vtable from the inner fat pointer (`fat.$m[slot]`) and passes the reconstructed
+    /// concrete receiver struct (`{ ptr: fat.$p, ... }`, or `__rt.unref(fat.$p)` for raw direct
+    /// `dyn` pointees such as `Box<dyn Trait, CustomAlloc>`) to the target method.
+    fn lower_dispatch_from_dyn_struct_receiver(
+        &mut self,
+        receiver: Expr,
+        ty: crate::jir::types::TypeId,
+        depth: u32,
+    ) -> Res<(Vec<Stmt>, Expr, Expr)> {
+        if depth >= 16 {
+            return Err(decline(
+                OpClass::Call,
+                "`DispatchFromDyn` receiver wrapper nesting deeper than 16 levels",
+            ));
+        }
+        let table = self.table;
+        let peeled = table.peeled(ty);
+        if let Some(needs_unref) = dispatch_dyn_ptr_needs_unref(table, peeled) {
+            let (setup, fat) = self.reread(receiver, &[ptr::META, ptr::PTR]);
+            let data = jsast::member(fat.clone(), ptr::PTR);
+            let data = if needs_unref {
+                super::shim_call(ShimHelper::Unref, vec![data])
+            } else {
+                data
+            };
+            return Ok((setup.map(jsast::expr_stmt).into_iter().collect(), fat, data));
+        }
+        let Some(dyn_field_idx) = find_dispatch_dyn_field(table, peeled, depth) else {
+            return Err(decline(
+                OpClass::Call,
+                "unsupported `DispatchFromDyn` virtual receiver struct layout",
+            ));
+        };
+        let Some(mires_object::jir::types::TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
+            ..
+        }) = value::kind(table, peeled)
+        else {
+            return Err(decline(
+                OpClass::Call,
+                "`DispatchFromDyn` receiver is not a struct",
+            ));
+        };
+        let omit_zst = value::can_omit_zst_struct_fields(table, self.interns, peeled);
+        let mut retained: Vec<(usize, String, crate::jir::types::TypeId)> =
+            Vec::with_capacity(fields.len());
+        for (idx, field) in fields.iter().enumerate() {
+            if omit_zst && table.is_zst(field.ty) {
+                continue;
+            }
+            let Some(key) = value::key_name(self.interns, field.key) else {
+                continue;
+            };
+            retained.push((idx, key, field.ty));
+        }
+        let read_refs: Vec<&str> = retained.iter().map(|(_, k, _)| k.as_str()).collect();
+        let (setup, src) = self.reread(receiver, &read_refs);
+        let mut prelude: Vec<Stmt> = setup.map(jsast::expr_stmt).into_iter().collect();
+        let mut fat_out: Option<Expr> = None;
+        let mut entries: Vec<(String, Expr)> = Vec::with_capacity(retained.len());
+        for (idx, key, field_ty) in retained {
+            let field_expr = jsast::member(src.clone(), key.clone());
+            if idx == dyn_field_idx {
+                let (inner_prelude, fat, thin_field) =
+                    self.lower_dispatch_from_dyn_struct_receiver(field_expr, field_ty, depth + 1)?;
+                prelude.extend(inner_prelude);
+                fat_out = Some(fat);
+                entries.push((key, thin_field));
+            } else {
+                entries.push((key, field_expr));
+            }
+        }
+        let Some(fat) = fat_out else {
+            return Err(decline(
+                OpClass::Call,
+                "`DispatchFromDyn` receiver field was omitted during lowering",
+            ));
+        };
+        let rebuilt = jsast::object(entries);
+        Ok((prelude, fat, rebuilt))
     }
 
     /// The trailing caller `Location` argument of a call, or `None` when the callee takes none
@@ -3869,6 +3978,92 @@ fn vtable_slot(receiver: Expr, slot: f64) -> Expr {
     jsast::index(super::ptr::meta(receiver), jsast::num(slot))
 }
 
+fn pointee_reaches_dyn(
+    table: &mires_object::jir::types::TypeTable,
+    mut pointee: mires_object::jir::types::TypeId,
+) -> bool {
+    for _ in 0..16 {
+        let p = table.peeled(pointee);
+        if matches!(
+            value::kind(table, p),
+            Some(mires_object::jir::types::TypeKind::Dynamic { .. })
+        ) {
+            return true;
+        }
+        if let Some(tail) = table.unsized_tail(p) {
+            pointee = tail.ty;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// If `ty` (after transparent peeling) is a fat `dyn` reference or raw pointer, returns
+/// `Some(needs_unref)` where `needs_unref` is `true` iff `ty` is a raw pointer directly to
+/// `TypeKind::Dynamic` (matching [`JsCx::virtual_receiver`]'s `Box<dyn Trait>` rule).
+fn dispatch_dyn_ptr_needs_unref(
+    table: &mires_object::jir::types::TypeTable,
+    ty: mires_object::jir::types::TypeId,
+) -> Option<bool> {
+    let peeled = table.peeled(ty);
+    match value::kind(table, peeled) {
+        Some(mires_object::jir::types::TypeKind::Reference { pointee, .. })
+            if pointee_reaches_dyn(table, *pointee) =>
+        {
+            Some(false)
+        }
+        Some(mires_object::jir::types::TypeKind::RawPointer { pointee, .. }) => {
+            if matches!(
+                value::kind(table, table.peeled(*pointee)),
+                Some(mires_object::jir::types::TypeKind::Dynamic { .. })
+            ) {
+                Some(true)
+            } else if pointee_reaches_dyn(table, *pointee) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Finds the unique non-ZST field index inside a non-transparent `DispatchFromDyn` struct `ty`
+/// that carries the inner fat `dyn` pointer (recursively through nested wrapper structs).
+fn find_dispatch_dyn_field(
+    table: &mires_object::jir::types::TypeTable,
+    ty: mires_object::jir::types::TypeId,
+    depth: u32,
+) -> Option<usize> {
+    if depth >= 16 {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let mires_object::jir::types::TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Struct { fields, .. },
+        ..
+    } = value::kind(table, peeled)?
+    else {
+        return None;
+    };
+    let mut found = None;
+    for (idx, field) in fields.iter().enumerate() {
+        if table.is_zst(field.ty) {
+            continue;
+        }
+        let field_has_dyn = dispatch_dyn_ptr_needs_unref(table, field.ty).is_some()
+            || find_dispatch_dyn_field(table, field.ty, depth + 1).is_some();
+        if field_has_dyn {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(idx);
+        }
+    }
+    found
+}
+
 fn peel_vtable_receiver(env: &super::LowerEnv<'_>, mut v: ValueId) -> ValueId {
     for _ in 0..16 {
         let Some(def) = env.def_of(v) else {
@@ -4135,7 +4330,9 @@ mod pic_suppression_tests {
             id: t_dyn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(principal),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unknown(false),
@@ -4832,10 +5029,12 @@ mod pic_suppression_tests {
                 id: dyn_write,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(DefinitionId {
-                        crate_id: 0,
-                        local_hash: 77,
-                    }),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        DefinitionId {
+                            crate_id: 0,
+                            local_hash: 77,
+                        },
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
@@ -4950,10 +5149,12 @@ mod pic_suppression_tests {
             vtables.insert(
                 (
                     string_ty,
-                    Some(DefinitionId {
-                        crate_id: 0,
-                        local_hash: 77,
-                    }),
+                    Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        DefinitionId {
+                            crate_id: 0,
+                            local_hash: 77,
+                        },
+                    )),
                 ),
                 "vtable$String$Write".to_owned(),
             );

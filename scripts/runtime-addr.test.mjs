@@ -939,3 +939,62 @@ test('strict-provenance addr(p, size, 0) skips _live_addrs, lazily upgrades on e
   assert.equal(rt.addr(u3, 4), a3)
   assert.equal(rt.resolve_addr(a3, 4), a3, 'freed unexposed block must not resurrect into _live_addrs')
 })
+
+test('empty and ZST array unsizing preserves ptr_eq, addr, ptr_align_mask, and provenance checks', () => {
+  for (const enableBv of [false, true]) {
+    const rt = runtime()
+    if (enableBv) void rt._bv_enable
+
+    // 1. Stack ZST (`undefined`) -> fat slice via slice_from_parts & unwindow_slice keeps _zst_addr.
+    for (const [sl, wantLen] of [
+      [rt.slice_from_parts(undefined, 0), 0],
+      [rt.slice_from_parts(undefined, 3), 3],
+      [rt.unwindow_slice(undefined, 0), 0],
+      [rt.unwindow_slice(undefined, 3), 3],
+    ]) {
+      assert.equal(sl.$l, wantLen, `enableBv=${enableBv}: slice length`)
+      assert.equal(rt.addr(sl, 4), rt._zst_addr, `enableBv=${enableBv}: addr matches _zst_addr`)
+      assert.equal(rt.addr(sl, 0), rt._zst_addr, `enableBv=${enableBv}: ZST addr matches _zst_addr`)
+      assert.equal(rt.ptr_eq(undefined, sl), true, `enableBv=${enableBv}: ptr_eq(undefined, sl)`)
+      assert.equal(rt.ptr_eq(sl, undefined), true, `enableBv=${enableBv}: ptr_eq(sl, undefined)`)
+      assert.equal(rt.ptr_eq(rt._zst_addr, sl), true, `enableBv=${enableBv}: ptr_eq(_zst_addr, sl)`)
+      assert.equal(rt.ptr_align_mask(sl, 4, 15), 0, `enableBv=${enableBv}: _zst_addr is aligned`)
+      assert.equal(rt.ptr_is_null(sl, 4), false, `enableBv=${enableBv}: non-null`)
+    }
+
+    // 2. Null pointer -> fat slice preserves null address 0.
+    for (const sl of [rt.slice_from_parts(null, 0), rt.unwindow_slice(null, 0)]) {
+      assert.equal(sl.$l, 0)
+      assert.equal(rt.addr(sl, 4), 0)
+      assert.equal(rt.ptr_eq(null, sl), true)
+      assert.equal(rt.ptr_eq(0, sl), true)
+      assert.equal(rt.ptr_is_null(sl, 4), true)
+    }
+
+    // 3. Bare empty array & ZST-array field slot keep exact identity and byte offset.
+    const bare = []
+    const bareSl = rt.slice_from_parts(bare, 0)
+    assert.equal(bareSl.$b, bare)
+    assert.equal(rt.ptr_eq(bare, bareSl), true)
+    assert.equal(rt.addr(bareSl, 4), rt.addr(bare, 4))
+
+    const obj = { pad: 1, z: undefined }
+    const base = rt.addr(rt.box(obj), 8)
+    const fieldPtr = { $b: obj, $o: 'z', $f: 1, $bo: 4 }
+    const fieldSl = rt.slice_from_parts(fieldPtr, 3)
+    assert.equal(fieldSl.$l, 3)
+    assert.equal(rt.ptr_eq(fieldPtr, fieldSl), true, `enableBv=${enableBv}: ZST field ptr_eq`)
+    assert.equal(rt.addr(fieldSl, 0), base + 4, `enableBv=${enableBv}: ZST field addr`)
+
+    // 4. RcInner-like cell with $tp sentinel preserves $tp across slice_from_parts.
+    const sentinel = []
+    const cell = { $rc: 1, $v: undefined, $tp: sentinel }
+    const rcSl = rt.slice_from_parts({ $b: cell, $o: '$v' }, 3)
+    assert.equal(rcSl.$b, sentinel)
+    assert.equal(rcSl.$l, 3)
+
+    // 5. Poisoned provenance-less pointer still aborts in _named / addr / ptr_eq.
+    assert.throws(() => rt.addr({ $b: undefined, $o: NaN }, 1), /no provenance/)
+    assert.throws(() => rt.ptr_eq({ $b: undefined, $o: NaN }, 0), /no provenance/)
+  }
+})

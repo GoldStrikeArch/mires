@@ -2669,7 +2669,9 @@ fn parity_cross_partition_vtable_unsize_and_partition_array_params() {
         id: dyn_ty,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unknown(false),
@@ -2770,7 +2772,9 @@ fn parity_cross_partition_vtable_unsize_and_partition_array_params() {
     let vtable_body = Body::Vtable(VtableBody {
         item: vtable_id,
         concrete: conc_ty,
-        trait_ref: Some(trait_def),
+        trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+            trait_def,
+        )),
         drop_in_place: None,
         size: 1,
         align: NonZeroU64::new(1).unwrap(),
@@ -4107,10 +4111,12 @@ fn partition_facts_parity_for_native_rc_and_narrow_slice_hash() {
     let mut dyn_desc = mk_desc(
         5,
         TypeKind::Dynamic {
-            principal: Some(DefinitionId {
-                crate_id: 10,
-                local_hash: 77,
-            }),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                DefinitionId {
+                    crate_id: 10,
+                    local_hash: 77,
+                },
+            )),
             auto: Vec::new(),
         },
         0,
@@ -5995,7 +6001,7 @@ fn closed_world_dyn_trait_drop_freeness_monolithic_thinlto_parity_and_fail_close
         id: TypeId(id),
         name: None,
         kind: TypeKind::Dynamic {
-            principal,
+            principal: principal.map(mires_object::jir::semantic::TraitRefKey::non_generic),
             auto: vec![],
         },
         layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap())
@@ -6160,7 +6166,7 @@ fn closed_world_dyn_trait_drop_freeness_monolithic_thinlto_parity_and_fail_close
             let body = Body::Vtable(VtableBody {
                 item: item_id,
                 concrete,
-                trait_ref,
+                trait_ref: trait_ref.map(mires_object::jir::semantic::TraitRefKey::non_generic),
                 size: 4,
                 align: NonZeroU64::new(4).unwrap(),
                 drop_in_place: None,
@@ -6831,7 +6837,7 @@ fn per_principal_dyn_unref_thinlto_parity_and_str_slice_field_tracking() {
         let mut d = mk_desc(
             dty.0,
             TypeKind::Dynamic {
-                principal,
+                principal: principal.map(mires_object::jir::semantic::TraitRefKey::non_generic),
                 auto: Vec::new(),
             },
             0,
@@ -7630,7 +7636,9 @@ fn parity_per_monomorphized_noop_drop_dyn_tys_and_narrow_hash() {
         id: TypeId(id),
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(def_fn),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                def_fn,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap())
@@ -7716,7 +7724,9 @@ fn parity_per_monomorphized_noop_drop_dyn_tys_and_narrow_hash() {
         let body = Body::Vtable(VtableBody {
             item: item_id,
             concrete,
-            trait_ref: Some(def_fn),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                def_fn,
+            )),
             size: 4,
             align: NonZeroU64::new(4).unwrap(),
             drop_in_place,
@@ -8589,10 +8599,12 @@ fn intrusive_native_rc_thin_lto_parity_wire_and_hash_slice() {
         id: dyn_ty,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(DefinitionId {
-                crate_id: app_crate,
-                local_hash: 99,
-            }),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                DefinitionId {
+                    crate_id: app_crate,
+                    local_hash: 99,
+                },
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, nz(1)),

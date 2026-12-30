@@ -613,10 +613,10 @@ pub enum TypeKind {
     FnPtr {
         sig: SigId,
     },
-    /// `dyn Principal + Auto..`. `principal` is `None` for `dyn Send`-shaped objects, whose vtable
-    /// is the three common header entries only.
+    /// `dyn Principal<Args> + Auto..`. `principal` is `None` for `dyn Send`-shaped objects, whose
+    /// vtable is the three common header entries only.
     Dynamic {
-        principal: Option<DefinitionId>,
+        principal: Option<super::semantic::TraitRefKey>,
         auto: Vec<DefinitionId>,
     },
     /// A closure environment: a JavaScript array of the captured values, in capture order.

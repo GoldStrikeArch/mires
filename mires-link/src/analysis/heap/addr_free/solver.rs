@@ -242,7 +242,16 @@ pub(in crate::analysis::heap) fn solve_addr_free_ref_params_from_summaries_with_
 
     let mut vtables: Vec<(UnsizeVtableKey, &'a [AddrFreeParamSummary])> = Vec::new();
     let mut vtable_bits: BTreeMap<UnsizeVtableKey, u8> = BTreeMap::new();
+    let mut seen_vtable_keys: BTreeSet<UnsizeVtableKey> = BTreeSet::new();
+    let mut collided_vtable_keys: BTreeSet<UnsizeVtableKey> = BTreeSet::new();
     for (key, params) in vtable_items {
+        if !seen_vtable_keys.insert(key) {
+            // Multiple distinct generic-trait vtables sharing `(concrete, def)` fail closed
+            // so coarse `DefinitionId`-keyed `addr_free` queries never conflate impls.
+            collided_vtable_keys.insert(key);
+            vtable_bits.remove(&key);
+            continue;
+        }
         if params.is_empty() {
             continue;
         }
@@ -258,6 +267,9 @@ pub(in crate::analysis::heap) fn solve_addr_free_ref_params_from_summaries_with_
             vtable_bits.insert(key, init);
             vtables.push((key, params));
         }
+    }
+    if !collided_vtable_keys.is_empty() {
+        vtables.retain(|(key, _)| !collided_vtable_keys.contains(key));
     }
 
     let dep_satisfied = |dep: &FieldRefCallDep,

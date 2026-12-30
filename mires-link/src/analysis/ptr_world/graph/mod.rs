@@ -729,7 +729,7 @@ fn extract_vtable_into(item: &LinkItem, summary: &mut PtrWorldPartitionSummary) 
                 param_idx: 0,
             },
             PtrNode::DynVtableSlot {
-                trait_def: vt.trait_ref,
+                trait_def: vt.trait_def(),
                 vtable_slot: 0,
                 slot: IndirectSlot::Param(0),
             },
@@ -740,7 +740,7 @@ fn extract_vtable_into(item: &LinkItem, summary: &mut PtrWorldPartitionSummary) 
             let vslot = 3 + idx as u32;
             summary
                 .vtable_methods
-                .insert((vt.trait_ref, vslot, mref.item));
+                .insert((vt.trait_def(), vslot, mref.item));
         }
     }
 }

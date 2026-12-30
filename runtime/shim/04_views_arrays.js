@@ -430,7 +430,9 @@ globalThis.__rt.unref = (p) => {
 // array as its one element, a window slot already spans them, and a `Box<[E; N]>`
 // is a heap block keyed to `E`, which is the second shape.
 globalThis.__rt.unwindow_slice = (p, len) => {
-  if (len === 0 && (p === undefined || p === null)) return { $b: [], $o: 0, $l: 0 };
+  if (p === undefined || p === null) {
+    return globalThis.__rt.slice_from_parts(p === null ? 0 : p, len);
+  }
   if (typeof p === "number") return globalThis.__rt.slice_from_parts(p, len);
   if (len === 0 && p !== null && typeof p === "object" && p.$s !== undefined) {
     return globalThis.__rt.slice_from_parts(p, 0);

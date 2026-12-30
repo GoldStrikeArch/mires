@@ -115,7 +115,8 @@ pub(super) struct ConstParamDirectCall {
     pub(super) arg_consts: Vec<Option<(u128, IntWidth)>>,
 }
 
-pub(super) type VtableRefMap<'a> = BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>;
+pub(super) type VtableRefMap<'a> =
+    BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>;
 pub(super) type VtableWithDigest<'a> = (&'a VtableRefMap<'a>, Hash128);
 
 /// Bit-packed boolean flags for [`CachedPostDceFnScan`] (replaces 11 separate `bool` fields).
@@ -240,10 +241,11 @@ pub(super) fn compute_vtable_map_digest(vtables: &VtableRefMap<'_>) -> Hash128 {
     for ((ty, def), name) in vtables {
         h.write(&ty.0.to_le_bytes());
         match def {
-            Some(d) => {
+            Some(key) => {
                 h.write(&[1]);
-                h.write(&d.crate_id.to_le_bytes());
-                h.write(&d.local_hash.to_le_bytes());
+                h.write(&key.def.crate_id.to_le_bytes());
+                h.write(&key.def.local_hash.to_le_bytes());
+                h.write(&key.args_hash.to_le_bytes());
             }
             None => h.write(&[0]),
         }

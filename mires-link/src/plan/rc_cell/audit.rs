@@ -4437,7 +4437,7 @@ fn collect_dyn_principals_in_ty(
             TypeKind::Dynamic {
                 principal: Some(p), ..
             } => {
-                out.insert(*p);
+                out.insert(p.def);
             }
             TypeKind::Reference { pointee, .. }
             | TypeKind::RawPointer { pointee, .. }
@@ -4536,7 +4536,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                     idx.world_opaque = true;
                     return idx;
                 };
-                if let Some(principal) = vt.trait_ref {
+                if let Some(principal) = vt.trait_def() {
                     idx.by_principal
                         .entry(principal)
                         .or_default()
@@ -4955,12 +4955,13 @@ impl CellVtableIndex {
         }
         let peeled = caller_types.peeled(dyn_ty);
         let TypeKind::Dynamic {
-            principal: Some(principal),
+            principal: Some(principal_key),
             ..
         } = caller_types.get(peeled)?.kind
         else {
             return None;
         };
+        let principal = principal_key.def;
         let mut principals = BTreeSet::new();
         let mut work = vec![principal];
         while let Some(p) = work.pop() {
@@ -14793,13 +14794,17 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             return false;
         }
         let Some(TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
         }) = types.get(types.peeled(*from_pt)).map(|d| &d.kind)
         else {
             return false;
         };
-        if !view.discovery.authenticated_any_principals.contains(def) {
+        if !view
+            .discovery
+            .authenticated_any_principals
+            .contains(&key.def)
+        {
             return false;
         }
         let Some(to_desc) = types.get(*to_pt) else {

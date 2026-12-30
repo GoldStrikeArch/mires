@@ -11,7 +11,7 @@ use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee, ValueId};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{Body, CastKind, DefinitionId, DropGlue};
+use mires_object::jir::semantic::{Body, CastKind, DropGlue};
 use mires_object::jir::summary::ItemSummary;
 use mires_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use mires_object::object::ItemKind;
@@ -287,7 +287,7 @@ pub(crate) fn analyze_plan_cached_for_region<F: std::borrow::Borrow<Func>>(
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FuncReachSignature {
     pub(crate) direct_refs: Vec<JsName>,
-    pub(crate) unsize_queries: Vec<(TypeId, Option<DefinitionId>)>,
+    pub(crate) unsize_queries: Vec<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)>,
     pub(crate) has_host: bool,
     pub(crate) has_closure_coercion: bool,
     pub(crate) item_refs: Vec<JsName>,
@@ -390,7 +390,8 @@ fn collect_func_reach_sig_and_fn_ptrs(
 ) -> (FuncReachSignature, Vec<JsName>) {
     let ty_table = &interns.types;
     let mut direct_refs: BTreeSet<&str> = BTreeSet::new();
-    let mut unsize_queries: BTreeSet<(TypeId, Option<DefinitionId>)> = BTreeSet::new();
+    let mut unsize_queries: BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)> =
+        BTreeSet::new();
     let mut fn_ptrs: BTreeSet<&str> = BTreeSet::new();
     let mut has_closure_coercion = false;
     let mut has_host = false;
@@ -1436,8 +1437,9 @@ fn build_scoped_vtable_ref_map<'a, F>(
     table: &'a BTreeMap<JsName, LinkItem>,
     probe_funcs: &BTreeMap<JsName, Result<F, Decline>>,
     seeds: &[JsName],
-) -> BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName> {
-    let mut map: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName> = BTreeMap::new();
+) -> BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName> {
+    let mut map: BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName> =
+        BTreeMap::new();
     let mut seen_refs: HashSet<&str> = HashSet::new();
     let mut visit_item_refs = |item: &'a LinkItem| {
         for dep in &item.refs {

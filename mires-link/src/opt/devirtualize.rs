@@ -550,7 +550,9 @@ impl WorldClosure {
                     .get(vt_name)
                     .and_then(|item| item.jir.body())
                     .and_then(|body| body.as_vtable())
-                    .is_some_and(|vb| vb.trait_ref == Some(principal) && vb.drop_in_place.is_none())
+                    .is_some_and(|vb| {
+                        vb.trait_def() == Some(principal) && vb.drop_in_place.is_none()
+                    })
             });
             if all_noop {
                 out.insert(principal);
@@ -835,7 +837,7 @@ fn disqualify_dyn_principals_in_table(
             TypeKind::Dynamic {
                 principal: Some(p), ..
             } => {
-                disqualified.insert(*p);
+                disqualified.insert(p.def);
             }
             TypeKind::Tuple(elements) => {
                 for &elem in elements.iter().rev() {
@@ -979,7 +981,9 @@ fn unsized_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<DefinitionId> 
         let peeled = types.peeled(cur);
         let desc = types.get(peeled)?;
         match &desc.kind {
-            TypeKind::Dynamic { principal, .. } => return *principal,
+            TypeKind::Dynamic { principal, .. } => {
+                return principal.map(mires_object::jir::semantic::TraitRefKey::def)
+            }
             TypeKind::Adt {
                 kind: AdtKind::Struct { fields, .. },
                 ..
@@ -1582,7 +1586,7 @@ fn scan_live_item_for_cha<'a, S>(
             let Some(vtable) = body.as_vtable() else {
                 return false;
             };
-            if let Some(principal) = vtable.trait_ref {
+            if let Some(principal) = vtable.trait_def() {
                 record_cha_vtable(vtables, principal, name.clone());
             }
             // Validate every `TraitVPtr` supertrait entry resolves to a valid `VtableBody`,
@@ -4169,7 +4173,10 @@ impl<'a, S> PlanCx<'a, S> {
     fn classify_virtual_receiver(
         &self,
         arg0: ValueId,
-    ) -> Option<(VirtualReceiverShape, DefinitionId)> {
+    ) -> Option<(
+        VirtualReceiverShape,
+        mires_object::jir::semantic::TraitRefKey,
+    )> {
         let caller_table = &self.caller_interns.types;
         if self.func.values.get(arg0)?.carrier != Carrier::Baseline {
             return None;
@@ -4360,7 +4367,7 @@ impl<'a, S> PlanCx<'a, S> {
     fn validate_virtual_vtable(
         &self,
         vtable_name: &JsName,
-        call_principal: DefinitionId,
+        call_principal: mires_object::jir::semantic::TraitRefKey,
         slot: u32,
         receiver_shape: VirtualReceiverShape,
         args: &[ValueId],
@@ -4374,7 +4381,11 @@ impl<'a, S> PlanCx<'a, S> {
             return VtableMatch::Unknown;
         };
         if vtable_body.trait_ref != Some(call_principal) {
-            return VtableMatch::Unknown;
+            return if vtable_body.trait_def() == Some(call_principal.def) {
+                VtableMatch::SignatureMismatch
+            } else {
+                VtableMatch::Unknown
+            };
         }
         let Some(VtableMethod::Method(method)) = vtable_body.method_at_slot(slot) else {
             return VtableMatch::Unknown;
@@ -4614,7 +4625,7 @@ impl<'a, S> PlanCx<'a, S> {
         let WorldClosure::Analyzed(cha) = self.world else {
             return None;
         };
-        let (vtables, world_complete) = cha.targets.get(&call_principal)?.vtables()?;
+        let (vtables, world_complete) = cha.targets.get(&call_principal.def)?.vtables()?;
         let excluded = self.excluded_pic_vtables(block, fat);
 
         // Validate each candidate vtable and group vtables resolving to the same dispatch target.
@@ -4751,7 +4762,7 @@ impl<'a, S> PlanCx<'a, S> {
     fn validate_drop_vtable(
         &self,
         vtable_name: &JsName,
-        principal: DefinitionId,
+        principal: mires_object::jir::semantic::TraitRefKey,
     ) -> Option<Option<(ItemId, &'a str)>> {
         let vtable = self.items.get(vtable_name)?;
         let vtable_body = vtable.jir.body()?.as_vtable()?;
@@ -4804,22 +4815,30 @@ impl<'a, S> PlanCx<'a, S> {
         let WorldClosure::Analyzed(cha) = self.world else {
             return None;
         };
-        let (vtables, world_complete) = cha.targets.get(&principal)?.vtables()?;
+        let (vtables, world_complete) = cha.targets.get(&principal.def)?.vtables()?;
 
         // Check for closed-world all-noop dynamic drop first: works for ANY projected `(root, path)`.
         if world_complete {
             let mut all_noop = true;
             let mut noop_witnesses = Vec::with_capacity(vtables.len());
             for vt_name in vtables {
-                let is_noop = self
+                let Some(vb) = self
                     .items
                     .get(vt_name)
                     .and_then(|item| item.jir.body())
                     .and_then(|body| body.as_vtable())
-                    .is_some_and(|vb| {
-                        vb.trait_ref == Some(principal) && vb.drop_in_place.is_none()
-                    });
-                if !is_noop {
+                else {
+                    all_noop = false;
+                    break;
+                };
+                if vb.trait_ref != Some(principal) {
+                    if vb.trait_def() == Some(principal.def) {
+                        continue;
+                    }
+                    all_noop = false;
+                    break;
+                }
+                if vb.drop_in_place.is_some() {
                     all_noop = false;
                     break;
                 }
@@ -4829,7 +4848,7 @@ impl<'a, S> PlanCx<'a, S> {
                     target: None,
                 });
             }
-            if all_noop {
+            if all_noop && !noop_witnesses.is_empty() {
                 return Some(DevirtRewrite::NoopDynamicDrop {
                     block,
                     op,
@@ -4860,6 +4879,17 @@ impl<'a, S> PlanCx<'a, S> {
         for vt_name in vtables {
             if excluded.contains(vt_name.as_str()) {
                 all_matched = false;
+                continue;
+            }
+            if self
+                .items
+                .get(vt_name)
+                .and_then(|item| item.jir.body())
+                .and_then(|body| body.as_vtable())
+                .is_some_and(|vb| {
+                    vb.trait_def() == Some(principal.def) && vb.trait_ref != Some(principal)
+                })
+            {
                 continue;
             }
             let Some(drop_target) = self.validate_drop_vtable(vt_name, principal) else {
@@ -5883,7 +5913,9 @@ mod tests {
             id: DYN_TRAIT,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(TRAIT_DEF),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    TRAIT_DEF,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::default(),
@@ -5949,7 +5981,9 @@ mod tests {
         let body = Body::Vtable(mires_object::jir::semantic::VtableBody {
             item: item(30),
             concrete,
-            trait_ref: Some(TRAIT_DEF),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                TRAIT_DEF,
+            )),
             drop_in_place: None,
             size: 4,
             align: std::num::NonZeroU64::new(4).unwrap(),
@@ -6046,7 +6080,15 @@ mod tests {
         );
 
         let mut vtables = VtableIndex::new();
-        vtables.insert((I32, Some(TRAIT_DEF)), "vt_i32".to_owned());
+        vtables.insert(
+            (
+                I32,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    TRAIT_DEF,
+                )),
+            ),
+            "vt_i32".to_owned(),
+        );
         let live: BTreeSet<JsName> = items.keys().cloned().collect();
 
         let stats = run(&mut funcs, &mut items, &vtables, &live);
@@ -6217,7 +6259,9 @@ mod tests {
             id: DYN_B,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(TRAIT_B),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    TRAIT_B,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::default(),
@@ -6350,7 +6394,7 @@ mod tests {
                         Some(TypeKind::Dynamic {
                             principal: Some(p), ..
                         }) => {
-                            disq.insert(*p);
+                            disq.insert(p.def);
                         }
                         _ => {}
                     }
@@ -6864,7 +6908,9 @@ mod tests {
         let body = Body::Vtable(mires_object::jir::semantic::VtableBody {
             item: item(31),
             concrete: I32,
-            trait_ref: Some(OTHER_TRAIT),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                OTHER_TRAIT,
+            )),
             drop_in_place: None,
             size: 4,
             align: std::num::NonZeroU64::new(4).unwrap(),
@@ -7066,7 +7112,9 @@ mod tests {
         let body = Body::Vtable(mires_object::jir::semantic::VtableBody {
             item: item(item_id),
             concrete,
-            trait_ref: Some(TRAIT_DEF),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                TRAIT_DEF,
+            )),
             drop_in_place,
             size: 4,
             align: std::num::NonZeroU64::new(4).expect("non-zero"),
@@ -8087,7 +8135,9 @@ mod tests {
                 id: ADV_DYN_OTHER,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(ADV_OTHER_TRAIT),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        ADV_OTHER_TRAIT,
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::default(),
@@ -9508,7 +9558,7 @@ mod tests {
                 id,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(def),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def)),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::default(),
@@ -9534,7 +9584,9 @@ mod tests {
             let body = Body::Vtable(VtableBody {
                 item: item(id),
                 concrete: I32,
-                trait_ref: Some(principal),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
                 size: 4,
                 align: align4,
                 drop_in_place: None,
@@ -9894,7 +9946,9 @@ mod tests {
         let vt_body = Body::Vtable(crate::jir::semantic::VtableBody {
             item: item(9104),
             concrete: CLOSURE_TY,
-            trait_ref: Some(TRAIT_DEF),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                TRAIT_DEF,
+            )),
             size: 4,
             align: align4,
             drop_in_place: None,

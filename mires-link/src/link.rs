@@ -9803,7 +9803,9 @@ assert.strictEqual(get_drops(), 2);
             id: t_dyn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unknown(false),
@@ -10218,7 +10220,9 @@ assert.strictEqual(get_drops(), 2);
                 Body::Vtable(VtableBody {
                     item: Self::id_of(12),
                     concrete: self.t_fixed,
-                    trait_ref: Some(self.trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        self.trait_def,
+                    )),
                     drop_in_place: None,
                     size: 0,
                     align: align1,
@@ -10237,7 +10241,9 @@ assert.strictEqual(get_drops(), 2);
                 Body::Vtable(VtableBody {
                     item: Self::id_of(13),
                     concrete: self.t_hook,
-                    trait_ref: Some(self.trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        self.trait_def,
+                    )),
                     drop_in_place: None,
                     size: 0,
                     align: align1,

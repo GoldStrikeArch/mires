@@ -1509,7 +1509,12 @@ impl Intrinsic<'_, '_> {
         };
         // Exact concrete `TypeId` lookup only (never `table.peeled(target_ty)` so
         // `#[repr(transparent)]` wrappers cannot alias their inner type's vtable).
-        let Some(vt_name) = self.cx.plans.vtables.get(&(target_ty, Some(principal))) else {
+        let Some(vt_name) = self.cx.plans.vtables.get(&(
+            target_ty,
+            Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                principal,
+            )),
+        )) else {
             return Ok(None);
         };
         if vt_name.ends_with("$fstr")
@@ -3176,10 +3181,10 @@ fn match_authenticated_dyn_any_type_id_call(
                 if name != "dyn core::any::Any" && !name.starts_with("dyn core::any::Any + ") {
                     return None;
                 }
-                if !is_authenticated_core_crate(cx, principal.crate_id) {
+                if !is_authenticated_core_crate(cx, principal.def.crate_id) {
                     return None;
                 }
-                return Some((args[0], principal));
+                return Some((args[0], principal.def));
             }
             _ => return None,
         }
@@ -3196,7 +3201,7 @@ fn is_dyn_any_ptr_ty(table: &TypeTable, ty: TypeId, principal: DefinitionId) -> 
         Some(TypeKind::Dynamic {
             principal: Some(p),
             ..
-        }) if *p == principal
+        }) if p.def == principal
     )
 }
 
@@ -3377,7 +3382,7 @@ fn resolve_dyn_any_meta_expr(
                     Some(TypeKind::Dynamic {
                         principal: Some(p),
                         ..
-                    }) if *p == principal
+                    }) if p.def == principal
                 ) {
                     return Ok(None);
                 }
@@ -6281,7 +6286,7 @@ mod tests {
                 id: TypeId(dyn_id),
                 name: Some(dyn_any_name),
                 kind: TypeKind::Dynamic {
-                    principal: Some(def),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def)),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -6500,9 +6505,33 @@ mod tests {
         );
 
         let mut base_vtables = unsize::VtableIndex::new();
-        base_vtables.insert((u32_ty, Some(ANY_DEF)), "vt_u32_any".to_owned());
-        base_vtables.insert((u32_ty, Some(SPOOF_ANY_DEF)), "vt_u32_spoof".to_owned());
-        base_vtables.insert((has_str_ty, Some(ANY_DEF)), "vt_has_str_any".to_owned());
+        base_vtables.insert(
+            (
+                u32_ty,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
+            ),
+            "vt_u32_any".to_owned(),
+        );
+        base_vtables.insert(
+            (
+                u32_ty,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    SPOOF_ANY_DEF,
+                )),
+            ),
+            "vt_u32_spoof".to_owned(),
+        );
+        base_vtables.insert(
+            (
+                has_str_ty,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
+            ),
+            "vt_has_str_any".to_owned(),
+        );
 
         let lower_case = |fn_name: &str,
                           func: &Func,
@@ -6724,7 +6753,15 @@ mod tests {
             "fat_str with &str-carrying type must fail closed:\n{js_fat_str}"
         );
         let mut fstr_vt = unsize::VtableIndex::new();
-        fstr_vt.insert((u32_ty, Some(ANY_DEF)), "vt_u32_any$fstr".to_owned());
+        fstr_vt.insert(
+            (
+                u32_ty,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
+            ),
+            "vt_u32_any$fstr".to_owned(),
+        );
         let (js_fstr_vt, _) = lower_case(
             "neg_fstr_suffix",
             &f_dev,
@@ -6866,7 +6903,9 @@ mod tests {
             id: dyn_any_ty,
             name: Some(dyn_any_name),
             kind: TypeKind::Dynamic {
-                principal: Some(ANY_DEF),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -7003,7 +7042,15 @@ mod tests {
             },
         );
         let mut vtables = unsize::VtableIndex::new();
-        vtables.insert((u32_ty, Some(ANY_DEF)), "vt_u32_any".to_owned());
+        vtables.insert(
+            (
+                u32_ty,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
+            ),
+            "vt_u32_any".to_owned(),
+        );
 
         let tid_const = ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
             ConstTree::Global {

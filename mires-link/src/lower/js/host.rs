@@ -12740,7 +12740,9 @@ console.log("FAST_AST_MARKERS_OK");
         let mut d_dyn = type_desc(
             t_dyn_fn,
             TypeKind::Dynamic {
-                principal: Some(fn_once_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    fn_once_def,
+                )),
                 auto: Vec::new(),
             },
             true,
@@ -16077,7 +16079,9 @@ console.log("FAST_AST_MARKERS_OK");
         interns.intern_type(type_desc(
             t_dyn_fn,
             TypeKind::Dynamic {
-                principal: Some(def(23)),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                    23,
+                ))),
                 auto: Vec::new(),
             },
             true,

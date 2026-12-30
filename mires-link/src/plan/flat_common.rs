@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mires_jir_ssa::repr::{Func, OpKind, RCallee};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StaticRef,
-    StaticStep, TypeId, VtableMethod,
+    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, StaticRef, StaticStep, TypeId,
+    VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, FieldDescriptor, FieldKey, IteratorIdentity, PinnedBoundary,
@@ -497,7 +497,7 @@ pub(crate) fn expand_post_o_func_refs(
     item: &LinkItem,
     func: &Func,
     interns: &Interns,
-    vtables: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
+    vtables: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &JsName>,
     policy: PostOFuncRefPolicy<'_>,
     enqueue: &mut impl FnMut(&str),
 ) {

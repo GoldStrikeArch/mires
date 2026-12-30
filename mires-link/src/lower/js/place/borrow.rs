@@ -365,7 +365,9 @@ impl<'a> JsCx<'a> {
         let mut cur = self.table.peeled(ty);
         for _ in 0..4 {
             match &self.table.get(cur)?.kind {
-                TypeKind::Dynamic { principal, .. } => return *principal,
+                TypeKind::Dynamic { principal, .. } => {
+                    return principal.map(mires_object::jir::semantic::TraitRefKey::def)
+                }
                 TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                     cur = self.table.peeled(*pointee);
                 }
@@ -391,7 +393,7 @@ impl<'a> JsCx<'a> {
         else {
             return None;
         };
-        Some(*principal)
+        Some(principal.def)
     }
 
     fn is_dyn_ref_val(&self, v: ValueId) -> bool {
@@ -469,7 +471,9 @@ impl<'a> JsCx<'a> {
         // Defense in depth: fail closed if `vtables` records any live vtable for `principal`
         // absent from `vtable_pics`.
         for ((_, p), vt_name) in self.env.plans.vtables {
-            if *p == Some(principal) && !entries.iter().any(|e| e.vtable == *vt_name) {
+            if p.map(mires_object::jir::semantic::TraitRefKey::def) == Some(principal)
+                && !entries.iter().any(|e| e.vtable == *vt_name)
+            {
                 return false;
             }
         }
@@ -3869,7 +3873,9 @@ mod tests {
             id: dyn_fn_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(principal_fn),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal_fn,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, align4),
@@ -4506,7 +4512,9 @@ mod tests {
             id: t_dyn_any,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(any_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    any_def,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz4),

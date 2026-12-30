@@ -224,7 +224,9 @@ fn build_dyn_write_types() -> DynWriteTypeSet {
     add(mk_unsized_td(
         t_dyn_write,
         TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: Vec::new(),
         },
     ));
@@ -728,7 +730,9 @@ fn insert_dyn_write_vtables(
             VtableBody {
                 item: mk_id(USER_CRATE, 200),
                 concrete: ts.t_string,
-                trait_ref: Some(ts.trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ts.trait_def,
+                )),
                 drop_in_place: None,
                 size: 12,
                 align: NonZeroU64::new(4).unwrap(),
@@ -761,7 +765,9 @@ fn insert_dyn_write_vtables(
             VtableBody {
                 item: mk_id(CORE_CRATE, 201),
                 concrete: ts.t_mut_dyn_write,
-                trait_ref: Some(ts.trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ts.trait_def,
+                )),
                 drop_in_place: None,
                 size: 8,
                 align: NonZeroU64::new(4).unwrap(),
@@ -791,7 +797,9 @@ fn insert_dyn_write_vtables(
         32,
         ThinSummaryKind::Vtable(ThinVtableFact {
             concrete: ts.t_custom,
-            trait_ref: Some(ts.trait_def),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                ts.trait_def,
+            )),
             methods: vec![
                 Some(JsName::new("user$CustomWriter$write_str$h1".to_owned())),
                 Some(JsName::new("core$fmt$Write$write_char$h1".to_owned())),
@@ -1180,7 +1188,9 @@ fn assert_cha_rejects_override_and_incomplete(
                 VtableBody {
                     item: mk_id(USER_CRATE, 902),
                     concrete: fx.t_custom,
-                    trait_ref: Some(fx.trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        fx.trait_def,
+                    )),
                     drop_in_place: None,
                     size: 4,
                     align: NonZeroU64::new(4).unwrap(),
@@ -1247,7 +1257,9 @@ fn assert_cha_rejects_mut_custom_and_js_export(
                 VtableBody {
                     item: vt_id,
                     concrete: fx.t_mut_custom,
-                    trait_ref: Some(fx.trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        fx.trait_def,
+                    )),
                     drop_in_place: None,
                     size: 4,
                     align: NonZeroU64::new(4).unwrap(),

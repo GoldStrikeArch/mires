@@ -517,9 +517,10 @@ fn hash_type_kind(
         TypeKind::Dynamic { principal, auto } => {
             hasher.write(&[16]);
             match principal {
-                Some(def) => {
+                Some(key) => {
                     hasher.write(&[1]);
-                    hash_def_id(hasher, *def);
+                    hash_def_id(hasher, key.def);
+                    hasher.write(&key.args_hash.to_le_bytes());
                 }
                 None => hasher.write(&[0]),
             }

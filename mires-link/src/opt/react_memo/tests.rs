@@ -47292,7 +47292,7 @@ impl DevirtMutableBoxFixture {
                 id,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(def),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def)),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::default(),

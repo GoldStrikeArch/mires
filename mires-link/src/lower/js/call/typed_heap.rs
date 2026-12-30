@@ -4,9 +4,7 @@ use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{
-    CallSemantic, CastKind, ConstTree, DefinitionId, StandardOperation,
-};
+use mires_object::jir::semantic::{CallSemantic, CastKind, ConstTree, StandardOperation};
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, FloatWidth, IntWidth, NominalAbi, PinnedBoundary, PointerForm,
     RepresentationCandidate, TypeId, TypeKind, TypeTable,
@@ -104,7 +102,7 @@ impl JsCx<'_> {
     pub(in super::super) fn elided_box_new_dyn_unsize_target(
         &self,
         box_res: ValueId,
-    ) -> Option<(TypeId, Option<DefinitionId>)> {
+    ) -> Option<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)> {
         let table = self.table;
         let heap = self.heap();
         if !heap.is_unregistered_typed_heap() {
@@ -249,7 +247,7 @@ impl JsCx<'_> {
     pub(in super::super) fn find_elided_box_new_dyn_unsize(
         &self,
         mut v: ValueId,
-    ) -> Option<(TypeId, Option<DefinitionId>)> {
+    ) -> Option<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)> {
         let table = self.table;
         if !self.heap().is_unregistered_typed_heap() {
             return None;
@@ -3708,7 +3706,7 @@ mod tests {
             id: dyn_trait,
             name: None,
             kind: TypeKind::Dynamic {
-                principal,
+                principal: principal.map(mires_object::jir::semantic::TraitRefKey::non_generic),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, align4),
@@ -3936,7 +3934,13 @@ mod tests {
                 ));
             }
             let mut vtables = unsize::VtableIndex::new();
-            vtables.insert((closure_ty, principal), "vt_closure".to_owned());
+            vtables.insert(
+                (
+                    closure_ty,
+                    principal.map(mires_object::jir::semantic::TraitRefKey::non_generic),
+                ),
+                "vt_closure".to_owned(),
+            );
             let items = std::collections::BTreeMap::new();
             let body = Body::Function(FnBody {
                 item: func.item,

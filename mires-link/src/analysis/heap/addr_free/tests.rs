@@ -2118,7 +2118,9 @@ fn dyn_debug_unsize_vtable_and_fmt_placeholder_soundness() {
         id: t_dyn_debug,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(trait_debug),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_debug,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
@@ -2243,7 +2245,9 @@ fn dyn_debug_unsize_vtable_and_fmt_placeholder_soundness() {
         id: t_dyn_sub,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(trait_sub),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_sub,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
@@ -2343,7 +2347,9 @@ fn dyn_debug_unsize_vtable_and_fmt_placeholder_soundness() {
         let body = Body::Vtable(VtableBody {
             item: item_id,
             concrete,
-            trait_ref: Some(trait_ref),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_ref,
+            )),
             drop_in_place: None,
             size: 4,
             align: std::num::NonZeroU64::new(4).unwrap(),
@@ -4534,7 +4540,9 @@ fn field_sensitive_wrapped_agg_heap_boundary_and_format_argument_display() {
         id: t_dyn_debug,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(trait_debug),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_debug,
+            )),
             auto: vec![],
         },
         layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),

@@ -1062,7 +1062,7 @@ fn type_mentions_dyn_trait_def(
         match &desc.kind {
             TypeKind::Dynamic {
                 principal: Some(p), ..
-            } if *p == trait_def => return true,
+            } if p.def == trait_def => return true,
             TypeKind::Tuple(elems) => {
                 for &elem in elems {
                     push(elem);
@@ -1235,7 +1235,7 @@ pub(super) fn compute_fmt_write_cha_digest(
                             TypeKind::Dynamic {
                                 principal: Some(p),
                                 ..
-                            } if p == trait_def
+                            } if p.def == trait_def
                         )
                 }
                 _ => false,
@@ -1272,7 +1272,7 @@ pub(super) fn compute_fmt_write_cha_digest(
                 }
                 ChaVtableInfo {
                     concrete: vt.concrete,
-                    trait_ref: vt.trait_ref,
+                    trait_ref: vt.trait_def(),
                     methods,
                     interns: Some(vt_interns),
                     has_trait_vptr,
@@ -1286,7 +1286,7 @@ pub(super) fn compute_fmt_write_cha_digest(
                     .and_then(|t| t.as_vtable())?;
                 ChaVtableInfo {
                     concrete: fact.concrete,
-                    trait_ref: fact.trait_ref,
+                    trait_ref: fact.trait_def(),
                     methods: fact.methods.clone(),
                     interns: link_item.jir.interns(),
                     has_trait_vptr: false,
@@ -3134,10 +3134,11 @@ fn compute_phase_o_keys(
         for ((ty, trait_def), vt_name) in env.vtables {
             env_hasher.write(&ty.0.to_le_bytes());
             match trait_def {
-                Some(def) => {
+                Some(key) => {
                     env_hasher.write(&[1]);
-                    env_hasher.write(&def.crate_id.to_le_bytes());
-                    env_hasher.write(&def.local_hash.to_le_bytes());
+                    env_hasher.write(&key.def.crate_id.to_le_bytes());
+                    env_hasher.write(&key.def.local_hash.to_le_bytes());
+                    env_hasher.write(&key.args_hash.to_le_bytes());
                 }
                 None => env_hasher.write(&[0]),
             }

@@ -4264,6 +4264,7 @@ globalThis.__rt.unwindow = (p, width) => {
     if (n > 0) {
       return { $b: globalThis.__rt._flatten_view(buf, n), $o: off * n };
     }
+    if (held === undefined && width === 0) return p;
     if (buf.length === 0) return { $b: buf, $o: 0 };
     return { $b: held, $o: 0 };
   }

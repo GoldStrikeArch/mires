@@ -119,10 +119,11 @@ pub(in crate::analysis::ptr_world) fn type_structural_hash(table: &TypeTable, ty
             Some(TypeKind::FnPtr { .. }) => h.write(&[16]),
             Some(TypeKind::Dynamic { principal, auto }) => {
                 h.write(&[17]);
-                if let Some(d) = principal {
+                if let Some(key) = principal {
                     h.write(&[1]);
-                    h.write(&d.crate_id.to_le_bytes());
-                    h.write(&d.local_hash.to_le_bytes());
+                    h.write(&key.def.crate_id.to_le_bytes());
+                    h.write(&key.def.local_hash.to_le_bytes());
+                    h.write(&key.args_hash.to_le_bytes());
                 } else {
                     h.write(&[0]);
                 }

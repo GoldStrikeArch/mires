@@ -1877,10 +1877,11 @@ fn hash_reachable_types_skeleton(h: &mut Hasher128, roots: &[TypeId], interns: &
             TypeKind::FnPtr { .. } => h.write(&[15]),
             TypeKind::Dynamic { principal, .. } => {
                 h.write(&[16]);
-                if let Some(def) = principal {
+                if let Some(key) = principal {
                     h.write(&[1]);
-                    h.write(&def.crate_id.to_le_bytes());
-                    h.write(&def.local_hash.to_le_bytes());
+                    h.write(&key.def.crate_id.to_le_bytes());
+                    h.write(&key.def.local_hash.to_le_bytes());
+                    h.write(&key.args_hash.to_le_bytes());
                 } else {
                     h.write(&[0]);
                 }

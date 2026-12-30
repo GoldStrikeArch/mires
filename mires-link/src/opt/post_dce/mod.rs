@@ -600,10 +600,11 @@ fn compute_post_dce_env_digest(
             h.write(&[1]);
             h.write(&vt.concrete.0.to_le_bytes());
             match vt.trait_ref {
-                Some(def) => {
+                Some(key) => {
                     h.write(&[1]);
-                    h.write(&def.crate_id.to_le_bytes());
-                    h.write(&def.local_hash.to_le_bytes());
+                    h.write(&key.def.crate_id.to_le_bytes());
+                    h.write(&key.def.local_hash.to_le_bytes());
+                    h.write(&key.args_hash.to_le_bytes());
                 }
                 None => h.write(&[0]),
             }

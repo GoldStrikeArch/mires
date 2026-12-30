@@ -154,10 +154,10 @@ impl LocalNoopDropDynGraph {
         matches!(
             table.get(peeled).map(|d| &d.kind),
             Some(TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
-            }) if self.seen_principals.contains(def)
-                && !self.disqualified_principals.contains(def)
+            }) if self.seen_principals.contains(&key.def)
+                && !self.disqualified_principals.contains(&key.def)
                 && !self.disqualified_dyn_tys.contains(&peeled)
         )
     }
@@ -342,9 +342,9 @@ pub(super) fn dyn_ty_is_noop_drop(
     matches!(
         table.get(peeled).map(|d| &d.kind),
         Some(TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
-        }) if local_noop_dyn.principals.contains(def)
+        }) if local_noop_dyn.principals.contains(&key.def)
     )
 }
 
@@ -403,14 +403,14 @@ fn rc_payload_kind(
         // `dyn` graph has no forging hazard for this trait object (coinductively screened in
         // `plan_rc_cell`'s fixpoint loop against `active_rcfree`).
         TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
         } if local_noop_dyn_graph.can_discover_dyn(table, peeled, heap) => Some((
             RcPayloadKind::Sized {
                 indirect: true,
                 zst: false,
             },
-            Some(*def),
+            Some(key.def),
         )),
         TypeKind::Str
         | TypeKind::Dynamic { .. }
@@ -4512,7 +4512,7 @@ pub(super) fn authenticate_core_any_principals(
         };
         if item.kind == ItemKind::Vtable {
             if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
-                if let Some(def) = vt.trait_ref {
+                if let Some(def) = vt.trait_def() {
                     if auth_core.contains(&def.crate_id) && vt.methods.len() == 1 {
                         if let VtableMethod::Method(target) = &vt.methods[0] {
                             if auth_core.contains(&target.item.definition.crate_id) {
@@ -4541,10 +4541,11 @@ pub(super) fn authenticate_core_any_principals(
         if seen_name_tables.insert(TypeTableKey::new(&interns.types)) {
             for desc in interns.types.iter() {
                 if let TypeKind::Dynamic {
-                    principal: Some(def),
+                    principal: Some(key),
                     ..
                 } = desc.kind
                 {
+                    let def = key.def;
                     if auth_core.contains(&def.crate_id) {
                         if let Some(name) = desc.name.and_then(|s| interns.str(s)) {
                             if name == "dyn core::any::Any"
@@ -4638,8 +4639,8 @@ fn collect_dyn_principals_strict(
         }
         match &desc.kind {
             TypeKind::Dynamic { principal, .. } => match principal {
-                Some(def) => {
-                    disqualified.insert(*def);
+                Some(key) => {
+                    disqualified.insert(key.def);
                 }
                 None => {
                     ok = false;
@@ -4719,9 +4720,9 @@ fn direct_dyn_principal_local(types: &TypeTable, mut ty: TypeId) -> Option<Defin
             }
             TypeKind::Pattern(base) => ty = *base,
             TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
-            } => return Some(*def),
+            } => return Some(key.def),
             TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
@@ -4830,9 +4831,9 @@ pub(super) fn direct_dyn_ty_and_principal(
                 ty = *base;
             }
             TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
-            } => return Some((peeled, *def)),
+            } => return Some((peeled, key.def)),
             TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
@@ -4877,33 +4878,34 @@ pub(super) fn collect_dyn_unsize_edges(
     let check_pointee = |concrete: TypeId, target: TypeId, acc: &mut DynUnsizeAcc<'_>| -> bool {
         let dst_peeled = types.peeled(target);
         let Some(TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
         }) = types.get(dst_peeled).map(|d| &d.kind)
         else {
             return false;
         };
+        let def = key.def;
         let conc_peeled = types.peeled(concrete);
         if conc_peeled == dst_peeled {
             return true;
         }
         match types.get(conc_peeled).map(|d| &d.kind) {
             Some(TypeKind::Dynamic {
-                principal: Some(from_def),
+                principal: Some(from_key),
                 ..
             }) => {
-                acc.upcast_edges.insert((*from_def, *def));
+                acc.upcast_edges.insert((from_key.def, def));
                 acc.dyn_ty_upcast_edges
-                    .insert(((conc_peeled, *from_def), (dst_peeled, *def)));
+                    .insert(((conc_peeled, from_key.def), (dst_peeled, def)));
             }
             Some(TypeKind::Dynamic {
                 principal: None, ..
             })
             | None => {
-                acc.opaque_unsize_principals.insert(*def);
+                acc.opaque_unsize_principals.insert(def);
             }
             Some(_) => {
-                acc.unsize_edges.insert((dst_peeled, *def, concrete));
+                acc.unsize_edges.insert((dst_peeled, def, concrete));
             }
         }
         true
@@ -5212,7 +5214,7 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                         super_vtables.push(live_name.clone());
                     }
                 }
-                if let Some(def) = vt.trait_ref {
+                if let Some(def) = vt.trait_def() {
                     graph.seen_principals.insert(def);
                 }
                 let drop_is_none = vt.drop_in_place.is_none()
@@ -5223,10 +5225,10 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                 let peeled_concrete = interns.types.peeled(vt.concrete);
                 graph
                     .vtable_trait_by_name
-                    .insert(name.clone(), vt.trait_ref);
+                    .insert(name.clone(), vt.trait_def());
                 graph.vtables.push(LocalVtableEntry {
                     name: name.clone(),
-                    trait_ref: vt.trait_ref,
+                    trait_ref: vt.trait_def(),
                     concrete: vt.concrete,
                     peeled_concrete,
                     drop_is_none,
@@ -8770,9 +8772,9 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                         let is_auth_any_downcast = matches!(
                                             types.get(p_fpt).map(|d| &d.kind),
                                             Some(TypeKind::Dynamic {
-                                                principal: Some(def),
+                                                principal: Some(key),
                                                 ..
-                                            }) if authenticated_any_principals.contains(def)
+                                            }) if authenticated_any_principals.contains(&key.def)
                                         ) && crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
                                             types,
                                             tpt,

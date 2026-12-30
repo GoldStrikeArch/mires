@@ -289,7 +289,7 @@ pub(crate) struct OwnedTypeClosure {
     pub(crate) visited_tys: Vec<TypeId>,
     pub(crate) peeled_tys: Vec<TypeId>,
     pub(crate) adt_defs: Vec<DefinitionId>,
-    pub(crate) dyn_principals: Vec<Option<DefinitionId>>,
+    pub(crate) dyn_principals: Vec<Option<mires_object::jir::semantic::TraitRefKey>>,
     pub(crate) closure_item_ids: Vec<ItemId>,
     pub(crate) non_adt_box_keys: Vec<NonAdtBoxKey>,
     pub(crate) non_adt_elem_keys: Vec<NonAdtElemKey>,

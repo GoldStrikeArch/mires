@@ -250,7 +250,9 @@ fn world() -> Interns {
     let mut dynamic = descriptor(
         DYNAMIC,
         TypeKind::Dynamic {
-            principal: Some(def(18)),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                18,
+            ))),
             auto: Vec::new(),
         },
         0,
@@ -3750,7 +3752,9 @@ fn statics_and_vtables() {
     let body = Body::Vtable(VtableBody {
         item: item(1),
         concrete: POINT,
-        trait_ref: Some(def(40)),
+        trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+            40,
+        ))),
         drop_in_place: Some(DirectItemRef {
             item: item(9),
             link_name: drop_name,
@@ -7935,7 +7939,9 @@ fn dyn_const_lowers_promoted_fndef_direct_static_and_address() {
     interns.intern_type(descriptor(
         dyn_ty,
         TypeKind::Dynamic {
-            principal: Some(def(200)),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def(
+                200,
+            ))),
             auto: Vec::new(),
         },
         0,

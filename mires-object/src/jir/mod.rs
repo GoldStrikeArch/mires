@@ -15,7 +15,7 @@ pub mod verify;
 mod tests;
 
 /// Wire schema version for the serialized JIR types.
-pub const JIR_SCHEMA: u16 = 46;
+pub const JIR_SCHEMA: u16 = 47;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +35,7 @@ pub use origin::{
 };
 pub use semantic::{
     Body, Call, Callee, DefinitionId, DirectItemRef, DropGlueLoop, FnBody, InlineHint, ItemId,
-    NonEmpty, StaticBody, StaticPath, StaticRef, TypeId, VtableBody, VtableMethod,
+    NonEmpty, StaticBody, StaticPath, StaticRef, TraitRefKey, TypeId, VtableBody, VtableMethod,
 };
 pub use summary::{
     ArgOrigin, ItemClass, ItemSummary, MutabilityFacts, PhysicalSummary, PhysicalSummaryValidation,

@@ -241,7 +241,10 @@ impl<'tcx> Namer<'tcx> {
                 format!("({})", parts.join(","))
             }
             ty::Dynamic(predicates, ..) => match predicates.principal() {
-                Some(principal) => format!("dyn {}", self.stem(principal.skip_binder().def_id)),
+                Some(principal) => {
+                    let erased = self.tcx.instantiate_bound_regions_with_erased(principal);
+                    format!("dyn {}", self.stable_trait(erased))
+                }
                 None => "dyn".to_string(),
             },
             // No def path anywhere in it: the primitives, `str`, `!`, a function pointer.

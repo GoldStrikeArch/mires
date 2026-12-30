@@ -2598,8 +2598,11 @@ fn screen_cast(
                     if *src_pt == *dst_pt {
                         return Some(());
                     }
-                    if let Some(TypeKind::Array { element, .. }) = value::kind(table, *src_pt) {
-                        if table.peeled(*element) == table.peeled(*dst_pt) {
+                    if let Some(TypeKind::Array { element, length }) = value::kind(table, *src_pt) {
+                        if *length > 0
+                            && !table.is_zst(*element)
+                            && table.peeled(*element) == table.peeled(*dst_pt)
+                        {
                             return Some(());
                         }
                     }

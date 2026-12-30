@@ -891,7 +891,7 @@ impl<'a> JsCx<'a> {
 
     /// `unsize.rs::fatten`, without the `dyn` rows that need a vtable name.
     #[cfg(test)]
-    pub(super) fn fatten(
+    pub(in crate::lower::js) fn fatten(
         &mut self,
         value: Expr,
         source: TypeId,
@@ -914,36 +914,53 @@ impl<'a> JsCx<'a> {
         match (value::kind(table, source), value::kind(table, target)) {
             (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
                 let len = *length;
-                if len == 0 && !raw {
-                    if let Some(layout) = self.soa_layout(*element) {
-                        let pre = (!jsast::is_droppable(&value)).then_some(value);
-                        return Ok(super::super::ptr::sequenced(
-                            pre,
-                            super::super::soa::empty_slice_expr(layout),
-                        ));
+                if table.is_zst(*element) {
+                    if len == 0 && !raw && matches!(&value, Expr::Array(items) if items.is_empty())
+                    {
+                        return Ok(self.empty_slice_expr(value, *element));
                     }
-                    if !table.is_zst(*element) {
-                        if matches!(&value, Expr::Array(items) if items.is_empty())
-                            || matches!(value, Expr::Undefined)
-                        {
+                    return Ok(shim_call(
+                        ShimHelper::SliceFromParts,
+                        vec![value, jsast::num(len as f64)],
+                    ));
+                }
+                if len == 0 {
+                    if !raw {
+                        if let Some(layout) = self.soa_layout(*element) {
+                            let pre = (!jsast::is_droppable(&value)).then_some(value);
+                            return Ok(super::super::ptr::sequenced(
+                                pre,
+                                super::super::soa::empty_slice_expr(layout),
+                            ));
+                        }
+                        if matches!(&value, Expr::Array(items) if items.is_empty()) {
                             return Ok(self.empty_slice_expr(value, *element));
                         }
-                        if let Expr::Num(n) = value {
-                            if n > 0.0 && n < 4096.0 {
-                                return Ok(shim_call(
-                                    ShimHelper::SliceFromParts,
-                                    vec![value, jsast::num(0)],
-                                ));
-                            }
-                        }
+                    } else if matches!(&value, Expr::Array(items) if items.is_empty())
+                        && !raw_byte_derefs
+                    {
+                        return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(0)));
+                    }
+                    if matches!(value, Expr::Undefined) {
                         return Ok(shim_call(
-                            ShimHelper::UnwindowSlice,
-                            vec![value, jsast::num(0)],
+                            ShimHelper::SliceFromParts,
+                            vec![jsast::undefined(), jsast::num(0)],
                         ));
                     }
-                    return Ok(self.empty_slice_expr(value, *element));
+                    if let Expr::Num(n) = value {
+                        if n > 0.0 && n < 4096.0 {
+                            return Ok(shim_call(
+                                ShimHelper::SliceFromParts,
+                                vec![value, jsast::num(0)],
+                            ));
+                        }
+                    }
+                    return Ok(shim_call(
+                        ShimHelper::UnwindowSlice,
+                        vec![value, jsast::num(0)],
+                    ));
                 }
-                if !raw || table.is_zst(*element) {
+                if !raw {
                     return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
                 }
                 // Unboxed `Box<[T; N]>` (`len > 0`) or fresh array/zero-offset slot literals
@@ -1071,9 +1088,8 @@ impl<'a> JsCx<'a> {
         self.raw_to_ref(source, value)
     }
 
-    /// Lowers a non-raw zero-length array-to-slice unsizing (`&[T; 0] -> &[T]` /
-    /// `&mut [T; 0] -> &mut [T]`) without redundant `[] || []` expressions or per-call empty
-    /// buffer allocations.
+    /// Lowers a literal empty-array slice unsizing (`&[] -> &[T]`) without per-call empty buffer
+    /// allocations.
     fn empty_slice_expr(&mut self, value: Expr, element: TypeId) -> Expr {
         let can_hoist = self.opts.is_optimized()
             && !self.plans.items.is_empty()
@@ -1091,36 +1107,9 @@ impl<'a> JsCx<'a> {
                     ptr::fat_slice(value, jsast::num(0), jsast::num(0))
                 }
             }
-            Expr::Undefined => {
-                if can_hoist {
-                    self.hoisted_empty_slice()
-                } else {
-                    ptr::fat_slice(jsast::array(Vec::new()), jsast::num(0), jsast::num(0))
-                }
-            }
             Expr::Array(_) | Expr::Object(_) => ptr::fat_slice(value, jsast::num(0), jsast::num(0)),
-            other => {
-                let fallback = if can_hoist {
-                    self.hoisted_empty_buf()
-                } else {
-                    jsast::array(Vec::new())
-                };
-                ptr::fat_slice(
-                    jsast::binary(JsBinOp::Or, other, fallback),
-                    jsast::num(0),
-                    jsast::num(0),
-                )
-            }
+            other => shim_call(ShimHelper::UnwindowSlice, vec![other, jsast::num(0)]),
         }
-    }
-
-    fn hoisted_empty_buf(&mut self) -> Expr {
-        const NAME: &str = "$es_ebuf";
-        self.state
-            .hoisted_consts
-            .entry(mires_object::item::JsName::new(NAME.to_owned()))
-            .or_insert_with(|| jsast::array(Vec::new()));
-        jsast::id(NAME)
     }
 
     fn hoisted_empty_slice(&mut self) -> Expr {
@@ -2471,7 +2460,9 @@ mod bool_to_int_tests {
             id: t_dyn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(principal),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap()),
@@ -2579,7 +2570,15 @@ mod bool_to_int_tests {
                 signature: func.sig.clone(),
             });
         let mut vtables = super::super::super::unsize::VtableIndex::new();
-        vtables.insert((t_arr1, Some(principal)), "vt_arr1".to_owned());
+        vtables.insert(
+            (
+                t_arr1,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
+            ),
+            "vt_arr1".to_owned(),
+        );
 
         let run_case = |byte_views: crate::analysis::byte_views::ByteViewPlan,
                         heap: &crate::analysis::heap::HeapPlan| {

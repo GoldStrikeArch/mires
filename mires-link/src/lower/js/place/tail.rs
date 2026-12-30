@@ -604,10 +604,9 @@ impl<'a> JsCx<'a> {
                         vec![
                             jsast::const_("$p", jsast::member(rp_id.clone(), PTR)),
                             jsast::if_(is_slot, vec![jsast::ret(scaled_slice)]),
-                            jsast::ret(ptr::fat_slice(
-                                p_id,
-                                jsast::num(0),
-                                jsast::member(rp_id, META),
+                            jsast::ret(shim_call(
+                                ShimHelper::SliceFromParts,
+                                vec![p_id, jsast::member(rp_id, META)],
                             )),
                         ],
                     ),
@@ -617,17 +616,19 @@ impl<'a> JsCx<'a> {
                 jsast::call(
                     jsast::arrow(
                         vec!["$rp".to_owned()],
-                        ptr::fat_slice(
-                            jsast::member(rp_id.clone(), PTR),
-                            jsast::num(0),
-                            jsast::member(rp_id, META),
+                        shim_call(
+                            ShimHelper::SliceFromParts,
+                            vec![
+                                jsast::member(rp_id.clone(), PTR),
+                                jsast::member(rp_id, META),
+                            ],
                         ),
                     ),
                     vec![raw_ptr],
                 )
             }
         } else {
-            ptr::fat_slice(record, jsast::num(0), tail)
+            shim_call(ShimHelper::SliceFromParts, vec![record, tail])
         };
         (
             JsPlace::Deref(zst_slice),
@@ -842,7 +843,9 @@ mod tests {
             id: t_dyn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(principal),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz8),
@@ -986,8 +989,24 @@ mod tests {
         // 1. Positive (`AlwaysIndirectObject`): all live implementors are indirect non-ZST objects
         //    (`Closure` + `Struct`) -> emits `r.value` directly with ZERO inner ternary or `$b`/`$p` checks!
         let mut vt_indirect: VtableIndex = BTreeMap::new();
-        vt_indirect.insert((t_clos, Some(principal)), "vt_clos".to_owned());
-        vt_indirect.insert((t_struct, Some(principal)), "vt_struct".to_owned());
+        vt_indirect.insert(
+            (
+                t_clos,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
+            ),
+            "vt_clos".to_owned(),
+        );
+        vt_indirect.insert(
+            (
+                t_struct,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
+            ),
+            "vt_struct".to_owned(),
+        );
         let js_indirect = lower_with_vtables(&vt_indirect);
         assert!(
             js_indirect.contains(".value")
@@ -999,7 +1018,15 @@ mod tests {
         // 2. Positive (`NonSlotOrPrimitive`): mixed `Closure` + ZST `()` -> keeps `null`/`object`
         //    check but elides `.$b`/`$o`/`$p`/`$m` prototype-chain checks!
         let mut vt_mixed = vt_indirect.clone();
-        vt_mixed.insert((t_unit, Some(principal)), "vt_unit".to_owned());
+        vt_mixed.insert(
+            (
+                t_unit,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
+            ),
+            "vt_unit".to_owned(),
+        );
         let js_mixed = lower_with_vtables(&vt_mixed);
         assert!(
             js_mixed.contains("$o: \"value\"")
@@ -1018,7 +1045,15 @@ mod tests {
 
         // 4. Negative fail-closed (`Unknown` — `&Struct` pointer implementor): keeps full 6-branch check!
         let mut vt_ptr = vt_indirect;
-        vt_ptr.insert((t_ref_struct, Some(principal)), "vt_ref".to_owned());
+        vt_ptr.insert(
+            (
+                t_ref_struct,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
+            ),
+            "vt_ref".to_owned(),
+        );
         let js_ptr = lower_with_vtables(&vt_ptr);
         assert!(
             js_ptr.contains(".$b !== undefined") && js_ptr.contains(".$p !== undefined"),

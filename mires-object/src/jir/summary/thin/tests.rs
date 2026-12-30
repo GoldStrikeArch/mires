@@ -152,7 +152,7 @@ fn test_interns() -> Interns {
     let mut dyn_desc = base_desc(
         DYN_TRAIT,
         TypeKind::Dynamic {
-            principal: Some(TRAIT_DEF),
+            principal: Some(crate::jir::semantic::TraitRefKey::non_generic(TRAIT_DEF)),
             auto: Vec::new(),
         },
         0,
@@ -836,7 +836,7 @@ fn vtable_and_static_summaries() {
     let vt_body = Body::Vtable(VtableBody {
         item: item(10),
         concrete: STRUCT_TY,
-        trait_ref: Some(TRAIT_DEF),
+        trait_ref: Some(crate::jir::semantic::TraitRefKey::non_generic(TRAIT_DEF)),
         drop_in_place: None,
         size: 4,
         align: NonZeroU64::new(4).expect("non-zero"),
@@ -857,7 +857,7 @@ fn vtable_and_static_summaries() {
         vt_thin.as_vtable(),
         Some(&ThinVtableFact {
             concrete: STRUCT_TY,
-            trait_ref: Some(TRAIT_DEF),
+            trait_ref: Some(crate::jir::semantic::TraitRefKey::non_generic(TRAIT_DEF)),
             methods: vec![Some(JsName::new("impl_a$h1".to_owned())), None, None],
         })
     );

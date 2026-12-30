@@ -114,7 +114,7 @@ fn build_interns() -> Interns {
 
     let mut dynamic = scalar(5, TypeKind::Opaque, 0);
     dynamic.kind = TypeKind::Dynamic {
-        principal: Some(def(20)),
+        principal: Some(TraitRefKey::non_generic(def(20))),
         auto: Vec::new(),
     };
     dynamic.layout = LayoutFacts::unsized_layout(0, NonZeroU64::MIN);
@@ -1286,10 +1286,13 @@ fn vtables_static_paths_and_calls_roundtrip() {
     let vtable = Body::Vtable(VtableBody {
         item: mk_item(20),
         concrete: I32,
-        trait_ref: Some(DefinitionId {
-            crate_id: 2,
-            local_hash: 21,
-        }),
+        trait_ref: Some(TraitRefKey::new(
+            DefinitionId {
+                crate_id: 2,
+                local_hash: 21,
+            },
+            0xdead_beef,
+        )),
         drop_in_place: Some(drop_ref),
         size: 4,
         align: NonZeroU64::new(4).unwrap(),

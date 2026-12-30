@@ -287,7 +287,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
             self.vtables_set
-                .insert((vt.concrete, vt.trait_ref, name.clone()));
+                .insert((vt.concrete, vt.trait_def(), name.clone()));
         } else if let Some(vt) = item
             .jir
             .summary()
@@ -295,7 +295,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             .and_then(mires_object::jir::summary::ThinSummary::as_vtable)
         {
             self.vtables_set
-                .insert((vt.concrete, vt.trait_ref, name.clone()));
+                .insert((vt.concrete, vt.trait_def(), name.clone()));
         }
     }
 
@@ -1695,14 +1695,14 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
             }
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
-            vtables_set.insert((vt.concrete, vt.trait_ref, name.clone()));
+            vtables_set.insert((vt.concrete, vt.trait_def(), name.clone()));
         } else if let Some(vt) = item
             .jir
             .summary()
             .and_then(|s| s.thin())
             .and_then(mires_object::jir::summary::ThinSummary::as_vtable)
         {
-            vtables_set.insert((vt.concrete, vt.trait_ref, name.clone()));
+            vtables_set.insert((vt.concrete, vt.trait_def(), name.clone()));
         }
     }
 
@@ -2175,7 +2175,8 @@ fn extract_jir_edges_and_refs(
     let ty_table = &interns.types;
     let reached = reachable_blocks(func, ty_table);
     let mut bv_refs: BTreeSet<&str> = BTreeSet::new();
-    let mut unsize_queries: BTreeSet<(TypeId, Option<DefinitionId>)> = BTreeSet::new();
+    let mut unsize_queries: BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)> =
+        BTreeSet::new();
     let mut heap_edges: BTreeSet<(&str, HeapCalleeGuard)> = BTreeSet::new();
     let mut rc_edges_set: BTreeSet<(&str, PartRcHookTarget, Vec<TypeId>)> = BTreeSet::new();
     let mut always_callees: BTreeSet<&str> = BTreeSet::new();
@@ -2398,8 +2399,12 @@ fn extract_jir_edges_and_refs(
         .into_iter()
         .map(|s| str_pool.intern_str(s))
         .collect();
-    let unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)> =
-        unsize_queries.into_iter().collect();
+    let unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)> = unsize_queries
+        .into_iter()
+        .map(|(ty, key)| (ty, key.map(mires_object::jir::semantic::TraitRefKey::def)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     ExtractedJirEdges {
         bv_direct_refs,
@@ -2583,11 +2588,11 @@ fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesO
             unboxed_box_types.insert(desc.id);
         }
         if let TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
         } = &desc.kind
         {
-            dyn_principals.insert(*def);
+            dyn_principals.insert(key.def);
             dyn_tys.insert(peeled);
         }
     }

@@ -7,9 +7,7 @@ use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RBlockId, RCallee, RTerm, ValueId};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{
-    BinaryOp, Body, CastKind, ConstTree, DefinitionId, DropGlue, UnaryOp,
-};
+use mires_object::jir::semantic::{BinaryOp, Body, CastKind, ConstTree, DropGlue, UnaryOp};
 use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::reach::{self, ReachPolicy};
@@ -40,7 +38,7 @@ fn collect_const_refs<'a>(c: &ConstTree, interns: &'a Interns, out: &mut BTreeSe
 /// Builds `(concrete, principal) -> &JsName` for every [`Body::Vtable`] item in `table`.
 pub(crate) fn build_vtable_ref_map(
     table: &BTreeMap<JsName, LinkItem>,
-) -> BTreeMap<(TypeId, Option<DefinitionId>), &JsName> {
+) -> BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &JsName> {
     let mut map = BTreeMap::new();
     for (name, item) in table {
         if let Some(vtable) = item.jir.body().and_then(Body::as_vtable) {
@@ -61,7 +59,7 @@ pub(crate) fn collect_unsize_vtables_with<'a, F>(
     out: &mut BTreeSet<&'a str>,
     depth: u32,
 ) where
-    F: FnMut(TypeId, Option<DefinitionId>) -> Option<&'a str>,
+    F: FnMut(TypeId, Option<mires_object::jir::semantic::TraitRefKey>) -> Option<&'a str>,
 {
     if depth >= 8 || src_ty == dst_ty {
         return;
@@ -148,7 +146,8 @@ pub(super) struct ByteViewReachPolicy<'a, F> {
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
     pub(super) funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     pub(super) native_bodies: &'a BTreeMap<JsName, NativeBody>,
-    pub(super) vtables: BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+    pub(super) vtables:
+        BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>,
 }
 
 impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'_, F> {

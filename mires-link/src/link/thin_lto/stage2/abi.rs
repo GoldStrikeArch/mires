@@ -863,10 +863,11 @@ fn hash_type_local_fields(
         TypeKind::Dynamic { principal, auto } => {
             hasher.write(&[16]);
             match principal {
-                Some(def) => {
+                Some(key) => {
                     hasher.write(&[1]);
-                    hasher.write(&def.crate_id.to_le_bytes());
-                    hasher.write(&def.local_hash.to_le_bytes());
+                    hasher.write(&key.def.crate_id.to_le_bytes());
+                    hasher.write(&key.def.local_hash.to_le_bytes());
+                    hasher.write(&key.args_hash.to_le_bytes());
                 }
                 None => hasher.write(&[0]),
             }

@@ -74,7 +74,7 @@ pub struct StaticBody {
 pub struct VtableBody {
     pub item: ItemId,
     pub concrete: TypeId,
-    pub trait_ref: Option<DefinitionId>,
+    pub trait_ref: Option<super::TraitRefKey>,
     /// Slot 0: the drop glue of the concrete type, or `None` (`null`) when it needs none or its
     /// glue is empty (empty glue is not emitted as an item, so naming it would dangle).
     pub drop_in_place: Option<DirectItemRef>,
@@ -90,6 +90,15 @@ pub struct VtableBody {
 impl VtableBody {
     /// Number of fixed header slots preceding [`Self::methods`] (`drop_in_place`, `size`, `align`).
     pub const HEADER_SLOTS: u32 = 3;
+
+    /// Returns the principal trait's [`DefinitionId`], if any.
+    #[must_use]
+    pub const fn trait_def(&self) -> Option<DefinitionId> {
+        match self.trait_ref {
+            Some(key) => Some(key.def),
+            None => None,
+        }
+    }
 
     /// Returns the trailing slot entry at absolute vtable slot `slot` (`slot >= 3`).
     #[must_use]

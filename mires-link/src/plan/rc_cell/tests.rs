@@ -1528,7 +1528,9 @@ fn run_rwlock_scenario(case: RwLockCase) -> ReprOutcome {
     interns.types.insert(mk_desc(
         20,
         TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: vec![],
         },
         0,
@@ -2020,7 +2022,9 @@ fn run_rwlock_scenario(case: RwLockCase) -> ReprOutcome {
             Body::Vtable(VtableBody {
                 item: mk_item_id(109),
                 concrete: i32_ty,
-                trait_ref: Some(trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 drop_in_place: None,
                 size: 4,
                 align: std::num::NonZeroU64::new(4).unwrap(),
@@ -6727,10 +6731,12 @@ fn box_array_to_slice_and_outer_smart_ptr_dyn_coercions() {
         interns.types.insert(mk_desc(
             30,
             TypeKind::Dynamic {
-                principal: Some(DefinitionId {
-                    crate_id: 9,
-                    local_hash: 30,
-                }),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: 9,
+                        local_hash: 30,
+                    },
+                )),
                 auto: vec![],
             },
             0,
@@ -13413,7 +13419,9 @@ fn cha_closed_rcfree_rc_dyn_trait_positive_and_fail_closed() {
         interns.types.insert(mk_unsized_desc(
             6,
             TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: Vec::new(),
             },
             DropKind::None,
@@ -18038,7 +18046,9 @@ fn rc_as_ptr_identity_only_and_per_monomorphized_dyn_rcfree() {
             id: tid,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(def_fn),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    def_fn,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -20214,7 +20224,7 @@ fn rc_slice_of_rc_dyn_and_layout_item_as_ptr_drop_free() {
         let mut d = mk_unsized_desc(
             id,
             TypeKind::Dynamic {
-                principal,
+                principal: principal.map(mires_object::jir::semantic::TraitRefKey::non_generic),
                 auto: vec![],
             },
             DropKind::Own,
@@ -21796,7 +21806,9 @@ fn authenticated_dyn_any_downcast_preserves_rc_and_refcell_and_fails_closed() {
             id: dyn_any_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(any_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    any_def,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -22191,7 +22203,9 @@ fn authenticated_dyn_any_downcast_preserves_rc_and_refcell_and_fails_closed() {
                 Body::Vtable(VtableBody {
                     item: vt_id,
                     concrete: props_ty,
-                    trait_ref: Some(any_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        any_def,
+                    )),
                     drop_in_place: None,
                     size: 16,
                     align: std::num::NonZeroU64::new(8).unwrap(),
@@ -22951,7 +22965,9 @@ fn local_noop_drop_dyn_commits_rc_containing_fat_rc_slice_dyn_and_fails_closed()
             id: dyn_constraint,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -22967,7 +22983,9 @@ fn local_noop_drop_dyn_commits_rc_containing_fat_rc_slice_dyn_and_fails_closed()
             id: dyn_sub,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(sub_trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    sub_trait_def,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -23191,7 +23209,7 @@ fn local_noop_drop_dyn_commits_rc_containing_fat_rc_slice_dyn_and_fails_closed()
                     Body::Vtable(VtableBody {
                         item: vid,
                         concrete,
-                        trait_ref: Some(tr),
+                        trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(tr)),
                         drop_in_place: drop_fn,
                         size: 4,
                         align: std::num::NonZeroU64::new(4).unwrap(),
@@ -25224,7 +25242,9 @@ fn task1_opaque_to_from_js_preserves_local_noop_drop_dyn_and_raw_fails_closed() 
             id: dyn_constraint,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -25368,7 +25388,9 @@ fn task1_opaque_to_from_js_preserves_local_noop_drop_dyn_and_raw_fails_closed() 
                 Body::Vtable(VtableBody {
                     item: mk_item_id(109),
                     concrete: conc_ty,
-                    trait_ref: Some(trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_def,
+                    )),
                     drop_in_place: None,
                     size: 4,
                     align: std::num::NonZeroU64::new(4).unwrap(),
@@ -25949,7 +25971,9 @@ fn task2b_coinductive_per_dyn_ty_noop_drop_commits_clean_rc_dyn_and_fails_closed
                 id: tid,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(fn_trait_def),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        fn_trait_def,
+                    )),
                     auto: vec![],
                 },
                 layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -26203,7 +26227,9 @@ fn task2b_coinductive_per_dyn_ty_noop_drop_commits_clean_rc_dyn_and_fails_closed
                         Body::Vtable(VtableBody {
                             item: mk_item_id(hash),
                             concrete,
-                            trait_ref: Some(fn_trait_def),
+                            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                                fn_trait_def,
+                            )),
                             drop_in_place: Some(drop_ref),
                             size: 4,
                             align: std::num::NonZeroU64::new(4).unwrap(),
@@ -26541,7 +26567,9 @@ fn task3_refcell_guard_ref_option_dyn_drop_and_const_indirect_callee_positive_an
             id: dyn_task,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(task_trait),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    task_trait,
+                )),
                 auto: vec![],
             },
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
@@ -26952,7 +26980,9 @@ fn task3_refcell_guard_ref_option_dyn_drop_and_const_indirect_callee_positive_an
                 Body::Vtable(VtableBody {
                     item: mk_item_id(150),
                     concrete: task_impl,
-                    trait_ref: Some(task_trait),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        task_trait,
+                    )),
                     drop_in_place: Some(d_task_drop),
                     size: 4,
                     align: std::num::NonZeroU64::new(4).unwrap(),
@@ -27335,7 +27365,9 @@ fn wave7b_task1_refcount_unobserved_inner_rc_slice_dyn_commits_and_fails_closed(
         interns.types.insert(mk_desc(
             12,
             TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: vec![],
             },
             0,
@@ -27935,7 +27967,9 @@ fn wave7b_task1_refcount_unobserved_inner_rc_slice_dyn_commits_and_fails_closed(
                     Body::Vtable(VtableBody {
                         item: vid,
                         concrete,
-                        trait_ref: Some(trait_def),
+                        trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                            trait_def,
+                        )),
                         drop_in_place: dg,
                         size: 4,
                         align: std::num::NonZeroU64::new(4).unwrap(),
@@ -30942,7 +30976,9 @@ fn wave8_harmless_dyn_casts_alignment_dangling_repr_c_prefix_and_untyped_import_
         interns.types.insert(mk_unsized_desc(
             11,
             TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: vec![],
             },
             DropKind::Own,
@@ -31332,7 +31368,9 @@ fn wave8_harmless_dyn_casts_alignment_dangling_repr_c_prefix_and_untyped_import_
                 Body::Vtable(VtableBody {
                     item: mk_item_id(150),
                     concrete: concrete_clean,
-                    trait_ref: Some(trait_def),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_def,
+                    )),
                     drop_in_place: None,
                     size: 4,
                     align: std::num::NonZeroU64::new(4).unwrap(),
@@ -37540,7 +37578,9 @@ fn wave2a_rcfree_prunes_unreachable_weak_drop_and_constant_zero_weak_count_and_f
         let mut dyn_desc = mk_desc(
             5,
             TypeKind::Dynamic {
-                principal: Some(trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 auto: vec![],
             },
             0,

@@ -4530,10 +4530,12 @@ mod tests {
                 id: dyn_ty,
                 name: None,
                 kind: TypeKind::Dynamic {
-                    principal: Some(DefinitionId {
-                        crate_id: APP_CRATE,
-                        local_hash: 15,
-                    }),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        DefinitionId {
+                            crate_id: APP_CRATE,
+                            local_hash: 15,
+                        },
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, nz(4)),
@@ -5555,10 +5557,12 @@ mod tests {
             id: dyn_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(DefinitionId {
-                    crate_id: APP_CRATE,
-                    local_hash: 77,
-                }),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: APP_CRATE,
+                        local_hash: 77,
+                    },
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts {
@@ -6246,10 +6250,12 @@ mod tests {
             id: dyn_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(DefinitionId {
-                    crate_id: APP_CRATE,
-                    local_hash: 4,
-                }),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: APP_CRATE,
+                        local_hash: 4,
+                    },
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz(1)),

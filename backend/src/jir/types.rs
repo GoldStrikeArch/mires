@@ -21,7 +21,7 @@ use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::decline::EncodeDecline;
 use mires_object::jir::interns::{Interns, SigId, StrId};
-use mires_object::jir::semantic::{DefinitionId, DirectItemRef};
+use mires_object::jir::semantic::{DefinitionId, DirectItemRef, TraitRefKey};
 use mires_object::jir::types::{
     AdtKind, CoroutineDesc, DropKind, EnumTagLayout, ExportFieldDefault, ExportFieldPolicy,
     ExportSchema, FieldDescriptor, FieldIdx as JirFieldIdx, FieldKey, FloatWidth, IntFacts,
@@ -495,9 +495,10 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 TypeKind::FnPtr { sig }
             }
             ty::Dynamic(predicates, _) => TypeKind::Dynamic {
-                principal: predicates
-                    .principal_def_id()
-                    .map(|principal| definition_id(tcx, principal)),
+                principal: predicates.principal().map(|principal| {
+                    let erased = tcx.instantiate_bound_regions_with_erased(principal);
+                    trait_ref_key(tcx, erased)
+                }),
                 auto: predicates
                     .auto_traits()
                     .map(|auto| definition_id(tcx, auto))
@@ -1151,6 +1152,57 @@ pub(crate) fn definition_id(tcx: TyCtxt<'_>, definition: DefId) -> DefinitionId 
         crate_id: hash.stable_crate_id().as_u64(),
         local_hash: hash.local_hash().as_u64(),
     }
+}
+
+/// Computes the stable [`TraitRefKey`] for a region-erased existential principal trait reference.
+///
+/// Non-generic traits (or traits whose only generic parameters are lifetimes) hash to `args_hash = 0`.
+/// Generic traits hash their normalized, region-erased type and const arguments so multiple
+/// instantiations of one trait on the same concrete type (`impl Tag<u8> for X` and
+/// `impl Tag<u16> for X`, or `String: AsRef<str>` and `String: AsRef<[u8]>`) get distinct keys.
+pub(crate) fn trait_ref_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_ref: ty::ExistentialTraitRef<'tcx>,
+) -> TraitRefKey {
+    let normalized =
+        tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(trait_ref));
+    let def = definition_id(tcx, normalized.def_id);
+    let has_non_region_args = normalized
+        .args
+        .iter()
+        .any(|arg| !matches!(arg.kind(), ty::GenericArgKind::Lifetime(_)));
+    let args_hash = if !has_non_region_args {
+        0
+    } else {
+        let mut hasher = mires_object::jir::hash::Hasher128::new();
+        hasher.write(b"mires.trait_ref.args.v1\0");
+        for arg in normalized.args.iter() {
+            match arg.kind() {
+                ty::GenericArgKind::Lifetime(_) => {
+                    hasher.write(&[0]);
+                }
+                ty::GenericArgKind::Type(t) => {
+                    hasher.write(&[1]);
+                    hasher.write(&tcx.type_id_hash(t).as_u128().to_le_bytes());
+                }
+                ty::GenericArgKind::Const(c) => {
+                    hasher.write(&[2]);
+                    if let Some(n) = c.try_to_target_usize(tcx) {
+                        hasher.write(&[1]);
+                        hasher.write(&n.to_le_bytes());
+                    } else {
+                        let s = rustc_middle::ty::print::with_no_trimmed_paths!(format!("{c}"));
+                        hasher.write(&[2]);
+                        hasher.write(&(s.len() as u64).to_le_bytes());
+                        hasher.write(s.as_bytes());
+                    }
+                }
+            }
+        }
+        let digest = hasher.finish();
+        (u128::from(digest.hi) << 64) | u128::from(digest.lo)
+    };
+    TraitRefKey::new(def, args_hash)
 }
 
 /// The name of a type for a decline message, spelled with untrimmed paths.

@@ -2088,7 +2088,9 @@ mod tests {
             32,
             ThinSummaryKind::Vtable(ThinVtableFact {
                 concrete: TypeId(42),
-                trait_ref: Some(trait_def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def,
+                )),
                 methods: vec![
                     Some(JsName::new("buf_extend".to_owned())),
                     Some(JsName::new("buf_huge".to_owned())),

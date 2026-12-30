@@ -1971,7 +1971,9 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
     fb.interns.types.insert(make_desc(
         70,
         TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: Vec::new(),
         },
         None,
@@ -2143,7 +2145,9 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
             instantiation: 1,
         },
         concrete: fb.user_struct_ty,
-        trait_ref: Some(trait_def),
+        trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+            trait_def,
+        )),
         drop_in_place: None,
         size: 8,
         align: std::num::NonZeroU64::new(8).unwrap(),
@@ -2189,7 +2193,12 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
 
     let mut vtables = crate::lower::js::unsize::VtableIndex::new();
     vtables.insert(
-        (fb.user_struct_ty, Some(trait_def)),
+        (
+            fb.user_struct_ty,
+            Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
+        ),
         vtable_name.as_str().to_owned(),
     );
 

@@ -2012,7 +2012,11 @@ fn emit_cast(
                         (value::kind(table, *src_pt), value::kind(table, *dst_pt))
                     {
                         let v = emit_operand(em, indent, operand)?;
-                        return Some(format_fat_slice(v, 0, length));
+                        if *length == 0 {
+                            let uws = em.rt(ShimHelper::UnwindowSlice);
+                            return Some(format!("{uws}({v}, 0)"));
+                        }
+                        return Some(format_fat_slice(v, 0, *length));
                     }
                     None
                 }

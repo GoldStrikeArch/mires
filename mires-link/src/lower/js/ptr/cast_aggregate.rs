@@ -5911,7 +5911,8 @@ mod tests {
                 let mut d = mk_test_type_desc(
                     id,
                     TypeKind::Dynamic {
-                        principal,
+                        principal: principal
+                            .map(mires_object::jir::semantic::TraitRefKey::non_generic),
                         auto: vec![],
                     },
                     0,

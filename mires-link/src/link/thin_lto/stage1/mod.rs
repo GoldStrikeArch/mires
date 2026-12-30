@@ -374,7 +374,7 @@ pub(crate) struct ThinLtoPlan {
     /// Live CHA / SSA-PIC vtable targets per principal trait (empty if summary facts are missing).
     pub(crate) cha_targets: BTreeMap<DefinitionId, ChaTargets>,
     /// `(concrete_ty, principal_trait) -> vtable JsName` built directly from S2 `ThinVtableFact`.
-    pub(crate) vtables_from_summary: BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
+    pub(crate) vtables_from_summary: BTreeMap<(TypeId, Option<crate::jir::TraitRefKey>), JsName>,
     /// `dropped_ty -> drop_glue JsName` built directly from S2 `ThinSummary::drop_glue_ty`.
     pub(crate) drop_glue_from_summary: BTreeMap<TypeId, JsName>,
     /// Callees with exactly one live caller across the whole program (`callee -> sole_caller`).

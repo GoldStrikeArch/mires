@@ -366,7 +366,7 @@ impl FieldEffects {
                                     TypeKind::Dynamic {
                                         principal: Some(tr),
                                         ..
-                                    } => Some(*tr),
+                                    } => Some(tr.def),
                                     _ => None,
                                 })
                         else {
@@ -1109,7 +1109,7 @@ impl VtableIndex {
                     }
                 }
             }
-            let Some(trait_def) = vtable.trait_ref else {
+            let Some(trait_def) = vtable.trait_def() else {
                 continue;
             };
             for (slot, entry) in vtable.enumerated_methods() {
@@ -1972,7 +1972,7 @@ fn scan_call_for_fn_effects(
                 Some(TypeKind::Dynamic {
                     principal: Some(tr),
                     ..
-                }) => *tr,
+                }) => tr.def,
                 _ => {
                     *summary = FnEffectSummary::default();
                     return;
@@ -5153,7 +5153,9 @@ mod tests {
         table.insert(make_desc(
             dyn_trait_ty(),
             TypeKind::Dynamic {
-                principal: Some(trait_def()),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    trait_def(),
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -5511,7 +5513,9 @@ mod tests {
         let vtable_body = Body::Vtable(VtableBody {
             item: test_item_id(13),
             concrete: inner_ty(),
-            trait_ref: Some(trait_def()),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def(),
+            )),
             drop_in_place: None,
             size: 16,
             align: NonZeroU64::new(4).unwrap(),
@@ -5720,7 +5724,9 @@ mod tests {
         let vt_getter = Body::Vtable(VtableBody {
             item: test_item_id(34),
             concrete: inner_ty(),
-            trait_ref: Some(trait_def()),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def(),
+            )),
             drop_in_place: None,
             size: 16,
             align: NonZeroU64::new(4).unwrap(),
@@ -5738,7 +5744,9 @@ mod tests {
         let vt_effect = Body::Vtable(VtableBody {
             item: test_item_id(35),
             concrete: inner_ty(),
-            trait_ref: Some(trait_def()),
+            trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def(),
+            )),
             drop_in_place: None,
             size: 16,
             align: NonZeroU64::new(4).unwrap(),

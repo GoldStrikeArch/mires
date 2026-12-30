@@ -985,10 +985,10 @@ impl<'a> ThinScan<'a> {
             };
             match &desc.kind {
                 TypeKind::Dynamic {
-                    principal: Some(def),
+                    principal: Some(key),
                     ..
                 } => {
-                    self.dyn_disqualified.insert(*def);
+                    self.dyn_disqualified.insert(key.def);
                 }
                 TypeKind::Tuple(elems) => {
                     for &elem in elems.iter().rev() {
@@ -2588,7 +2588,7 @@ fn unsized_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<DefinitionId> 
         let peeled = types.peeled(cur);
         let desc = types.get(peeled)?;
         match &desc.kind {
-            TypeKind::Dynamic { principal, .. } => return *principal,
+            TypeKind::Dynamic { principal, .. } => return principal.map(|key| key.def),
             TypeKind::Adt {
                 kind: AdtKind::Struct { fields, .. },
                 ..

@@ -1823,7 +1823,7 @@ fn enqueue_skipped_native_rc_drop_glues(
 fn extract_direct_func_reach<'a>(
     func: &Func,
     interns: &'a Interns,
-    vtable_map: &BTreeMap<(TypeId, Option<DefinitionId>), &'a JsName>,
+    vtable_map: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>,
 ) -> (BTreeSet<&'a str>, Vec<&'a str>) {
     let dead_fallbacks = collect_dead_inline_intrinsic_fallbacks(func, interns);
     let mut targets: Vec<&'a str> = Vec::new();
@@ -1954,7 +1954,7 @@ pub(super) fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
-    vtable_map: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
+    vtable_map: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &JsName>,
     cx: &ReprCx<'_>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     maps: &BTreeMap<TypeId, MapPlanEntry>,
@@ -4672,7 +4672,8 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     };
     let mut audit = TypeAudit::default();
     let mut memo = AuditTypeMemo::default();
-    let mut audited_vtables: BTreeSet<(TypeId, Option<DefinitionId>)> = BTreeSet::new();
+    let mut audited_vtables: BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)> =
+        BTreeSet::new();
     let mut audited_vtable_names: BTreeSet<JsName> = BTreeSet::new();
     let mut virtual_audit = VirtualTraitAudit::default();
 
@@ -4691,7 +4692,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                 if let Some(mires_object::jir::summary::ThinSummaryKind::Vtable(tv)) =
                     item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
                 {
-                    if let Some(trait_def) = tv.trait_ref {
+                    if let Some(trait_def) = tv.trait_def() {
                         virtual_audit.unaudited_traits.insert(trait_def);
                         virtual_audit.opaque_unaudited_traits.insert(trait_def);
                     } else {
@@ -4709,7 +4710,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                 audited_vtable_names.insert(name.clone());
                 audited_vtables.insert((vtable.concrete, vtable.trait_ref));
                 audited_vtables.insert((interns.types.peeled(vtable.concrete), vtable.trait_ref));
-                if let Some(trait_def) = vtable.trait_ref {
+                if let Some(trait_def) = vtable.trait_def() {
                     virtual_audit.record_vtable(trait_def, vtable, interns, table, true);
                 }
                 for method in &vtable.methods {
@@ -4857,7 +4858,7 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                         }
                     }
                 }
-            } else if let Some(trait_def) = vtable.trait_ref {
+            } else if let Some(trait_def) = vtable.trait_def() {
                 virtual_audit.record_vtable(trait_def, vtable, interns, table, false);
             }
         }
@@ -5102,10 +5103,11 @@ pub(super) fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                 for &(ty, def) in &audited_vtables {
                     h.write(&ty.0.to_le_bytes());
                     match def {
-                        Some(df) => {
+                        Some(key) => {
                             h.write(&[1]);
-                            h.write(&df.crate_id.to_le_bytes());
-                            h.write(&df.local_hash.to_le_bytes());
+                            h.write(&key.def.crate_id.to_le_bytes());
+                            h.write(&key.def.local_hash.to_le_bytes());
+                            h.write(&key.args_hash.to_le_bytes());
                         }
                         None => h.write(&[0]),
                     }
@@ -10015,7 +10017,7 @@ fn is_non_iter_ptr(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct OuterDynCoercion {
     from_pointee: TypeId,
-    to_principal: Option<DefinitionId>,
+    to_principal: Option<mires_object::jir::semantic::TraitRefKey>,
 }
 
 fn classify_outer_dyn_coercion(
@@ -10079,13 +10081,13 @@ fn is_audited_dyn_coercion(
     types: &TypeTable,
     from: TypeId,
     to: TypeId,
-    audited_vtables: &BTreeSet<(TypeId, Option<DefinitionId>)>,
+    audited_vtables: &BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)>,
 ) -> bool {
     fn go(
         types: &TypeTable,
         from: TypeId,
         to: TypeId,
-        audited_vtables: &BTreeSet<(TypeId, Option<DefinitionId>)>,
+        audited_vtables: &BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)>,
         depth: u8,
     ) -> bool {
         if depth >= 8 || from == to {
@@ -14187,7 +14189,8 @@ pub(super) struct SharedFuncAudit<'a> {
     pub(super) excluded_replaced_bodies: &'a BTreeMap<JsName, NativeBody>,
     pub(super) active_maps: &'a BTreeSet<TypeId>,
     pub(super) active_iter_types: &'a BTreeMap<TypeId, BTreeSet<TypeId>>,
-    pub(super) audited_vtables: &'a BTreeSet<(TypeId, Option<DefinitionId>)>,
+    pub(super) audited_vtables:
+        &'a BTreeSet<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)>,
     pub(super) virtual_audit: &'a VirtualTraitAudit,
     pub(super) fn_ptr_audit: &'a FnPtrAudit,
     pub(super) forwarding_shims: &'a ForwardingShimIndex,
@@ -17337,7 +17340,9 @@ fn virtual_receiver_principal(types: &TypeTable, ty: TypeId) -> Option<Definitio
     for _ in 0..4 {
         let desc = types.get(cur)?;
         match &desc.kind {
-            TypeKind::Dynamic { principal, .. } => return *principal,
+            TypeKind::Dynamic { principal, .. } => {
+                return principal.map(mires_object::jir::semantic::TraitRefKey::def)
+            }
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 cur = types.peeled(*pointee);
             }

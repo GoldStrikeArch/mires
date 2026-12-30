@@ -791,7 +791,7 @@ pub(crate) fn build_vtable_pic_index(
         ) else {
             continue;
         };
-        let Some(principal) = vtable.trait_ref else {
+        let Some(principal) = vtable.trait_def() else {
             continue;
         };
         if disqualified.contains(&principal) {

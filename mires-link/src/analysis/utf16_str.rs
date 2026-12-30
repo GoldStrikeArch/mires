@@ -7972,7 +7972,7 @@ struct Utf16StrPlanner<'a, F> {
     heap: &'a HeapPlan,
     fat_str: bool,
     opts: &'a Opts,
-    vtable_map: BTreeMap<(TypeId, Option<mires_object::jir::semantic::DefinitionId>), &'a JsName>,
+    vtable_map: BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &'a JsName>,
     item_id_to_name: BTreeMap<ItemId, JsName>,
     drop_glue_by_ty: BTreeMap<TypeId, JsName>,
     visited: BTreeSet<JsName>,

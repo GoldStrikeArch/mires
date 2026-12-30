@@ -43,6 +43,35 @@ pub struct DefinitionId {
     pub local_hash: u64,
 }
 
+/// Stable identity of an existential principal trait reference (`dyn Trait<Args>`), pairing the
+/// trait's [`DefinitionId`] with a 128-bit hash of its normalized, region-erased generic
+/// arguments (`0` when the trait has no non-region generic arguments).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct TraitRefKey {
+    pub def: DefinitionId,
+    pub args_hash: u128,
+}
+
+impl TraitRefKey {
+    /// Constructs a principal trait key with the given generic-argument hash.
+    #[inline]
+    pub const fn new(def: DefinitionId, args_hash: u128) -> Self {
+        Self { def, args_hash }
+    }
+
+    /// Constructs a principal trait key for a trait with no non-region generic arguments.
+    #[inline]
+    pub const fn non_generic(def: DefinitionId) -> Self {
+        Self { def, args_hash: 0 }
+    }
+
+    /// Returns the principal trait's [`DefinitionId`].
+    #[inline]
+    pub const fn def(self) -> DefinitionId {
+        self.def
+    }
+}
+
 /// An exact direct Rust item together with the JavaScript identifier emitted for it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct DirectItemRef {

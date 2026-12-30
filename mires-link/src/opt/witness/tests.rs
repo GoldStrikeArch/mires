@@ -1363,10 +1363,12 @@ fn vtable_pic_guard_witness_accepts_valid_entries_and_rejects_corrupted_targets(
                     instantiation: 0,
                 },
                 concrete: I32,
-                trait_ref: Some(DefinitionId {
-                    crate_id: 2,
-                    local_hash: 99,
-                }),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: 2,
+                        local_hash: 99,
+                    },
+                )),
                 drop_in_place,
                 size: 4,
                 align: std::num::NonZeroU64::new(4).expect("non-zero"),

@@ -19502,10 +19502,12 @@ fn unboxed_box_droppable_recursive_ast_and_real_box_new_fail_closed() {
         id: dyn_ty,
         name: None,
         kind: TypeKind::Dynamic {
-            principal: Some(DefinitionId {
-                crate_id: 7,
-                local_hash: 88,
-            }),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                DefinitionId {
+                    crate_id: 7,
+                    local_hash: 88,
+                },
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, nz1),
@@ -24934,10 +24936,12 @@ fn build_native_rc_fixture() -> NativeRcFixture {
     interns.types.insert(mk_unsized(
         dyn_ty,
         TypeKind::Dynamic {
-            principal: Some(DefinitionId {
-                crate_id: user_crate,
-                local_hash: 500,
-            }),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                DefinitionId {
+                    crate_id: user_crate,
+                    local_hash: 500,
+                },
+            )),
             auto: Vec::new(),
         },
         1,

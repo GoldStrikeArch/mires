@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
-use mires_object::jir::semantic::DefinitionId;
+use mires_object::jir::semantic::{DefinitionId, TraitRefKey};
 use mires_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, RepresentationCandidate, TypeId, TypeKind,
     TypeTable, VariantIdx, WireEnumRepr,
@@ -42,9 +42,9 @@ const BYTES_PARAM: &str = "$b";
 const NICHE_PARAM: &str = "$n";
 
 /// Every vtable item of the program by the pair it is the vtable of: the concrete type and the
-/// principal trait (`None` for a `dyn Send`-shaped object, whose vtable is the three header
-/// entries only).
-pub type VtableIndex = BTreeMap<(TypeId, Option<DefinitionId>), String>;
+/// principal trait reference including its generic arguments (`None` for a `dyn Send`-shaped
+/// object, whose vtable is the three header entries only).
+pub type VtableIndex = BTreeMap<(TypeId, Option<TraitRefKey>), String>;
 
 /// The empty index, for a context with no driver behind it (the unit tests).
 pub static EMPTY_VTABLES: VtableIndex = BTreeMap::new();
@@ -503,7 +503,7 @@ impl JsCx<'_> {
     }
 
     /// The JavaScript name of the vtable of `concrete as dyn trait_ref` (`vtable.rs`).
-    pub fn vtable_name(&self, concrete: TypeId, trait_ref: Option<DefinitionId>) -> Res<String> {
+    pub fn vtable_name(&self, concrete: TypeId, trait_ref: Option<TraitRefKey>) -> Res<String> {
         // A vtable is keyed on the type it was built for, which is the *peeled* type only when
         // the pointee itself was peeled; both spellings are tried so a `repr(transparent)`
         // wrapper reaching here still finds its own vtable.
@@ -3451,7 +3451,9 @@ mod type_id_tests {
         let mut dyn_err = base_desc(
             DYN_ERR,
             TypeKind::Dynamic {
-                principal: Some(err_principal),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    err_principal,
+                )),
                 auto: Vec::new(),
             },
             0,
@@ -3463,7 +3465,9 @@ mod type_id_tests {
         let mut dyn_err_ss = base_desc(
             DYN_ERR_SEND_SYNC,
             TypeKind::Dynamic {
-                principal: Some(err_principal),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    err_principal,
+                )),
                 auto: vec![send_auto, sync_auto],
             },
             0,
@@ -5700,7 +5704,9 @@ mod type_id_tests {
             id: t_dyn_fn,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(fn_trait_def),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    fn_trait_def,
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts::unsized_layout(0, nz4),
@@ -5783,10 +5789,23 @@ mod type_id_tests {
         }
 
         let mut vtables = VtableIndex::new();
-        vtables.insert((t_zst_clos, Some(fn_trait_def)), "vt_zst_fn".to_owned());
+        vtables.insert(
+            (
+                t_zst_clos,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    fn_trait_def,
+                )),
+            ),
+            "vt_zst_fn".to_owned(),
+        );
         vtables.insert((t_zst_clos, None), "vt_zst_opaque".to_owned());
         vtables.insert(
-            (t_drop_zst_clos, Some(fn_trait_def)),
+            (
+                t_drop_zst_clos,
+                Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    fn_trait_def,
+                )),
+            ),
             "vt_drop_zst_fn".to_owned(),
         );
 
@@ -6055,6 +6074,149 @@ mod type_id_tests {
         assert!(
             !ptr_eq_rc.starts_with("$zf$h") && cx_ptr_eq.take_hoisted_consts().is_empty(),
             "Rc::ptr_eq on Rc<dyn Fn> must fail closed and not hoist, got: {ptr_eq_rc}"
+        );
+    }
+
+    #[test]
+    fn vtable_index_distinguishes_generic_trait_args_for_same_concrete_and_def() {
+        use super::VtableIndex;
+        use crate::item::JsName;
+        use crate::jir::summary::ItemSummary;
+        use crate::lower::js::JsCx;
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature, TraitRefKey};
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor,
+        };
+        use mires_object::jir::Interns;
+        use mires_object::opts::{Opts, Profile};
+        use std::collections::BTreeMap;
+
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let t_concrete = TypeId(0);
+        let t_dyn_u8 = TypeId(1);
+        let t_dyn_u16 = TypeId(2);
+        let trait_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 0x5555,
+        };
+        let key_u8 = TraitRefKey::new(trait_def, 0x1111_2222_3333_4444);
+        let key_u16 = TraitRefKey::new(trait_def, 0xaaaa_bbbb_cccc_dddd);
+        let key_u32 = TraitRefKey::new(trait_def, 0x9999_8888_7777_6666);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_concrete,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_concrete)
+            },
+        });
+        for (id, key) in [(t_dyn_u8, key_u8), (t_dyn_u16, key_u16)] {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Dynamic {
+                    principal: Some(key),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::unknown(false),
+                js: JsFacts::plain(id),
+            });
+        }
+
+        let mut vtables: VtableIndex = BTreeMap::new();
+        vtables.insert((t_concrete, Some(key_u8)), "$vt_tag_u8".to_owned());
+        vtables.insert((t_concrete, Some(key_u16)), "$vt_tag_u16".to_owned());
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_concrete,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let opts = Opts::for_profile(Profile::Dev);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::new("test".to_owned()), None);
+        let plans = crate::lower::WholeProgramPlans {
+            vtables: &vtables,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        assert_eq!(
+            cx.vtable_name(t_concrete, Some(key_u8)).unwrap(),
+            "$vt_tag_u8"
+        );
+        assert_eq!(
+            cx.vtable_name(t_concrete, Some(key_u16)).unwrap(),
+            "$vt_tag_u16"
+        );
+        assert!(
+            cx.vtable_name(t_concrete, Some(key_u32)).is_err(),
+            "different generic trait args must not collide with existing vtable entries"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(jsast::id("x"), t_concrete, t_dyn_u8, false)
+                    .unwrap()
+            ),
+            "{ $p: x, $m: $vt_tag_u8 }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(jsast::id("x"), t_concrete, t_dyn_u16, false)
+                    .unwrap()
+            ),
+            "{ $p: x, $m: $vt_tag_u16 }"
+        );
+        assert!(
+            cx.fatten(jsast::id("d"), t_dyn_u8, t_dyn_u16, false)
+                .is_err(),
+            "dyn Tag<u8> -> dyn Tag<u16> must not be treated as an identity dyn cast"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.fatten(jsast::id("d"), t_dyn_u8, t_dyn_u8, false)
+                    .unwrap()
+            ),
+            "d"
         );
     }
 }

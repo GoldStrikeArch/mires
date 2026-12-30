@@ -693,7 +693,7 @@ pub(crate) fn shared_dyn_unsize_target(
     else {
         return None;
     };
-    Some((*from_pt, table.peeled(*from_pt), *principal))
+    Some((*from_pt, table.peeled(*from_pt), principal.def))
 }
 
 /// True iff `ty` (after peeling transparent wrappers) is a trait-object reference

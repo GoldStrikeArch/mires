@@ -408,7 +408,7 @@ fn authenticate_core_any_principals(
         };
         if item.kind == ItemKind::Vtable {
             if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
-                if let Some(def) = vt.trait_ref {
+                if let Some(def) = vt.trait_def() {
                     if auth_core.contains(&def.crate_id) && vt.methods.len() == 1 {
                         if let VtableMethod::Method(target) = &vt.methods[0] {
                             if auth_core.contains(&target.item.definition.crate_id) {
@@ -444,10 +444,11 @@ fn authenticate_core_any_principals(
         if seen_name_tables.insert(TypeTableKey::new(&interns.types)) {
             for desc in interns.types.iter() {
                 if let TypeKind::Dynamic {
-                    principal: Some(def),
+                    principal: Some(key),
                     ..
                 } = desc.kind
                 {
+                    let def = key.def;
                     if auth_core.contains(&def.crate_id) {
                         if let Some(name) = desc.name.and_then(|s| interns.str(s)) {
                             if name == "dyn core::any::Any"
@@ -557,10 +558,10 @@ fn collect_dyn_principals_in_ty(
         }
         match &desc.kind {
             TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
             } => {
-                out.insert(*def);
+                out.insert(key.def);
             }
             TypeKind::Reference { pointee, .. }
             | TypeKind::RawPointer { pointee, .. }
@@ -770,7 +771,7 @@ fn collect_unique_any_vtables(
             continue;
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
-            if let Some(def) = vt.trait_ref.filter(|d| any_principals.contains(d)) {
+            if let Some(def) = vt.trait_def().filter(|d| any_principals.contains(d)) {
                 let str_ok = !cfg.may_split_fstr_vtables
                     || item
                         .jir
@@ -808,7 +809,7 @@ fn collect_unique_any_vtables(
         } else if let Some(ThinSummaryKind::Vtable(fact)) =
             item.jir.summary().and_then(|s| s.thin()).map(|t| &t.kind)
         {
-            if let Some(def) = fact.trait_ref.filter(|d| any_principals.contains(d)) {
+            if let Some(def) = fact.trait_def().filter(|d| any_principals.contains(d)) {
                 // When `fat_region` cannot run (`!may_split_fstr_vtables`), `ThinVtableFact`
                 // already carries exact `(concrete, trait_ref, methods)` so a single-method live
                 // `Any` vtable stays `Unique(name)` across ThinLTO partitions. When `fat_region`
@@ -979,7 +980,7 @@ fn match_dyn_any_type_id_call(
     else {
         return None;
     };
-    if !any_principals.contains(principal) {
+    if !any_principals.contains(&principal.def) {
         return None;
     }
     let fat_ok = func.values.get(fat).is_some_and(|def| {
@@ -996,7 +997,7 @@ fn match_dyn_any_type_id_call(
     });
     fat_ok.then_some(DynAnyTypeIdOrigin {
         fat,
-        principal: *principal,
+        principal: principal.def,
         call_result: result,
     })
 }
@@ -2792,7 +2793,9 @@ mod tests {
                 id: DYN_ANY_TY,
                 name: Some(dyn_name),
                 kind: TypeKind::Dynamic {
-                    principal: Some(ANY_DEF),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        ANY_DEF,
+                    )),
                     auto: vec![],
                 },
                 layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -2826,7 +2829,9 @@ mod tests {
             let body = Body::Vtable(VtableBody {
                 item: item_id(CORE_CRATE, h),
                 concrete,
-                trait_ref: Some(ANY_DEF),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
                 drop_in_place: None,
                 size: 4,
                 align: std::num::NonZeroU64::new(4).unwrap(),
@@ -3307,7 +3312,7 @@ mod tests {
                     id: dyn_id,
                     name: Some(dyn_name),
                     kind: TypeKind::Dynamic {
-                        principal: Some(def),
+                        principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def)),
                         auto: vec![],
                     },
                     layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -3406,7 +3411,7 @@ mod tests {
             let body = Body::Vtable(VtableBody {
                 item: item_id(crate_id, h),
                 concrete,
-                trait_ref: Some(def),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(def)),
                 drop_in_place: None,
                 size: 4,
                 align: std::num::NonZeroU64::new(4).unwrap(),
@@ -3682,7 +3687,9 @@ mod tests {
                 id: DYN_ANY_TY,
                 name: Some(s_dyn_any),
                 kind: TypeKind::Dynamic {
-                    principal: Some(ANY_DEF),
+                    principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        ANY_DEF,
+                    )),
                     auto: Vec::new(),
                 },
                 layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -3741,7 +3748,9 @@ mod tests {
             let body = Body::Vtable(VtableBody {
                 item: item_id(CORE_CRATE, h),
                 concrete,
-                trait_ref: Some(ANY_DEF),
+                trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    ANY_DEF,
+                )),
                 drop_in_place: None,
                 size: 8,
                 align: std::num::NonZeroU64::new(4).unwrap(),
@@ -3776,7 +3785,9 @@ mod tests {
                 0,
                 ThinSummaryKind::Vtable(ThinVtableFact {
                     concrete,
-                    trait_ref: Some(ANY_DEF),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        ANY_DEF,
+                    )),
                     methods,
                 }),
             )));
@@ -4124,7 +4135,9 @@ mod tests {
                     id: dyn_id,
                     name: Some(name),
                     kind: TypeKind::Dynamic {
-                        principal: Some(principal),
+                        principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                            principal,
+                        )),
                         auto,
                     },
                     layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
@@ -4194,7 +4207,9 @@ mod tests {
                 0,
                 ThinSummaryKind::Vtable(ThinVtableFact {
                     concrete,
-                    trait_ref: Some(trait_ref),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_ref,
+                    )),
                     methods,
                 }),
             )));
@@ -4215,7 +4230,9 @@ mod tests {
                 let body = Body::Vtable(VtableBody {
                     item: item_id(CORE_CRATE, h),
                     concrete,
-                    trait_ref: Some(trait_ref),
+                    trait_ref: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                        trait_ref,
+                    )),
                     drop_in_place: None,
                     size: 4,
                     align: std::num::NonZeroU64::new(4).unwrap(),

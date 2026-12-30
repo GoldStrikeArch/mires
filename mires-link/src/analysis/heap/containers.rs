@@ -1630,11 +1630,11 @@ pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -
                 true
             }
             Some(TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
             }) => {
-                deps.req_noop_dyn_principals.push(*def);
-                deps.req_noop_dyn_tys.push((inner, *def));
+                deps.req_noop_dyn_principals.push(key.def);
+                deps.req_noop_dyn_tys.push((inner, key.def));
                 true
             }
             _ => false,
@@ -1768,12 +1768,12 @@ pub(super) fn extract_vtable_drop_deps(table: &TypeTable, concrete_ty: TypeId) -
             }
         }
         if let TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
         } = &desc.kind
         {
-            deps.req_noop_dyn_principals.push(*def);
-            deps.req_noop_dyn_tys.push((table.peeled(cur), *def));
+            deps.req_noop_dyn_principals.push(key.def);
+            deps.req_noop_dyn_tys.push((table.peeled(cur), key.def));
             continue;
         }
         if desc.layout.has_own_drop() {
@@ -1850,7 +1850,7 @@ pub(super) fn scan_vtable_dyn_drop_fact(item: &LinkItem) -> DynDropVtableFact<Js
             .summary()
             .and_then(|s| s.thin())
             .and_then(mires_object::jir::summary::ThinSummary::as_vtable);
-        let trait_ref = thin_vt.and_then(|v| v.trait_ref);
+        let trait_ref = thin_vt.and_then(|v| v.trait_def());
         let concrete = thin_vt.map(|v| v.concrete);
         return DynDropVtableFact {
             concrete,
@@ -1877,7 +1877,7 @@ pub(super) fn scan_vtable_dyn_drop_fact(item: &LinkItem) -> DynDropVtableFact<Js
     let drop_deps = extract_vtable_drop_deps(&interns.types, vt.concrete);
     DynDropVtableFact {
         concrete: Some(vt.concrete),
-        trait_ref: vt.trait_ref,
+        trait_ref: vt.trait_def(),
         opaque,
         drop_deps,
         super_vtables,
@@ -1909,8 +1909,8 @@ fn collect_dyn_principals_in_types(
         }
         match &desc.kind {
             TypeKind::Dynamic { principal, .. } => match principal {
-                Some(def) => {
-                    disqualified.insert(*def);
+                Some(key) => {
+                    disqualified.insert(key.def);
                     disqualified_dyn_tys.insert(types.peeled(ty));
                 }
                 None => {
@@ -1998,9 +1998,9 @@ fn direct_dyn_ty_and_principal(
                 ty = *base;
             }
             TypeKind::Dynamic {
-                principal: Some(def),
+                principal: Some(key),
                 ..
-            } => return Some((peeled, *def)),
+            } => return Some((peeled, key.def)),
             _ => {
                 if let Some(tail) = types.unsized_tail(peeled) {
                     ty = tail.ty;
@@ -2038,33 +2038,34 @@ fn collect_dyn_unsize_edges(
     let check_pointee = |concrete: TypeId, target: TypeId, acc: &mut DynUnsizeAcc<'_>| -> bool {
         let dst_peeled = types.peeled(target);
         let Some(TypeKind::Dynamic {
-            principal: Some(def),
+            principal: Some(key),
             ..
         }) = types.get(dst_peeled).map(|d| &d.kind)
         else {
             return false;
         };
+        let def = key.def;
         let conc_peeled = types.peeled(concrete);
         if conc_peeled == dst_peeled {
             return true;
         }
         match types.get(conc_peeled).map(|d| &d.kind) {
             Some(TypeKind::Dynamic {
-                principal: Some(from_def),
+                principal: Some(from_key),
                 ..
             }) => {
-                acc.upcast_edges.insert((*from_def, *def));
+                acc.upcast_edges.insert((from_key.def, def));
                 acc.dyn_ty_upcast_edges
-                    .insert(((conc_peeled, *from_def), (dst_peeled, *def)));
+                    .insert(((conc_peeled, from_key.def), (dst_peeled, def)));
             }
             Some(TypeKind::Dynamic {
                 principal: None, ..
             })
             | None => {
-                acc.opaque_unsize_principals.insert(*def);
+                acc.opaque_unsize_principals.insert(def);
             }
             Some(_) => {
-                acc.unsize_edges.insert((dst_peeled, *def, concrete));
+                acc.unsize_edges.insert((dst_peeled, def, concrete));
             }
         }
         true
@@ -9531,10 +9532,12 @@ mod packed_drop_loop_tests {
             id: dyn_ty,
             name: None,
             kind: TypeKind::Dynamic {
-                principal: Some(DefinitionId {
-                    crate_id: 1,
-                    local_hash: 3,
-                }),
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: 1,
+                        local_hash: 3,
+                    },
+                )),
                 auto: Vec::new(),
             },
             layout: LayoutFacts {

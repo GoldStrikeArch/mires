@@ -6380,7 +6380,9 @@ fn unsupported_export_boundary_types_fail_closed() {
         id: dyn_trait,
         name: Some(dyn_trait_name),
         kind: TypeKind::Dynamic {
-            principal: Some(trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                trait_def,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
@@ -6404,7 +6406,9 @@ fn unsupported_export_boundary_types_fail_closed() {
         id: dyn_fn,
         name: Some(dyn_fn_name),
         kind: TypeKind::Dynamic {
-            principal: Some(fn_trait_def),
+            principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                fn_trait_def,
+            )),
             auto: Vec::new(),
         },
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),

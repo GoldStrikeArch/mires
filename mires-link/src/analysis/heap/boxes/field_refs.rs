@@ -434,7 +434,9 @@ fn slot_arg_nominal_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
         | TypeKind::CoroutineClosure { def, .. }
         | TypeKind::Foreign(def) => Some(*def),
         TypeKind::Coroutine(cd) => Some(cd.def),
-        TypeKind::Dynamic { principal, .. } => *principal,
+        TypeKind::Dynamic { principal, .. } => {
+            principal.map(mires_object::jir::semantic::TraitRefKey::def)
+        }
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }
@@ -467,7 +469,9 @@ fn slot_arg_key_of(table: &TypeTable, args: &[TypeId]) -> SlotArgKey {
             TypeKind::Char => SlotArgKey::Char,
             TypeKind::Str => SlotArgKey::Str,
             TypeKind::Slice(_) => SlotArgKey::Slice,
-            TypeKind::Dynamic { principal, .. } => SlotArgKey::Dyn(*principal),
+            TypeKind::Dynamic { principal, .. } => {
+                SlotArgKey::Dyn(principal.map(mires_object::jir::semantic::TraitRefKey::def))
+            }
             TypeKind::Adt {
                 def,
                 args: inner_args,
