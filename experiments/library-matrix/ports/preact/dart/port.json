@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "dart:js_interop extension types view the DOM and the input. The Dart state of an element hangs on it as an external reference, and the output rows are JS arrays."
+}

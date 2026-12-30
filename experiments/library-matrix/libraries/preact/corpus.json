@@ -1,0 +1,555 @@
+{
+ "schema": 1,
+ "library": "preact",
+ "cases": [
+  {
+   "id": "mount",
+   "note": "no events; a tree without branches",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "rows": 6,
+    "depth": 0,
+    "breadth": 0,
+    "text": "ab",
+    "repeat": 1,
+    "script": [],
+    "detail": true
+   }
+  },
+  {
+   "id": "one-row",
+   "note": "every table command on a single row",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "rows": 1,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "select",
+     "shuffle",
+     "swap",
+     "reverse",
+     "edit",
+     "update",
+     "remove",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "empty-table",
+   "note": "every table command on an empty table",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "rows": 6,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "update",
+     "edit",
+     "shuffle",
+     "swap",
+     "drop",
+     "reverse",
+     "clear",
+     "select",
+     "remove",
+     "insert"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "create-replace",
+   "note": "new ids replace every row",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "rows": 6,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "create",
+     "clear",
+     "create"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "append-update",
+   "note": "rows grow at the end, labels change",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "rows": 11,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "append",
+     "update",
+     "update",
+     "edit"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "shuffle",
+   "note": "full random reorders",
+   "input": {
+    "seed": 6,
+    "salt": 0,
+    "rows": 12,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 3,
+    "script": [
+     "create",
+     "shuffle",
+     "shuffle",
+     "shuffle"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "swap",
+   "note": "random pairs, also one row with itself",
+   "input": {
+    "seed": 7,
+    "salt": 0,
+    "rows": 5,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "swap",
+     "swap",
+     "swap",
+     "swap",
+     "swap",
+     "swap"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "insert-drop",
+   "note": "growing and shrinking skews",
+   "input": {
+    "seed": 8,
+    "salt": 0,
+    "rows": 24,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "insert",
+     "drop",
+     "insert",
+     "insert",
+     "drop",
+     "drop",
+     "drop"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "reverse",
+   "note": "the longest reorder",
+   "input": {
+    "seed": 9,
+    "salt": 0,
+    "rows": 9,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "reverse",
+     "select",
+     "reverse",
+     "append",
+     "reverse"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "select-remove",
+   "note": "selection moves, survives and dies with its row",
+   "input": {
+    "seed": 10,
+    "salt": 0,
+    "rows": 7,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 2,
+    "script": [
+     "create",
+     "select",
+     "select",
+     "remove",
+     "remove",
+     "select",
+     "shuffle",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "tree",
+   "note": "reducer, state, memo, layout and passive effects",
+   "input": {
+    "seed": 11,
+    "salt": 0,
+    "rows": 6,
+    "depth": 3,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "bump",
+     "toggle",
+     "toggle",
+     "bump",
+     "toggle",
+     "bump",
+     "toggle",
+     "toggle",
+     "bump"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "context",
+   "note": "provider updates pass memoized and unchanged vnodes",
+   "input": {
+    "seed": 12,
+    "salt": 0,
+    "rows": 3,
+    "depth": 2,
+    "breadth": 3,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "theme",
+     "create",
+     "theme",
+     "toggle",
+     "theme",
+     "toggle",
+     "theme"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "form",
+   "note": "controlled inputs, object and string styles, svg, astral text",
+   "input": {
+    "seed": 13,
+    "salt": 0,
+    "rows": 6,
+    "depth": 1,
+    "breadth": 2,
+    "text": "é漢🦊",
+    "repeat": 1,
+    "script": [
+     "type",
+     "check",
+     "type",
+     "force",
+     "check",
+     "type",
+     "force",
+     "check"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "groups",
+   "note": "keyed fragments, components without DOM, ref cleanups",
+   "input": {
+    "seed": 14,
+    "salt": 0,
+    "rows": 6,
+    "depth": 0,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "mix",
+     "mix",
+     "mix",
+     "mix",
+     "mix",
+     "mix",
+     "mix",
+     "mix"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "errors",
+   "note": "render, layout-effect and passive-effect errors reach their boundary",
+   "input": {
+    "seed": 15,
+    "salt": 0,
+    "rows": 6,
+    "depth": 0,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 3,
+    "script": [
+     "fuse",
+     "fuse",
+     "fuse",
+     "fuse",
+     "theme",
+     "retry"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "remount",
+   "note": "root updates in place, unmount and mount",
+   "input": {
+    "seed": 16,
+    "salt": 0,
+    "rows": 6,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 1,
+    "script": [
+     "create",
+     "bump",
+     "type",
+     "render",
+     "remount",
+     "create",
+     "render",
+     "fuse",
+     "remount"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "other ids and labels, same clicks",
+   "input": {
+    "seed": 6,
+    "salt": 990,
+    "rows": 12,
+    "depth": 1,
+    "breadth": 2,
+    "text": "ab",
+    "repeat": 2,
+    "script": [
+     "create",
+     "shuffle",
+     "select",
+     "insert",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "everything",
+   "note": "all commands, hashes only",
+   "input": {
+    "seed": 18,
+    "salt": 0,
+    "rows": 40,
+    "depth": 3,
+    "breadth": 3,
+    "text": "…x",
+    "repeat": 6,
+    "script": [
+     "create",
+     "bump",
+     "shuffle",
+     "theme",
+     "select",
+     "mix",
+     "edit",
+     "insert",
+     "toggle",
+     "fuse",
+     "drop",
+     "type",
+     "reverse",
+     "check",
+     "remove",
+     "force",
+     "append",
+     "swap",
+     "fuse",
+     "update",
+     "retry",
+     "render",
+     "clear",
+     "remount"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bom-form",
+   "note": "a controlled input starting with U+FEFF across a remount",
+   "input": {
+    "seed": 1004,
+    "salt": 4402,
+    "rows": 2,
+    "depth": 1,
+    "breadth": 2,
+    "text": "\ufeffhi",
+    "repeat": 1,
+    "script": [
+     "create",
+     "type",
+     "select",
+     "check",
+     "force",
+     "reverse",
+     "type",
+     "render",
+     "remount",
+     "type"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "40 rows, every command, a tree of 40 branches",
+   "input": {
+    "seed": 21,
+    "salt": 0,
+    "rows": 40,
+    "depth": 3,
+    "breadth": 3,
+    "text": "ab",
+    "repeat": 3,
+    "script": [
+     "create",
+     "shuffle",
+     "select",
+     "edit",
+     "insert",
+     "bump",
+     "swap",
+     "theme",
+     "drop",
+     "remove",
+     "mix",
+     "reverse",
+     "toggle",
+     "update",
+     "type",
+     "append",
+     "clear"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "300 rows, every command",
+   "input": {
+    "seed": 22,
+    "salt": 0,
+    "rows": 300,
+    "depth": 3,
+    "breadth": 3,
+    "text": "ab",
+    "repeat": 5,
+    "script": [
+     "create",
+     "shuffle",
+     "select",
+     "edit",
+     "insert",
+     "bump",
+     "swap",
+     "theme",
+     "drop",
+     "remove",
+     "mix",
+     "reverse",
+     "toggle",
+     "update",
+     "type",
+     "append",
+     "clear"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "1,000 rows, every command",
+   "input": {
+    "seed": 23,
+    "salt": 0,
+    "rows": 1000,
+    "depth": 3,
+    "breadth": 3,
+    "text": "ab",
+    "repeat": 7,
+    "script": [
+     "create",
+     "shuffle",
+     "select",
+     "edit",
+     "insert",
+     "bump",
+     "swap",
+     "theme",
+     "drop",
+     "remove",
+     "mix",
+     "reverse",
+     "toggle",
+     "update",
+     "type",
+     "append",
+     "clear"
+    ],
+    "detail": false
+   }
+  }
+ ]
+}

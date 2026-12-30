@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "DOM calls go through the js package in dom.go and page.go. The Go state of an element hangs on it in a wrapper of js.MakeWrapper, and the output rows are a slice that GopherJS converts to a JS array."
+}

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "preact",
+  "language": "elm",
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Hybrid. Elm owns the renderer, its hooks, the app, the store and the random numbers, on persistent data; it keeps the links of the DOM it built and answers every request with a list of DOM operations. js/index.js applies them, forwards events, and clicks through the app and reads the DOM as the driver does."
+}
