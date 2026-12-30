@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "zod",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_zod",
+  "boundary": "run(input: JsValue): the values stay the caller's JavaScript objects and are read through js_bindings; parsed objects and arrays are new JavaScript ones; schemas, payloads and issues are Rust."
+}

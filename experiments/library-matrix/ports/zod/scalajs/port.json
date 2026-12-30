@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "zod",
+  "language": "scalajs",
+  "boundary": "The values are the caller's JavaScript objects, matched by their runtime type where they are read; parsed objects and arrays are new JavaScript ones."
+}

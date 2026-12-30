@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "zod",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The values are the caller's JavaScript objects, classified into a variant where they are read; their text stays JavaScript strings; parsed objects and arrays are new JavaScript ones."
+}

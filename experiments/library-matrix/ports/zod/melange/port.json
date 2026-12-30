@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "zod",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "The values are the caller's JavaScript objects, behind an abstract type that is classified into a variant where it is read; parsed objects and arrays are new JavaScript ones."
+}
