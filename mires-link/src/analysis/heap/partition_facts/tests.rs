@@ -536,7 +536,13 @@ fn wire_round_trip_and_fail_closed_corruption() {
         item_refs: vec![s_helper, s_vt_a],
         dead_intrinsic_fallbacks: vec![s_dead_swap],
         bv_direct_refs: vec![s_helper],
-        unsize_vtable_queries: vec![(TypeId(7), Some(def_b)), (TypeId(8), None)],
+        unsize_vtable_queries: vec![
+            (
+                TypeId(7),
+                Some(mires_object::jir::semantic::TraitRefKey::new(def_b, 0x1234)),
+            ),
+            (TypeId(8), None),
+        ],
         jir_callees: vec![
             HeapCalleeEdge {
                 callee: s_helper,
@@ -629,7 +635,11 @@ fn wire_round_trip_and_fail_closed_corruption() {
         str_pool: pool.strs,
         items: vec![item_full, item_all_zst],
         vtables: vec![
-            (TypeId(7), Some(def_b), s_vt_a),
+            (
+                TypeId(7),
+                Some(mires_object::jir::semantic::TraitRefKey::new(def_b, 0x1234)),
+                s_vt_a,
+            ),
             (TypeId(8), None, s_vt_send),
         ],
         referenced_adt_defs: vec![def_a, def_b, def_c],

@@ -361,13 +361,11 @@ impl<'a> JsCx<'a> {
         )
     }
 
-    fn dyn_principal_of_ty(&self, ty: TypeId) -> Option<DefinitionId> {
+    fn dyn_principal_of_ty(&self, ty: TypeId) -> Option<mires_object::jir::semantic::TraitRefKey> {
         let mut cur = self.table.peeled(ty);
         for _ in 0..4 {
             match &self.table.get(cur)?.kind {
-                TypeKind::Dynamic { principal, .. } => {
-                    return principal.map(mires_object::jir::semantic::TraitRefKey::def)
-                }
+                TypeKind::Dynamic { principal, .. } => return *principal,
                 TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                     cur = self.table.peeled(*pointee);
                 }
@@ -377,7 +375,10 @@ impl<'a> JsCx<'a> {
         None
     }
 
-    fn shared_dyn_principal_of_val(&self, v: ValueId) -> Option<DefinitionId> {
+    fn shared_dyn_principal_of_val(
+        &self,
+        v: ValueId,
+    ) -> Option<mires_object::jir::semantic::TraitRefKey> {
         let ty = self.func.ty(v)?;
         let TypeKind::Reference {
             mutable: false,
@@ -393,7 +394,7 @@ impl<'a> JsCx<'a> {
         else {
             return None;
         };
-        Some(principal.def)
+        Some(*principal)
     }
 
     fn is_dyn_ref_val(&self, v: ValueId) -> bool {
@@ -453,7 +454,7 @@ impl<'a> JsCx<'a> {
 
     fn virtual_call_receiver_is_addr_free(
         &self,
-        principal: DefinitionId,
+        principal: mires_object::jir::semantic::TraitRefKey,
         slot: u32,
         receiver_ty: TypeId,
         args: &[ValueId],
@@ -471,9 +472,7 @@ impl<'a> JsCx<'a> {
         // Defense in depth: fail closed if `vtables` records any live vtable for `principal`
         // absent from `vtable_pics`.
         for ((_, p), vt_name) in self.env.plans.vtables {
-            if p.map(mires_object::jir::semantic::TraitRefKey::def) == Some(principal)
-                && !entries.iter().any(|e| e.vtable == *vt_name)
-            {
+            if *p == Some(principal) && !entries.iter().any(|e| e.vtable == *vt_name) {
                 return false;
             }
         }
@@ -4181,7 +4180,7 @@ mod tests {
                 },
             );
             BTreeMap::from([(
-                principal_fn,
+                mires_object::jir::semantic::TraitRefKey::non_generic(principal_fn),
                 vec![VtablePicEntry {
                     vtable: "$vt_fn".to_owned(),
                     methods,

@@ -2684,7 +2684,7 @@ fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() 
     };
     let mut pics = VtablePicIndex::new();
     pics.insert(
-        principal,
+        mires_object::jir::semantic::TraitRefKey::non_generic(principal),
         vec![
             VtablePicEntry {
                 vtable: "vt_a".to_owned(),
@@ -3185,7 +3185,10 @@ fn virtual_call_vtable_pic_filters_by_arity_arg_and_return_signature() {
     let live: BTreeSet<JsName> = table.keys().cloned().collect();
     let pics = crate::link::compile::build_vtable_pic_index(&table, &live);
     assert_eq!(
-        pics.get(&fn_trait).map(Vec::len),
+        pics.get(&mires_object::jir::semantic::TraitRefKey::non_generic(
+            fn_trait
+        ))
+        .map(Vec::len),
         Some(6),
         "all 6 live Fn vtables should be indexed under the shared Fn principal"
     );

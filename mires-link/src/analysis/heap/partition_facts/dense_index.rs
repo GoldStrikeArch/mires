@@ -559,7 +559,8 @@ pub(super) struct NativeBodyResolved {
 pub(super) struct DenseHeapIndex<'a> {
     pub(super) items: Vec<IndexedItem<'a>>,
     pub(super) seeds: Vec<u32>,
-    pub(super) vtables: LookupMap<(TypeId, Option<DefinitionId>), u32>,
+    pub(super) vtables: LookupMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), u32>,
+    pub(super) addr_free_vtables: LookupMap<(TypeId, Option<DefinitionId>), u32>,
     pub(super) drop_glue_by_ty: LookupMap<TypeId, u32>,
     pub(super) rc_catalog: LookupMap<TypeId, RcFamilyEntry>,
     pub(super) rc_handles_by_pointee: LookupMap<TypeId, Vec<TypeId>>,
@@ -617,18 +618,25 @@ impl<'a> DenseHeapIndex<'a> {
             }
         }
 
-        let mut vtables: LookupMap<(TypeId, Option<DefinitionId>), u32> =
+        let mut vtables: LookupMap<
+            (TypeId, Option<mires_object::jir::semantic::TraitRefKey>),
+            u32,
+        > = LookupMap::with_capacity(total_vtables);
+        let mut addr_free_vtables: LookupMap<(TypeId, Option<DefinitionId>), u32> =
             LookupMap::with_capacity(total_vtables);
         for &part in facts {
             let str_pool = &part.str_pool;
             for &(concrete, principal, vname_idx) in &part.vtables {
                 let vname = str_pool[vname_idx as usize].as_str();
                 let resolved = name_to_item.get(vname).copied().unwrap_or(TARGET_NONE);
-                vtables
-                    .entry((concrete, principal))
+                vtables.entry((concrete, principal)).or_insert(resolved);
+                let coarse_principal = principal.map(mires_object::jir::semantic::TraitRefKey::def);
+                addr_free_vtables
+                    .entry((concrete, coarse_principal))
                     .and_modify(|existing| {
                         // Multiple distinct generic-trait vtables sharing `(concrete, def)`
-                        // fail closed for coarse `DefinitionId`-keyed `addr_free` queries.
+                        // fail closed strictly for coarse `DefinitionId`-keyed `addr_free`
+                        // queries, without dropping exact `TraitRefKey` reachability in `vtables`.
                         if *existing != resolved {
                             *existing = TARGET_NONE;
                         }
@@ -727,6 +735,7 @@ impl<'a> DenseHeapIndex<'a> {
             items,
             seeds,
             vtables,
+            addr_free_vtables,
             drop_glue_by_ty,
             rc_catalog,
             rc_handles_by_pointee,

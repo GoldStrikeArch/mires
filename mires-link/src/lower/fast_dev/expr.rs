@@ -359,7 +359,7 @@ fn walk_place_meta(
                 let s = materialize_if_needed(em, indent, ptr);
                 let s_off = PtrMember(&s, PtrProp::Off);
                 let s_len = PtrMember(&s, PtrProp::Len);
-                let new_off = if from == 0 {
+                let new_off = if from == 0 || table.is_zst(elem_ty) {
                     s_off.to_string()
                 } else {
                     format!("{s_off} + {from}")
@@ -2008,10 +2008,14 @@ fn emit_cast(
                         pointee: dst_pt, ..
                     },
                 ) => {
-                    if let (Some(TypeKind::Array { length, .. }), Some(TypeKind::Slice(_))) =
+                    if let (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) =
                         (value::kind(table, *src_pt), value::kind(table, *dst_pt))
                     {
                         let v = emit_operand(em, indent, operand)?;
+                        if table.is_zst(*element) {
+                            let sfp = em.rt(ShimHelper::SliceFromParts);
+                            return Some(format!("{sfp}({v}, {length}, 0)"));
+                        }
                         if *length == 0 {
                             let uws = em.rt(ShimHelper::UnwindowSlice);
                             return Some(format!("{uws}({v}, 0)"));

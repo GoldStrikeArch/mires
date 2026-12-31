@@ -95,10 +95,9 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
     ElidedSpecialization {
         member: ShimHelper::TailSlice,
         guard: SpecializationGuard::Rc,
-        replacement: ElidedMember::ExprFn {
-            params: "(record, key, len)",
-            expr: "{ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }",
-            paren_in_arrow: true,
+        replacement: ElidedMember::BlockFn {
+            params: "(record, key, len, bo)",
+            body: "if (record === null || typeof record !== \"object\") return globalThis.__rt.slice_from_parts(record, len); const tail = record[key]; if (tail === undefined && len === 0) return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 }; return { $b: tail, $o: 0, $l: len };",
         },
     },
     ElidedSpecialization {

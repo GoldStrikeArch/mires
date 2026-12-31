@@ -3916,8 +3916,7 @@ function _thin_slow(p, size, signed) {
     if (!block || !block.typed || p.$b === block.typed) return _thin_field1(p);
   }
   if (p === undefined) {
-    const a = size > 0 ? (size & -size) : 1;
-    return a < 4096 ? a : 16;
+    return globalThis.__rt._zst_addr;
   }
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);

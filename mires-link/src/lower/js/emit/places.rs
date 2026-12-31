@@ -1741,9 +1741,11 @@ impl<'a> JsCx<'a> {
                     value::kind(table, pointee),
                 ),
                 (
-                    Some((arr_element, _)),
+                    Some((arr_element, arr_len)),
                     Some(TypeKind::Slice(slice_element)),
-                ) if table.peeled(arr_element) == table.peeled(*slice_element)
+                ) if arr_len > 0
+                    && !table.is_zst(arr_element)
+                    && table.peeled(arr_element) == table.peeled(*slice_element)
             );
         if array_reference {
             Ok(ptr::fat_slice(data, jsast::num(0), len))

@@ -1289,11 +1289,15 @@ impl<'a> JsCx<'a> {
         match value::kind(table, pointee) {
             Some(TypeKind::Dynamic { .. }) => Ok(ptr::fat_dyn(data, meta)),
             Some(TypeKind::Slice(element)) => {
-                // Zero-sized elements are stored nowhere, so the record keeps the data pointer
-                // itself as its `buf`: what `as_ptr` and every element pointer answer, exactly as
-                // a `SliceView` over a thin pointer spells it. Nothing is normalized or asked.
+                // Zero-sized elements occupy zero bytes; route through `slice_from_parts(..., 0)`
+                // so `undefined`, dangling ints, scaled struct-field slots, and field slots keep
+                // their exact provenance, byte offset, and logical length without ever constructing
+                // a poisoned `{ $b: undefined }` slice.
                 if table.is_zst(*element) {
-                    Ok(ptr::fat_slice(data, jsast::num(0), meta))
+                    Ok(shim_call(
+                        ShimHelper::SliceFromParts,
+                        vec![data, meta, jsast::num(0)],
+                    ))
                 } else if let Some((arr_elem, length)) = self.flat_array_shape(*element) {
                     let data = match from_pointee {
                         Some(fp)

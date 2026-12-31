@@ -193,8 +193,12 @@ fn hash_symbol_param_slices(
                 continue;
             }
             for &query in &item.unsize_vtable_queries {
-                if let Some(&mask) = unsize_vtables.get(&query) {
-                    matched_vtables.push((query.0, query.1, mask));
+                let coarse = (
+                    query.0,
+                    query.1.map(mires_object::jir::semantic::TraitRefKey::def),
+                );
+                if let Some(&mask) = unsize_vtables.get(&coarse) {
+                    matched_vtables.push((coarse.0, coarse.1, mask));
                 }
             }
         }

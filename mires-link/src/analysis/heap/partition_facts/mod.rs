@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use mires_object::item::AllocatorProvider;
-use mires_object::jir::semantic::{DefinitionId, StandardOperation};
+use mires_object::jir::semantic::{DefinitionId, StandardOperation, TraitRefKey};
 use mires_object::jir::types::TypeId;
 use mires_object::object::ItemKind;
 
@@ -228,7 +228,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 26;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 27;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -639,7 +639,7 @@ struct ItemHeapFact {
     item_refs: Vec<u32>,
     dead_intrinsic_fallbacks: Vec<u32>,
     bv_direct_refs: Vec<u32>,
-    unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)>,
+    unsize_vtable_queries: Vec<(TypeId, Option<TraitRefKey>)>,
     jir_callees: Vec<HeapCalleeEdge>,
     packed_arr_candidates: Vec<TypeId>,
     packed_arr_disqualified: Vec<TypeId>,
@@ -851,7 +851,7 @@ pub struct PartitionHeapFacts {
     pub has_native_type_candidate: bool,
     str_pool: Vec<JsName>,
     items: Vec<ItemHeapFact>,
-    vtables: Vec<(TypeId, Option<DefinitionId>, u32)>,
+    vtables: Vec<(TypeId, Option<TraitRefKey>, u32)>,
     pub referenced_adt_defs: Vec<DefinitionId>,
     pub referenced_adt_types: Vec<TypeId>,
     pub referenced_non_adt_keys: Vec<NonAdtBoxKey>,

@@ -5034,13 +5034,10 @@ fn a_zero_sized_element_is_a_place_with_no_storage() {
         );
         assert_eq!(js.matches("index()").count(), 1, "{js}");
         if zero_sized {
-            let address = if base_ty == REF_UNIT_SLICE {
-                "$v0.$b"
-            } else {
-                "$v0"
-            };
-            assert_eq!(js.matches(&format!("sink({address});")).count(), 2, "{js}");
-            assert!(js.contains(&format!("drop_unit({address});")), "{js}");
+            // ZST slices preserve their full slot/slice carrier (`$v0`, keeping `$o` and `$s`
+            // for pointer identity on ZST fields inside structs) rather than stripping to `$v0.$b`.
+            assert_eq!(js.matches("sink($v0);").count(), 2, "{js}");
+            assert!(js.contains("drop_unit($v0);"), "{js}");
             assert!(!js.contains("["), "{js}");
         } else {
             assert!(js.contains(".$o + index()"), "{js}");

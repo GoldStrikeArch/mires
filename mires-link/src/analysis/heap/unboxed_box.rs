@@ -2269,6 +2269,18 @@ fn scan_op_for_unboxed_boxes<'t>(
             }
             disq_if_box(*from, out.disqualified);
             disq_if_box(*to, out.disqualified);
+            if matches!(kind, CastKind::PointerCoercion | CastKind::DynUpcast { .. }) {
+                for start in [*from, *to] {
+                    let mut cur = start;
+                    for _ in 0..8 {
+                        let Some(tf) = table.transparent_field(cur) else {
+                            break;
+                        };
+                        cur = tf.ty;
+                        disq_if_box(cur, out.disqualified);
+                    }
+                }
+            }
             scan_cast_for_unboxed_boxes(table, *kind, *from, *to, out);
         }
         OpKind::RawView { root, path, .. } => {

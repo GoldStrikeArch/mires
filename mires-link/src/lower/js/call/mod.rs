@@ -2343,13 +2343,11 @@ impl JsCx<'_> {
     fn dyn_principal_of(
         &self,
         ty: crate::jir::types::TypeId,
-    ) -> Option<mires_object::jir::semantic::DefinitionId> {
+    ) -> Option<mires_object::jir::semantic::TraitRefKey> {
         let mut cur = self.table.peeled(ty);
         for _ in 0..4 {
             match &self.table.get(cur)?.kind {
-                mires_object::jir::types::TypeKind::Dynamic { principal, .. } => {
-                    return principal.map(mires_object::jir::semantic::TraitRefKey::def)
-                }
+                mires_object::jir::types::TypeKind::Dynamic { principal, .. } => return *principal,
                 mires_object::jir::types::TypeKind::Reference { pointee, .. }
                 | mires_object::jir::types::TypeKind::RawPointer { pointee, .. } => {
                     cur = self.table.peeled(*pointee);
@@ -4582,7 +4580,7 @@ mod pic_suppression_tests {
         // 1a. All CHA targets (`vt_a`, `vt_b`) already checked on the SSA path -> bare fallback!
         let mut pics_ab = VtablePicIndex::new();
         pics_ab.insert(
-            principal,
+            mires_object::jir::semantic::TraitRefKey::non_generic(principal),
             vec![
                 VtablePicEntry {
                     vtable: "vt_a".to_owned(),
@@ -4645,10 +4643,15 @@ mod pic_suppression_tests {
 
         // 1c. When `vt_c` was NOT checked on the SSA path, emit ONLY `vt_c` (exclude `vt_a`, `vt_b`).
         let mut pics_abc = pics_ab.clone();
-        pics_abc.get_mut(&principal).unwrap().push(VtablePicEntry {
-            vtable: "vt_c".to_owned(),
-            methods: BTreeMap::from([(3, method_sig("fn_c", Some(t_u32)))]),
-        });
+        pics_abc
+            .get_mut(&mires_object::jir::semantic::TraitRefKey::non_generic(
+                principal,
+            ))
+            .unwrap()
+            .push(VtablePicEntry {
+                vtable: "vt_c".to_owned(),
+                methods: BTreeMap::from([(3, method_sig("fn_c", Some(t_u32)))]),
+            });
         let plans_2 = crate::lower::WholeProgramPlans {
             vtable_pics: &pics_abc,
             ..crate::lower::WholeProgramPlans::default()
@@ -4692,7 +4695,7 @@ mod pic_suppression_tests {
             crate::lower::fuse::plan_raw(&void_func, None, &interns.types, &interns, &speed_opts);
         let mut void_pics = VtablePicIndex::new();
         void_pics.insert(
-            principal,
+            mires_object::jir::semantic::TraitRefKey::non_generic(principal),
             vec![
                 VtablePicEntry {
                     vtable: "vt_a".to_owned(),

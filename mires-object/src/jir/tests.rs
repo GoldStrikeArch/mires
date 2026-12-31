@@ -1243,17 +1243,11 @@ fn layout_enum_coroutine_and_export_invariants() {
 }
 
 #[test]
-fn vtables_static_paths_and_calls_roundtrip() {
+fn vtable_body_roundtrip() {
     let mut interns = build_interns();
     let drop_name = interns.intern_str("drop_glue$h1");
     let method_name = interns.intern_str("method$h1");
     let super_vtable_name = interns.intern_str("super_vt$h1");
-    let static_name = interns.intern_str("MY_STATIC$h1");
-    let field_name = interns.intern_str("inner");
-    let marker_section = interns.intern_str("mires.host.test");
-    let helper_key = interns.intern_str("poll");
-    let helper_name = interns.intern_str("poll_helper$h1");
-    let block_bytes = interns.intern_bytes(b"return 1;");
 
     let mk_item = |n: u64| ItemId {
         definition: DefinitionId {
@@ -1270,29 +1264,18 @@ fn vtables_static_paths_and_calls_roundtrip() {
         item: mk_item(2),
         link_name: method_name,
     };
-    let helper_ref = DirectItemRef {
-        item: mk_item(3),
-        link_name: helper_name,
-    };
-    let static_ref = StaticRef {
-        definition: DefinitionId {
-            crate_id: 2,
-            local_hash: 10,
-        },
-        link_name: static_name,
-    };
 
-    // VtableBody structured header + slot indexing + postcard round-trip.
+    let trait_key = TraitRefKey::new(
+        DefinitionId {
+            crate_id: 2,
+            local_hash: 21,
+        },
+        0xdead_beef,
+    );
     let vtable = Body::Vtable(VtableBody {
         item: mk_item(20),
         concrete: I32,
-        trait_ref: Some(TraitRefKey::new(
-            DefinitionId {
-                crate_id: 2,
-                local_hash: 21,
-            },
-            0xdead_beef,
-        )),
+        trait_ref: Some(trait_key),
         drop_in_place: Some(drop_ref),
         size: 4,
         align: NonZeroU64::new(4).unwrap(),
@@ -1333,6 +1316,41 @@ fn vtables_static_paths_and_calls_roundtrip() {
         postcard::from_bytes::<Body>(&vtable_enc).expect("decode vtable"),
         vtable
     );
+}
+
+#[test]
+fn vtables_static_paths_and_calls_roundtrip() {
+    let mut interns = build_interns();
+    let method_name = interns.intern_str("method$h1");
+    let static_name = interns.intern_str("MY_STATIC$h1");
+    let field_name = interns.intern_str("inner");
+    let marker_section = interns.intern_str("mires.host.test");
+    let helper_key = interns.intern_str("poll");
+    let helper_name = interns.intern_str("poll_helper$h1");
+    let block_bytes = interns.intern_bytes(b"return 1;");
+
+    let mk_item = |n: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: n,
+        },
+        instantiation: u128::from(n),
+    };
+    let method_ref = DirectItemRef {
+        item: mk_item(2),
+        link_name: method_name,
+    };
+    let helper_ref = DirectItemRef {
+        item: mk_item(3),
+        link_name: helper_name,
+    };
+    let static_ref = StaticRef {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 10,
+        },
+        link_name: static_name,
+    };
 
     // NonEmpty<StaticStep>, StaticRef, ConstTree::ConstSlot, StaticField, StaticSlice.
     assert!(NonEmpty::<StaticStep>::from_vec(Vec::new()).is_none());

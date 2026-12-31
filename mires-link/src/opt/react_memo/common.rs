@@ -23,8 +23,8 @@ use crate::jir::semantic::{
 use crate::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth,
     JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
-    RepresentationCandidate, SpecializedEnumRepr, StructMeta, TransparentField, TypeDescriptor,
-    TypeKind, TypeTable, WellKnownAdt, WireEnumRepr,
+    RepresentationCandidate, SpecializedEnumRepr, StructBoundaryKind, StructMeta, TransparentField,
+    TypeDescriptor, TypeKind, TypeTable, WellKnownAdt, WireEnumRepr,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
@@ -2202,7 +2202,10 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
         {
             u32_ty = Some(d.id);
         }
-        if is_host_handle_like(&interns.types, d.id) && js_val_ty.is_none_or(|cur| d.id < cur) {
+        if d.boundary_kind() == BoundaryKind::HostAny
+            && is_host_handle_like(&interns.types, d.id)
+            && js_val_ty.is_none_or(|cur| d.id < cur)
+        {
             js_val_ty = Some(d.id);
         }
     }
@@ -2270,7 +2273,10 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
                         ty: u32_ty,
                         offset: 0,
                     }]),
-                    meta: StructMeta::default(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
@@ -3546,4 +3552,125 @@ pub(super) fn op_sinks_past_move_or_mut(
         }
     });
     bad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intern_u32(interns: &mut Interns, id: TypeId) {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+
+    fn intern_handle(
+        interns: &mut Interns,
+        id: TypeId,
+        name: &str,
+        u32_ty: TypeId,
+        boundary_kind: StructBoundaryKind,
+    ) {
+        let name_id = interns.intern_str(name);
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: Some(name_id),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: name_id,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        boundary_kind,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: u32_ty,
+                }),
+                peeled: u32_ty,
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+    }
+
+    #[test]
+    fn ensure_memo_interns_never_picks_js_string_as_js_val_ty() {
+        let mut interns = Interns::default();
+        let u32_ty = TypeId(10);
+        let js_string_ty = TypeId(1);
+        let js_value_ty = TypeId(20);
+        intern_u32(&mut interns, u32_ty);
+        intern_handle(
+            &mut interns,
+            js_string_ty,
+            "JsString",
+            u32_ty,
+            StructBoundaryKind::JsString,
+        );
+        intern_handle(
+            &mut interns,
+            js_value_ty,
+            "JsValue",
+            u32_ty,
+            StructBoundaryKind::HostAny,
+        );
+
+        let ids = ensure_memo_interns(&mut interns);
+        assert_eq!(ids.js_val_ty, js_value_ty);
+        assert_ne!(ids.js_val_ty, js_string_ty);
+    }
+
+    #[test]
+    fn ensure_memo_interns_falls_back_to_synthetic_when_only_js_string_exists() {
+        let mut interns = Interns::default();
+        let u32_ty = TypeId(10);
+        let js_string_ty = TypeId(1);
+        intern_u32(&mut interns, u32_ty);
+        intern_handle(
+            &mut interns,
+            js_string_ty,
+            "JsString",
+            u32_ty,
+            StructBoundaryKind::JsString,
+        );
+
+        let ids = ensure_memo_interns(&mut interns);
+        assert_ne!(ids.js_val_ty, js_string_ty);
+        assert_eq!(
+            interns.types.get(ids.js_val_ty).map(|d| d.boundary_kind()),
+            Some(BoundaryKind::HostAny)
+        );
+        let types_len = interns.types.len();
+        let ids2 = ensure_memo_interns(&mut interns);
+        assert_eq!(ids2.js_val_ty, ids.js_val_ty);
+        assert_eq!(interns.types.len(), types_len);
+    }
 }

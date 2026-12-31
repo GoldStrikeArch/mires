@@ -546,15 +546,16 @@ impl<'a> JsCx<'a> {
 
     fn tail_place_zst_slice(
         record: Expr,
+        key_name: String,
         field_offset: u64,
         tail: Expr,
         raw_tail: Option<Expr>,
     ) -> (JsPlace, DerefCarry, PlaceMeta) {
+        let off_num = jsast::num(field_offset as f64);
         let zst_slice = if let Some(raw_ptr) = raw_tail {
             let rp_id = jsast::id("$rp");
             if field_offset > 0 {
                 let p_id = jsast::id("$p");
-                let off_num = jsast::num(field_offset as f64);
                 let is_slot = jsast::binary(
                     BinOp::And,
                     jsast::binary(
@@ -582,7 +583,7 @@ impl<'a> JsCx<'a> {
                     ptr::slot_off(p_id.clone()),
                     jsast::binary(BinOp::Mul, ptr::slot_off(p_id.clone()), off_num.clone()),
                 );
-                let scaled_slot = jsast::object_of(vec![
+                let scaled_slice = jsast::object_of(vec![
                     (ptr::BUF, ptr::slot_buf(p_id.clone())),
                     (
                         ptr::OFF,
@@ -590,13 +591,29 @@ impl<'a> JsCx<'a> {
                     ),
                     (
                         ptr::SCALE,
-                        jsast::cond(has_scale, jsast::member(p_id.clone(), ptr::SCALE), off_num),
+                        jsast::cond(
+                            has_scale,
+                            jsast::member(p_id.clone(), ptr::SCALE),
+                            off_num.clone(),
+                        ),
                     ),
+                    (ptr::LEN, jsast::member(rp_id.clone(), META)),
                 ]);
-                let scaled_slice = ptr::fat_slice(
-                    scaled_slot,
-                    jsast::num(0),
-                    jsast::member(rp_id.clone(), META),
+                let obj_field_slot = jsast::object_of(vec![
+                    (ptr::BUF, p_id.clone()),
+                    (ptr::OFF, jsast::string(key_name)),
+                    (ptr::PtrProp::FieldOwned.as_str(), jsast::num(1.0)),
+                    (ptr::PtrProp::ByteOff.as_str(), off_num.clone()),
+                ]);
+                let is_num = jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, p_id.clone()),
+                    jsast::string("number"),
+                );
+                let num_shifted = jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, p_id.clone(), off_num),
+                    jsast::num(0.0),
                 );
                 jsast::call(
                     jsast::arrow_block(
@@ -604,9 +621,24 @@ impl<'a> JsCx<'a> {
                         vec![
                             jsast::const_("$p", jsast::member(rp_id.clone(), PTR)),
                             jsast::if_(is_slot, vec![jsast::ret(scaled_slice)]),
+                            jsast::if_(
+                                is_js_obj(&p_id),
+                                vec![jsast::ret(shim_call(
+                                    ShimHelper::SliceFromParts,
+                                    vec![
+                                        obj_field_slot,
+                                        jsast::member(rp_id.clone(), META),
+                                        jsast::num(0),
+                                    ],
+                                ))],
+                            ),
                             jsast::ret(shim_call(
                                 ShimHelper::SliceFromParts,
-                                vec![p_id, jsast::member(rp_id, META)],
+                                vec![
+                                    jsast::cond(is_num, num_shifted, p_id),
+                                    jsast::member(rp_id, META),
+                                    jsast::num(0),
+                                ],
                             )),
                         ],
                     ),
@@ -621,14 +653,54 @@ impl<'a> JsCx<'a> {
                             vec![
                                 jsast::member(rp_id.clone(), PTR),
                                 jsast::member(rp_id, META),
+                                jsast::num(0),
                             ],
                         ),
                     ),
                     vec![raw_ptr],
                 )
             }
+        } else if field_offset > 0 {
+            let r_id = jsast::id("$r");
+            let m_id = jsast::id("$m");
+            let obj_field_slot = jsast::object_of(vec![
+                (ptr::BUF, r_id.clone()),
+                (ptr::OFF, jsast::string(key_name)),
+                (ptr::PtrProp::FieldOwned.as_str(), jsast::num(1.0)),
+                (ptr::PtrProp::ByteOff.as_str(), off_num.clone()),
+            ]);
+            let is_num = jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, r_id.clone()),
+                jsast::string("number"),
+            );
+            let num_shifted = jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Add, r_id.clone(), off_num),
+                jsast::num(0.0),
+            );
+            jsast::call(
+                jsast::arrow(
+                    vec!["$r".to_owned(), "$m".to_owned()],
+                    jsast::cond(
+                        is_js_obj(&r_id),
+                        shim_call(
+                            ShimHelper::SliceFromParts,
+                            vec![obj_field_slot, m_id.clone(), jsast::num(0)],
+                        ),
+                        shim_call(
+                            ShimHelper::SliceFromParts,
+                            vec![jsast::cond(is_num, num_shifted, r_id), m_id, jsast::num(0)],
+                        ),
+                    ),
+                ),
+                vec![record, tail],
+            )
         } else {
-            shim_call(ShimHelper::SliceFromParts, vec![record, tail])
+            shim_call(
+                ShimHelper::SliceFromParts,
+                vec![record, tail, jsast::num(0)],
+            )
         };
         (
             JsPlace::Deref(zst_slice),
@@ -690,8 +762,10 @@ impl<'a> JsCx<'a> {
         // a dangling address), so build the fat slice directly without indexing `record[key]`.
         if let Some(TypeKind::Slice(element)) = tail_kind {
             if self.table.is_zst(*element) {
+                let key_name = value::key_name(self.interns, key).expect("tail field key");
                 return Ok(Self::tail_place_zst_slice(
                     record,
+                    key_name,
                     field_offset,
                     tail,
                     raw_tail,
@@ -719,6 +793,8 @@ impl<'a> JsCx<'a> {
             PlaceMeta::Plain
         };
         let key_name = value::key_name(self.interns, key).expect("tail field key");
+        let key_str = jsast::string(key_name);
+        let bo_num = jsast::num(field_offset as f64);
         let heap = self.heap();
         let owner_peeled = self.table.peeled(owner_ty);
         if heap.is_unregistered_typed_heap()
@@ -727,11 +803,36 @@ impl<'a> JsCx<'a> {
             && !heap.is_rc_retyped(tail_peeled)
         {
             let r_id = jsast::id("$r");
+            let t_id = jsast::id("$t");
             let read_tail_buf = jsast::cond(
                 is_js_obj(&r_id),
                 value::field_expr(self.interns, r_id.clone(), key),
                 r_id.clone(),
             );
+            let build_from_t = |len_expr: Expr| -> Expr {
+                let obj_field_slot = jsast::object_of(vec![
+                    (ptr::BUF, r_id.clone()),
+                    (ptr::OFF, key_str.clone()),
+                    (ptr::PtrProp::FieldOwned.as_str(), jsast::num(1.0)),
+                    (ptr::PtrProp::ByteOff.as_str(), bo_num.clone()),
+                ]);
+                let fallback = jsast::cond(
+                    is_js_obj(&r_id),
+                    shim_call(
+                        ShimHelper::SliceFromParts,
+                        vec![obj_field_slot, len_expr.clone()],
+                    ),
+                    shim_call(
+                        ShimHelper::SliceFromParts,
+                        vec![r_id.clone(), len_expr.clone()],
+                    ),
+                );
+                jsast::cond(
+                    jsast::binary(BinOp::StrictNe, t_id.clone(), jsast::undefined()),
+                    ptr::fat_slice(t_id.clone(), jsast::num(0), len_expr),
+                    fallback,
+                )
+            };
             if let Some(raw_ptr) = raw_tail {
                 let rp_id = jsast::id("$rp");
                 let s_id = jsast::id("$s");
@@ -746,11 +847,8 @@ impl<'a> JsCx<'a> {
                         vec![
                             jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
                             jsast::const_("$r", rec),
-                            jsast::ret(ptr::fat_slice(
-                                read_tail_buf,
-                                jsast::num(0),
-                                jsast::member(rp_id, META),
-                            )),
+                            jsast::const_("$t", read_tail_buf),
+                            jsast::ret(build_from_t(jsast::member(rp_id, META))),
                         ],
                     ),
                     vec![raw_ptr],
@@ -759,27 +857,34 @@ impl<'a> JsCx<'a> {
             }
             let m_id = jsast::id("$m");
             let slice = jsast::call(
-                jsast::arrow(
+                jsast::arrow_block(
                     vec!["$r".to_owned(), "$m".to_owned()],
-                    ptr::fat_slice(read_tail_buf, jsast::num(0), m_id),
+                    vec![
+                        jsast::const_("$t", read_tail_buf),
+                        jsast::ret(build_from_t(m_id)),
+                    ],
                 ),
                 vec![record, tail],
             );
             return Ok((JsPlace::Deref(slice), DerefCarry::None, tail_meta));
         }
-        let key_str = jsast::string(key_name);
         if let Some(raw_ptr) = raw_tail {
+            let mut args = vec![raw_ptr, key_str];
+            if field_offset > 0 {
+                args.push(bo_num);
+            }
             return Ok((
-                JsPlace::Deref(shim_call(ShimHelper::TailSliceRaw, vec![raw_ptr, key_str])),
+                JsPlace::Deref(shim_call(ShimHelper::TailSliceRaw, args)),
                 DerefCarry::None,
                 tail_meta,
             ));
         }
+        let mut args = vec![record, key_str, tail];
+        if field_offset > 0 {
+            args.push(bo_num);
+        }
         Ok((
-            JsPlace::Deref(shim_call(
-                ShimHelper::TailSlice,
-                vec![record, key_str, tail],
-            )),
+            JsPlace::Deref(shim_call(ShimHelper::TailSlice, args)),
             DerefCarry::None,
             tail_meta,
         ))

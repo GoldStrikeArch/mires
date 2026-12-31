@@ -125,18 +125,27 @@ impl<'tcx> Namer<'tcx> {
         let normalized = self
             .tcx
             .normalize_erasing_regions(crate::value::typing_env(), ty::Unnormalized::new_wip(ty));
-        let cache_key = (normalized, trait_ref);
+        let normalized_trait = trait_ref.map(|tr| {
+            self.tcx.normalize_erasing_regions(
+                crate::value::typing_env(),
+                ty::Unnormalized::new_wip(tr),
+            )
+        });
+        let cache_key = (normalized, normalized_trait);
         if let Some(cached) = self.vtable_names.borrow().get(&cache_key) {
             return cached.clone();
         }
         let type_hash = self.tcx.type_id_hash(normalized).as_u128();
         let ty = self.stable_ty(normalized);
-        let (path, key) = match trait_ref {
+        let (path, key) = match normalized_trait {
             Some(trait_ref) => {
                 let trait_ = self.stable_trait(trait_ref);
+                let args_hash = crate::jir::types::trait_ref_key(self.tcx, trait_ref).args_hash;
                 (
                     format!("vtable::{ty}::{trait_}"),
-                    format!("vtable\u{1}{type_hash:032x}\u{1}{ty}\u{1}{trait_}"),
+                    format!(
+                        "vtable\u{1}{type_hash:032x}\u{1}{args_hash:032x}\u{1}{ty}\u{1}{trait_}"
+                    ),
                 )
             }
             None => (
@@ -240,14 +249,49 @@ impl<'tcx> Namer<'tcx> {
                     .collect();
                 format!("({})", parts.join(","))
             }
-            ty::Dynamic(predicates, ..) => match predicates.principal() {
-                Some(principal) => {
+            ty::Dynamic(predicates, ..) => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(principal) = predicates.principal() {
                     let erased = self.tcx.instantiate_bound_regions_with_erased(principal);
-                    format!("dyn {}", self.stable_trait(erased))
+                    parts.push(self.stable_trait(erased));
                 }
-                None => "dyn".to_string(),
-            },
-            // No def path anywhere in it: the primitives, `str`, `!`, a function pointer.
+                for proj in predicates.projection_bounds() {
+                    let erased = self.tcx.instantiate_bound_regions_with_erased(proj);
+                    let term = match erased.term.kind() {
+                        ty::TermKind::Ty(t) => self.stable_ty(t),
+                        ty::TermKind::Const(c) => self.stable_const(c),
+                    };
+                    parts.push(format!(
+                        "{}{}={}",
+                        self.stem(erased.def_id),
+                        self.stable_generic_args(erased.args),
+                        term
+                    ));
+                }
+                for auto_def in predicates.auto_traits() {
+                    parts.push(self.stem(auto_def).to_string());
+                }
+                if parts.is_empty() {
+                    "dyn".to_string()
+                } else {
+                    format!("dyn {}", parts.join("+"))
+                }
+            }
+            ty::FnPtr(sig_tys, hdr) => {
+                let sig = self
+                    .tcx
+                    .instantiate_bound_regions_with_erased(sig_tys.with(hdr));
+                let inputs: Vec<String> = sig.inputs().iter().map(|&t| self.stable_ty(t)).collect();
+                let output = self.stable_ty(sig.output());
+                format!(
+                    "{:?}:{:?}:fn({})->{}",
+                    sig.safety(),
+                    sig.abi(),
+                    inputs.join(","),
+                    output
+                )
+            }
+            // No def path anywhere in it: the primitives, `str`, `!`.
             _ => with_no_trimmed_paths!(format!("{ty}")),
         }
     }

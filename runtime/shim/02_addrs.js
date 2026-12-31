@@ -154,6 +154,13 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
   if (p === null) return 0;
   if (p === undefined) return mask !== undefined ? 0 : globalThis.__rt._zst_addr;
   if (typeof p === "object" && !("$b" in p)) {
+    if (_has_dangling && p.length === 0) {
+      const da = globalThis.__rt._dangling_of.get(p);
+      if (da !== undefined) return mask !== undefined ? (da & mask) : (da >>> 0);
+    }
+    if (globalThis.__rt._field_view_of !== null && globalThis.__rt._field_view_of.has(p)) {
+      return globalThis.__rt._addr_resolve({ $b: p, $o: 0 }, size, mask);
+    }
     if (globalThis.__rt._element_view_of !== null) {
       const ev = globalThis.__rt._element_view_of.get(p);
       if (ev !== undefined) {

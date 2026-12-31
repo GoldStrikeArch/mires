@@ -3330,8 +3330,10 @@ test("unwindow and unwindow_slice preserve scaled ZST-array field offsets withou
 
     const sl = localRt.unwindow_slice(scaled, 0);
     assert.equal(sl.$l, 0);
-    assert.equal(sl.$o, 4);
-    assert.equal(sl.$s, 4);
+    assert.equal(sl.$o, 0);
+    assert.equal(sl.$s, undefined);
+    assert.equal(localRt.ptr_eq(scaled, sl), true);
+    assert.equal(localRt.addr({ $b: sl.$b, $o: sl.$o, $l: 0 }, 4), base + 4);
     const erased = localRt.erase(sl, 4, "i32");
     assert.equal(localRt.addr(erased, 1), base + 4, `enableBv=${enableBv}: erased addr must be base+4`);
     assert.equal(localRt.addr(erased, 1) & 3, 0, `enableBv=${enableBv}: erased addr must stay 4-aligned`);

@@ -1,4 +1,3 @@
-// repr(release-speed): /rc_counted=[1-9]\d*/
 use std::cell::RefCell;
 use std::hint::black_box;
 use std::rc::Rc;

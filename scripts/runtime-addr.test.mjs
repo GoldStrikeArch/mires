@@ -996,5 +996,62 @@ test('empty and ZST array unsizing preserves ptr_eq, addr, ptr_align_mask, and p
     // 5. Poisoned provenance-less pointer still aborts in _named / addr / ptr_eq.
     assert.throws(() => rt.addr({ $b: undefined, $o: NaN }, 1), /no provenance/)
     assert.throws(() => rt.ptr_eq({ $b: undefined, $o: NaN }, 0), /no provenance/)
+
+    // 6. Scaled non-scalar pointer: ZST/empty slice (`byte = 0` or `len === 0`) wraps non-zero
+    //    byte offset into a `$s`-free `_field_view` so `split_at(0)` / plain `{ $b, $o, $l }` copies
+    //    keep the exact byte offset, while ordinary byte/untyped slice_from_parts(scaled, len > 0) still rejects!
+    const rec = { head: 9 }
+    const scaled = { $b: [rec], $o: 4, $s: 4 }
+    rt._boxed.add(scaled.$b)
+    const zstScaled = rt.slice_from_parts(scaled, 11, 0)
+    assert.equal(zstScaled.$l, 11)
+    assert.equal(zstScaled.$o, 0)
+    assert.equal(zstScaled.$s, undefined)
+    assert.equal(rt.ptr_eq(scaled, zstScaled), true, `enableBv=${enableBv}: scaled ZST slice ptr_eq`)
+    assert.equal(rt.addr(zstScaled, 0), rt.addr(scaled, 0), `enableBv=${enableBv}: scaled ZST slice addr`)
+    const splitCopy = { $b: zstScaled.$b, $o: zstScaled.$o, $l: 0 }
+    assert.equal(rt.ptr_eq(scaled, splitCopy), true, `enableBv=${enableBv}: split_at(0) copy keeps scaled byte offset`)
+    assert.equal(rt.addr(splitCopy, 4), rt.addr(scaled, 4), `enableBv=${enableBv}: split_at(0) copy keeps addr`)
+    assert.throws(() => rt.slice_from_parts(scaled, 1), /cannot view 4-byte non-scalar/)
+    assert.throws(() => rt.slice_from_parts(scaled, 1, 1), /cannot view 4-byte non-scalar/)
+
+    // 7. unwindow_slice on string/numeric field slots produces numeric $o: 0 so offset(0) keeps identity.
+    const emptyField = { $b: obj, $o: 'empty', $f: 1, $bo: 4 }
+    const emptySl = rt.unwindow_slice(emptyField, 0)
+    assert.equal(typeof emptySl.$o, 'number', `enableBv=${enableBv}: unwindow_slice must yield numeric $o`)
+    const off0 = rt.offset(emptySl, 0, 4)
+    assert.equal(rt.ptr_eq(emptyField, emptySl), true)
+    assert.equal(rt.ptr_eq(emptySl, off0), true, `enableBv=${enableBv}: offset(0) must keep ptr_eq (no "empty0")`)
+
+    // 8. Numeric tuple field slots keep +4 byte offset in both slice_from_parts and sfp.
+    const tup = [9, undefined]
+    const tupBase = rt.addr(rt.box(tup), 8)
+    const tupField = { $b: tup, $o: 1, $f: 1, $bo: 4 }
+    for (const tupSl of [rt.slice_from_parts(tupField, 3, 0), rt.sfp(tupField, 3)]) {
+      assert.equal(tupSl.$l, 3)
+      assert.equal(rt.addr(tupSl, 0), tupBase + 4, `enableBv=${enableBv}: tuple ZST field keeps +4 offset`)
+      assert.equal(rt.ptr_eq(tupField, tupSl), true)
+    }
+
+    // 9. Bare dangling & field-view buffers match in ptr_eq / addr, and thin(undefined, 4) === _zst_addr.
+    const stackSl = rt.slice_from_parts(undefined, 3, 0)
+    assert.equal(rt.ptr_eq(undefined, stackSl.$b), true)
+    assert.equal(rt.addr(stackSl.$b, 0), rt._zst_addr)
+    const d8Sl = rt.slice_from_parts(8, 4, 0)
+    assert.equal(rt.ptr_eq(8, d8Sl.$b), true)
+    assert.equal(rt.addr(d8Sl.$b, 0), 8)
+    assert.equal(rt.ptr_eq(fieldPtr, fieldSl.$b), true)
+    assert.equal(rt.addr(fieldSl.$b, 0), base + 4)
+    assert.equal(rt.thin(undefined, 4), rt._zst_addr)
+
+    // 10. unref on a _track_field-tracked indirect value wraps in _field_view so dyn_from_raw recovers parent.
+    const innerVal = { _0: 5 }
+    const rcInner = { strong: 1, weak: 1, value: innerVal }
+    const parentSlot = rt.box(rcInner)
+    rt._track_field(rcInner, 'value', 8, undefined, parentSlot)
+    const unrefd = rt.unref(innerVal)
+    assert.equal(typeof unrefd.$o, 'number')
+    const recovered = rt.dyn_from_raw({ $b: unrefd.$b, $o: unrefd.$o - 8 }, [null, 4, 4])
+    assert.equal(recovered.$p, parentSlot)
   }
 })

@@ -851,7 +851,12 @@ pub(super) fn wide_pointee_reprs_differ(
         (
             Some(TypeKind::Dynamic { principal: pr1, .. }),
             Some(TypeKind::Dynamic { principal: pr2, .. }),
-        ) => value::is_raw(table, ty1) != value::is_raw(table, ty2) || pr1.is_none() || pr1 != pr2,
+        ) => {
+            value::is_raw(table, ty1) != value::is_raw(table, ty2)
+                || pr1.is_none()
+                || pr1.map(mires_object::jir::semantic::TraitRefKey::def)
+                    != pr2.map(mires_object::jir::semantic::TraitRefKey::def)
+        }
         _ => {
             value::is_raw(table, ty1) != value::is_raw(table, ty2)
                 || unsized_tail_struct_reprs_differ(
@@ -892,7 +897,11 @@ fn unsized_tail_leaf_reprs_differ(
         (
             Some(TypeKind::Dynamic { principal: pr1, .. }),
             Some(TypeKind::Dynamic { principal: pr2, .. }),
-        ) => pr1.is_none() || pr1 != pr2,
+        ) => {
+            pr1.is_none()
+                || pr1.map(mires_object::jir::semantic::TraitRefKey::def)
+                    != pr2.map(mires_object::jir::semantic::TraitRefKey::def)
+        }
         _ => unsized_tail_struct_reprs_differ(table, interns, pod_flat, k1, k2, depth + 1, visited),
     }
 }

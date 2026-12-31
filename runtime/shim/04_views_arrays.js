@@ -412,14 +412,12 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
 // `Box<dyn Trait>` be freed.
 globalThis.__rt.unref = (p) => {
   if (p === null || typeof p !== "object") return p;
-  if ("$b" in p) {
-    if (typeof p.$o === "string" || p.$f === 1) {
-      return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
-    }
-    return p;
-  }
   if ("$p" in p) return p;
-  return globalThis.__rt.box(p);
+  if (!("$b" in p)) p = globalThis.__rt.box(p);
+  if (typeof p.$o === "string" || p.$f === 1) {
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
+  }
+  return p;
 };
 
 // unwindow_slice(p, len): the fat slice a `&[E; N] -> &[E]` coercion of a *raw*
@@ -438,14 +436,16 @@ globalThis.__rt.unwindow_slice = (p, len) => {
     return globalThis.__rt.slice_from_parts(p, 0);
   }
   const q = globalThis.__rt.unwindow(p, len);
-  if (typeof q === "number" || (q !== null && typeof q === "object" && q.$s !== undefined)) {
+  if (
+    typeof q === "number" ||
+    (q !== null &&
+      typeof q === "object" &&
+      (q.$s !== undefined ||
+        typeof q.$o === "string" ||
+        q.$f === 1 ||
+        q.$bo !== undefined))
+  ) {
     return globalThis.__rt.slice_from_parts(q, len);
-  }
-  if (q !== null && typeof q === "object" && q.$bo !== undefined) {
-    const out = { $b: q.$b, $o: q.$o, $l: len, $bo: q.$bo };
-    if (q.$ps !== undefined) out.$ps = q.$ps;
-    if (q.$f !== undefined) out.$f = q.$f;
-    return out;
   }
   return { $b: q.$b, $o: q.$o, $l: len };
 };

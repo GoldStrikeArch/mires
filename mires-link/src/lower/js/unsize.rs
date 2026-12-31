@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
-use mires_object::jir::semantic::{DefinitionId, TraitRefKey};
+use mires_object::jir::semantic::TraitRefKey;
 use mires_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, RepresentationCandidate, TypeId, TypeKind,
     TypeTable, VariantIdx, WireEnumRepr,
@@ -97,10 +97,10 @@ pub struct VtablePicEntry {
     pub methods: BTreeMap<u32, VtablePicMethod>,
 }
 
-/// Live vtables grouped by `dyn` principal trait `DefinitionId`, capped at
+/// Live vtables grouped by `dyn` principal [`TraitRefKey`], capped at
 /// [`MAX_VIRTUAL_PIC_CANDIDATES`] entries per principal and filtered to
 /// [`MAX_VIRTUAL_PIC_TARGETS`] at each call site by signature compatibility.
-pub type VtablePicIndex = BTreeMap<DefinitionId, Vec<VtablePicEntry>>;
+pub type VtablePicIndex = BTreeMap<TraitRefKey, Vec<VtablePicEntry>>;
 
 /// Empty guarded PIC index used when PIC dispatch is inactive or in unit tests.
 pub static EMPTY_VTABLE_PICS: VtablePicIndex = BTreeMap::new();
@@ -261,6 +261,13 @@ impl JsCx<'_> {
         to_ty: TypeId,
     ) -> Option<Res<Expr>> {
         let table = self.table;
+        let empty_std = std::collections::BTreeSet::new();
+        let from_ty = crate::analysis::heap::native_rc::peel_transparent_to_rc_or_weak(
+            table, from_ty, &empty_std,
+        );
+        let to_ty = crate::analysis::heap::native_rc::peel_transparent_to_rc_or_weak(
+            table, to_ty, &empty_std,
+        );
         if self.is_rcfree_committed_rc(from_ty) && self.is_rcfree_committed_rc(to_ty) {
             let from_parts =
                 crate::analysis::heap::native_rc::global_rc_or_arc_parts(table, from_ty)?;

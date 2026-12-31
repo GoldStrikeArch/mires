@@ -357,12 +357,19 @@ globalThis.__rt._w2 = null;
 // Kept tiny so V8 TurboFan inlines the common object-buffer fast path and can
 // escape-analyze the returned `{ $b, $o, $l }` record.
 globalThis.__rt.slice_from_parts = (p, len, byte) => {
-  if (p !== null && typeof p === "object") {
+  if (p && typeof p === "object") {
     const b = p.$b;
-    if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
+    if (
+      b &&
+      typeof b === "object" &&
+      typeof p.$o === "number" &&
+      p.$s === undefined &&
+      !p.$f &&
+      p.$bo === undefined
+    ) {
       if (
-        (_has_views && b[globalThis.__rt._view_sym] !== undefined) ||
-        (byte !== undefined && (_has_exotic_blocks || (globalThis.__rt._bv !== null && p.$es !== undefined)))
+        (_has_views && b[globalThis.__rt._view_sym]) ||
+        (byte && (_has_exotic_blocks || (globalThis.__rt._bv !== null && p.$es !== undefined)))
       ) {
         return _slice_from_parts_slow(p, len, byte);
       }
@@ -372,6 +379,7 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   return _slice_from_parts_slow(p, len, byte);
 };
 function _slice_from_parts_slow(p, len, byte) {
+  const isByte = byte !== undefined && byte !== 0;
   if (p === undefined) {
     let buf = globalThis.__rt._dangling_bufs[0];
     if (buf === undefined) {
@@ -390,10 +398,10 @@ function _slice_from_parts_slow(p, len, byte) {
   }
   if (typeof p === "number") {
     if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && (p | 0) < 0) {
-      return globalThis.__rt._w2.slice(p, len, byte);
+      return globalThis.__rt._w2.slice(p, len, isByte ? byte : undefined);
     }
     if (p > 0 && p < 4096) {
-      if (globalThis.__rt._bv !== null && byte !== undefined) {
+      if (globalThis.__rt._bv !== null && isByte) {
         p = globalThis.__rt._dangling(p);
       } else {
         let buf = globalThis.__rt._dangling_bufs[p];
@@ -406,7 +414,7 @@ function _slice_from_parts_slow(p, len, byte) {
         return { $b: buf, $o: 0, $l: len };
       }
     } else if (len > 0 && globalThis.__rt._live_addrs !== null && p >= 4096) {
-      const resolved = globalThis.__rt.resolve_addr(p, byte !== undefined ? 1 : undefined);
+      const resolved = globalThis.__rt.resolve_addr(p, isByte ? 1 : undefined);
       if (typeof resolved === "object" && resolved !== null) p = resolved;
       else return { $b: p, $o: 0, $l: len };
     } else return { $b: p, $o: 0, $l: len };
@@ -414,19 +422,32 @@ function _slice_from_parts_slow(p, len, byte) {
     const a = (p.$b + (typeof p.$o === "number" ? p.$o * (p.$s !== undefined ? 1 : p.$es || 1) : 0)) >>> 0;
     if (a > 0 && a < 4096) p = globalThis.__rt._dangling(a);
     else if (len > 0 && globalThis.__rt._live_addrs !== null && a >= 4096) {
-      const resolved = globalThis.__rt.resolve_addr(a, byte !== undefined ? 1 : undefined);
+      const resolved = globalThis.__rt.resolve_addr(a, isByte ? 1 : undefined);
       if (typeof resolved === "object" && resolved !== null) p = resolved;
       else return { $b: a, $o: 0, $l: len };
     } else return { $b: a, $o: 0, $l: len };
   }
   if (p.$s !== undefined) {
-    if (len > 0) throw __rt.abort_error(new Error("mires: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
-    return { $b: p.$b, $o: p.$o, $l: 0, $s: p.$s };
+    if (len > 0 && byte !== 0) {
+      throw __rt.abort_error(new Error("mires: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
+    }
+    if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$o !== 0) {
+      let sb = p.$b;
+      if (_has_boxed && globalThis.__rt._boxed.has(sb) && sb[0] !== null && typeof sb[0] === "object") {
+        sb = sb[0];
+      }
+      return {
+        $b: globalThis.__rt._field_view(sb, "\0s:" + p.$o, p.$o, false, p.$s),
+        $o: 0,
+        $l: len,
+      };
+    }
+    return { $b: p.$b, $o: p.$o, $l: len, $s: p.$s };
   }
   if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object") {
     const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
     if (ur !== undefined) {
-      if (len > 0) {
+      if (len > 0 && byte !== 0) {
         if (ur.msg !== undefined) {
           // Allow constructing a non-empty raw slice over an unprojected/misaligned pointer so
           // untyped `swap_nonoverlapping` can read `.len` before scaling back to raw bytes.
@@ -440,10 +461,10 @@ function _slice_from_parts_slow(p, len, byte) {
                 "-byte elements, so it cannot be cast back to one",
         ));
       }
-      return { $b: p.$b, $o: p.$o, $l: 0 };
+      return { $b: p.$b, $o: p.$o, $l: len };
     }
   }
-  if (globalThis.__rt._region_of !== null && byte !== undefined && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+  if (globalThis.__rt._region_of !== null && isByte && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
     const rBlk = globalThis.__rt._blk_get(p.$b);
     if (rBlk !== undefined && rBlk.regions !== undefined && (p.$b === rBlk.raw || (rBlk.typed === undefined && rBlk.es === 1))) {
       const rb = globalThis.__rt._region_byte(rBlk, p.$o, len, len > 0);
@@ -455,10 +476,14 @@ function _slice_from_parts_slow(p, len, byte) {
       }
     }
   }
-  if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
+  if (isByte && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
     return globalThis.__rt._bv.slice(p, len, byte);
   }
-  if (typeof p.$o === "string" && p.$b !== null && typeof p.$b === "object") {
+  if (
+    p.$b !== null &&
+    typeof p.$b === "object" &&
+    (typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined)
+  ) {
     if (
       p.$o === "$v" &&
       p.$b.$v === undefined &&
@@ -467,7 +492,7 @@ function _slice_from_parts_slow(p, len, byte) {
     ) {
       return { $b: p.$b.$tp, $o: 0, $l: len };
     }
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f, p.$ps), $o: 0, $l: len };
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $l: len };
   }
   return { $b: p.$b, $o: p.$o, $l: len };
 }
@@ -475,7 +500,13 @@ function _slice_from_parts_slow(p, len, byte) {
 // Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
 globalThis.__rt.sfp = (p, len) =>
-  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number" &&
+  p &&
+    typeof p.$b === "object" &&
+    p.$b !== null &&
+    typeof p.$o === "number" &&
+    p.$s === undefined &&
+    p.$f === undefined &&
+    p.$bo === undefined &&
     (!_has_views || p.$b[globalThis.__rt._view_sym] === undefined)
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);

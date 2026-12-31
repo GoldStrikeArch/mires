@@ -921,7 +921,7 @@ impl<'a> JsCx<'a> {
                     }
                     return Ok(shim_call(
                         ShimHelper::SliceFromParts,
-                        vec![value, jsast::num(len as f64)],
+                        vec![value, jsast::num(len as f64), jsast::num(0)],
                     ));
                 }
                 if len == 0 {

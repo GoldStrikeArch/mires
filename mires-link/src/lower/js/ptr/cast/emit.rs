@@ -439,12 +439,13 @@ impl<'a> JsCx<'a> {
             }
         }
         if table.is_zst(to) {
-            // A slice of zero-sized elements holds them nowhere: its `buf` is the data pointer it
-            // was built from, which is the one address every element has (`place.rs`,
-            // `JsPlace::Unit`). `as_ptr`, `cast::<()>` and `addr_eq` all answer it.
+            // A slice of zero-sized elements carries its data pointer (including any byte scale
+            // or offset for ZST struct fields and dangling buffers) inside the slice record itself,
+            // and `ptr_eq`/`addr`/`ptr_align_mask` ignore `$l`. Returning `value` preserves `$o`
+            // and `$s` instead of stripping to bare `$b`.
             if let Some(TypeKind::Slice(element)) = value::kind(table, from) {
                 if table.is_zst(*element) {
-                    return Ok(ptr::slot_buf(value));
+                    return Ok(value);
                 }
             }
             // Casting a raw pointer to `*const ()` / `*mut ()` is not a dereference: a raw pointer
@@ -750,7 +751,10 @@ impl<'a> JsCx<'a> {
         };
         let len_expr = slice.len();
         let rebuilt = if table.is_zst(to_el) {
-            FatSliceExpr::new(converted, jsast::num(0), len_expr).into_expr()
+            shim_call(
+                ShimHelper::SliceFromParts,
+                vec![converted, len_expr, jsast::num(0)],
+            )
         } else {
             let c_id = jsast::id("$c");
             let l_id = jsast::id("$l");

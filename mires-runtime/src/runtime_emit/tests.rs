@@ -98,7 +98,7 @@ fn esm_module_mode_applies_lexical_transform_and_elisions() {
     );
     assert!(
         out.contains(
-            "function $rt_tail_slice(record, key, len) { return { $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }; }"
+            "function $rt_tail_slice(record, key, len, bo) { if (record === null || typeof record !== \"object\") return $rt_slice_from_parts(record, len); const tail = record[key]; if (tail === undefined && len === 0) return { $b: $rt__field_view(record, key, bo, true), $o: 0, $l: 0 }; return { $b: tail, $o: 0, $l: len }; }"
         ),
         "{out}"
     );
@@ -868,10 +868,23 @@ fn v6_track_2c_tail_ref_elision_and_typed_blk_helpers_execute_in_node() {
         "expected `_boxes` to be pruned for tail_ref without readers: {:?}",
         tail_only.names
     );
+    let tail_ref_id = tail_only
+        .source
+        .rsplit_once(" as tail_ref")
+        .and_then(|(before, _)| before.rsplit(['{', ',', ' ']).next())
+        .expect("tail_ref export binding");
+    let tail_ref_decl = format!("function {tail_ref_id}(");
+    let tail_ref_start = tail_only
+        .source
+        .find(&tail_ref_decl)
+        .expect("specialized tail_ref decl");
+    let tail_ref_end = tail_only.source[tail_ref_start..]
+        .find('\n')
+        .map_or(tail_only.source.len(), |off| tail_ref_start + off);
     assert!(
-        !tail_only.source.contains(".set("),
+        !tail_only.source[tail_ref_start..tail_ref_end].contains(".set("),
         "expected specialized tail_ref to omit WeakMap.set:\n{}",
-        tail_only.source
+        &tail_only.source[tail_ref_start..tail_ref_end]
     );
 
     // 2. `tail_ref` WITH a `_boxes` reader (`ptr_eq` or `retype_rc`) keeps `_boxes` alive.

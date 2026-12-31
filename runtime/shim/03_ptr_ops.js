@@ -168,6 +168,15 @@ globalThis.__rt.ptr_eq = (a, b) => {
   return _ptr_eq_slow(a, b);
 };
 function _ptr_eq_bare(a, b) {
+  const aWrap =
+    (_has_dangling && a.length === 0 && globalThis.__rt._dangling_of.has(a)) ||
+    (globalThis.__rt._field_view_of !== null && globalThis.__rt._field_view_of.has(a));
+  const bWrap =
+    (_has_dangling && b.length === 0 && globalThis.__rt._dangling_of.has(b)) ||
+    (globalThis.__rt._field_view_of !== null && globalThis.__rt._field_view_of.has(b));
+  if (aWrap || bWrap) {
+    return _ptr_eq_slow(aWrap ? { $b: a, $o: 0 } : a, bWrap ? { $b: b, $o: 0 } : b);
+  }
   if (globalThis.__rt._boxes !== null) {
     // Erasure exposes a held object. Follow live owned fields only.
     // Rust by-value containment is acyclic, but host objects needn't be.
@@ -359,6 +368,7 @@ function _ptr_eq_slow(a, b) {
             f = false;
             b = fvo.obj;
             key = fvo.key;
+            if (fvo.ps !== undefined) es = fvo.ps;
             continue;
           }
           if (fvo.f) {
@@ -508,8 +518,16 @@ function _ptr_eq_slow(a, b) {
   if (aNum || bNum) {
     const num = (aNum ? a : b) >>> 0;
     const obj = aNum ? b : a;
-    if (!("$b" in obj)) return false;
-    const u = unwrapSide(obj);
+    let u;
+    if ("$b" in obj) {
+      u = unwrapSide(obj);
+    } else if (_has_dangling && obj.length === 0 && globalThis.__rt._dangling_of.has(obj)) {
+      return (globalThis.__rt._dangling_of.get(obj) >>> 0) === num;
+    } else if (globalThis.__rt._field_view_of !== null && globalThis.__rt._field_view_of.has(obj)) {
+      u = unwrapSide({ $b: obj, $o: 0 });
+    } else {
+      return false;
+    }
     const ba = bareAddr(u);
     if (ba !== undefined) return ba === num;
     if (u.b !== null && typeof u.b === "object") {
@@ -568,6 +586,12 @@ function _ptr_eq_slow(a, b) {
   const bSlot = "$b" in r;
   if (!aSlot && !bSlot) return _ptr_eq_bare(l, r);
   const resolveBare = (bare, other) => {
+    if (_has_dangling && bare.length === 0 && globalThis.__rt._dangling_of.has(bare)) {
+      return { $b: bare, $o: 0 };
+    }
+    if (globalThis.__rt._field_view_of !== null && globalThis.__rt._field_view_of.has(bare)) {
+      return { $b: bare, $o: 0 };
+    }
     let op = other;
     while (op.$pr !== undefined) op = op.$pr;
     if (op.$s === undefined && op.$w === undefined && op.$b !== null && typeof op.$b === "object" && (op.$f !== undefined || (op.$o === "$v" && Object.prototype.hasOwnProperty.call(op.$b, "$rc"))) && Object.prototype.hasOwnProperty.call(op.$b, op.$o) && op.$b[op.$o] === bare) {

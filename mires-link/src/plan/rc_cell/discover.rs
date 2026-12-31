@@ -7588,21 +7588,31 @@ pub(super) fn compute_constructed_weaks<F: Borrow<Func>>(
                                             }
                                         }
                                     }
-                                    let f_parts = crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                    let from_rc = crate::analysis::heap::native_rc::peel_transparent_to_rc_or_weak(
                                         types,
                                         *from,
                                         std_crate_ids,
                                     );
-                                    let t_parts = crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                    let to_rc = crate::analysis::heap::native_rc::peel_transparent_to_rc_or_weak(
                                         types,
                                         *to,
+                                        std_crate_ids,
+                                    );
+                                    let f_parts = crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                        types,
+                                        from_rc,
+                                        std_crate_ids,
+                                    );
+                                    let t_parts = crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                        types,
+                                        to_rc,
                                         std_crate_ids,
                                     );
                                     if let (Some((fpt, _)), Some((tpt, _))) = (f_parts, t_parts) {
                                         equiv_edges.insert((types.peeled(fpt), types.peeled(tpt)));
                                     } else if let Some(w) =
                                         crate::analysis::heap::native_rc::global_weak_parts(
-                                            types, *to,
+                                            types, to_rc,
                                         )
                                     {
                                         if std_crate_ids.is_empty()

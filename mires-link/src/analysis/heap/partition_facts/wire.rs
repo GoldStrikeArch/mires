@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use mires_object::item::AllocatorProvider;
-use mires_object::jir::semantic::{DefinitionId, StandardOperation};
+use mires_object::jir::semantic::{DefinitionId, StandardOperation, TraitRefKey};
 use mires_object::jir::types::{FloatWidth, IntWidth, TypeId};
 use mires_object::object::ItemKind;
 
@@ -114,6 +114,7 @@ type WireRawAllocSummary = (
     Vec<(u32, u64)>,
 );
 type WireCalleeEdge = (u32, u8, Option<StandardOperation>, u8);
+type WireTraitRefKey = (u32, u128);
 type WireItemCore = (
     u32,
     ItemKind,
@@ -122,7 +123,7 @@ type WireItemCore = (
     Vec<u32>,
     Vec<u32>,
     Vec<u32>,
-    Vec<(u32, Option<u32>)>,
+    Vec<(u32, Option<WireTraitRefKey>)>,
 );
 type WireItemExtra = (
     Vec<WireCalleeEdge>,
@@ -136,7 +137,7 @@ type WireItemExtra = (
 );
 type WireItemHeapFact = (WireItemCore, WireItemExtra);
 type WirePools = (Vec<JsName>, Vec<DefinitionId>, Vec<TypeId>);
-type WireVtable = (u32, Option<u32>, u32);
+type WireVtable = (u32, Option<WireTraitRefKey>, u32);
 type WireRefs = (
     Vec<u32>,
     Vec<u32>,
@@ -163,7 +164,7 @@ type WireItemCoreRef<'a> = (
     &'a [u32],
     &'a [u32],
     &'a [u32],
-    Vec<(u32, Option<u32>)>,
+    Vec<(u32, Option<WireTraitRefKey>)>,
 );
 type WireItemHeapFactRef<'a> = (WireItemCoreRef<'a>, WireItemExtra);
 type WirePoolsRef<'a> = (&'a [JsName], Vec<DefinitionId>, Vec<TypeId>);
@@ -951,7 +952,12 @@ impl PartitionHeapFacts {
                     item.bv_direct_refs.as_slice(),
                     item.unsize_vtable_queries
                         .iter()
-                        .map(|&(ty, def)| (pools.intern_type(ty), def.map(|d| pools.intern_def(d))))
+                        .map(|&(ty, key)| {
+                            (
+                                pools.intern_type(ty),
+                                key.map(|k| (pools.intern_def(k.def), k.args_hash)),
+                            )
+                        })
                         .collect(),
                 );
                 let extra: WireItemExtra = (
@@ -1001,7 +1007,7 @@ impl PartitionHeapFacts {
             .map(|&(concrete, principal, name_idx)| {
                 (
                     pools.intern_type(concrete),
-                    principal.map(|d| pools.intern_def(d)),
+                    principal.map(|k| (pools.intern_def(k.def), k.args_hash)),
                     name_idx,
                 )
             })
@@ -1480,10 +1486,12 @@ impl PartitionHeapFacts {
             decode_item_heap_fact(core, extra, &resolver)
         })?;
 
-        let vtables = try_map_vec(vtables_raw, |(ty_idx, def_idx, name_idx)| {
+        let vtables = try_map_vec(vtables_raw, |(ty_idx, key_raw, name_idx)| {
             let concrete = resolver.ty(ty_idx)?;
-            let principal = match def_idx {
-                Some(d) => Some(resolver.def(d)?),
+            let principal = match key_raw {
+                Some((def_idx, args_hash)) => {
+                    Some(TraitRefKey::new(resolver.def(def_idx)?, args_hash))
+                }
                 None => None,
             };
             let name = resolver.check_str(name_idx)?;
@@ -2133,13 +2141,13 @@ fn decode_item_heap_fact(
         raw_alloc_raw,
     ) = extra;
 
-    let unsize_vtable_queries = try_map_vec(vtable_queries_raw, |(ty_idx, def_idx)| {
+    let unsize_vtable_queries = try_map_vec(vtable_queries_raw, |(ty_idx, key_raw)| {
         let ty = resolver.ty(ty_idx)?;
-        let def = match def_idx {
-            Some(d) => Some(resolver.def(d)?),
+        let key = match key_raw {
+            Some((def_idx, args_hash)) => Some(TraitRefKey::new(resolver.def(def_idx)?, args_hash)),
             None => None,
         };
-        Some((ty, def))
+        Some((ty, key))
     })?;
 
     let jir_callees = try_map_vec(callees_raw, |(callee_idx, tag, op_opt, mask)| {

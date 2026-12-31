@@ -1275,7 +1275,7 @@ fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
             &cx.fatten(jsast::id("p"), t_arr0_zst, t_slice_zst, false)
                 .unwrap()
         ),
-        "__rt.slice_from_parts(p, 0)"
+        "__rt.slice_from_parts(p, 0, 0)"
     );
 
     // Linked optimized mode: hoists shared `$es_esl` / `$es_ebuf` when `align <= 16`.
@@ -1332,7 +1332,7 @@ fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
                 .fatten(jsast::id("p"), t_arr0_zst, t_slice_zst, false)
                 .unwrap()
         ),
-        "__rt.slice_from_parts(p, 0)"
+        "__rt.slice_from_parts(p, 0, 0)"
     );
     assert!(cx_linked.state.hoisted_consts.contains_key("$es_esl"));
     // Overaligned empty slice (align = 32 > 16) must not share `$es_esl`.

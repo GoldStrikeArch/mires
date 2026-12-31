@@ -675,6 +675,26 @@ pub(crate) fn is_rc_or_arc_inner_ty(
     is_refcount_word_ty(table, fields[mires_object::jir::types::FieldIdx(0)].ty)
 }
 
+/// Peels `#[repr(transparent)]` wrappers (such as `Pin<Rc<T>>` / `Pin<Arc<T>>`) until reaching
+/// a global `Rc<T>` / `Arc<T>` / `Weak<T>` handle, or returns `ty` unchanged if none is reached.
+pub(crate) fn peel_transparent_to_rc_or_weak(
+    table: &TypeTable,
+    ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+) -> TypeId {
+    let mut cur = ty;
+    for _ in 0..8 {
+        if global_rc_or_weak_pointee_and_inner(table, cur, std_crate_ids).is_some() {
+            return cur;
+        }
+        let Some(tf) = table.transparent_field(cur) else {
+            return ty;
+        };
+        cur = tf.ty;
+    }
+    ty
+}
+
 /// Extracts the pointee `T` of a global `Rc<T>` / `Arc<T>` / `Weak<T>` (and its backing
 /// `RcInner<T>` / `ArcInner<T>` when present).
 pub(crate) fn global_rc_or_weak_pointee_and_inner(
@@ -2366,6 +2386,8 @@ fn scan_cast_for_native_rc(
                     }
                 }
             }
+            let from = peel_transparent_to_rc_or_weak(table, from, std_crate_ids);
+            let to = peel_transparent_to_rc_or_weak(table, to, std_crate_ids);
             let from_rc = global_rc_or_weak_pointee_and_inner(table, from, std_crate_ids).is_some();
             let to_rc = global_rc_or_weak_pointee_and_inner(table, to, std_crate_ids).is_some();
             if from_rc {

@@ -2631,13 +2631,19 @@ fn unsize_dep_satisfied_dense(
     } else {
         UNSIZE_VTABLE_DIRECT_BIT
     };
-    if let Some(&target) = index.vtables.get(&(dep.concrete, Some(dep.principal))) {
+    if let Some(&target) = index
+        .addr_free_vtables
+        .get(&(dep.concrete, Some(dep.principal)))
+    {
         if target != TARGET_NONE {
             return (vtable_bits[target as usize] & bit) != 0;
         }
     }
     if dep.peeled != dep.concrete {
-        if let Some(&target) = index.vtables.get(&(dep.peeled, Some(dep.principal))) {
+        if let Some(&target) = index
+            .addr_free_vtables
+            .get(&(dep.peeled, Some(dep.principal)))
+        {
             if target != TARGET_NONE {
                 return (vtable_bits[target as usize] & bit) != 0;
             }
@@ -2683,7 +2689,7 @@ fn solve_addr_free_ref_params_dense(
         }
     }
 
-    for (&key, &vidx) in index.vtables.sorted_entries() {
+    for (&key, &vidx) in index.addr_free_vtables.sorted_entries() {
         if vidx == TARGET_NONE || color[vidx as usize] == 0 {
             continue;
         }

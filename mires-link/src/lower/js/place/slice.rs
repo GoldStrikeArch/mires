@@ -568,10 +568,7 @@ impl<'a> JsCx<'a> {
             return None;
         }
         let base = self.read_place(base);
-        Some(match value::kind(self.table, base_ty) {
-            Some(TypeKind::Slice(_)) => ptr::slot_buf(base),
-            _ => base,
-        })
+        Some(base)
     }
 
     /// One element of a slot-pointed `[E; N]` (plain slot or window slot), normalized once

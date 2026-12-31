@@ -6993,7 +6993,11 @@ fn hash_ascii_slice(
     }
 }
 
-fn hash_vtable_pic_entries(hasher: &mut Hasher128, pics: &VtablePicIndex, principal: DefinitionId) {
+fn hash_vtable_pic_entries(
+    hasher: &mut Hasher128,
+    pics: &VtablePicIndex,
+    principal: mires_object::jir::semantic::TraitRefKey,
+) {
     match pics.get(&principal) {
         None => hasher.write(&[0]),
         Some(entries) => {
@@ -9470,7 +9474,7 @@ fn hash_fn_lower_repr_and_indexes<'a>(
                 hasher.write(&[0]);
             }
             if let Some(p_key) = principal {
-                hash_vtable_pic_entries(hasher, vtable_pics, p_key.def);
+                hash_vtable_pic_entries(hasher, vtable_pics, p_key);
             }
         }
     }
@@ -9802,7 +9806,7 @@ pub(super) fn compute_fn_lower_key_with_scratch(
     if !is_fat && !closure_ref.dyn_principals().is_empty() {
         if let Some(pics) = lcx.vtable_pics {
             for principal in closure_ref.dyn_principals().iter().flatten() {
-                if let Some(entries) = pics.get(&principal.def) {
+                if let Some(entries) = pics.get(principal) {
                     for e in entries {
                         for m in e.methods.values() {
                             all_fn_names.push(m.name.as_str());
@@ -10487,7 +10491,8 @@ pub(super) fn compute_fn_lower_batch_env_digest(
                 h.write(&[1]);
                 h.write(&(pics.len() as u64).to_le_bytes());
                 for &principal in pics.keys() {
-                    hash_def_id(&mut h, principal);
+                    hash_def_id(&mut h, principal.def);
+                    h.write(&principal.args_hash.to_le_bytes());
                     hash_vtable_pic_entries(&mut h, pics, principal);
                 }
             }

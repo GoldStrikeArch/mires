@@ -106,7 +106,11 @@ struct PartitionFactsScanner<'a, F> {
     ref_unboxed_box_types: BTreeSet<TypeId>,
     ref_dyn_principals: BTreeSet<DefinitionId>,
     ref_dyn_tys: BTreeSet<TypeId>,
-    vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)>,
+    vtables_set: BTreeSet<(
+        TypeId,
+        Option<mires_object::jir::semantic::TraitRefKey>,
+        JsName,
+    )>,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
     embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
     embedded_box_cache: EmbeddedGlobalBoxCache<'a>,
@@ -287,7 +291,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
             self.vtables_set
-                .insert((vt.concrete, vt.trait_def(), name.clone()));
+                .insert((vt.concrete, vt.trait_ref, name.clone()));
         } else if let Some(vt) = item
             .jir
             .summary()
@@ -295,7 +299,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             .and_then(mires_object::jir::summary::ThinSummary::as_vtable)
         {
             self.vtables_set
-                .insert((vt.concrete, vt.trait_def(), name.clone()));
+                .insert((vt.concrete, vt.trait_ref, name.clone()));
         }
     }
 
@@ -783,7 +787,11 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
     }
 
     fn finish(mut self) -> PartitionHeapFacts {
-        let vtables: Vec<(TypeId, Option<DefinitionId>, u32)> = self
+        let vtables: Vec<(
+            TypeId,
+            Option<mires_object::jir::semantic::TraitRefKey>,
+            u32,
+        )> = self
             .vtables_set
             .into_iter()
             .map(|(concrete, principal, vname)| {
@@ -1660,7 +1668,11 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
     let mut ref_unboxed_box_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut ref_dyn_principals: BTreeSet<DefinitionId> = BTreeSet::new();
     let mut ref_dyn_tys: BTreeSet<TypeId> = BTreeSet::new();
-    let mut vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)> = BTreeSet::new();
+    let mut vtables_set: BTreeSet<(
+        TypeId,
+        Option<mires_object::jir::semantic::TraitRefKey>,
+        JsName,
+    )> = BTreeSet::new();
 
     for &(name, item) in &present_items {
         allocator_provider = allocator_provider.merge(item.allocator_provider);
@@ -1695,14 +1707,14 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
             }
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
-            vtables_set.insert((vt.concrete, vt.trait_def(), name.clone()));
+            vtables_set.insert((vt.concrete, vt.trait_ref, name.clone()));
         } else if let Some(vt) = item
             .jir
             .summary()
             .and_then(|s| s.thin())
             .and_then(mires_object::jir::summary::ThinSummary::as_vtable)
         {
-            vtables_set.insert((vt.concrete, vt.trait_def(), name.clone()));
+            vtables_set.insert((vt.concrete, vt.trait_ref, name.clone()));
         }
     }
 
@@ -2012,7 +2024,11 @@ pub(crate) fn scan_partition_heap_facts_with_cache<F: Borrow<Func> + Sync>(
         }
     }
 
-    let vtables: Vec<(TypeId, Option<DefinitionId>, u32)> = vtables_set
+    let vtables: Vec<(
+        TypeId,
+        Option<mires_object::jir::semantic::TraitRefKey>,
+        u32,
+    )> = vtables_set
         .into_iter()
         .map(|(concrete, principal, vname)| (concrete, principal, str_pool.intern_name(&vname)))
         .collect();
@@ -2160,7 +2176,7 @@ fn collect_rc_drop_tys(
 
 struct ExtractedJirEdges {
     bv_direct_refs: Vec<u32>,
-    unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)>,
+    unsize_vtable_queries: Vec<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)>,
     jir_callees: Vec<HeapCalleeEdge>,
     rc_call_edges: Vec<PartRcCallEdge>,
     conv_flags: u64,
@@ -2399,12 +2415,12 @@ fn extract_jir_edges_and_refs(
         .into_iter()
         .map(|s| str_pool.intern_str(s))
         .collect();
-    let unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)> = unsize_queries
-        .into_iter()
-        .map(|(ty, key)| (ty, key.map(mires_object::jir::semantic::TraitRefKey::def)))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unsize_vtable_queries: Vec<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>)> =
+        unsize_queries
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
     ExtractedJirEdges {
         bv_direct_refs,

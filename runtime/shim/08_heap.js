@@ -848,9 +848,9 @@ globalThis.__rt.tail_raw = (p) => ({
 
 // A sized-to-unsized coercion leaves the tail in a record field. An allocated
 // unsized struct keeps it after the header. Both return the original storage.
-globalThis.__rt.tail_slice = (record, key, len) => {
+globalThis.__rt.tail_slice = (record, key, len, bo) => {
   if (record === null || typeof record !== "object") {
-    return { $b: record, $o: 0, $l: len };
+    return globalThis.__rt.slice_from_parts(record, len);
   }
   const slot = globalThis.__rt._boxes.get(record);
   let sbuf = slot === undefined ? undefined : slot.$b;
@@ -876,12 +876,16 @@ globalThis.__rt.tail_slice = (record, key, len) => {
     const active = block.typed !== undefined ? block.typed : sbuf;
     return { $b: active, $o: slot.$o + block.hdr, $l: len };
   }
-  return { $b: record[key], $o: 0, $l: len };
+  const tail = record[key];
+  if (tail === undefined && len === 0) {
+    return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 };
+  }
+  return { $b: tail, $o: 0, $l: len };
 };
-globalThis.__rt.tail_slice_raw = (p, key) => {
+globalThis.__rt.tail_slice_raw = (p, key, bo) => {
   const slot = p.$p;
   if (slot === null || typeof slot !== "object") {
-    return { $b: slot, $o: 0, $l: p.$m };
+    return globalThis.__rt.slice_from_parts(slot, p.$m);
   }
   let sbuf = slot.$b;
   while (sbuf !== null && sbuf !== undefined && typeof sbuf === "object") {
@@ -908,11 +912,17 @@ globalThis.__rt.tail_slice_raw = (p, key) => {
   }
   const rec = slot.$b[slot.$o];
   const tail = rec !== null && typeof rec === "object" ? rec[key] : rec;
-  if (tail === undefined && p.$m === 0 && block !== undefined) {
-    const sc = globalThis.__rt.scale(slot, block.es);
-    return typeof sc === "number"
-      ? { $b: (sc + block.es) >>> 0, $o: 0, $l: 0 }
-      : { $b: sc.$b, $o: sc.$o + block.es, $s: sc.$s, $l: 0 };
+  if (tail === undefined && p.$m === 0) {
+    if (block !== undefined) {
+      const sc = globalThis.__rt.scale(slot, block.es);
+      return typeof sc === "number"
+        ? { $b: (sc + block.es) >>> 0, $o: 0, $l: 0 }
+        : { $b: sc.$b, $o: sc.$o + block.es, $s: sc.$s, $l: 0 };
+    }
+    if (rec !== null && typeof rec === "object") {
+      return { $b: globalThis.__rt._field_view(rec, key, bo, true), $o: 0, $l: 0 };
+    }
+    return globalThis.__rt.slice_from_parts(slot, 0);
   }
   return { $b: tail, $o: 0, $l: p.$m };
 };

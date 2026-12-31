@@ -774,10 +774,10 @@ pub(crate) fn build_vtable_pic_index(
     use crate::lower::js::unsize::{
         VtablePicEntry, VtablePicIndex, VtablePicMethod, MAX_VIRTUAL_PIC_CANDIDATES,
     };
-    use mires_object::jir::semantic::{DefinitionId, VtableMethod};
+    use mires_object::jir::semantic::{TraitRefKey, VtableMethod};
 
     let mut pics: VtablePicIndex = BTreeMap::new();
-    let mut disqualified: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut disqualified: BTreeSet<TraitRefKey> = BTreeSet::new();
     for name in live {
         let Some(item) = table.get(name) else {
             continue;
@@ -791,7 +791,7 @@ pub(crate) fn build_vtable_pic_index(
         ) else {
             continue;
         };
-        let Some(principal) = vtable.trait_def() else {
+        let Some(principal) = vtable.trait_ref else {
             continue;
         };
         if disqualified.contains(&principal) {
