@@ -25,7 +25,11 @@ pub(super) fn is_struct_vs_array_pair(
     a: TypeId,
     b: TypeId,
 ) -> bool {
-    let is_flat = |ty: TypeId| pod_flat.is_some_and(|pf| pf.contains(table, ty));
+    let is_flat = |ty: TypeId| {
+        pod_flat.is_some_and(|pf| pf.contains(table, ty))
+            || super::super::super::byte_layout_union::byte_layout_union_size_table(table, ty)
+                .is_some()
+    };
     let is_obj = |ty: TypeId| {
         !is_flat(ty)
             && matches!(
@@ -1342,6 +1346,23 @@ pub(super) fn same_array_repr(
     let b = table.peeled(b);
     if a == b {
         return true;
+    }
+    let u8_buf_len = |ty: TypeId| -> Option<u64> {
+        if let Some(size) =
+            super::super::super::byte_layout_union::byte_layout_union_size_table(table, ty)
+        {
+            return Some(size);
+        }
+        let (elem, len) =
+            crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, ty)?;
+        (super::super::super::byte_layout_union::one_byte_int_signedness(table, elem)
+            == Some(false))
+        .then_some(len)
+    };
+    if let (Some(la), Some(lb)) = (u8_buf_len(a), u8_buf_len(b)) {
+        if la == lb {
+            return true;
+        }
     }
     match (
         crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, a),

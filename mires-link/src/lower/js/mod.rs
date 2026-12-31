@@ -17,6 +17,7 @@
 //! - `decline(op, detail)`: the one way to say no (never panic, never emit wrong JavaScript).
 
 pub mod ast_util;
+pub(crate) mod byte_layout_union;
 pub(crate) mod byte_view;
 pub mod call;
 pub mod constant;

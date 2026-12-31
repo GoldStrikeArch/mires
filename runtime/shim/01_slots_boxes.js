@@ -226,12 +226,8 @@ globalThis.__rt.prefix = (p, key, size) => {
 // The inverse of `prefix`. Checking the retained field key keeps a standalone
 // value from being treated as a larger containing aggregate.
 globalThis.__rt.unproject = (p, key, fromSize, toSize) => {
-  if (
-    p !== null && typeof p === "object" && p.$s === undefined && p.$w === undefined &&
-    p.$o === key && p.$pr !== undefined
-  ) {
-    return p.$pr;
-  }
+  const hit = _unproject_step_chain(p, key);
+  if (hit !== undefined) return hit;
   if (
     fromSize > 0 && toSize > 0 &&
     p !== null && typeof p === "object" && p.$s === undefined && p.$w === undefined &&
@@ -253,6 +249,94 @@ globalThis.__rt.unproject = (p, key, fromSize, toSize) => {
     "mires: this pointer does not name the required zero-offset aggregate field",
   ));
 };
+function _unproject_step_chain(p, keyOrKeys) {
+  const isArr = Array.isArray(keyOrKeys);
+  const len = isArr ? keyOrKeys.length : 1;
+  if (len === 0) return undefined;
+  let cur = p;
+  for (let i = 0; i < len; i++) {
+    const k = isArr ? keyOrKeys[i] : keyOrKeys;
+    if (
+      cur === null || typeof cur !== "object" ||
+      cur.$s !== undefined || cur.$w !== undefined
+    ) {
+      return undefined;
+    }
+    if (
+      globalThis.__rt._pod_elem_view_of !== null &&
+      typeof cur.$o === "number" &&
+      cur.$b !== null && typeof cur.$b === "object"
+    ) {
+      const pev = globalThis.__rt._pod_elem_view_of.get(cur.$b);
+      if (pev !== undefined && pev.p0 !== null && pev.p0.length > 0 && i + pev.p0.length <= len) {
+        const path0 = pev.p0;
+        let match = true;
+        for (let j = 0; j < path0.length; j++) {
+          const want = isArr ? keyOrKeys[i + j] : keyOrKeys;
+          if (path0[path0.length - 1 - j] !== want) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          if (pev.key !== undefined) {
+            if (cur.$o !== 0) return undefined;
+            cur = cur.$pr !== undefined
+              ? { $b: pev.buf, $o: pev.key, $pr: cur.$pr, $ps: cur.$ps }
+              : { $b: pev.buf, $o: pev.key, $f: 1, $bo: pev.bo, $ps: pev.ps };
+            i += path0.length - 1;
+            continue;
+          }
+          if (pev.count > 0 && cur.$o % pev.count === 0) {
+            cur = { $b: pev.buf, $o: cur.$o / pev.count };
+            i += path0.length - 1;
+            continue;
+          }
+        }
+      }
+    }
+    if (cur.$o !== k) {
+      return undefined;
+    }
+    if (cur.$pr !== undefined) {
+      cur = cur.$pr;
+      continue;
+    }
+    if (
+      (cur.$bo === undefined || cur.$bo === 0) &&
+      cur.$b !== null && typeof cur.$b === "object"
+    ) {
+      const parentObj = cur.$b;
+      if (_has_boxed && globalThis.__rt._boxed.has(parentObj)) return undefined;
+      if (typeof k === "string") {
+        if (!Object.prototype.hasOwnProperty.call(parentObj, k)) return undefined;
+      } else if (typeof k === "number") {
+        if (
+          (cur.$f !== 1 && cur.$bo !== 0) ||
+          ArrayBuffer.isView(parentObj) ||
+          !Object.prototype.hasOwnProperty.call(parentObj, k)
+        ) {
+          return undefined;
+        }
+      } else {
+        return undefined;
+      }
+      const slot = globalThis.__rt._boxes !== null
+        ? globalThis.__rt._boxes.get(parentObj)
+        : undefined;
+      const validSlot =
+        slot !== undefined && slot.$b !== undefined && slot.$b[slot.$o] === parentObj;
+      if (i + 1 < len) {
+        if (!validSlot) return undefined;
+        cur = slot;
+        continue;
+      }
+      return validSlot ? slot : globalThis.__rt.box(parentObj);
+    }
+    return undefined;
+  }
+  return cur;
+}
 
 // A record with a `buf` key whose value is undefined: what the *strict* offset
 // builds when it is handed an address rather than a slot, which is Rust's

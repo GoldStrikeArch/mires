@@ -44,6 +44,12 @@ pub fn fresh_container(table: &TypeTable, ty: TypeId) -> Option<Expr> {
     if table.is_zst(ty) {
         return None;
     }
+    if let Some(size) = super::super::byte_layout_union::byte_layout_union_size_table(table, ty) {
+        return Some(jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::num(size as f64)],
+        ));
+    }
     match kind(table, ty)? {
         TypeKind::Tuple(_)
         | TypeKind::Array { .. }
@@ -120,6 +126,13 @@ pub(in crate::lower::js) fn fresh_container_for_with_flat_plans(
         return None;
     }
     let peeled = table.peeled(ty);
+    if let Some(size) = super::super::byte_layout_union::byte_layout_union_size_table(table, peeled)
+    {
+        return Some(jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::num(size as f64)],
+        ));
+    }
     if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
         return Some(jsast::new(
             jsast::id(layout.elem.ta_ctor()),
@@ -354,6 +367,10 @@ fn uninit_with_flat_plans_at(
     depth: u32,
 ) -> Expr {
     let peeled = table.peeled(ty);
+    if let Some(size) = super::super::byte_layout_union::byte_layout_union_size_table(table, peeled)
+    {
+        return jsast::new(jsast::id("Uint8Array"), vec![jsast::num(size as f64)]);
+    }
     if let Some(layout) = plans.pod_flat.and_then(|p| p.get(table, peeled)) {
         return jsast::new(
             jsast::id(layout.elem.ta_ctor()),
@@ -660,6 +677,13 @@ impl ZeroCx<'_> {
                 return Some(jsast::undefined());
             }
             return None;
+        }
+        if let Some(size) = super::super::byte_layout_union::byte_layout_union_size_table(table, ty)
+        {
+            return Some(jsast::new(
+                jsast::id("Uint8Array"),
+                vec![jsast::num(size as f64)],
+            ));
         }
         if let Some(layout) = plans.pod_flat.and_then(|p| p.get(table, ty)) {
             return Some(jsast::new(

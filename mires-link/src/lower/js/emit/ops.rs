@@ -6409,6 +6409,26 @@ impl<'a> JsCx<'a> {
                 }
                 let cell_target = self.cell_target(*cell)?;
                 let cell_ty = self.cell_ty(*cell)?;
+                if self.byte_layout_union_size(cell_ty).is_some()
+                    && self.cell_preserves_identity(*cell, cell_ty)
+                {
+                    let cell_expr = cell_target.to_expr();
+                    let val_atom = self.bind_atom(out, value);
+                    let is_view = jsast::call(
+                        jsast::member(jsast::id("ArrayBuffer"), "isView"),
+                        vec![cell_expr.clone()],
+                    );
+                    out.push(jsast::if_else(
+                        is_view,
+                        vec![jsast::expr_stmt(jsast::method_call(
+                            cell_expr,
+                            "set",
+                            vec![val_atom.to_expr()],
+                        ))],
+                        vec![jsast::assign_stmt(cell_target, val_atom.into_expr())],
+                    ));
+                    return Ok(());
+                }
                 if !self.cell_boxed(*cell) && self.cell_preserves_identity(*cell, cell_ty) {
                     let cell_expr = cell_target.to_expr();
                     let overwrite =

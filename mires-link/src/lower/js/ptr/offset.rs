@@ -149,7 +149,8 @@ impl<'a> JsCx<'a> {
             ));
         }
         let needs_w2_guard = ptr_summary.world.needs_w2_guard();
-        let is_array = self.flat_array_shape(pointee).is_some();
+        let is_array = self.flat_array_shape(pointee).is_some()
+            || self.byte_layout_union_size(pointee).is_some();
         let mut ptr_expr = pointer.into_expr();
         // A plain `{ $b, $o }` or fat-slice `{ $b, $o, $l }` literal with a numeric `$o` and no
         // `$w`/`$s`/`$f`/`$pr`/`$es` provenance fields is never dangling, so emit a monomorphic
@@ -438,7 +439,10 @@ impl<'a> JsCx<'a> {
                 jsast::num(size as f64),
             ));
         }
-        if size > 0 && self.flat_array_shape(pointee).is_some() {
+        if size > 0
+            && (self.flat_array_shape(pointee).is_some()
+                || self.byte_layout_union_size(pointee).is_some())
+        {
             let (p_setup, p) = self.reread(pointer.into_expr(), &[BUF, OFF, ptr::WINDOW]);
             let (c_setup, c) = self.reread(count, &[]);
             let is_win = jsast::binary(
@@ -1251,18 +1255,10 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let data_is_mut_str = data_ty.is_some_and(|dt| self.is_fat_str_ptr(dt));
         let (from_pointee, data) = if data_is_mut_str {
-            let u8_ty = table
-                .iter()
-                .find(|d| {
-                    matches!(
-                        d.kind,
-                        TypeKind::Integer {
-                            signed: false,
-                            width: IntWidth::W8,
-                        }
-                    )
-                })
-                .map(|d| d.id);
+            let u8_ty = crate::plan::pod_flat::PodFlatPlan::find_byte_type_id(
+                table,
+                crate::plan::pod_flat::PodFlatElem::U8,
+            );
             (
                 u8_ty,
                 FatSliceExpr::from_expr(data)
@@ -1325,6 +1321,17 @@ impl<'a> JsCx<'a> {
                     Ok(shim_call(
                         ShimHelper::ChunkSlice,
                         vec![data, meta, jsast::num(length as f64)],
+                    ))
+                } else if let Some(size) = self.byte_layout_union_size(*element) {
+                    let data = match from_pointee {
+                        Some(fp) if table.peeled(fp) != table.peeled(*element) => {
+                            self.cast_slice_data(fp, *element, raw_data(data))?
+                        }
+                        _ => data,
+                    };
+                    Ok(shim_call(
+                        ShimHelper::ChunkSlice,
+                        vec![data, meta, jsast::num(size as f64)],
                     ))
                 } else {
                     let byte_tag = match value::kind(table, *element) {

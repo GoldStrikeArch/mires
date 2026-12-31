@@ -97,6 +97,12 @@ impl<'a> JsCx<'a> {
                 width,
                 ty,
             } => self.read_flat_sub(buf.clone(), off.clone(), *width, *ty),
+            JsPlace::ByteLayoutSub { buf, off, ty } => {
+                self.read_byte_layout_sub(buf.clone(), off.clone(), *ty)
+            }
+            JsPlace::ByteLayoutSlot { pointer, size } => {
+                self.read_byte_layout_slot_whole(pointer.clone(), *size)
+            }
             JsPlace::FlatI64Elem { buf, index, signed } => {
                 self.read_flat_i64_elem(buf.clone(), index.clone(), *signed)
             }
@@ -669,6 +675,12 @@ impl<'a> JsCx<'a> {
             JsPlace::FlatSub {
                 buf, off, width, ..
             } => Ok(self.write_flat_sub_stmts(buf, off, width, value)),
+            JsPlace::ByteLayoutSub { buf, off, ty } => {
+                self.write_byte_layout_sub_stmts(buf, off, ty, value)
+            }
+            JsPlace::ByteLayoutSlot { pointer, .. } => {
+                Ok(self.write_byte_layout_slot_whole_stmts(pointer, value))
+            }
             JsPlace::FlatI64Elem { buf, index, .. } => {
                 let mut stmts = Vec::new();
                 let pair = super::super::i64_pair::BigIntExpr::from_bigint(value)

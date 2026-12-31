@@ -1929,7 +1929,14 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
   }
   const d = globalThis.__rt._run(dst, count, "write_bytes");
   if (typeof d.off === "string") {
-    if (d.n > 0) globalThis.__rt._set_prop(d.buf, d.off, value);
+    if (d.n > 0) {
+      const cur = Object.prototype.hasOwnProperty.call(d.buf, d.off) ? d.buf[d.off] : undefined;
+      if (ArrayBuffer.isView(value) && ArrayBuffer.isView(cur) && cur.length === value.length) {
+        cur.set(value);
+      } else {
+        globalThis.__rt._set_prop(d.buf, d.off, ArrayBuffer.isView(value) ? value.slice() : value);
+      }
+    }
     return;
   }
   _write_bytes_fill(d.buf, d.off, d.n, value);
@@ -1958,7 +1965,14 @@ function _write_bytes_fill(buf, off, n, value) {
     return;
   }
   if (ArrayBuffer.isView(value)) {
-    for (let i = 0; i < n; i++) buf[off + i] = value.slice();
+    for (let i = 0; i < n; i++) {
+      const cur = buf[off + i];
+      if (ArrayBuffer.isView(cur) && cur.length === value.length) {
+        cur.set(value);
+      } else {
+        buf[off + i] = value.slice();
+      }
+    }
     return;
   }
   for (let i = 0; i < n; i++) buf[off + i] = _write_bytes_clone(value);

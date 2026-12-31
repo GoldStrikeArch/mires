@@ -104,6 +104,10 @@ pub(super) fn materialize_if_needed(em: &mut Emitter<'_>, indent: &str, expr: St
     if is_simple_ident(&expr) {
         return expr;
     }
+    bind_temp(em, indent, &expr)
+}
+
+fn bind_temp(em: &mut Emitter<'_>, indent: &str, expr: &str) -> String {
     let tmp = em.alloc_temp();
     let _ = writeln!(em.out, "{indent}{tmp} = {expr};");
     tmp
@@ -120,22 +124,25 @@ fn read_local_expr(em: &Emitter<'_>, local: LocalId) -> String {
 
 type ParentSlot = (String, FieldKey, u64);
 
-/// Extra place metadata needed solely by `emit_raw_ptr_place` to match `place.rs::raw_view`.
+/// Extra place metadata needed by `emit_borrow_place` and `emit_raw_ptr_place` to match
+/// `place.rs::{borrow_view, raw_view}`.
 enum PlaceRawMeta {
     Plain,
     ObjectValue,
     Field {
         parent_slot: Option<ParentSlot>,
+        track_parent_slot: Option<String>,
         owned_slot: bool,
         field_offset: u64,
         parent_size: u64,
+        is_tuple_idx: bool,
     },
 }
 
 /// Walks a JIR-S [`Place`] to its [`JsPlace`], emitting any necessary `$tN` binding statements
 /// into `em.out` at `indent`.
 pub(super) fn walk_place(em: &mut Emitter<'_>, indent: &str, place: &Place) -> Option<JsPlace> {
-    walk_place_meta(em, indent, place).map(|(p, _)| p)
+    walk_place_meta(em, indent, place, false).map(|(p, _)| p)
 }
 
 fn step_field_base(
@@ -143,16 +150,212 @@ fn step_field_base(
     indent: &str,
     cur: JsPlace,
     was_downcast: bool,
-    key: FieldKey,
-    offset: u64,
-) -> Option<(Option<ParentSlot>, String)> {
+    fd: &mires_object::jir::types::FieldDescriptor,
+    track_elem_parent_size: Option<u64>,
+) -> Option<(Option<ParentSlot>, Option<String>, String)> {
     match cur {
-        JsPlace::Slot(ptr) | JsPlace::IndirectSlot(ptr) if !was_downcast && offset > 0 => {
+        JsPlace::Slot(ptr) => {
             let p = materialize_if_needed(em, indent, ptr);
             let elem = PtrSlotElem(&p).to_string();
-            Some((Some((p, key, offset)), elem))
+            let parent_slot =
+                (!was_downcast && fd.offset > 0).then(|| (p.clone(), fd.key, fd.offset));
+            Some((parent_slot, Some(p), elem))
         }
-        other => Some((None, read_js_place(em, indent, &other)?)),
+        JsPlace::IndirectSlot(ptr) => {
+            let p = materialize_if_needed(em, indent, ptr);
+            let elem = if let Some(parent_size) =
+                track_elem_parent_size.filter(|&sz| !was_downcast && fd.offset == 0 && sz > 0)
+            {
+                let track_elem = em.rt(ShimHelper::TrackElem);
+                let pb = PtrMember(&p, PtrProp::Buf);
+                let po = PtrMember(&p, PtrProp::Off);
+                bind_temp(
+                    em,
+                    indent,
+                    &format!("{track_elem}({pb}, {po}, {parent_size})"),
+                )
+            } else {
+                PtrSlotElem(&p).to_string()
+            };
+            let parent_slot =
+                (!was_downcast && fd.offset > 0).then(|| (p.clone(), fd.key, fd.offset));
+            Some((parent_slot, Some(p), elem))
+        }
+        other => Some((None, None, read_js_place(em, indent, &other)?)),
+    }
+}
+
+fn remaining_has_non_transparent_proj(
+    table: &TypeTable,
+    mut ty: TypeId,
+    rest: &[Projection],
+) -> bool {
+    let mut variant: Option<VariantIdx> = None;
+    for proj in rest {
+        match *proj {
+            Projection::Downcast { variant: v } => variant = Some(v),
+            Projection::OpaqueCast(t) => {
+                ty = t;
+                variant = None;
+            }
+            Projection::Field { field, ty: fty } => {
+                if table
+                    .field(ty, variant, field)
+                    .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                {
+                    ty = fty;
+                    variant = None;
+                } else {
+                    return true;
+                }
+            }
+            Projection::Deref
+            | Projection::Index(_)
+            | Projection::ConstantIndex { .. }
+            | Projection::Subslice { .. }
+            | Projection::UnwrapUnsafeBinder(_) => return true,
+        }
+    }
+    false
+}
+
+fn emit_track_field_expr(
+    em: &mut Emitter<'_>,
+    base: &str,
+    key_expr: &str,
+    field_offset: u64,
+    parent_size: u64,
+    track_parent_slot: Option<&str>,
+) -> String {
+    let track_field = em.rt(ShimHelper::TrackField);
+    match track_parent_slot {
+        Some(ps) => {
+            format!("{track_field}({base}, {key_expr}, {field_offset}, {parent_size}, {ps})")
+        }
+        None => format!("{track_field}({base}, {key_expr}, {field_offset}, {parent_size})"),
+    }
+}
+
+fn format_field_slot_expr(
+    base: &str,
+    key_expr: &str,
+    owned_indirect: bool,
+    field_offset: u64,
+    parent_size: u64,
+    include_zero_bo: bool,
+) -> String {
+    let mut out = format!("{{ {}: {base}, {}: {key_expr}", PtrProp::Buf, PtrProp::Off);
+    if owned_indirect {
+        let _ = write!(out, ", {}: 1", PtrProp::FieldOwned);
+    }
+    if field_offset > 0 || include_zero_bo {
+        let _ = write!(out, ", {}: {field_offset}", PtrProp::ByteOff);
+    }
+    if field_offset > 0 || parent_size > 16 {
+        let _ = write!(out, ", {}: {parent_size}", PtrProp::PrefixStride);
+    }
+    out.push_str(" }");
+    out
+}
+
+fn maybe_track_indirect_elem(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    next_place: JsPlace,
+    elem_ty: TypeId,
+    track: bool,
+) -> (JsPlace, PlaceRawMeta) {
+    let table = em.input().table;
+    if track && table.is_indirect(elem_ty) {
+        if let JsPlace::Index { base, idx } = next_place {
+            let elem_size = value::size_of(table, elem_ty).unwrap_or(1);
+            let track_elem = em.rt(ShimHelper::TrackElem);
+            let tracked = bind_temp(
+                em,
+                indent,
+                &format!("{track_elem}({base}, {idx}, {elem_size})"),
+            );
+            return (JsPlace::IndirectDeref(tracked), PlaceRawMeta::ObjectValue);
+        }
+    }
+    (next_place, PlaceRawMeta::Plain)
+}
+
+fn step_field_proj(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    cur: JsPlace,
+    fd: &mires_object::jir::types::FieldDescriptor,
+    ty: TypeId,
+    parent_size: u64,
+    flags: (bool, bool, bool),
+) -> Option<(JsPlace, PlaceRawMeta)> {
+    let (was_downcast, track_fields, has_more) = flags;
+    let table = em.input().table;
+    let interns = em.input().interns;
+    let track_elem_sz = (track_fields && !has_more).then_some(parent_size);
+    match fd.key {
+        FieldKey::Transparent => None,
+        FieldKey::Name(id) => {
+            let key = interns.str(id)?.to_owned();
+            let (parent_slot, track_parent_slot, base) =
+                step_field_base(em, indent, cur, was_downcast, fd, track_elem_sz)?;
+            if track_fields && table.is_indirect(ty) && has_more {
+                let mut key_expr = String::new();
+                write_quoted_host_str(&mut key_expr, &key);
+                let call = emit_track_field_expr(
+                    em,
+                    &base,
+                    &key_expr,
+                    fd.offset,
+                    parent_size,
+                    track_parent_slot.as_deref(),
+                );
+                let tracked = bind_temp(em, indent, &call);
+                Some((JsPlace::IndirectDeref(tracked), PlaceRawMeta::ObjectValue))
+            } else {
+                Some((
+                    JsPlace::Prop { base, key },
+                    PlaceRawMeta::Field {
+                        parent_slot,
+                        track_parent_slot,
+                        owned_slot: true,
+                        field_offset: fd.offset,
+                        parent_size,
+                        is_tuple_idx: false,
+                    },
+                ))
+            }
+        }
+        FieldKey::Index(i) => {
+            let (parent_slot, track_parent_slot, base) =
+                step_field_base(em, indent, cur, was_downcast, fd, track_elem_sz)?;
+            let idx = i.to_string();
+            if track_fields && table.is_indirect(ty) && has_more {
+                let call = emit_track_field_expr(
+                    em,
+                    &base,
+                    &idx,
+                    fd.offset,
+                    parent_size,
+                    track_parent_slot.as_deref(),
+                );
+                let tracked = bind_temp(em, indent, &call);
+                Some((JsPlace::IndirectDeref(tracked), PlaceRawMeta::ObjectValue))
+            } else {
+                Some((
+                    JsPlace::Index { base, idx },
+                    PlaceRawMeta::Field {
+                        parent_slot,
+                        track_parent_slot,
+                        owned_slot: true,
+                        field_offset: fd.offset,
+                        parent_size,
+                        is_tuple_idx: true,
+                    },
+                ))
+            }
+        }
     }
 }
 
@@ -160,9 +363,9 @@ fn walk_place_meta(
     em: &mut Emitter<'_>,
     indent: &str,
     place: &Place,
+    track_fields: bool,
 ) -> Option<(JsPlace, PlaceRawMeta)> {
     let table = em.input().table;
-    let interns = em.input().interns;
     let decl = em.input().body.locals.get(place.local)?;
     let mut cur_ty = decl.ty;
     let mut cur_variant: Option<VariantIdx> = None;
@@ -182,7 +385,8 @@ fn walk_place_meta(
         (JsPlace::Local(em.local_name(place.local).to_owned()), m)
     };
 
-    for proj in &place.projection {
+    for (proj_idx, proj) in place.projection.iter().enumerate() {
+        let rest_projs = &place.projection[proj_idx + 1..];
         match *proj {
             Projection::Downcast { variant } => {
                 cur_variant = Some(variant);
@@ -259,36 +463,21 @@ fn walk_place_meta(
                     meta = PlaceRawMeta::Plain;
                     continue;
                 }
-                match fd.key {
-                    FieldKey::Transparent => {
-                        // Transparent single-field wrapper: identity on the enclosing place & meta.
-                    }
-                    FieldKey::Name(id) => {
-                        let key = interns.str(id)?.to_owned();
-                        let (parent_slot, base) =
-                            step_field_base(em, indent, cur, was_downcast, fd.key, fd.offset)?;
-                        cur = JsPlace::Prop { base, key };
-                        meta = PlaceRawMeta::Field {
-                            parent_slot,
-                            owned_slot: true,
-                            field_offset: fd.offset,
-                            parent_size,
-                        };
-                    }
-                    FieldKey::Index(i) => {
-                        let (parent_slot, base) =
-                            step_field_base(em, indent, cur, was_downcast, fd.key, fd.offset)?;
-                        cur = JsPlace::Index {
-                            base,
-                            idx: i.to_string(),
-                        };
-                        meta = PlaceRawMeta::Field {
-                            parent_slot,
-                            owned_slot: true,
-                            field_offset: fd.offset,
-                            parent_size,
-                        };
-                    }
+                if matches!(fd.key, FieldKey::Transparent) {
+                    // Transparent single-field wrapper: identity on the enclosing place & meta.
+                } else {
+                    let has_more = remaining_has_non_transparent_proj(table, ty, rest_projs);
+                    let (next_cur, next_meta) = step_field_proj(
+                        em,
+                        indent,
+                        cur,
+                        &fd,
+                        ty,
+                        parent_size,
+                        (was_downcast, track_fields, has_more),
+                    )?;
+                    cur = next_cur;
+                    meta = next_meta;
                 }
             }
             Projection::Index(idx_local) => {
@@ -305,7 +494,13 @@ fn walk_place_meta(
                     cur = JsPlace::Unit;
                     continue;
                 }
-                cur = step_index(em, indent, cur, idx_expr, elem_ty)?;
+                let next_place = step_index(em, indent, cur, idx_expr, elem_ty)?;
+                let track =
+                    track_fields && remaining_has_non_transparent_proj(table, elem_ty, rest_projs);
+                let (next_cur, next_meta) =
+                    maybe_track_indirect_elem(em, indent, next_place, elem_ty, track);
+                cur = next_cur;
+                meta = next_meta;
             }
             Projection::ConstantIndex {
                 offset, from_end, ..
@@ -323,7 +518,7 @@ fn walk_place_meta(
                     cur = JsPlace::Unit;
                     continue;
                 }
-                match cur {
+                let next_place = match cur {
                     JsPlace::FatSlice { ptr, .. } => {
                         let s = materialize_if_needed(em, indent, ptr);
                         let s_off = PtrMember(&s, PtrProp::Off);
@@ -335,10 +530,10 @@ fn walk_place_meta(
                         } else {
                             format!("{s_off} + {offset}")
                         };
-                        cur = JsPlace::Index {
+                        JsPlace::Index {
                             base: PtrMember(&s, PtrProp::Buf).to_string(),
                             idx: off,
-                        };
+                        }
                     }
                     other => {
                         let base = read_js_place(em, indent, &other)?;
@@ -348,9 +543,15 @@ fn walk_place_meta(
                         } else {
                             offset.to_string()
                         };
-                        cur = JsPlace::Index { base, idx };
+                        JsPlace::Index { base, idx }
                     }
-                }
+                };
+                let track =
+                    track_fields && remaining_has_non_transparent_proj(table, elem_ty, rest_projs);
+                let (next_cur, next_meta) =
+                    maybe_track_indirect_elem(em, indent, next_place, elem_ty, track);
+                cur = next_cur;
+                meta = next_meta;
             }
             Projection::Subslice { from, to, from_end } => {
                 let JsPlace::FatSlice { ptr, elem_ty } = cur else {
@@ -537,7 +738,7 @@ pub(super) fn emit_borrow_place(
     if table.is_zst(place.ty) {
         return Some("undefined".to_owned());
     }
-    let (js_place, meta) = walk_place_meta(em, indent, place)?;
+    let (js_place, meta) = walk_place_meta(em, indent, place, true)?;
     match js_place {
         JsPlace::ThinStr(expr) => (!mutable).then_some(expr),
         JsPlace::FatStr {
@@ -577,42 +778,45 @@ pub(super) fn emit_borrow_place(
         JsPlace::Unit => Some("undefined".to_owned()),
         other => {
             if table.is_indirect(place.ty) {
-                if let PlaceRawMeta::Field {
-                    parent_slot,
-                    field_offset,
-                    parent_size,
-                    ..
-                } = meta
-                {
-                    if field_offset > 0 || parent_slot.is_some() {
-                        match other {
-                            JsPlace::Prop { base, key } => {
-                                let track_field = em.rt(ShimHelper::TrackField);
-                                let mut key_expr = String::new();
-                                write_quoted_host_str(&mut key_expr, &key);
-                                return Some(match parent_slot {
-                                    Some((ps, _, _)) => format!(
-                                        "{track_field}({base}, {key_expr}, {field_offset}, {parent_size}, {ps})"
-                                    ),
-                                    None => format!(
-                                        "{track_field}({base}, {key_expr}, {field_offset}, {parent_size})"
-                                    ),
-                                });
-                            }
-                            JsPlace::Index { base, idx } => {
-                                let track_field = em.rt(ShimHelper::TrackField);
-                                return Some(match parent_slot {
-                                    Some((ps, _, _)) => format!(
-                                        "{track_field}({base}, {idx}, {field_offset}, {parent_size}, {ps})"
-                                    ),
-                                    None => format!(
-                                        "{track_field}({base}, {idx}, {field_offset}, {parent_size})"
-                                    ),
-                                });
-                            }
-                            other => return read_js_place(em, indent, &other),
+                match meta {
+                    PlaceRawMeta::Field {
+                        track_parent_slot,
+                        field_offset,
+                        parent_size,
+                        ..
+                    } => match other {
+                        JsPlace::Prop { base, key } => {
+                            let mut key_expr = String::new();
+                            write_quoted_host_str(&mut key_expr, &key);
+                            return Some(emit_track_field_expr(
+                                em,
+                                &base,
+                                &key_expr,
+                                field_offset,
+                                parent_size,
+                                track_parent_slot.as_deref(),
+                            ));
+                        }
+                        JsPlace::Index { base, idx } => {
+                            return Some(emit_track_field_expr(
+                                em,
+                                &base,
+                                &idx,
+                                field_offset,
+                                parent_size,
+                                track_parent_slot.as_deref(),
+                            ));
+                        }
+                        other => return read_js_place(em, indent, &other),
+                    },
+                    PlaceRawMeta::Plain => {
+                        if let JsPlace::Index { base, idx } = other {
+                            let elem_size = value::size_of(table, place.ty).unwrap_or(1);
+                            let track_elem = em.rt(ShimHelper::TrackElem);
+                            return Some(format!("{track_elem}({base}, {idx}, {elem_size})"));
                         }
                     }
+                    PlaceRawMeta::ObjectValue => {}
                 }
                 return read_js_place(em, indent, &other);
             }
@@ -622,27 +826,44 @@ pub(super) fn emit_borrow_place(
                 JsPlace::Prop { base, key } => {
                     let mut key_expr = String::new();
                     write_quoted_host_str(&mut key_expr, &key);
-                    let mut out =
-                        format!("{{ {}: {base}, {}: {key_expr}", PtrProp::Buf, PtrProp::Off);
                     if let PlaceRawMeta::Field {
                         field_offset,
                         parent_size,
                         ..
                     } = meta
                     {
-                        if field_offset > 0 {
-                            let _ = write!(
-                                out,
-                                ", {}: {field_offset}, {}: {parent_size}",
-                                PtrProp::ByteOff,
-                                PtrProp::PrefixStride
-                            );
-                        }
+                        Some(format_field_slot_expr(
+                            &base,
+                            &key_expr,
+                            false,
+                            field_offset,
+                            parent_size,
+                            true,
+                        ))
+                    } else {
+                        Some(format_slot(base, key_expr))
                     }
-                    out.push_str(" }");
-                    Some(out)
                 }
-                JsPlace::Index { base, idx } => Some(format_slot(base, idx)),
+                JsPlace::Index { base, idx } => {
+                    if let PlaceRawMeta::Field {
+                        field_offset,
+                        parent_size,
+                        is_tuple_idx,
+                        ..
+                    } = meta
+                    {
+                        Some(format_field_slot_expr(
+                            &base,
+                            &idx,
+                            false,
+                            field_offset,
+                            parent_size,
+                            is_tuple_idx,
+                        ))
+                    } else {
+                        Some(format_slot(base, idx))
+                    }
+                }
                 JsPlace::Slot(ptr) | JsPlace::ByteSlot { ptr, .. } => Some(ptr),
                 JsPlace::Local(_) | JsPlace::IndirectDeref(_) | JsPlace::IndirectSlot(_) => None,
                 JsPlace::FatSlice { .. }
@@ -667,7 +888,7 @@ pub(super) fn emit_raw_ptr_place(
     if table.is_zst(place.ty) {
         return Some("undefined".to_owned());
     }
-    let (js_place, meta) = walk_place_meta(em, indent, place)?;
+    let (js_place, meta) = walk_place_meta(em, indent, place, true)?;
     match js_place {
         JsPlace::ThinStr(expr) => {
             if mutable {
@@ -728,47 +949,57 @@ pub(super) fn emit_raw_ptr_place(
                     owned_slot: true,
                     field_offset,
                     parent_size,
+                    is_tuple_idx,
                     ..
                 } if table.is_indirect(place.ty) => match other {
                     JsPlace::Prop { base, key } => {
                         let mut key_expr = String::new();
                         write_quoted_host_str(&mut key_expr, &key);
-                        let mut out = format!(
-                            "{{ {}: {base}, {}: {key_expr}, {}: 1",
-                            PtrProp::Buf,
-                            PtrProp::Off,
-                            PtrProp::FieldOwned
-                        );
-                        if field_offset > 0 {
-                            let _ = write!(
-                                out,
-                                ", {}: {field_offset}, {}: {parent_size}",
-                                PtrProp::ByteOff,
-                                PtrProp::PrefixStride
-                            );
-                        }
-                        out.push_str(" }");
-                        Some(out)
+                        Some(format_field_slot_expr(
+                            &base,
+                            &key_expr,
+                            true,
+                            field_offset,
+                            parent_size,
+                            true,
+                        ))
                     }
-                    JsPlace::Index { base, idx } => {
-                        if field_offset > 0 {
-                            Some(format!(
-                                "{{ {}: {base}, {}: {idx}, {}: 1, {}: {field_offset}, {}: {parent_size} }}",
-                                PtrProp::Buf,
-                                PtrProp::Off,
-                                PtrProp::FieldOwned,
-                                PtrProp::ByteOff,
-                                PtrProp::PrefixStride
-                            ))
-                        } else {
-                            Some(format!(
-                                "{{ {}: {base}, {}: {idx}, {}: 1 }}",
-                                PtrProp::Buf,
-                                PtrProp::Off,
-                                PtrProp::FieldOwned
-                            ))
-                        }
+                    JsPlace::Index { base, idx } => Some(format_field_slot_expr(
+                        &base,
+                        &idx,
+                        true,
+                        field_offset,
+                        parent_size,
+                        is_tuple_idx,
+                    )),
+                    _ => None,
+                },
+                PlaceRawMeta::Field {
+                    field_offset,
+                    parent_size,
+                    is_tuple_idx,
+                    ..
+                } => match other {
+                    JsPlace::Prop { base, key } => {
+                        let mut key_expr = String::new();
+                        write_quoted_host_str(&mut key_expr, &key);
+                        Some(format_field_slot_expr(
+                            &base,
+                            &key_expr,
+                            false,
+                            field_offset,
+                            parent_size,
+                            true,
+                        ))
                     }
+                    JsPlace::Index { base, idx } => Some(format_field_slot_expr(
+                        &base,
+                        &idx,
+                        false,
+                        field_offset,
+                        parent_size,
+                        is_tuple_idx,
+                    )),
                     _ => None,
                 },
                 _ => match other {

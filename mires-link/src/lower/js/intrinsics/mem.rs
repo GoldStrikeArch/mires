@@ -1778,6 +1778,10 @@ impl Intrinsic<'_, '_> {
             | "unaligned_volatile_store"
             | "nontemporal_store" => {
                 let pointee = self.type_at(0)?;
+                let ptr_val = self.args.first().copied();
+                if let Some(stmts) = self.try_tier2_union_raw_write(ptr_val)? {
+                    return Ok(Some(Outcome::Done(stmts)));
+                }
                 let pointer = self.arg(0)?;
                 let value = self.arg(1)?;
                 // `MaybeUninit<Indirect>` has `is_indirect == false` (`crosses_transparent_union`),
@@ -1797,7 +1801,6 @@ impl Intrinsic<'_, '_> {
                 } else {
                     pointee
                 };
-                let ptr_val = self.args.first().copied();
                 if self
                     .cx
                     .ptr_summary_of_val_or_expr(ptr_val, &pointer)
@@ -1846,6 +1849,156 @@ impl Intrinsic<'_, '_> {
             "raw_eq" => self.raw_eq()?,
             _ => return Ok(None),
         }))
+    }
+
+    /// When `write_via_move`/`volatile_store` receives an inlined `RawView` (or `BorrowView`)
+    /// landing on a Tier-2 object-backed multi-field union field (`walk.meta.union_field()`),
+    /// clears all non-ZST sibling fields before storing (matching `emit_store_through_stmts`).
+    fn try_tier2_union_raw_write(&mut self, ptr_val: Option<ValueId>) -> Res<Option<Vec<Stmt>>> {
+        let Some(pv) = ptr_val else {
+            return Ok(None);
+        };
+        let Some((_, root, path)) = self.cx.unfold_inline_view(pv) else {
+            return Ok(None);
+        };
+        if !self.path_ends_on_tier2_union_field(root, &path) {
+            return Ok(None);
+        }
+        let walk = self.cx.walk_place(&root, &path)?;
+        let Some(union_access) = walk.meta.union_field() else {
+            return Ok(None);
+        };
+        if self
+            .cx
+            .byte_layout_union_size(union_access.union_ty)
+            .is_some()
+            || !matches!(
+                walk.place,
+                super::super::place::JsPlace::Field { .. }
+                    | super::super::place::JsPlace::Elem { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let value = self.arg(1)?;
+        let mut stmts = Vec::new();
+        // Evaluate RHS before clearing sibling union fields.
+        let val_atom = self.cx.bind_atom(&mut stmts, value);
+        let (base_atom, rebuilt_place, elem_idx_atom) = match walk.place {
+            super::super::place::JsPlace::Field { base, name } => {
+                let base_atom = self.cx.bind_atom(&mut stmts, base);
+                let rebuilt = super::super::place::JsPlace::Field {
+                    base: base_atom.to_expr(),
+                    name,
+                };
+                (base_atom, rebuilt, None)
+            }
+            super::super::place::JsPlace::Elem { base, index } => {
+                let base_atom = self.cx.bind_atom(&mut stmts, base);
+                let idx_atom = self.cx.bind_atom(&mut stmts, index);
+                let rebuilt = super::super::place::JsPlace::Elem {
+                    base: base_atom.to_expr(),
+                    index: idx_atom.to_expr(),
+                };
+                (base_atom, rebuilt, Some(idx_atom))
+            }
+            _ => unreachable!("checked Field | Elem above"),
+        };
+        self.cx.emit_clear_union_sibling_fields(
+            &mut stmts,
+            &base_atom,
+            union_access.union_ty,
+            union_access.field_idx,
+        )?;
+        if self.cx.table.is_indirect(walk.ty) {
+            if let Some(idx_atom) = elem_idx_atom {
+                stmts.extend(self.cx.write_indirect(
+                    walk.ty,
+                    super::super::ptr::IndirectDest::Slot {
+                        base: base_atom.into_expr(),
+                        key: super::super::ptr::SlotKey::Index(idx_atom.into_expr()),
+                    },
+                    val_atom.into_expr(),
+                )?);
+                return Ok(Some(stmts));
+            }
+        }
+        stmts.extend(
+            self.cx
+                .write_place(rebuilt_place, walk.ty, val_atom.into_expr())?,
+        );
+        Ok(Some(stmts))
+    }
+
+    fn path_ends_on_tier2_union_field(
+        &self,
+        root: mires_jir_ssa::repr::Root,
+        path: &[mires_jir_ssa::repr::Proj],
+    ) -> bool {
+        let table = self.cx.table;
+        let Some(mut cur_ty) = self.cx.func.root_ty(root) else {
+            return false;
+        };
+        let mut landed_tier2_union = false;
+        let mut variant: Option<u32> = None;
+        for proj in path {
+            match *proj {
+                mires_jir_ssa::repr::Proj::Deref => {
+                    let Some(pt) = value::pointee_of(table, cur_ty) else {
+                        return false;
+                    };
+                    cur_ty = pt;
+                    variant = None;
+                    landed_tier2_union = false;
+                }
+                mires_jir_ssa::repr::Proj::Downcast { variant: v } => {
+                    variant = Some(v);
+                }
+                mires_jir_ssa::repr::Proj::Field { field, ty } => {
+                    let is_trans = table
+                        .field(
+                            cur_ty,
+                            variant.map(mires_object::jir::types::VariantIdx),
+                            mires_object::jir::types::FieldIdx(field),
+                        )
+                        .is_some_and(|d| {
+                            matches!(d.key, mires_object::jir::types::FieldKey::Transparent)
+                                && !table.is_zst(ty)
+                        });
+                    if !is_trans {
+                        let parent_peeled = table.peeled(cur_ty);
+                        landed_tier2_union = variant.is_none()
+                            && !table.is_zst(ty)
+                            && self.cx.byte_layout_union_size(parent_peeled).is_none()
+                            && matches!(
+                                value::kind(table, parent_peeled),
+                                Some(TypeKind::Adt {
+                                    kind: mires_object::jir::types::AdtKind::Union { fields, .. },
+                                    ..
+                                }) if fields.len() > 1
+                            );
+                    }
+                    cur_ty = ty;
+                    variant = None;
+                }
+                mires_jir_ssa::repr::Proj::Index(_)
+                | mires_jir_ssa::repr::Proj::ConstantIndex { .. } => {
+                    let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                        table.get(table.peeled(cur_ty)).map(|d| &d.kind)
+                    else {
+                        return false;
+                    };
+                    cur_ty = *element;
+                    variant = None;
+                    landed_tier2_union = false;
+                }
+                mires_jir_ssa::repr::Proj::Subslice { .. } => {
+                    variant = None;
+                    landed_tier2_union = false;
+                }
+            }
+        }
+        landed_tier2_union
     }
 
     /// `read_via_copy(p)`: a **copy** of the pointee that shares nothing with it.
@@ -2825,6 +2978,18 @@ impl Intrinsic<'_, '_> {
                 }
             };
             vec![dst, value, count]
+        } else if let Some(union_size) = self.cx.byte_layout_union_size(peeled) {
+            let fresh = jsast::new(jsast::id("Uint8Array"), vec![jsast::num(union_size as f64)]);
+            let fill_val = if matches!(byte, Expr::Num(n) if n == 0.0) {
+                fresh
+            } else {
+                jsast::method_call(
+                    fresh,
+                    "fill",
+                    vec![jsast::binary(BinOp::BitAnd, byte, jsast::num(255.0))],
+                )
+            };
+            vec![dst, jsast::num(0.0), count, fill_val]
         } else {
             let Some(zero) = self.cx.zero_value_for_heap_plan(peeled, self.cx.heap()) else {
                 return vec![jsast::expr_stmt(
@@ -2896,7 +3061,14 @@ impl Intrinsic<'_, '_> {
                 let (a0, a1) = (self.arg(0)?, self.arg(1)?);
                 let lhs = self.temp(a0);
                 let rhs = self.temp(a1);
-                (ptr::slot_element(lhs), ptr::slot_element(rhs))
+                if let Some(size) = self.cx.byte_layout_union_size(pointee) {
+                    (
+                        self.cx.read_byte_layout_slot_whole(lhs, size),
+                        self.cx.read_byte_layout_slot_whole(rhs, size),
+                    )
+                } else {
+                    (ptr::slot_element(lhs), ptr::slot_element(rhs))
+                }
             } else {
                 let (a0, a1) = (self.arg(0)?, self.arg(1)?);
                 let lhs = self.temp(a0);

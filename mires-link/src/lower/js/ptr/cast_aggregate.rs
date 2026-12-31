@@ -387,8 +387,8 @@ impl<'a> JsCx<'a> {
                         vec![p, jsast::num(count as f64), dag],
                     )
                 };
-                if let Some(key) = self.zero_offset_field(to, from) {
-                    let key_expr = self.field_key_expr(key).ok()?;
+                if let Some(chain) = self.zero_offset_field_chain(to, from) {
+                    let key_expr = self.zero_offset_chain_expr(&chain).ok()?;
                     return Some(shim_call(
                         ShimHelper::PodUnprojectOr,
                         vec![
@@ -1359,8 +1359,8 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if let Some(key) = self.zero_offset_field(to, from) {
-            return Ok(Some(self.cast_zero_offset_field_ptr(&cast, key, value)?));
+        if let Some(chain) = self.zero_offset_field_chain(to, from) {
+            return Ok(Some(self.cast_zero_offset_field_ptr(&cast, &chain, value)?));
         }
         // Multi-level offset-0 layout-prefix cast (structs/tuples and nested arrays) for non-byte,
         // indirect, or 1-byte single-field wrapper targets (`from_size == 1 && to_size == 1`, where
@@ -1421,10 +1421,21 @@ impl<'a> JsCx<'a> {
         self.try_cast_post_byte_aggregate_ptr(&cast, value)
     }
 
+    fn zero_offset_chain_expr(&mut self, chain: &[FieldKey]) -> Res<Expr> {
+        if let [single] = chain {
+            return self.field_key_expr(*single);
+        }
+        let mut items = Vec::with_capacity(chain.len());
+        for &key in chain {
+            items.push(self.field_key_expr(key)?);
+        }
+        Ok(self.hoist_ptr_const("$pk", jsast::array(items)))
+    }
+
     fn cast_zero_offset_field_ptr(
         &mut self,
         cast: &AggregateCastPair,
-        key: FieldKey,
+        chain: &[FieldKey],
         value: Expr,
     ) -> Res<Expr> {
         let AggregateCastPair {
@@ -1436,7 +1447,7 @@ impl<'a> JsCx<'a> {
             to_size,
         } = *cast;
         let rev_fields = self.nonzero_offset_fields(to, Some(from));
-        let key_expr = self.field_key_expr(key)?;
+        let key_expr = self.zero_offset_chain_expr(chain)?;
         let build_zero_off_cast = |cx: &mut Self, val: Expr| {
             if from_size == 1 && !cx.table.is_indirect(from) && to_size > 1 {
                 let fallback =
@@ -1570,6 +1581,7 @@ impl<'a> JsCx<'a> {
             == super::cast::CastMaterialization::AllowDeferred
             && self.opts.is_optimized()
             && !table.crosses_transparent_union(from_pointee)
+            && !self.ptr_world_of_expr(value.as_expr()).needs_w2_guard()
             && self.all_unscale_casts_fresh_non_zeroed_whole_store(from, to);
         let unscaled = self.unscale_byte_ptr_to_inner(
             from_pointee,
@@ -2001,6 +2013,75 @@ impl<'a> JsCx<'a> {
                 pointer = self.project_field(pointer, key).ok()?;
             }
             return Some(pointer);
+        }
+        None
+    }
+
+    /// Walks up to `CAST_DEPTH` offset-0 non-ZST, non-transparent fields starting from
+    /// `aggregate` until reaching peeled `target` (`size_of(aggregate) > size_of(target) > 0`).
+    /// Returns the field-key chain in innermost→outermost order (e.g. `["first", "inner"]`)
+    /// so `__rt.unproject` / `__rt.pod_unproject_or` can step back out to the enclosing aggregate.
+    pub(super) fn zero_offset_field_chain(
+        &self,
+        aggregate: TypeId,
+        target: TypeId,
+    ) -> Option<Vec<FieldKey>> {
+        let table = self.table;
+        if table.crosses_transparent_union(aggregate) {
+            return None;
+        }
+        let mut cur = table.peeled(aggregate);
+        let target_peeled = table.peeled(target);
+        let agg_size = size_of(table, cur)?;
+        let target_size = size_of(table, target_peeled)?;
+        if target_size == 0 || agg_size <= target_size {
+            return None;
+        }
+        let mut chain = Vec::new();
+        for _ in 0..CAST_DEPTH {
+            if self.pod_flat_layout(cur).is_some() {
+                return None;
+            }
+            let desc = table.get(cur)?;
+            if desc.candidate().is_special_repr() {
+                return None;
+            }
+            let fields = match &desc.kind {
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => fields.as_slice(),
+                TypeKind::Tuple(elems)
+                | TypeKind::Closure { upvars: elems, .. }
+                | TypeKind::CoroutineClosure { upvars: elems, .. }
+                    if desc.js.positional_fields().len() == elems.len() =>
+                {
+                    desc.js.positional_fields()
+                }
+                _ => return None,
+            };
+            let first = fields.iter().find(|field| {
+                field.offset == 0
+                    && !table.is_zst(field.ty)
+                    && !matches!(field.key, FieldKey::Transparent)
+            })?;
+            if table.crosses_transparent_union(first.ty) {
+                return None;
+            }
+            if matches!(first.key, FieldKey::Name(id) if self.interns.str(id) == Some("__proto__"))
+            {
+                return None;
+            }
+            chain.push(first.key);
+            let next = table.peeled(first.ty);
+            if next == target_peeled {
+                chain.reverse();
+                return Some(chain);
+            }
+            if size_of(table, next)? < target_size {
+                return None;
+            }
+            cur = next;
         }
         None
     }

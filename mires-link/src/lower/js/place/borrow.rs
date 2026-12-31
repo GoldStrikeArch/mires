@@ -29,6 +29,14 @@ use super::{
     attach_field_addr_meta, reborrowed, FieldPlaceMeta, JsPlace, PlaceMeta, SlotAccess, StrPlace,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tier2UnionBorrowKind {
+    SharedRef,
+    MutRef,
+    ConstRaw,
+    MutRaw,
+}
+
 impl<'a> JsCx<'a> {
     /// `&place` / `&mut place` (`place.rs::codegen_ref`).
     pub fn borrow_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
@@ -159,6 +167,16 @@ impl<'a> JsCx<'a> {
             }
             return Ok(pointer.clone());
         }
+        if let JsPlace::ByteLayoutSub { buf, off, ty } = walk.place {
+            return self.borrow_byte_layout_sub(buf, off, ty, false);
+        }
+        if let JsPlace::ByteLayoutSlot { pointer, size } = walk.place {
+            if self.table.is_indirect(walk.ty) {
+                let (buf, off) = self.unwrap_byte_layout_slot(pointer, size);
+                return self.borrow_byte_layout_sub(buf, off, walk.ty, false);
+            }
+            return Ok(pointer);
+        }
         if let JsPlace::FlatSub {
             buf, off, width, ..
         } = walk.place
@@ -248,6 +266,20 @@ impl<'a> JsCx<'a> {
             }
             return Ok(ptr::slot(jsast::array(vec![expr]), jsast::num(0)));
         }
+        if let Some(uf) = walk.meta.union_field() {
+            if self.byte_layout_union_size(uf.union_ty).is_none()
+                && matches!(walk.place, JsPlace::Field { .. } | JsPlace::Elem { .. })
+            {
+                let kind = if mutable {
+                    Tier2UnionBorrowKind::MutRef
+                } else {
+                    Tier2UnionBorrowKind::SharedRef
+                };
+                return self.borrow_tier2_union_field(
+                    uf, walk.place, walk.ty, walk.meta, kind, track_addr,
+                );
+            }
+        }
         if self.table.is_indirect(walk.ty) {
             return Ok(self.borrow_indirect_place(
                 root, path, mutable, track_addr, walk.place, walk.ty, walk.meta,
@@ -262,6 +294,246 @@ impl<'a> JsCx<'a> {
             }
         }
         Ok(slot)
+    }
+
+    /// Hardens shared (`&u.f`, `&raw const u.f`) and mutable (`&mut u.f`, `&raw mut u.f`) borrows
+    /// of Tier-2 object-backed multi-field union fields:
+    /// - Shared (`SharedRef` / `ConstRaw`): dynamically puns an inactive field (`u[f] === undefined`)
+    ///   via `emit_dynamic_union_field_pun` without mutating `u`.
+    /// - Mutable (`MutRef` / `MutRaw`): materializes `u[f]` (via dynamic punning if transmutable,
+    ///   else a fresh `{}`/`[]` if indirect) and clears every non-ZST sibling field to `undefined`
+    ///   so the single-active-field invariant holds before returning the borrow or raw pointer.
+    fn borrow_tier2_union_field(
+        &mut self,
+        uf: super::UnionFieldAccess,
+        place: JsPlace,
+        walk_ty: TypeId,
+        meta: PlaceMeta,
+        kind: Tier2UnionBorrowKind,
+        track_addr: bool,
+    ) -> Res<Expr> {
+        let Some(fd) = self.table.field(uf.union_ty, None, FieldIdx(uf.field_idx)) else {
+            return Err(decline(
+                OpClass::Place,
+                "missing Tier-2 union field descriptor",
+            ));
+        };
+        let (base_expr, key_expr, is_proto) = match place {
+            JsPlace::Field { base, name } => {
+                let is_p = name == jsast::PROTO_KEY;
+                (base, jsast::string(name), is_p)
+            }
+            JsPlace::Elem { base, index } => {
+                let is_p = matches!(&index, Expr::Str(k) if k == jsast::PROTO_KEY);
+                (base, index, is_p)
+            }
+            _ => unreachable!("borrow_tier2_union_field expects Field | Elem"),
+        };
+        let is_raw = matches!(
+            kind,
+            Tier2UnionBorrowKind::ConstRaw | Tier2UnionBorrowKind::MutRaw
+        );
+        let mutable = matches!(
+            kind,
+            Tier2UnionBorrowKind::MutRef | Tier2UnionBorrowKind::MutRaw
+        );
+        let u_name = "$u".to_owned();
+        let u_id = jsast::id(u_name.clone());
+        let read_cur = if is_proto {
+            let has_own = jsast::method_call(
+                jsast::member(
+                    jsast::member(jsast::id("Object"), "prototype"),
+                    "hasOwnProperty",
+                ),
+                "call",
+                vec![u_id.clone(), key_expr.clone()],
+            );
+            jsast::cond(
+                has_own,
+                jsast::index(u_id.clone(), key_expr.clone()),
+                jsast::undefined(),
+            )
+        } else {
+            value::field_expr(self.interns, u_id.clone(), fd.key)
+        };
+        let pun_expr = self.emit_dynamic_union_field_pun(
+            u_id.clone(),
+            uf.union_ty,
+            uf.field_idx,
+            fd.key,
+            walk_ty,
+        )?;
+        let active_result = if is_raw {
+            if !is_slot_pointee(self.table, walk_ty) {
+                read_cur.clone()
+            } else {
+                let slot = if self.table.is_indirect(walk_ty) {
+                    ptr::owned_field_slot(u_id.clone(), key_expr.clone())
+                } else {
+                    ptr::slot(u_id.clone(), key_expr.clone())
+                };
+                if track_addr {
+                    if let PlaceMeta::Field(ref f) = meta {
+                        if f.needs_addr_meta() {
+                            attach_field_addr_meta(slot, f)
+                        } else {
+                            slot
+                        }
+                    } else {
+                        slot
+                    }
+                } else {
+                    slot
+                }
+            }
+        } else if self.table.is_indirect(walk_ty) {
+            if track_addr && self.heap().ty_needs_field_box_tracking(self.table, walk_ty) {
+                if let PlaceMeta::Field(ref f) = meta {
+                    let mut args = vec![
+                        u_id.clone(),
+                        key_expr.clone(),
+                        jsast::num(f.field_offset as f64),
+                        jsast::num(f.parent_size as f64),
+                    ];
+                    if let Some(ps) = f
+                        .track_parent_slot
+                        .as_ref()
+                        .filter(|e| matches!(e, Expr::Ident(_)))
+                        .cloned()
+                    {
+                        args.push(ps);
+                    }
+                    shim_call(ShimHelper::TrackField, args)
+                } else {
+                    read_cur.clone()
+                }
+            } else {
+                read_cur.clone()
+            }
+        } else {
+            let slot = ptr::slot(u_id.clone(), key_expr.clone());
+            if track_addr {
+                if let PlaceMeta::Field(ref f) = meta {
+                    if f.needs_addr_meta() {
+                        attach_field_addr_meta(slot, f)
+                    } else {
+                        slot
+                    }
+                } else {
+                    slot
+                }
+            } else {
+                slot
+            }
+        };
+
+        if !mutable {
+            let Some(punned) = pun_expr else {
+                return Ok(jsast::call(
+                    jsast::arrow(vec![u_name], active_result),
+                    vec![base_expr],
+                ));
+            };
+            let inactive_result = if is_raw {
+                if is_slot_pointee(self.table, walk_ty) {
+                    ptr::slot(jsast::array(vec![punned]), jsast::num(0.0))
+                } else {
+                    punned
+                }
+            } else if self.table.is_indirect(walk_ty) {
+                punned
+            } else {
+                ptr::slot(jsast::array(vec![punned]), jsast::num(0.0))
+            };
+            let is_active = jsast::binary(BinOp::StrictNe, read_cur, jsast::undefined());
+            return Ok(jsast::call(
+                jsast::arrow(
+                    vec![u_name],
+                    jsast::cond(is_active, active_result, inactive_result),
+                ),
+                vec![base_expr],
+            ));
+        }
+
+        let mut body = Vec::new();
+        let u_atom = super::super::Atom::ident(u_name.clone());
+        let fallback_container = if self.table.is_indirect(walk_ty) {
+            let fresh = value::fresh_container_for_with_flat_plans(
+                self.table,
+                self.interns,
+                walk_ty,
+                self.opts.is_optimized(),
+                self.flat_plans(),
+            )
+            .unwrap_or_else(|| {
+                if self.flat_array_shape(walk_ty).is_some()
+                    || matches!(
+                        value::kind(self.table, self.table.peeled(walk_ty)),
+                        Some(
+                            TypeKind::Array { .. }
+                                | TypeKind::Tuple(_)
+                                | TypeKind::Closure { .. }
+                                | TypeKind::CoroutineClosure { .. }
+                        )
+                    )
+                {
+                    jsast::array(Vec::new())
+                } else {
+                    jsast::object(Vec::new())
+                }
+            });
+            Some(fresh)
+        } else {
+            None
+        };
+
+        let mut init_stmts = Vec::new();
+        let mat_var = match (pun_expr, fallback_container) {
+            (Some(pun), Some(fresh)) => {
+                let v_id = jsast::id("$uv");
+                init_stmts.push(jsast::let_("$uv", pun));
+                init_stmts.push(jsast::if_(
+                    jsast::binary(BinOp::StrictEq, v_id.clone(), jsast::undefined()),
+                    vec![jsast::assign_stmt(jsast::AssignTarget::ident("$uv"), fresh)],
+                ));
+                Some(v_id)
+            }
+            (Some(pun), None) => {
+                init_stmts.push(jsast::let_("$uv", pun));
+                Some(jsast::id("$uv"))
+            }
+            (None, Some(fresh)) => {
+                init_stmts.push(jsast::let_("$uv", fresh));
+                Some(jsast::id("$uv"))
+            }
+            (None, None) => None,
+        };
+        self.emit_clear_union_sibling_fields(&mut init_stmts, &u_atom, uf.union_ty, uf.field_idx)?;
+        if let Some(v_id) = mat_var {
+            let assign = if is_proto {
+                jsast::expr_stmt(value::define_proto_prop(u_id, v_id))
+            } else {
+                jsast::assign_stmt(jsast::AssignTarget::index(u_id, key_expr), v_id)
+            };
+            init_stmts.push(assign);
+        }
+        let mut active_clear_stmts = Vec::new();
+        self.emit_clear_union_sibling_fields(
+            &mut active_clear_stmts,
+            &u_atom,
+            uf.union_ty,
+            uf.field_idx,
+        )?;
+        body.push(jsast::if_else(
+            jsast::binary(BinOp::StrictEq, read_cur, jsast::undefined()),
+            init_stmts,
+            active_clear_stmts,
+        ));
+        body.push(jsast::ret(active_result));
+        Ok(jsast::call(
+            jsast::arrow_block(vec![u_name], body),
+            vec![base_expr],
+        ))
     }
 
     #[expect(
@@ -1477,10 +1749,7 @@ impl<'a> JsCx<'a> {
                     jsast::num(f.field_offset as f64),
                     jsast::num(f.parent_size as f64),
                 ];
-                if let Some((ps, _, _)) = f
-                    .parent_slot
-                    .filter(|(e, _, _)| matches!(e, Expr::Ident(_)))
-                {
+                if let Some(ps) = f.track_parent_slot.filter(|e| matches!(e, Expr::Ident(_))) {
                     args.push(ps);
                 }
                 shim_call(ShimHelper::TrackField, args)
@@ -1712,6 +1981,7 @@ impl<'a> JsCx<'a> {
             if !self.table.is_indirect(agg_ty)
                 || self.soa_layout(agg_ty).is_some()
                 || self.pod_flat_layout(agg_ty).is_some()
+                || self.byte_layout_union_size(agg_ty).is_some()
                 || self
                     .flat_fields_plan()
                     .is_some_and(|p| p.get(self.table, agg_ty).is_some())
@@ -1762,6 +2032,8 @@ impl<'a> JsCx<'a> {
                 | JsPlace::Unit(_)
                 | JsPlace::ByteAt { .. }
                 | JsPlace::FlatSub { .. }
+                | JsPlace::ByteLayoutSub { .. }
+                | JsPlace::ByteLayoutSlot { .. }
                 | JsPlace::FlatFieldsSub { .. }
                 | JsPlace::FlatArrayDynElem { .. }
                 | JsPlace::TaggedIntPayload(_)
@@ -1982,6 +2254,12 @@ impl<'a> JsCx<'a> {
                 "escaping raw pointer to packed TaggedInt enum payload",
             ));
         }
+        if let JsPlace::ByteLayoutSub { buf, off, ty } = walk.place {
+            return self.borrow_byte_layout_sub(buf, off, ty, true);
+        }
+        if let JsPlace::ByteLayoutSlot { pointer, .. } = walk.place {
+            return Ok(pointer);
+        }
         if let JsPlace::FlatSub {
             buf, off, width, ..
         } = walk.place
@@ -2008,6 +2286,20 @@ impl<'a> JsCx<'a> {
                 }
             }
             return Ok(shim_call(ShimHelper::ArrayRef, args));
+        }
+        if let Some(uf) = walk.meta.union_field() {
+            if self.byte_layout_union_size(uf.union_ty).is_none()
+                && matches!(walk.place, JsPlace::Field { .. } | JsPlace::Elem { .. })
+            {
+                let kind = if mutable {
+                    Tier2UnionBorrowKind::MutRaw
+                } else {
+                    Tier2UnionBorrowKind::ConstRaw
+                };
+                return self.borrow_tier2_union_field(
+                    uf, walk.place, walk.ty, walk.meta, kind, track_addr,
+                );
+            }
         }
         if !is_slot_pointee(self.table, walk.ty) {
             return Ok(self.read_place(&walk.place));
@@ -2426,7 +2718,13 @@ impl<'a> JsCx<'a> {
             }
             JsPlace::Elem { base, index } => Ok(ptr::slot(base, index)),
             JsPlace::Field { base, name } => Ok(ptr::slot(base, jsast::string(name))),
-            JsPlace::Slot { pointer, .. } | JsPlace::Array { pointer, .. } => Ok(pointer),
+            JsPlace::Slot { pointer, .. }
+            | JsPlace::Array { pointer, .. }
+            | JsPlace::ByteLayoutSlot { pointer, .. } => Ok(pointer),
+            JsPlace::ByteLayoutSub { .. } => Err(decline(
+                OpClass::Place,
+                "ByteLayoutSub reached slot_of directly",
+            )),
             JsPlace::FlatSub {
                 buf, off, width, ..
             } => {

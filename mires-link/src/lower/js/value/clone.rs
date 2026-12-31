@@ -267,26 +267,27 @@ fn is_fresh_shallow_value_at(
     if !table.needs_clone(ty) {
         return true;
     }
-    if let Some(layout) = plans.pod_flat.and_then(|p| p.get(table, peeled)) {
-        return match expr {
-            Expr::Cond(_, t, e) => {
-                is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, plans)
-                    && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, plans)
-            }
-            _ => is_fresh_new_array_like(expr, |ctor| ctor == layout.elem.ta_ctor()),
+    let flat_ta_ctor =
+        if super::super::byte_layout_union::byte_layout_union_size_table(table, peeled).is_some() {
+            Some("Uint8Array")
+        } else if let Some(layout) = plans.pod_flat.and_then(|p| p.get(table, peeled)) {
+            Some(layout.elem.ta_ctor())
+        } else if plans
+            .flat_i64_array
+            .and_then(|p| p.info(table, peeled))
+            .is_some()
+        {
+            Some("Int32Array")
+        } else {
+            None
         };
-    }
-    if plans
-        .flat_i64_array
-        .and_then(|p| p.info(table, peeled))
-        .is_some()
-    {
+    if let Some(expected_ctor) = flat_ta_ctor {
         return match expr {
             Expr::Cond(_, t, e) => {
                 is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, plans)
                     && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, plans)
             }
-            _ => is_fresh_new_array_like(expr, |ctor| ctor == "Int32Array"),
+            _ => is_fresh_new_array_like(expr, |ctor| ctor == expected_ctor),
         };
     }
     if plans.soa_array_layout(table, peeled).is_some() {
@@ -612,7 +613,8 @@ fn clone_expr_inner(cx: CloneCx<'_>, ty: TypeId, value: Expr) -> Expr {
             jsast::undefined(),
         );
     }
-    if plans.pod_flat.and_then(|p| p.get(table, peeled)).is_some()
+    if super::super::byte_layout_union::byte_layout_union_size_table(table, peeled).is_some()
+        || plans.pod_flat.and_then(|p| p.get(table, peeled)).is_some()
         || plans
             .flat_i64_array
             .and_then(|p| p.info(table, peeled))

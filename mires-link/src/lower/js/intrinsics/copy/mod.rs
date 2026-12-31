@@ -14,7 +14,9 @@ use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
 use mires_object::index_vec::Idx;
 use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, StandardOperation};
-use mires_object::jir::types::{AdtKind, PointerForm, RepresentationCandidate, TypeId, TypeKind};
+use mires_object::jir::types::{
+    AdtKind, FloatWidth, IntWidth, PointerForm, RepresentationCandidate, TypeId, TypeKind,
+};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::{shim_call, value, JsCx, Res};
@@ -75,8 +77,9 @@ impl Intrinsic<'_, '_> {
             }
             return Ok(Outcome::Done(stmts));
         }
-        let both_w2 = self.cx.ptr_world_of_val(dst_val).is_world2_linear()
-            && self.cx.ptr_world_of_val(src_val).is_world2_linear();
+        let src_world = self.cx.ptr_world_of_val(src_val);
+        let dst_world = self.cx.ptr_world_of_val(dst_val);
+        let both_w2 = dst_world.is_world2_linear() && src_world.is_world2_linear();
         if both_w2 {
             let (dst, src, count) = (self.arg(target)?, self.arg(source)?, self.arg(2)?);
             let dst = super::super::ptr::PtrOperand::with_val(self.cx, dst, dst_val);
@@ -89,6 +92,13 @@ impl Intrinsic<'_, '_> {
                 overlapping,
                 count_is_one,
             )));
+        }
+        let any_w2_involved = dst_world.is_world2_linear()
+            || src_world.is_world2_linear()
+            || dst_world.needs_w2_guard()
+            || src_world.needs_w2_guard();
+        if !volatile && any_w2_involved && self.is_w2_typed_copy_pointee(pointee, count_is_one) {
+            return self.lower_w2_typed_copy(pointee, source, target, count_is_one, overlapping);
         }
         if !volatile
             && count_is_one
@@ -137,6 +147,196 @@ impl Intrinsic<'_, '_> {
             overlapping,
             count_is_one,
         )))
+    }
+
+    /// Whether a cross-world or W2-guarded `copy`/`copy_nonoverlapping` on `pointee` should lower
+    /// through typed element read/write (handling arbitrary-stride W2-POD structs like 19-byte
+    /// packed headers, byte arrays, `f32`/`f64`, signed integers, and `bool` without hitting
+    /// `_w2.copy`'s 1/2/4/8 unsigned-stride assumptions). Bulk `u8` (`!count_is_one`) stays on
+    /// `ptr_copy_val` so `_w2.copy` uses fast `Uint8Array.set(subarray)`.
+    fn is_w2_typed_copy_pointee(&self, pointee: TypeId, count_is_one: bool) -> bool {
+        let table = self.cx.table;
+        if table.is_zst(pointee) || self.cx.soa_layout(pointee).is_some() {
+            return false;
+        }
+        if super::super::place::is_w2_pod_aggregate(table, pointee) {
+            return true;
+        }
+        let peeled = table.peeled(pointee);
+        if table.is_indirect(peeled) {
+            return false;
+        }
+        match value::kind(table, peeled) {
+            Some(TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            }) => count_is_one,
+            Some(
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+                | TypeKind::Integer {
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                    ..
+                },
+            ) => true,
+            _ => false,
+        }
+    }
+
+    fn lower_w2_typed_copy(
+        &mut self,
+        pointee: TypeId,
+        source: usize,
+        target: usize,
+        count_is_one: bool,
+        overlapping: bool,
+    ) -> Res<Outcome> {
+        let src_val = self.args.get(source).copied();
+        let dst_val = self.args.get(target).copied();
+        let src_world = self.cx.ptr_world_of_val(src_val);
+        let dst_world = self.cx.ptr_world_of_val(dst_val);
+        if count_is_one {
+            let (dst, src) = (self.arg(target)?, self.arg(source)?);
+            let mut stmts = Vec::new();
+            let src_elem = if src_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v)) {
+                src
+            } else {
+                self.cx.deref_read_val(pointee, src, src_val)
+            };
+            let val = if self.cx.table.needs_clone(pointee)
+                && !dst_world.is_world2_linear()
+                && !src_world.is_world2_linear()
+            {
+                let (bind, tmp) = self.cx.temp(src_elem);
+                stmts.push(bind);
+                self.cx.clone_value(pointee, tmp)
+            } else if overlapping || !jsast::is_droppable(&dst) {
+                let (bind, tmp) = self.cx.temp(src_elem);
+                stmts.push(bind);
+                tmp
+            } else {
+                src_elem
+            };
+            stmts.extend(self.cx.deref_write_val(pointee, dst, dst_val, val)?);
+            return Ok(Outcome::Done(stmts));
+        }
+        let (dst, src, count) = (self.arg(target)?, self.arg(source)?, self.arg(2)?);
+        let size = value::size_of(self.cx.table, pointee).unwrap_or(1);
+        let mut stmts = Vec::new();
+        let d = self.cx.bind_atom(&mut stmts, dst).into_expr();
+        let s = self.cx.bind_atom(&mut stmts, src).into_expr();
+        let n = self.cx.bind_atom(&mut stmts, count).into_expr();
+
+        let step_ptr =
+            |base: &Expr, idx: &Expr, world: crate::analysis::ptr_world::PtrWorldKind| {
+                let byte_delta = if size == 1 {
+                    idx.clone()
+                } else {
+                    jsast::call(
+                        jsast::member(jsast::id("Math"), "imul"),
+                        vec![idx.clone(), jsast::num(size as f64)],
+                    )
+                };
+                let w2_step = jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, base.clone(), byte_delta),
+                    jsast::num(0),
+                );
+                let w1_step = shim_call(
+                    ShimHelper::Offset,
+                    vec![base.clone(), idx.clone(), jsast::num(size as f64)],
+                );
+                if world.is_world2_linear() {
+                    w2_step
+                } else if world.needs_w2_guard() {
+                    jsast::cond(super::super::JsCx::world2_ptr_guard(base), w2_step, w1_step)
+                } else {
+                    w1_step
+                }
+            };
+
+        let idx_name = self.cx.alloc_temp();
+        let idx_id = jsast::id(idx_name.clone());
+        let s_i = step_ptr(&s, &idx_id, src_world);
+        let d_i = step_ptr(&d, &idx_id, dst_world);
+        let elem_read = if src_world.is_world2_linear() {
+            self.cx
+                .try_emit_world2_scalar_read_val(pointee, &s_i, None, true)
+                .unwrap_or_else(|| self.cx.deref_read_val(pointee, s_i, None))
+        } else {
+            self.cx.deref_read_val(pointee, s_i, None)
+        };
+        let (bind_v, v_id) = self.cx.temp(elem_read);
+        let mut loop_body = vec![bind_v];
+        if dst_world.is_world2_linear() {
+            if let Some(w_stmts) = self
+                .cx
+                .try_emit_world2_scalar_write_val(pointee, &d_i, None, &v_id, true)
+            {
+                loop_body.extend(w_stmts);
+            } else {
+                loop_body.extend(self.cx.deref_write_val(pointee, d_i, None, v_id)?);
+            }
+        } else {
+            loop_body.extend(self.cx.deref_write_val(pointee, d_i, None, v_id)?);
+        }
+        loop_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(idx_name.clone()),
+            jsast::binary(BinOp::Add, idx_id.clone(), jsast::num(1)),
+        ));
+        let disjoint_loop = vec![
+            jsast::let_(idx_name, jsast::num(0)),
+            jsast::while_(jsast::binary(BinOp::Lt, idx_id, n.clone()), loop_body),
+        ];
+
+        let provably_disjoint = (src_world.is_world2_linear() && !dst_world.needs_w2_guard())
+            || (dst_world.is_world2_linear() && !src_world.needs_w2_guard());
+        if provably_disjoint {
+            stmts.extend(disjoint_loop);
+            return Ok(Outcome::Done(stmts));
+        }
+        let d_is_w2 = super::super::JsCx::world2_ptr_guard(&d);
+        let s_is_w2 = super::super::JsCx::world2_ptr_guard(&s);
+        let both_w2_cond = jsast::binary(BinOp::And, d_is_w2.clone(), s_is_w2.clone());
+        let both_w1_cond = jsast::binary(
+            BinOp::And,
+            jsast::unary(jsast::UnOp::Not, d_is_w2),
+            jsast::unary(jsast::UnOp::Not, s_is_w2),
+        );
+        let doff = jsast::binary(BinOp::BitAnd, d.clone(), jsast::num(0x7fff_ffff_u32));
+        let (bind_soff, soff) = self.cx.temp(jsast::binary(
+            BinOp::BitAnd,
+            s.clone(),
+            jsast::num(0x7fff_ffff_u32),
+        ));
+        let bytes = if size == 1 {
+            n.clone()
+        } else {
+            jsast::call(
+                jsast::member(jsast::id("Math"), "imul"),
+                vec![n.clone(), jsast::num(size as f64)],
+            )
+        };
+        let both_w2_body = vec![
+            bind_soff,
+            jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name()),
+                "copyWithin",
+                vec![doff, soff.clone(), jsast::binary(BinOp::Add, soff, bytes)],
+            )),
+        ];
+        let d_op = super::super::ptr::PtrOperand::from_expr(self.cx, d);
+        let s_op = super::super::ptr::PtrOperand::from_expr(self.cx, s);
+        let both_w1_body = self
+            .cx
+            .ptr_copy_val(pointee, d_op, s_op, n, overlapping, false);
+        stmts.push(jsast::if_else(
+            both_w2_cond,
+            both_w2_body,
+            vec![jsast::if_else(both_w1_cond, both_w1_body, disjoint_loop)],
+        ));
+        Ok(Outcome::Done(stmts))
     }
 
     /// Resolves a compile-time constant `usize` copy count, peeling `Copy`/`Move` hops.

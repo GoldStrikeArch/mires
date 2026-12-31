@@ -850,6 +850,10 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             if let Root::Value(v) = root {
                 self.check_edge(self.fn_world.summary_of(*v), rs, "Borrow/RawView deref")?;
             }
+            let root_ty = match root {
+                Root::Value(v) => self.func.ty(*v),
+                Root::Cell(c) => self.func.cells.get(*c).map(|cd| cd.ty),
+            };
             let w2_scalar_borrow = is_borrow
                 && path == [Proj::Deref]
                 && (self
@@ -862,21 +866,30 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                         self.table(),
                         res,
                     ));
-            if is_borrow && !w2_scalar_borrow && rs.world.is_world2_linear() {
+            let w2_field_view = root_ty.is_some_and(|rt| {
+                verify_w2_deref_field_view_safe(
+                    self.table(),
+                    rt,
+                    path,
+                    is_borrow,
+                    self.func.ty(res),
+                )
+            });
+            if ((is_borrow && !w2_scalar_borrow) || path.len() > 1)
+                && !w2_field_view
+                && rs.world.is_world2_linear()
+            {
                 return Err(self.err("BorrowView on deref classified as World2Linear"));
             }
-            if path.len() > 1 && rs.scalar_only_raw_alloc {
-                let root_ty = match root {
-                    Root::Value(v) => self.func.ty(*v),
-                    Root::Cell(c) => self.func.cells.get(*c).map(|cd| cd.ty),
-                };
-                if !root_ty.is_some_and(|rt| {
+            if path.len() > 1
+                && rs.scalar_only_raw_alloc
+                && !root_ty.is_some_and(|rt| {
                     deref_view_is_numeric_raw_u8_safe(self.table(), rt, path, self.func.ty(res))
-                }) {
-                    return Err(self.err(
-                        "scalar_only_raw_alloc Borrow/RawView with nested field/index projection",
-                    ));
-                }
+                })
+            {
+                return Err(self.err(
+                    "scalar_only_raw_alloc Borrow/RawView with nested field/index projection",
+                ));
             }
         } else if rs.world.is_world2_linear() {
             return Err(self.err("stack Borrow/RawView source classified as World2Linear"));
@@ -1160,7 +1173,7 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
     }
 
     fn verify_intrinsic(
-        &self,
+        &mut self,
         name: StrId,
         args: &[ValueId],
         result: Option<ValueId>,
@@ -1195,15 +1208,19 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                 if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
                     let ss = self.fn_world.summary_of(src);
                     let ds = self.fn_world.summary_of(dst);
-                    self.check_edge(ss, ds, iname)?;
-                    self.check_edge(ds, ss, iname)?;
+                    let table = self.table();
+                    let sty = self.func.ty(src).and_then(|t| value::pointee_of(table, t));
+                    let linear_ptr_free = sty.is_some_and(|pt| {
+                        ty_is_linear_storable_pointee(table, pt)
+                            && !ty_may_carry_ptr(table, pt, &mut self.memo)
+                    });
+                    if !linear_ptr_free {
+                        self.check_edge(ss, ds, iname)?;
+                        self.check_edge(ds, ss, iname)?;
+                    }
                     if ss.world.is_world2_linear() || ds.world.is_world2_linear() {
-                        if let Some(pt) = self
-                            .func
-                            .ty(src)
-                            .and_then(|t| value::pointee_of(self.table(), t))
-                        {
-                            if !ty_is_linear_storable_pointee(self.table(), pt) {
+                        if let Some(pt) = sty {
+                            if !ty_is_linear_storable_pointee(table, pt) {
                                 return Err(self.err(format!(
                                     "World2Linear {iname} of non-linear pointee {pt:?}"
                                 )));
@@ -1330,5 +1347,49 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             return Err(e);
         }
         Ok(())
+    }
+}
+
+fn verify_w2_deref_field_view_safe(
+    table: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    is_borrow: bool,
+    res_ty: Option<TypeId>,
+) -> bool {
+    if path.len() <= 1 || !matches!(path.first(), Some(Proj::Deref)) {
+        return false;
+    }
+    let Some(mut cur_ty) = value::pointee_of(table, root_ty) else {
+        return false;
+    };
+    if !ty_is_linear_storable_pointee(table, cur_ty) {
+        return false;
+    }
+    for proj in &path[1..] {
+        match proj {
+            Proj::Field { field, ty } => {
+                if table.field(cur_ty, None, FieldIdx(*field)).is_none() {
+                    return false;
+                }
+                if !ty_is_linear_storable_pointee(table, *ty) {
+                    return false;
+                }
+                cur_ty = *ty;
+            }
+            Proj::Deref
+            | Proj::Index(_)
+            | Proj::ConstantIndex { .. }
+            | Proj::Subslice { .. }
+            | Proj::Downcast { .. } => return false,
+        }
+    }
+    let Some(rty) = res_ty else {
+        return false;
+    };
+    if is_borrow {
+        is_w2_direct_scalar_ref(table, rty)
+    } else {
+        ty_is_thin_raw_ptr(table, rty)
     }
 }

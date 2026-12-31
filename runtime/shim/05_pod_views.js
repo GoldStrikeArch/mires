@@ -11,6 +11,7 @@ globalThis.__rt._scalar_parts = (kind) =>
     ? _SCALAR_PARTS[kind]
     : null;
 const _SCALAR_PARTS = {
+  bool: { kind: "b", bits: 8, size: 1 },
   u16: { kind: "u", bits: 16, size: 2 },
   i16: { kind: "i", bits: 16, size: 2 },
   u32: { kind: "u", bits: 32, size: 4 },
@@ -24,6 +25,9 @@ const _SCALAR_PARTS = {
 };
 
 globalThis.__rt._scalar_load = (buf, off, parts) => {
+  if (parts.kind === "b") {
+    return (buf[off] & 255) !== 0;
+  }
   if (parts.kind === "f") {
     const dv = _sbuf_r || (_sbuf_r = new DataView(new ArrayBuffer(8)));
     for (let i = 0; i < parts.size; i++) dv.setUint8(i, buf[off + i] & 255);
@@ -54,6 +58,10 @@ let _sbuf_r = null;
 let _sc_big32 = null;
 
 globalThis.__rt._scalar_store = (buf, off, parts, value) => {
+  if (parts.kind === "b") {
+    buf[off] = value ? 1 : 0;
+    return;
+  }
   if (parts.kind === "f") {
     const dv = _sbuf_w || (_sbuf_w = new DataView(new ArrayBuffer(8)));
     if (parts.bits === 32) dv.setFloat32(0, value, true);
@@ -122,6 +130,9 @@ globalThis.__rt._dv_view = (buf, size, kind, parts, phase) => {
   const len = Math.floor((buf.byteLength - phase) / size);
   let dvBig32 = null;
   const readAt = (at) => {
+    if (parts.kind === "b") {
+      return dv.getUint8(at) !== 0;
+    }
     if (parts.kind === "f") {
       return parts.bits === 32 ? dv.getFloat32(at, true) : dv.getFloat64(at, true);
     }
@@ -144,6 +155,10 @@ globalThis.__rt._dv_view = (buf, size, kind, parts, phase) => {
     return out;
   };
   const writeAt = (at, value) => {
+    if (parts.kind === "b") {
+      dv.setUint8(at, value ? 1 : 0);
+      return;
+    }
     if (parts.kind === "f") {
       if (parts.bits === 32) dv.setFloat32(at, value, true);
       else dv.setFloat64(at, value, true);
@@ -1242,15 +1257,8 @@ globalThis.__rt.pod_window_slot = (p, w) => {
 };
 
 globalThis.__rt.pod_unproject_or = (p, key, fallback) => {
-  if (p !== null && typeof p === "object") {
-    if (p.$pr !== undefined) {
-      if (p.$s === undefined && p.$w === undefined && p.$o === key) return p.$pr;
-      return globalThis.__rt.unproject(p, key);
-    }
-    if (typeof key === "string" && p.$o === key) {
-      return globalThis.__rt.unproject(p, key);
-    }
-  }
+  const hit = _unproject_step_chain(p, key);
+  if (hit !== undefined) return hit;
   return fallback(p);
 };
 
@@ -1326,9 +1334,13 @@ globalThis.__rt._dag_init = (dag, nid) => {
   }
   if (typeof n === "string") {
     const parts = globalThis.__rt._scalar_parts(n);
+    if (parts !== null && parts.kind === "b") return false;
     return parts !== null && parts.bits > 32 && parts.kind !== "f" ? BigInt("0") : 0;
   }
   const tag = n[0];
+  if (tag === "b") {
+    return n[1] ? new Int8Array(n[2]) : new Uint8Array(n[2]);
+  }
   if (tag === "a") {
     const out = new Array(n[3]);
     for (let i = 0; i < n[3]; i++) out[i] = globalThis.__rt._dag_init(dag, n[1]);
@@ -1351,6 +1363,9 @@ globalThis.__rt._dag_clone = (dag, nid, val) => {
   const n = dag[nid];
   if (typeof n === "number" || typeof n === "string") return val;
   const tag = n[0];
+  if (tag === "b") {
+    return n[1] ? new Int8Array(val) : new Uint8Array(val);
+  }
   if (tag === "a") {
     const out = new Array(n[3]);
     for (let i = 0; i < n[3]; i++) out[i] = globalThis.__rt._dag_clone(dag, n[1], val[i]);
@@ -1389,7 +1404,9 @@ globalThis.__rt._dag_read_byte = (dag, nid, val, off, signed) => {
     if (typeof n === "string") {
       const parts = globalThis.__rt._scalar_parts(n);
       let b;
-      if (parts.kind === "f") {
+      if (parts.kind === "b") {
+        b = val ? 1 : 0;
+      } else if (parts.kind === "f") {
         const dv = _dag_fbuf || (_dag_fbuf = new DataView(new ArrayBuffer(8)));
         if (parts.bits === 32) dv.setFloat32(0, val, true);
         else dv.setFloat64(0, val, true);
@@ -1399,6 +1416,10 @@ globalThis.__rt._dag_read_byte = (dag, nid, val, off, signed) => {
       } else {
         b = Number((BigInt.asUintN(parts.bits, val) >> BigInt(off * 8)) & BigInt("255"));
       }
+      return signed && b > 127 ? b - 256 : b;
+    }
+    if (n[0] === "b") {
+      const b = val[off] & 255;
       return signed && b > 127 ? b - 256 : b;
     }
     if (n[0] === "a") {
@@ -1450,6 +1471,7 @@ function _dag_byte_paths(dag, size) {
       return true;
     }
     if (typeof n === "string") return false;
+    if (n[0] === "b") return false;
     if (n[0] === "a") {
       const elemId = n[1], esz = n[2], len = n[3];
       for (let i = 0; i < len; i++) {
@@ -1499,6 +1521,11 @@ globalThis.__rt._dag_write_byte = (dag, nid, container, prop, off, byte) => {
       cur = globalThis.__rt._dag_init(dag, nid);
       globalThis.__rt._set_prop(container, prop, cur);
     }
+    if (n[0] === "b") {
+      const b = byte & 255;
+      cur[off] = n[1] && b > 127 ? b - 256 : b;
+      return;
+    }
     if (n[0] === "a") {
       const idx = Math.floor(off / n[2]);
       off -= idx * n[2];
@@ -1543,6 +1570,11 @@ globalThis.__rt._dag_write_sub = (dag, nid, buf, baseOff, val) => {
   }
   if (val === undefined || val === null) return;
   const tag = n[0];
+  if (tag === "b") {
+    const len = n[2];
+    for (let i = 0; i < len; i++) buf[baseOff + i] = val[i] & 255;
+    return;
+  }
   if (tag === "a") {
     const elemId = n[1], esz = n[2], len = n[3];
     for (let i = 0; i < len; i++) {
@@ -1568,6 +1600,15 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
   }
   if (typeof n === "string") {
     return globalThis.__rt._scalar_load(buf, baseOff, globalThis.__rt._scalar_parts(n));
+  }
+  if (n[0] === "b") {
+    const len = n[2];
+    if (ArrayBuffer.isView(buf) && !(buf instanceof DataView)) {
+      const Ctor = n[1] ? Int8Array : Uint8Array;
+      return new Ctor(buf.buffer, buf.byteOffset + baseOff, len);
+    }
+    const bbuf = n[1] ? globalThis.__rt.byte_sign({ $b: buf, $o: 0 }, true).$b : buf;
+    return globalThis.__rt._element_view(bbuf, baseOff, len, 1, true);
   }
   const spec = _dag_alias_spec(dag, nid);
   const t = spec.a >= 0 ? new Array(spec.a) : {};
@@ -2105,8 +2146,14 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   return { $b: globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed), $o: p.$o * size };
 };
 
-globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
+globalThis.__rt.pod_unbyte_view = (p, size, dag, noRetype) => {
   globalThis.__rt._bv_enable;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      p = { $b: globalThis.__rt._w2.live_bytes(), $o: w2Addr & 0x7fffffff };
+    }
+  }
   if (typeof p === "number") {
     return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
   }
@@ -2153,7 +2200,18 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
   }
   const dagSig = globalThis.__rt._dag_sig(dag);
   if (globalThis.__rt._blocks !== null) {
-    if (size === 1) {
+    if (noRetype) {
+      const rawBuf = globalThis.__rt._bv !== null && p.$b !== null && typeof p.$b === "object"
+        ? globalThis.__rt._bv.unwrap_buf(p.$b)
+        : p.$b;
+      const block = rawBuf !== null && typeof rawBuf === "object"
+        ? globalThis.__rt._heap_block(rawBuf)
+        : undefined;
+      if (block !== undefined && block.fresh && block.es === 1) {
+        block.fresh = false;
+        block.zeroed = false;
+      }
+    } else if (size === 1) {
       const rawBuf = globalThis.__rt._bv !== null && p.$b !== null && typeof p.$b === "object"
         ? globalThis.__rt._bv.unwrap_buf(p.$b)
         : p.$b;
@@ -2216,39 +2274,52 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     } else {
       const block = globalThis.__rt._heap_block(p.$b);
       if (block !== undefined && (block.fresh || block.es !== 1)) {
-        const rn = dag[root];
         if (
-          p.$s === undefined &&
-          Array.isArray(rn) &&
-          rn[0] === "a" &&
-          rn[3] > 0 &&
-          rn[2] > 0 &&
-          rn[2] * rn[3] === size &&
-          Array.isArray(dag[rn[1]]) &&
-          dag[rn[1]][0] === "a" &&
-          (block.fresh || block.es === rn[2])
+          block.fresh &&
+          block.es === 1 &&
+          (block.bytes % size !== 0 ||
+            (typeof p.$o === "number" && p.$o !== 0) ||
+            (block.zeroed && p.$b instanceof Uint8Array))
         ) {
-          const elemNode = rn[1];
-          const elemSize = rn[2];
-          const elemLen = rn[3];
-          const retyped = globalThis.__rt._retype(
+          block.es = 1;
+          block.sk = "u8";
+          block.fresh = false;
+          block.zeroed = false;
+        } else {
+          const rn = dag[root];
+          if (
+            p.$s === undefined &&
+            Array.isArray(rn) &&
+            rn[0] === "a" &&
+            rn[3] > 0 &&
+            rn[2] > 0 &&
+            rn[2] * rn[3] === size &&
+            Array.isArray(dag[rn[1]]) &&
+            dag[rn[1]][0] === "a" &&
+            (block.fresh || block.es === rn[2])
+          ) {
+            const elemNode = rn[1];
+            const elemSize = rn[2];
+            const elemLen = rn[3];
+            const retyped = globalThis.__rt._retype(
+              p,
+              block,
+              elemSize,
+              () => globalThis.__rt._dag_init(dag, elemNode),
+              undefined,
+              (v) => globalThis.__rt._dag_clone(dag, elemNode, v),
+            );
+            return globalThis.__rt.pod_window_slot(retyped, elemLen);
+          }
+          return globalThis.__rt._retype(
             p,
             block,
-            elemSize,
-            () => globalThis.__rt._dag_init(dag, elemNode),
+            size,
+            () => globalThis.__rt._dag_init(dag, root),
             undefined,
-            (v) => globalThis.__rt._dag_clone(dag, elemNode, v),
+            (v) => globalThis.__rt._dag_clone(dag, root, v),
           );
-          return globalThis.__rt.pod_window_slot(retyped, elemLen);
         }
-        return globalThis.__rt._retype(
-          p,
-          block,
-          size,
-          () => globalThis.__rt._dag_init(dag, root),
-          undefined,
-          (v) => globalThis.__rt._dag_clone(dag, root, v),
-        );
       }
     }
   }
@@ -2506,9 +2577,9 @@ globalThis.__rt.pod_byte_array_ref = (obj, size, dag, signed) => {
   return slot.$b[slot.$o];
 };
 
-globalThis.__rt.pod_unbyte_ref = (arr, size, dag) => {
+globalThis.__rt.pod_unbyte_ref = (arr, size, dag, off) => {
   if (arr === null || arr === undefined || typeof arr !== "object") return arr;
-  const slot = globalThis.__rt.pod_unbyte_view({ $b: arr, $o: 0 }, size, dag);
+  const slot = globalThis.__rt.pod_unbyte_view({ $b: arr, $o: off === undefined ? 0 : off }, size, dag, true);
   return slot.$b[slot.$o];
 };
 
@@ -3033,7 +3104,16 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key, bo, ps) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_elem_view_of.set(view, { buf, count, dag, dagSig, key, bo, ps });
+  globalThis.__rt._pod_elem_view_of.set(view, {
+    buf,
+    count,
+    dag,
+    dagSig,
+    key,
+    bo,
+    ps,
+    p0: paths !== null && paths.length > 0 ? paths[0] : null,
+  });
   return view;
 };
 
@@ -3556,10 +3636,28 @@ function _unscale_slow(p, size, mk, cl, tfp) {
   // The way back for an address, which [`scale`] let through unchanged --
   // except for the one address that is not an address. See `_dangling`.
   if (typeof p === "number") {
+    if (
+      globalThis.__rt._w2 !== null &&
+      globalThis.__rt._w2.active &&
+      (p | 0) < 0
+    ) {
+      return size === 1
+        ? { $b: globalThis.__rt._w2.live_bytes(), $o: p & 0x7fffffff }
+        : (p >>> 0);
+    }
     return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
   }
   if (p !== null && typeof p === "object" && typeof p.$b === "number" && p.$pr === undefined) {
     const addr = (p.$b + (typeof p.$o === "number" ? p.$o : 0)) >>> 0;
+    if (
+      globalThis.__rt._w2 !== null &&
+      globalThis.__rt._w2.active &&
+      (addr | 0) < 0
+    ) {
+      return size === 1
+        ? { $b: globalThis.__rt._w2.live_bytes(), $o: addr & 0x7fffffff }
+        : addr;
+    }
     if (addr > 0 && addr < 4096) return globalThis.__rt._dangling(addr);
     if (globalThis.__rt._live_addrs !== null && addr >= 4096) {
       const resolved = globalThis.__rt.resolve_addr(addr, size);
@@ -3732,7 +3830,16 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
 };
 function _unscale_scalar_slow(p, size, mk, kind, tfp) {
   if (typeof p === "function") return p;
-  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) return p >>> 0;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      return globalThis.__rt._scalar_view(
+        { $b: globalThis.__rt._w2.live_bytes(), $o: w2Addr & 0x7fffffff },
+        size,
+        kind,
+      );
+    }
+  }
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);
   }
@@ -3831,7 +3938,17 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
 // (such as `hashbrown` control bytes or `&[u8]`) gets an aliasing `pod_unelem_view` over
 // `_scalar_view` without enabling `_bv_enable` or touching `block.split`.
 globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
-  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) return p >>> 0;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      const sv = globalThis.__rt._scalar_view(
+        { $b: globalThis.__rt._w2.live_bytes(), $o: w2Addr & 0x7fffffff },
+        elemSize,
+        kind,
+      );
+      return globalThis.__rt.pod_unelem_view(sv, count, dag);
+    }
+  }
   const size = elemSize * count;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);

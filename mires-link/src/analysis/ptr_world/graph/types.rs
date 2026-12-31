@@ -10,7 +10,8 @@ use mires_object::jir::semantic::{
     CastKind, ConstTree, DefinitionId, StaticPath, StaticStep, UnaryOp,
 };
 use mires_object::jir::types::{
-    AdtKind, FieldIdx, FloatWidth, IntWidth, SigDescriptor, TypeId, TypeKind, TypeTable, VariantIdx,
+    AdtKind, FieldDescriptor, FieldIdx, FloatWidth, IntWidth, NominalAbi, SigDescriptor,
+    TypeDescriptor, TypeId, TypeKind, TypeTable, VariantIdx,
 };
 
 use crate::lower::js::value;
@@ -774,6 +775,287 @@ pub(in crate::analysis::ptr_world) fn is_w2_direct_scalar_ref(
     }
 }
 
+fn struct_is_packed(table: &TypeTable, desc: &TypeDescriptor, fields: &[FieldDescriptor]) -> bool {
+    let Some(struct_align) = desc.layout.align() else {
+        return false;
+    };
+    for f in fields {
+        if table.is_zst(f.ty) {
+            continue;
+        }
+        let field_align = table
+            .get(table.peeled(f.ty))
+            .and_then(|d| d.layout.align())
+            .unwrap_or(1);
+        if field_align > struct_align || (field_align > 1 && f.offset % field_align != 0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_w2_pod_leaf_scalar(table: &TypeTable, ty: TypeId) -> bool {
+    let p = table.peeled(ty);
+    if table.is_indirect(p) {
+        return false;
+    }
+    matches!(
+        table.get(p).map(|d| &d.kind),
+        Some(
+            TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+                | TypeKind::Integer {
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                    ..
+                }
+        )
+    )
+}
+
+/// Whether `ty` (after transparent peeling) is a pure-data POD indirect aggregate (`Struct` with
+/// `#[repr(C)]`/`#[repr(transparent)]`/`#[repr(packed)]`, `Tuple` with recorded positional field
+/// offsets, or fixed-size `[T; N]` array) whose every non-ZST leaf recursively is a pointer-free
+/// World-2 linear data scalar with valid in-bounds byte offsets.
+pub(super) fn ty_is_w2_pod_aggregate(table: &TypeTable, ty: TypeId) -> bool {
+    let root = table.peeled(ty);
+    if !table.is_indirect(root) {
+        return false;
+    }
+    let mut stack: Vec<(TypeId, u8)> = vec![(root, 0)];
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut saw_non_zst_leaf = false;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 24 {
+            return false;
+        }
+        let p = table.peeled(cur);
+        let Some(desc) = table.get(p) else {
+            return false;
+        };
+        if !desc.layout.is_sized() {
+            return false;
+        }
+        if desc.layout.is_zst() {
+            continue;
+        }
+        if desc.candidate().is_special_repr() {
+            return false;
+        }
+        let Some(total_size) = desc.layout.size() else {
+            return false;
+        };
+        if total_size == 0 {
+            return false;
+        }
+        if !table.is_indirect(p) {
+            if is_w2_pod_leaf_scalar(table, cur) {
+                saw_non_zst_leaf = true;
+                continue;
+            }
+            return false;
+        }
+        if !visited.insert(p) {
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Adt {
+                abi,
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if !matches!(abi, NominalAbi::C | NominalAbi::Transparent)
+                    && !struct_is_packed(table, desc, fields.as_slice())
+                {
+                    return false;
+                }
+                for f in fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let Some(fsz) = value::size_of(table, f.ty) else {
+                        return false;
+                    };
+                    if f.offset.checked_add(fsz).is_none_or(|end| end > total_size) {
+                        return false;
+                    }
+                    stack.push((f.ty, depth + 1));
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                let pos = desc.js.positional_fields();
+                if elems.is_empty() || pos.len() != elems.len() {
+                    return false;
+                }
+                for f in pos {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let Some(fsz) = value::size_of(table, f.ty) else {
+                        return false;
+                    };
+                    if f.offset.checked_add(fsz).is_none_or(|end| end > total_size) {
+                        return false;
+                    }
+                    stack.push((f.ty, depth + 1));
+                }
+            }
+            TypeKind::Array { element, length } => {
+                if *length == 0 {
+                    return false;
+                }
+                let Some(esz) = value::size_of(table, *element) else {
+                    return false;
+                };
+                if esz == 0 || esz.checked_mul(*length) != Some(total_size) {
+                    return false;
+                }
+                stack.push((*element, depth + 1));
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt {
+                kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Foreign(_) => return false,
+        }
+    }
+    saw_non_zst_leaf
+}
+
+/// Whether `ty` is a [`ty_is_w2_pod_aggregate`] containing a `#[repr(packed)]` struct (either
+/// directly or nested), whose unaligned byte layout inherently demands linear World-2 storage.
+pub(super) fn ty_is_packed_w2_pod(table: &TypeTable, ty: TypeId) -> bool {
+    if !ty_is_w2_pod_aggregate(table, ty) {
+        return false;
+    }
+    let mut stack: Vec<(TypeId, u8)> = vec![(table.peeled(ty), 0)];
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 24 {
+            return false;
+        }
+        let p = table.peeled(cur);
+        if !table.is_indirect(p) || !visited.insert(p) {
+            continue;
+        }
+        let Some(desc) = table.get(p) else {
+            continue;
+        };
+        match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if struct_is_packed(table, desc, fields.as_slice()) {
+                    return true;
+                }
+                for f in fields {
+                    if !table.is_zst(f.ty) {
+                        stack.push((f.ty, depth + 1));
+                    }
+                }
+            }
+            TypeKind::Tuple(_) => {
+                for f in desc.js.positional_fields() {
+                    if !table.is_zst(f.ty) {
+                        stack.push((f.ty, depth + 1));
+                    }
+                }
+            }
+            TypeKind::Array { element, .. } => {
+                stack.push((*element, depth + 1));
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt {
+                kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether a dereferencing `RawView` or direct-scalar `BorrowView` of the form
+/// `[Proj::Deref, Proj::Field*]` into a linear-storable W2-POD aggregate can be lowered by adding
+/// constant field byte offsets directly to the World-2 linear address.
+pub(super) fn w2_deref_field_view_safe(
+    table: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    is_borrow: bool,
+    res_ty: Option<TypeId>,
+) -> bool {
+    if path.len() <= 1 || !matches!(path.first(), Some(Proj::Deref)) {
+        return false;
+    }
+    let Some(mut cur_ty) = value::pointee_of(table, root_ty) else {
+        return false;
+    };
+    if !ty_is_linear_storable_pointee(table, cur_ty) {
+        return false;
+    }
+    for proj in &path[1..] {
+        match proj {
+            Proj::Field { field, ty } => {
+                if table.field(cur_ty, None, FieldIdx(*field)).is_none() {
+                    return false;
+                }
+                if !ty_is_linear_storable_pointee(table, *ty) {
+                    return false;
+                }
+                cur_ty = *ty;
+            }
+            Proj::Deref
+            | Proj::Index(_)
+            | Proj::ConstantIndex { .. }
+            | Proj::Subslice { .. }
+            | Proj::Downcast { .. } => return false,
+        }
+    }
+    let Some(rty) = res_ty else {
+        return false;
+    };
+    if is_borrow {
+        is_w2_direct_scalar_ref(table, rty)
+    } else {
+        ty_is_thin_raw_ptr(table, rty)
+    }
+}
+
 /// Whether a pointee type `ty` can be loaded/stored directly in World-2 linear memory without ever
 /// storing a bare JS object or unsupported compound representation.
 pub(in crate::analysis::ptr_world) fn ty_is_linear_storable_pointee(
@@ -785,6 +1067,9 @@ pub(in crate::analysis::ptr_world) fn ty_is_linear_storable_pointee(
         return true;
     }
     if w2_byte_array_shape(table, p).is_some() {
+        return true;
+    }
+    if ty_is_w2_pod_aggregate(table, p) {
         return true;
     }
     if table.is_indirect(p) {

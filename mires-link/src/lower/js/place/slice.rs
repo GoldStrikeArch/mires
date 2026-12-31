@@ -88,6 +88,15 @@ impl<'a> JsCx<'a> {
                 JsPlace::Array {
                     pointer, length, ..
                 } => self.unwindow_element_place(pointer, length, index),
+                JsPlace::ByteLayoutSub { buf, off, .. } => {
+                    let elem_size = value::size_of(self.table, element).ok_or_else(|| {
+                        decline(OpClass::Place, "ByteLayoutSub index of unsized element")
+                    })?;
+                    let next_off = super::super::byte_layout_union::add_scaled_byte_offset(
+                        off, index, elem_size,
+                    );
+                    self.collapse_byte_layout_sub(buf, next_off, element)
+                }
                 JsPlace::FlatSub {
                     buf, off, width, ..
                 } => {
@@ -259,6 +268,36 @@ impl<'a> JsCx<'a> {
                         idx_offset
                     };
                     self.unwindow_element_place(pointer, length, jsast::num(index as f64))
+                }
+                JsPlace::ByteLayoutSub { buf, off, ty } => {
+                    let Some(TypeKind::Array { length, .. }) =
+                        self.table.get(self.table.peeled(ty)).map(|d| &d.kind)
+                    else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "ConstantIndex on non-array ByteLayoutSub",
+                        ));
+                    };
+                    let idx = if from_end {
+                        length.saturating_sub(idx_offset)
+                    } else {
+                        idx_offset
+                    };
+                    let elem_size = value::size_of(self.table, element).ok_or_else(|| {
+                        decline(
+                            OpClass::Place,
+                            "ByteLayoutSub ConstantIndex of unsized element",
+                        )
+                    })?;
+                    let byte_delta = idx.checked_mul(elem_size).ok_or_else(|| {
+                        decline(
+                            OpClass::Place,
+                            "ByteLayoutSub ConstantIndex byte offset overflow",
+                        )
+                    })?;
+                    let next_off =
+                        super::super::byte_layout_union::add_byte_offset(off, byte_delta);
+                    self.collapse_byte_layout_sub(buf, next_off, element)
                 }
                 JsPlace::FlatSub {
                     buf, off, width, ..
@@ -482,6 +521,11 @@ impl<'a> JsCx<'a> {
             return Ok(());
         }
         let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+        if let JsPlace::ByteLayoutSub { buf, off, ty } = current {
+            state.current = self.step_byte_layout_sub_subslice(buf, off, ty, from, to, from_end)?;
+            state.variant = None;
+            return Ok(());
+        }
         if let JsPlace::FlatSub {
             buf,
             off,
@@ -553,6 +597,111 @@ impl<'a> JsCx<'a> {
             }
         }
         Ok(())
+    }
+
+    fn step_byte_layout_sub_subslice(
+        &mut self,
+        buf: Expr,
+        off: Expr,
+        ty: TypeId,
+        from: u64,
+        to: u64,
+        from_end: bool,
+    ) -> Res<JsPlace> {
+        let Some(TypeKind::Array { element, length }) =
+            self.table.get(self.table.peeled(ty)).map(|d| &d.kind)
+        else {
+            return Err(decline(
+                OpClass::Place,
+                "Subslice on non-array ByteLayoutSub",
+            ));
+        };
+        let end = if from_end {
+            length.saturating_sub(to)
+        } else {
+            to
+        };
+        let sub_len = end.saturating_sub(from);
+        if from == 0 && sub_len == *length {
+            return Ok(JsPlace::ByteLayoutSub { buf, off, ty });
+        }
+        let elem_size = value::size_of(self.table, *element)
+            .ok_or_else(|| decline(OpClass::Place, "ByteLayoutSub subslice of unsized element"))?;
+        let byte_delta = from.checked_mul(elem_size).ok_or_else(|| {
+            decline(
+                OpClass::Place,
+                "ByteLayoutSub subslice byte offset overflow",
+            )
+        })?;
+        let next_off = super::super::byte_layout_union::add_byte_offset(off, byte_delta);
+        let (pre, buf_tail) = super::super::ptr::peel_seq(buf);
+        let wrap_view_window = |cx: &mut Self, mut seq: Vec<Expr>, view_slot: Expr| -> JsPlace {
+            let (setup, slot) = cx.reread(view_slot, &[BUF, OFF]);
+            if let Some(s) = setup {
+                seq.push(s);
+            }
+            JsPlace::Array {
+                pointer: super::super::ptr::sequenced_vec(
+                    seq,
+                    ptr::window_slot(ptr::slot_buf(slot.clone()), ptr::slot_off(slot), sub_len),
+                ),
+                element: *element,
+                length: sub_len,
+                pod_flat: None,
+            }
+        };
+        if let Some(signed) =
+            super::super::byte_layout_union::one_byte_int_signedness(self.table, *element)
+        {
+            if !signed {
+                return Ok(JsPlace::FlatSub {
+                    buf: super::super::ptr::sequenced_vec(pre, buf_tail),
+                    off: next_off,
+                    width: sub_len,
+                    ty,
+                });
+            }
+            let s_slot = shim_call(
+                ShimHelper::ByteSign,
+                vec![ptr::slot(buf_tail, next_off), Expr::Bool(true)],
+            );
+            return Ok(wrap_view_window(self, pre, s_slot));
+        }
+        if let Some((tag, es)) =
+            super::super::byte_layout_union::scalar_view_tag_for_union_leaf(self.table, *element)
+        {
+            let sv = shim_call(
+                ShimHelper::ScalarView,
+                vec![
+                    ptr::slot(buf_tail, next_off),
+                    jsast::num(es as f64),
+                    jsast::string(tag),
+                ],
+            );
+            return Ok(wrap_view_window(self, pre, sv));
+        }
+        if let Some((es, dag)) = super::super::pod_codec::classify_union_pod_dag(
+            self.table,
+            self.interns,
+            *element,
+            self.plans.pod_flat,
+        ) {
+            let dag = self.hoist_ptr_const("$udag", dag);
+            let pv = shim_call(
+                ShimHelper::PodUnbyteView,
+                vec![
+                    ptr::slot(buf_tail, next_off),
+                    jsast::num(es as f64),
+                    dag,
+                    Expr::Bool(true),
+                ],
+            );
+            return Ok(wrap_view_window(self, pre, pv));
+        }
+        Err(decline(
+            OpClass::Place,
+            "unsupported Subslice on ByteLayoutSub array",
+        ))
     }
 
     /// The address of an element of `base` (of type `base_ty`) when the element has no storage

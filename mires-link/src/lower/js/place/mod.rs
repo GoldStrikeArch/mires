@@ -16,11 +16,16 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::Proj;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, OFF};
-use mires_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, FieldDescriptor, FieldKey, FloatWidth, IntWidth, NominalAbi, TypeDescriptor, TypeId,
+    TypeKind, TypeTable,
+};
 
 use super::value;
 use super::Res;
@@ -88,6 +93,10 @@ pub struct FieldPlaceMeta {
     /// [`JsCx::raw_view`] emits `__rt.field_ptr` and keeps the container recoverable across
     /// `byte_sub(offset)` (`Arc::from_raw`, `Rc::from_raw`, `container_of`).
     pub parent_slot: Option<(Expr, FieldKey, u64)>,
+    /// Enclosing slot pointer when the last non-transparent step projected any field (including
+    /// offset 0) out of a `JsPlace::Slot` container, passed as the 5th argument to
+    /// `__rt._track_field` so heap/Box/Vec prefix reverse casts recover the enclosing slot.
+    pub track_parent_slot: Option<Expr>,
     /// Rust layout byte offset of this field within its enclosing container.
     pub field_offset: u64,
     /// Byte size of the enclosing container type (used to size synthetic address granules for
@@ -227,6 +236,13 @@ pub enum JsPlace {
         width: u64,
         ty: TypeId,
     },
+    /// A sub-place projected inside a Tier-1 `BYTE_LAYOUT` pure-data POD union's flat
+    /// `Uint8Array(size)` backing buffer at byte offset `off`.
+    ByteLayoutSub { buf: Expr, off: Expr, ty: TypeId },
+    /// A `PointerForm::Slot` pointing to a whole Tier-1 `BYTE_LAYOUT` pure-data POD union
+    /// (`*const U`, `*mut U`, `&MaybeUninit<U>`, `Box<U>`), kept as the pointer expression until
+    /// read/written whole or unwrapped for a field projection.
+    ByteLayoutSlot { pointer: Expr, size: u64 },
     /// One `u64` / `i64` element indexed out of a whole-program `FlatI64ArrayPlan`
     /// interleaved `Int32Array(2 * N)` buffer (`[lo0, hi0, lo1, hi1, ...]`), used whenever
     /// an element read/write falls outside `i64_pair`.
@@ -452,6 +468,175 @@ fn flat_offset_expr(base: Expr, index: Expr) -> Expr {
         return base;
     }
     jsast::binary(BinOp::Add, base, index)
+}
+
+fn w2_pod_struct_is_packed(
+    table: &TypeTable,
+    desc: &TypeDescriptor,
+    fields: &[FieldDescriptor],
+) -> bool {
+    let Some(struct_align) = desc.layout.align() else {
+        return false;
+    };
+    for f in fields {
+        if table.is_zst(f.ty) {
+            continue;
+        }
+        let field_align = table
+            .get(table.peeled(f.ty))
+            .and_then(|d| d.layout.align())
+            .unwrap_or(1);
+        if field_align > struct_align || (field_align > 1 && f.offset % field_align != 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `ty` (after transparent peeling) is a pointer-free, pure-data indirect POD aggregate
+/// (`#[repr(C)]`/`#[repr(transparent)]`/`#[repr(packed)]` struct, positioned tuple, or fixed-size
+/// array) storable directly in World-2 linear memory via inline `DataView` pack/unpack.
+///
+/// Mirrors `analysis::ptr_world::graph::types::ty_is_w2_pod_aggregate`.
+pub(in crate::lower::js) fn is_w2_pod_aggregate(table: &TypeTable, ty: TypeId) -> bool {
+    let root = table.peeled(ty);
+    if !table.is_indirect(root) {
+        return false;
+    }
+    let mut stack: Vec<(TypeId, u8)> = vec![(root, 0)];
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut saw_non_zst_leaf = false;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 24 {
+            return false;
+        }
+        let p = table.peeled(cur);
+        let Some(desc) = table.get(p) else {
+            return false;
+        };
+        if !desc.layout.is_sized() {
+            return false;
+        }
+        if desc.layout.is_zst() {
+            continue;
+        }
+        if desc.candidate().is_special_repr() {
+            return false;
+        }
+        let Some(total_size) = desc.layout.size() else {
+            return false;
+        };
+        if total_size == 0 {
+            return false;
+        }
+        if !table.is_indirect(p) {
+            if matches!(
+                &desc.kind,
+                TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+                    | TypeKind::Integer {
+                        width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                        ..
+                    }
+            ) {
+                saw_non_zst_leaf = true;
+                continue;
+            }
+            return false;
+        }
+        if !visited.insert(p) {
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Adt {
+                abi,
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if !matches!(abi, NominalAbi::C | NominalAbi::Transparent)
+                    && !w2_pod_struct_is_packed(table, desc, fields.as_slice())
+                {
+                    return false;
+                }
+                for f in fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let Some(fsz) = value::size_of(table, f.ty) else {
+                        return false;
+                    };
+                    if f.offset.checked_add(fsz).is_none_or(|end| end > total_size) {
+                        return false;
+                    }
+                    stack.push((f.ty, depth + 1));
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                let pos = desc.js.positional_fields();
+                if elems.is_empty() || pos.len() != elems.len() {
+                    return false;
+                }
+                for f in pos {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let Some(fsz) = value::size_of(table, f.ty) else {
+                        return false;
+                    };
+                    if f.offset.checked_add(fsz).is_none_or(|end| end > total_size) {
+                        return false;
+                    }
+                    stack.push((f.ty, depth + 1));
+                }
+            }
+            TypeKind::Array { element, length } => {
+                if *length == 0 {
+                    return false;
+                }
+                let Some(esz) = value::size_of(table, *element) else {
+                    return false;
+                };
+                if esz == 0 || esz.checked_mul(*length) != Some(total_size) {
+                    return false;
+                }
+                stack.push((*element, depth + 1));
+            }
+            _ => return false,
+        }
+    }
+    saw_non_zst_leaf
+}
+
+/// Adds a constant byte offset to a World-2 numeric address `(base + off) >>> 0`, constant-folding
+/// nested `((inner + a) >>> 0) + b` field chains.
+pub(super) fn w2_add_byte_offset(base: Expr, off: u64) -> Expr {
+    if off == 0 {
+        return base;
+    }
+    if let Expr::Binary(BinOp::UShr, lhs, rhs) = &base {
+        if matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0) {
+            if let Expr::Binary(BinOp::Add, inner, c_expr) = lhs.as_ref() {
+                if let Expr::Num(c) = c_expr.as_ref() {
+                    if c.is_finite() && c.fract() == 0.0 && *c >= 0.0 {
+                        let combined = *c + off as f64;
+                        if combined <= 2_147_483_647.0 {
+                            return jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Add, (**inner).clone(), jsast::num(combined)),
+                                jsast::num(0),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jsast::binary(
+        BinOp::UShr,
+        jsast::binary(BinOp::Add, base, jsast::num(off as f64)),
+        jsast::num(0),
+    )
 }
 
 /// Whether a raw pointer to a place of type `ty` held as a value is the object's `__rt.box`

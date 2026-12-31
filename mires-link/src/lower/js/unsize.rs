@@ -1579,21 +1579,27 @@ impl JsCx<'_> {
     }
 
     /// Direct transmute between equal-length flat byte buffers when at least one side is a
-    /// `PodFlat` struct/tuple (`PodFlat <-> PodFlat`, `PodFlat <-> [u8|i8; N]`).
+    /// `PodFlat` struct/tuple or a `ByteLayoutUnion` (`Uint8Array(size)`).
     fn try_transmute_flat_bytes(&self, from: TypeId, to: TypeId, value: &Expr) -> Option<Expr> {
-        let (from_signed, from_len) = self.flat_byte_shape(from)?;
-        let (to_signed, to_len) = self.flat_byte_shape(to)?;
+        let from_union = self.byte_layout_union_size(from);
+        let to_union = self.byte_layout_union_size(to);
+        let (from_signed, from_len) = from_union
+            .map(|len| (false, len))
+            .or_else(|| self.flat_byte_shape(from))?;
+        let (to_signed, to_len) = to_union
+            .map(|len| (false, len))
+            .or_else(|| self.flat_byte_shape(to))?;
         if from_len != to_len {
             return None;
         }
-        let from_pf = self.pod_flat_layout(from);
-        let to_pf = self.pod_flat_layout(to);
-        if from_pf.is_none() && to_pf.is_none() {
+        let from_ta = from_union.is_some() || self.pod_flat_layout(from).is_some();
+        let to_ta = to_union.is_some() || self.pod_flat_layout(to).is_some();
+        if !from_ta && !to_ta {
             return None;
         }
         let to_ctor = if to_signed { "Int8Array" } else { "Uint8Array" };
-        if to_pf.is_some() {
-            if from_pf.is_some() && from_signed == to_signed {
+        if to_ta {
+            if from_ta && from_signed == to_signed {
                 return Some(value.clone());
             }
             if from_signed != to_signed {
@@ -4817,6 +4823,10 @@ mod type_id_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single end-to-end test covering static, dynamic, and byte-layout union punning cases"
+    )]
     fn union_field_pun_lowers_zerocopy_transmute_unchecked_static_and_dynamic() {
         // Mirrors `zerocopy::util::transmute_unchecked` (`MIRES-ECO-004`):
         //   union Transmute<Src, Dst> { src: ManuallyDrop<Src>, dst: ManuallyDrop<Dst> }
@@ -4912,7 +4922,9 @@ mod type_id_tests {
             },
             4,
         );
-        d_union_same.js.is_indirect = true;
+        d_union_same.js.is_indirect = false;
+        d_union_same.js.crosses_transparent_union = true;
+        d_union_same.js.needs_clone = true;
         interns.intern_type(d_union_same);
 
         let mut d_union_pod = base_desc(
@@ -4944,7 +4956,9 @@ mod type_id_tests {
             },
             4,
         );
-        d_union_pod.js.is_indirect = true;
+        d_union_pod.js.is_indirect = false;
+        d_union_pod.js.crosses_transparent_union = true;
+        d_union_pod.js.needs_clone = true;
         interns.intern_type(d_union_pod);
 
         let item = ItemId {
@@ -5030,9 +5044,63 @@ mod type_id_tests {
             "static POD union pun [u8; 4] -> u32 must pack little-endian u32:\n{js_pod}"
         );
 
-        // 3. Dynamic union param `u.dst` fallback checks `u.dst !== undefined` then `u.src`.
-        let mut b = FuncBuilder::new(item, sig(vec![union_same_ty], arr4_ty));
-        let u_param = b.param(union_same_ty, NO_ORIGIN);
+        // 3. Dynamic Tier-2 union param `u.dst` fallback checks `u.dst !== undefined` then `u.src`,
+        //    while Tier-1 `ByteLayoutUnion` (`union_same_ty`) reads bytes directly with zero `.dst`.
+        let ptr_u8_ty = TypeId(727);
+        let mut d_ptr_u8 = base_desc(
+            ptr_u8_ty,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: false,
+            },
+            4,
+        );
+        d_ptr_u8.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.intern_type(d_ptr_u8);
+
+        let union_tier2_ty = TypeId(728);
+        let k_ptr = FieldKey::Name(interns.intern_str("ptr"));
+        let mut d_union_tier2 = base_desc(
+            union_tier2_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 728,
+                },
+                args: vec![unalign_arr4_ty, arr4_ty, ptr_u8_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Union {
+                    name: s_trans,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: k_src,
+                            ty: unalign_arr4_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_dst,
+                            ty: arr4_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_ptr,
+                            ty: ptr_u8_ty,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            4,
+        );
+        d_union_tier2.js.is_indirect = false;
+        d_union_tier2.js.crosses_transparent_union = true;
+        d_union_tier2.js.needs_clone = true;
+        interns.intern_type(d_union_tier2);
+
+        let mut b = FuncBuilder::new(item, sig(vec![union_tier2_ty], arr4_ty));
+        let u_param = b.param(union_tier2_ty, NO_ORIGIN);
         let out = b.op(
             e,
             OpKind::Field {
@@ -5053,7 +5121,32 @@ mod type_id_tests {
         );
         assert!(
             js_dyn.contains("u.dst !== undefined") && js_dyn.contains("u.src"),
-            "dynamic union `.dst` read must fall back to `.src` when `.dst` is undefined:\n{js_dyn}"
+            "dynamic Tier-2 union `.dst` read must fall back to `.src` when `.dst` is undefined:\n{js_dyn}"
+        );
+
+        let mut b = FuncBuilder::new(item, sig(vec![union_same_ty], arr4_ty));
+        let u_param = b.param(union_same_ty, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Field {
+                base: u_param,
+                variant: None,
+                field: 1,
+            },
+            arr4_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_tier1_dyn = lower_fn(
+            &interns,
+            "read_byte_layout_union_dst",
+            &b.finish(),
+            &[(0, "u")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            !js_tier1_dyn.contains(".dst") && !js_tier1_dyn.contains(".src"),
+            "Tier-1 ByteLayoutUnion `.dst` read must unpack bytes directly without object properties:\n{js_tier1_dyn}"
         );
     }
 
@@ -5099,6 +5192,21 @@ mod type_id_tests {
         let s_u = interns.intern_str("CopyUnion");
         let k_pair = FieldKey::Name(interns.intern_str("pair"));
         let k_wide = FieldKey::Name(interns.intern_str("wide"));
+        let k_raw = FieldKey::Name(interns.intern_str("raw"));
+        let raw_ptr_ty = TypeId(738);
+        let mut d_raw_ptr = base_desc(
+            raw_ptr_ty,
+            TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            4,
+        );
+        d_raw_ptr.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.intern_type(d_raw_ptr);
+
+        // Including a raw pointer field keeps `CopyUnion` in Tier-2 (object-backed) so this test
+        // exercises Tier-2 sibling clearing and dynamic punning end to end.
         let mut d_union = base_desc(
             union_ty,
             TypeKind::Adt {
@@ -5122,13 +5230,20 @@ mod type_id_tests {
                             ty: u64_ty,
                             offset: 0,
                         },
+                        FieldDescriptor {
+                            key: k_raw,
+                            ty: raw_ptr_ty,
+                            offset: 0,
+                        },
                     ]),
                     opaque: false,
                 },
             },
             8,
         );
-        d_union.js.is_indirect = true;
+        d_union.js.is_indirect = false;
+        d_union.js.crosses_transparent_union = true;
+        d_union.js.needs_clone = true;
         interns.intern_type(d_union);
 
         let s_wrap = interns.intern_str("Wrap");

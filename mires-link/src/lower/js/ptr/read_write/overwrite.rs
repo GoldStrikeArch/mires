@@ -52,6 +52,7 @@ impl<'a> JsCx<'a> {
             ))]);
         }
         if self.opts.is_optimized()
+            || self.byte_layout_union_size(pointee).is_some()
             || self.flat_i64_array_info(pointee).is_some()
             || self.soa_array_layout(pointee).is_some()
             || self
@@ -300,6 +301,9 @@ impl<'a> JsCx<'a> {
         let Some(desc) = table.get(peeled) else {
             return Err((target, value));
         };
+        if self.byte_layout_union_size(peeled).is_some() {
+            return Ok(self.overwrite_byte_layout_union_stmts(target, value));
+        }
         if self.flat_i64_array_info(peeled).is_some() {
             return Ok(vec![jsast::expr_stmt(jsast::method_call(
                 target,

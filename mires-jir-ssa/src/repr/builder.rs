@@ -68,7 +68,8 @@ impl FuncBuilder {
         })
     }
 
-    /// Declares an unboxed indirect cell whose JS object identity must be preserved across writes.
+    /// Declares a cell whose backing object or `Uint8Array` identity must be preserved across
+    /// `CellStore`s (every `Move` out of this cell is cloned by SSA construction).
     pub fn cell_preserving_identity(
         &mut self,
         ty: TypeId,
@@ -78,7 +79,7 @@ impl FuncBuilder {
         self.func.cells.push(CellDef {
             ty,
             boxed,
-            preserve_identity: !boxed,
+            preserve_identity: true,
             origin,
         })
     }

@@ -351,6 +351,16 @@ fn classify_pod_at(cx: PodClassifyCx<'_>, ty: TypeId, depth: usize) -> Option<Po
         return None;
     }
 
+    if let Some(size) = super::byte_layout_union::byte_layout_union_size_table(table, peeled) {
+        if size != total_size {
+            return None;
+        }
+        return Some(PodNode::FlatBytes {
+            signed: false,
+            length: size,
+        });
+    }
+
     if let Some(layout) = cx.pod_flat.and_then(|p| p.get(table, peeled)) {
         if layout.len != total_size {
             return None;
@@ -1787,6 +1797,7 @@ struct PodByteDagBuilder<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
     pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    allow_padding: bool,
     nodes: Vec<Expr>,
     memo: BTreeMap<TypeId, usize>,
     leaves: PodLeafKinds,
@@ -1799,11 +1810,13 @@ impl<'a> PodByteDagBuilder<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+        allow_padding: bool,
     ) -> Self {
         Self {
             table,
             interns,
             pod_flat,
+            allow_padding,
             nodes: Vec::new(),
             memo: BTreeMap::new(),
             leaves: PodLeafKinds::default(),
@@ -1825,6 +1838,95 @@ impl<'a> PodByteDagBuilder<'a> {
         Some(id)
     }
 
+    fn build_flat_byte_node(
+        &mut self,
+        peeled: TypeId,
+        total_size: u64,
+        depth: usize,
+    ) -> Option<Option<usize>> {
+        if self.allow_padding {
+            if let Some(size) =
+                super::byte_layout_union::byte_layout_union_size_table(self.table, peeled)
+            {
+                if size != total_size {
+                    return Some(None);
+                }
+                self.leaves.set(PodLeafKinds::BYTE);
+                let node = jsast::array(vec![
+                    jsast::string("b"),
+                    jsast::num(0.0),
+                    jsast::num(size as f64),
+                ]);
+                return Some(self.push_node(peeled, node));
+            }
+        }
+        if let Some(layout) = self.pod_flat.and_then(|p| p.get(self.table, peeled)) {
+            if layout.len != total_size {
+                return Some(None);
+            }
+            if self.allow_padding {
+                self.leaves.set(PodLeafKinds::BYTE);
+                let node = jsast::array(vec![
+                    jsast::string("b"),
+                    jsast::num(if layout.elem.signed() { 1.0 } else { 0.0 }),
+                    jsast::num(layout.len as f64),
+                ]);
+                return Some(self.push_node(peeled, node));
+            }
+            let elem_id = if let Some(byte_ty) =
+                crate::plan::pod_flat::PodFlatPlan::find_byte_type_id(self.table, layout.elem)
+            {
+                self.build(byte_ty, depth + 1)?
+            } else {
+                self.leaves.set(PodLeafKinds::BYTE);
+                self.push_anon_node(jsast::num(if layout.elem.signed() { 1 } else { 0 }))?
+            };
+            let node = jsast::array(vec![
+                jsast::string("a"),
+                jsast::num(elem_id as f64),
+                jsast::num(1.0),
+                jsast::num(layout.len as f64),
+            ]);
+            return Some(self.push_node(peeled, node));
+        }
+        None
+    }
+
+    fn build_enum_node(
+        &mut self,
+        peeled: TypeId,
+        desc: &mires_object::jir::types::TypeDescriptor,
+        total_size: u64,
+    ) -> Option<usize> {
+        if self.allow_padding {
+            if let Some(WireEnumRepr::Number { signed, width }) = desc.js.enum_repr() {
+                if u64::from(width.bytes()) == total_size {
+                    if width == IntWidth::W8 {
+                        self.leaves.set(PodLeafKinds::BYTE);
+                        return self.push_node(peeled, jsast::num(if signed { 1 } else { 0 }));
+                    }
+                    let (tag, _) = super::byte_layout_union::scalar_view_tag_for_union_leaf(
+                        self.table, peeled,
+                    )?;
+                    self.leaves.set(PodLeafKinds::WIDE_SCALAR);
+                    return self.push_node(peeled, jsast::string(tag));
+                }
+            }
+            return None;
+        }
+        if total_size == 1 {
+            if let Some(EnumRepr::Wire(WireEnumRepr::Number {
+                signed,
+                width: IntWidth::W8,
+            })) = self.table.enum_repr(peeled)
+            {
+                self.leaves.set(PodLeafKinds::BYTE);
+                return self.push_node(peeled, jsast::num(if signed { 1 } else { 0 }));
+            }
+        }
+        None
+    }
+
     fn build(&mut self, ty: TypeId, depth: usize) -> Option<usize> {
         if depth >= MAX_POD_DEPTH || value::is_host_boundary(self.table, ty) {
             return None;
@@ -1844,27 +1946,18 @@ impl<'a> PodByteDagBuilder<'a> {
         if total_size == 0 {
             return None;
         }
-        if let Some(layout) = self.pod_flat.and_then(|p| p.get(self.table, peeled)) {
-            if layout.len != total_size {
-                return None;
-            }
-            let elem_id = if let Some(byte_ty) =
-                crate::plan::pod_flat::PodFlatPlan::find_byte_type_id(self.table, layout.elem)
-            {
-                self.build(byte_ty, depth + 1)?
-            } else {
-                self.leaves.set(PodLeafKinds::BYTE);
-                self.push_anon_node(jsast::num(if layout.elem.signed() { 1 } else { 0 }))?
-            };
-            let node = jsast::array(vec![
-                jsast::string("a"),
-                jsast::num(elem_id as f64),
-                jsast::num(1.0),
-                jsast::num(layout.len as f64),
-            ]);
-            return self.push_node(peeled, node);
+        if let Some(node) = self.build_flat_byte_node(peeled, total_size, depth) {
+            return node;
         }
         match &desc.kind {
+            TypeKind::Bool if self.allow_padding && total_size == 1 => {
+                self.leaves.set(PodLeafKinds::WIDE_SCALAR);
+                self.push_node(peeled, jsast::string("bool"))
+            }
+            TypeKind::Char if self.allow_padding && total_size == 4 => {
+                self.leaves.set(PodLeafKinds::WIDE_SCALAR);
+                self.push_node(peeled, jsast::string("u32"))
+            }
             TypeKind::Integer {
                 signed,
                 width: IntWidth::W8,
@@ -1899,24 +1992,13 @@ impl<'a> PodByteDagBuilder<'a> {
             TypeKind::Adt {
                 kind: AdtKind::Enum { .. },
                 ..
-            } if total_size == 1 && !self.table.is_indirect(peeled) => {
-                if let Some(EnumRepr::Wire(WireEnumRepr::Number {
-                    signed,
-                    width: IntWidth::W8,
-                })) = self.table.enum_repr(peeled)
-                {
-                    self.leaves.set(PodLeafKinds::BYTE);
-                    self.push_node(peeled, jsast::num(if signed { 1 } else { 0 }))
-                } else {
-                    None
-                }
-            }
+            } if !self.table.is_indirect(peeled) => self.build_enum_node(peeled, desc, total_size),
             TypeKind::Pattern(base) => {
                 self.leaves.set(PodLeafKinds::RESTRICTED);
                 self.build(*base, depth + 1)
             }
             TypeKind::RawPointer { pointee, .. }
-                if total_size == 4 && {
+                if !self.allow_padding && total_size == 4 && {
                     let p = self.table.peeled(*pointee);
                     self.table.byte_element(p) || self.table.is_zst(p)
                 } =>
@@ -1966,10 +2048,14 @@ impl<'a> PodByteDagBuilder<'a> {
                 let mut cursor = 0u64;
                 let mut entries = vec![jsast::string("t"), jsast::num(elems.len() as f64)];
                 for (off, idx, fty, fsize) in live {
-                    if off != cursor {
+                    if self.allow_padding {
+                        if off < cursor || off.checked_add(fsize)? > total_size {
+                            return None;
+                        }
+                    } else if off != cursor {
                         return None;
                     }
-                    cursor = cursor.checked_add(fsize)?;
+                    cursor = off.checked_add(fsize)?;
                     let child_id = self.build(fty, depth + 1)?;
                     entries.push(jsast::array(vec![
                         jsast::num(off as f64),
@@ -1978,7 +2064,7 @@ impl<'a> PodByteDagBuilder<'a> {
                         jsast::num(fsize as f64),
                     ]));
                 }
-                if cursor != total_size {
+                if !self.allow_padding && cursor != total_size {
                     return None;
                 }
                 self.push_node(peeled, jsast::array(entries))
@@ -2003,10 +2089,14 @@ impl<'a> PodByteDagBuilder<'a> {
                 let mut cursor = 0u64;
                 let mut entries = vec![jsast::string("s"), jsast::array(zst_keys)];
                 for (off, key, fty, fsize) in live {
-                    if off != cursor {
+                    if self.allow_padding {
+                        if off < cursor || off.checked_add(fsize)? > total_size {
+                            return None;
+                        }
+                    } else if off != cursor {
                         return None;
                     }
-                    cursor = cursor.checked_add(fsize)?;
+                    cursor = off.checked_add(fsize)?;
                     let child_id = self.build(fty, depth + 1)?;
                     entries.push(jsast::array(vec![
                         jsast::num(off as f64),
@@ -2015,7 +2105,7 @@ impl<'a> PodByteDagBuilder<'a> {
                         jsast::num(fsize as f64),
                     ]));
                 }
-                if cursor != total_size {
+                if !self.allow_padding && cursor != total_size {
                     return None;
                 }
                 self.push_node(peeled, jsast::array(entries))
@@ -2023,6 +2113,45 @@ impl<'a> PodByteDagBuilder<'a> {
             _ => None,
         }
     }
+}
+
+/// Padding-tolerant POD DAG classifier used for composite escaping borrows (`&mut u.pair`,
+/// `&raw mut u.pair`) inside a Tier-1 `BYTE_LAYOUT` union's `Uint8Array` backing buffer.
+///
+/// Supports `bool`, `char`, multi-byte `WireEnumRepr::Number`, `PodFlat` byte buffers, nested
+/// `ByteLayoutUnion`s, arbitrary fixed arrays, and interior/trailing padding holes (never touching
+/// padding bytes on reads or writes).
+pub(crate) fn classify_union_pod_dag(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Option<(u64, Expr)> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.candidate().is_special_repr() {
+        return None;
+    }
+    if !matches!(
+        desc.kind,
+        TypeKind::Array { .. }
+            | TypeKind::Tuple(_)
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            }
+    ) {
+        return None;
+    }
+    let total_size = desc.layout.size().filter(|&s| s > 0)?;
+    let mut builder = PodByteDagBuilder::new(table, interns, pod_flat, true);
+    let root = builder.build(peeled, 0)?;
+    if root + 1 != builder.nodes.len() {
+        return None;
+    }
+    Some((total_size, jsast::array(builder.nodes)))
 }
 
 /// Classifies an indirect aggregate (`Struct` or `Tuple`) into a compact DAG descriptor for
@@ -2075,7 +2204,7 @@ pub(crate) fn classify_pod_byte_dag_with_pod_flat(
     if total_size == 0 {
         return None;
     }
-    let mut builder = PodByteDagBuilder::new(table, interns, pod_flat);
+    let mut builder = PodByteDagBuilder::new(table, interns, pod_flat, false);
     let root = builder.build(peeled, 0)?;
     if root + 1 != builder.nodes.len() {
         return None;

@@ -88,7 +88,7 @@ impl<'a> JsCx<'a> {
     /// Hoists a pure constant metadata array (`note_prefix` chain, `unproject_field` pairs, or
     /// `scale` field map) into a shared module-level `const` when linking a full program, avoiding
     /// per-call array allocations and enabling reference-equality fast paths in `note_prefix`.
-    fn hoist_ptr_const(&mut self, prefix: &str, expr: Expr) -> Expr {
+    pub(in crate::lower::js) fn hoist_ptr_const(&mut self, prefix: &str, expr: Expr) -> Expr {
         if self.plans.items.is_empty() || !self.opts.is_optimized() {
             return expr;
         }

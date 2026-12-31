@@ -518,16 +518,17 @@ struct Analysis {
 /// Whether an indirect non-ZST local type can participate in in-place identity preservation.
 fn is_identity_eligible_indirect_ty(table: &TypeTable, ty: TypeId) -> bool {
     !table.is_zst(ty)
-        && matches!(
-            table.get(table.peeled(ty)).map(|d| &d.kind),
-            Some(
-                TypeKind::Adt {
-                    kind: AdtKind::Struct { .. },
-                    ..
-                } | TypeKind::Tuple(_)
-                    | TypeKind::Array { .. }
-            )
-        )
+        && (crate::lower::js::byte_layout_union::byte_layout_union_size_table(table, ty).is_some()
+            || matches!(
+                table.get(table.peeled(ty)).map(|d| &d.kind),
+                Some(
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    } | TypeKind::Tuple(_)
+                        | TypeKind::Array { .. }
+                )
+            ))
 }
 
 /// Returns `true` if `local` can be whole-written twice along some CFG path without an intervening
@@ -753,33 +754,49 @@ impl Analysis {
             BTreeSet::new();
         let mut has_assembly_cand = false;
         let mut has_set_discriminant = false;
-        let mut record_place = |uses: &mut Vec<LocalUse>,
-                                place: &Place,
-                                borrow: PlaceBorrow,
-                                write: bool| {
-            let local_idx = place.local.0 as usize;
-            let Some(slot) = uses.get_mut(local_idx) else {
-                return;
-            };
-            if write {
-                if place.projection.is_empty() {
-                    slot.defs += 1;
-                } else if !matches!(place.projection.first(), Some(Projection::Deref)) {
-                    slot.proj_defs += 1;
-                    has_assembly_cand = true;
-                    let (downcast, field) = single_field(&place.projection);
-                    if let Some(field) = field {
-                        if table.is_indirect(place.ty) {
+        let mut record_place =
+            |uses: &mut Vec<LocalUse>, place: &Place, borrow: PlaceBorrow, write: bool| {
+                let local_idx = place.local.0 as usize;
+                let Some(slot) = uses.get_mut(local_idx) else {
+                    return;
+                };
+                if write {
+                    if place.projection.is_empty() {
+                        slot.defs += 1;
+                    } else if !matches!(place.projection.first(), Some(Projection::Deref)) {
+                        slot.proj_defs += 1;
+                        has_assembly_cand = true;
+                        let (downcast, field) = single_field(&place.projection);
+                        if let Some(field) = field {
+                            if table.is_indirect(place.ty)
+                            || crate::lower::js::byte_layout_union::byte_layout_union_size_table(
+                                table, place.ty,
+                            )
+                            .is_some()
+                        {
                             written_single_indirect_fields.insert((place.local, downcast, field));
+                        }
                         }
                     }
                 }
-            }
-            if !matches!(borrow, PlaceBorrow::None) {
-                if names_the_local(place, locals, table) {
-                    slot.bare_borrowed = true;
-                    if let Some(local) = locals.get(place.local) {
-                        if table.is_indirect(local.ty) {
+                if !matches!(borrow, PlaceBorrow::None) {
+                    let is_byte_layout_union_sub_borrow =
+                        !matches!(place.projection.first(), Some(Projection::Deref))
+                            && locals.get(place.local).is_some_and(|local| {
+                                crate::lower::js::byte_layout_union::byte_layout_union_size_table(
+                                    table, local.ty,
+                                )
+                                .is_some()
+                            });
+                    if names_the_local(place, locals, table) || is_byte_layout_union_sub_borrow {
+                        slot.bare_borrowed = true;
+                        if let Some(local) = locals.get(place.local) {
+                            if table.is_indirect(local.ty)
+                            || crate::lower::js::byte_layout_union::byte_layout_union_size_table(
+                                table, local.ty,
+                            )
+                            .is_some()
+                        {
                             borrowed_indirect_locals[local_idx] = true;
                             any_borrowed_indirect_local = true;
                             if matches!(borrow, PlaceBorrow::ExplicitRef) {
@@ -787,15 +804,20 @@ impl Analysis {
                                 any_ref_borrowed_indirect_local = true;
                             }
                         }
+                        }
+                    }
+                    if let Some((downcast, field, field_ty)) = leading_field(place) {
+                        if table.is_indirect(field_ty)
+                            || crate::lower::js::byte_layout_union::byte_layout_union_size_table(
+                                table, field_ty,
+                            )
+                            .is_some()
+                        {
+                            borrowed_indirect_fields.insert((place.local, downcast, field));
+                        }
                     }
                 }
-                if let Some((downcast, field, field_ty)) = leading_field(place) {
-                    if table.is_indirect(field_ty) {
-                        borrowed_indirect_fields.insert((place.local, downcast, field));
-                    }
-                }
-            }
-        };
+            };
         for block in blocks {
             for statement in &block.statements {
                 match &statement.kind {
@@ -1362,7 +1384,11 @@ impl<'a> Builder<'a> {
                     .and_then(|origins| origins.locals.get(local_id).copied())
                     .unwrap_or(NO_ORIGIN);
                 let boxed = analysis.boxed.get(idx).copied().unwrap_or(false);
-                let preserve_identity = !boxed
+                let preserve_identity = (!boxed
+                    || crate::lower::js::byte_layout_union::byte_layout_union_size_table(
+                        table, local.ty,
+                    )
+                    .is_some())
                     && analysis.has_identity_preserved_locals
                     && analysis
                         .identity_preserved_locals
@@ -2436,7 +2462,11 @@ impl<'a> Builder<'a> {
         }
         let (downcast, field) = single_field(&place.projection);
         if let (true, Some(field)) = (value_root, field) {
-            let preserve_identity = self.table.is_indirect(place.ty)
+            let preserve_identity = (self.table.is_indirect(place.ty)
+                || crate::lower::js::byte_layout_union::byte_layout_union_size_table(
+                    self.table, place.ty,
+                )
+                .is_some())
                 && self.analysis.identity_preserved_fields.contains(&(
                     place.local,
                     downcast,

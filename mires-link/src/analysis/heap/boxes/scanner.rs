@@ -1666,6 +1666,8 @@ impl<'a> BoxFuncScanner<'a> {
                         if fk != tk {
                             self.acc.slot_ptr_edges.insert((fk, tk));
                         }
+                    } else {
+                        self.acc.observed_slot_ptrs.insert(fk);
                     }
                 }
                 if table.peeled(from_pt) != table.peeled(tp)
@@ -1858,7 +1860,7 @@ impl<'a> BoxFuncScanner<'a> {
                             self.acc.ref_to_raw_slot_ptrs.insert(fk);
                         }
                     }
-                } else if *kind == CastKind::Transmute {
+                } else {
                     self.acc.observed_slot_ptrs.insert(fk);
                 }
             } else if *kind == CastKind::Transmute {

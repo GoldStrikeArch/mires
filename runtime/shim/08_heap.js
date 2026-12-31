@@ -820,6 +820,11 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
 globalThis.__rt.union_field = (u, key, isArr) => {
   let v = Object.prototype.hasOwnProperty.call(u, key) ? u[key] : undefined;
   if (v === undefined) {
+    for (const k in u) {
+      if (k !== key && Object.prototype.hasOwnProperty.call(u, k)) {
+        globalThis.__rt._set_prop(u, k, undefined);
+      }
+    }
     v = isArr ? [] : {};
     globalThis.__rt._set_prop(u, key, v);
   }
@@ -1008,9 +1013,12 @@ globalThis.__rt.alloc_raw_u8_zeroed = (size, align) => {
 // a later cast through that pointer into a refusal that says so. Its synthetic
 // address, if it was ever asked for, goes back to the free list (`addr`).
 globalThis.__rt.dealloc = (p, size, align) => {
-  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
-    globalThis.__rt._w2.dealloc(p, size, align);
-    return;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      globalThis.__rt._w2.dealloc(w2Addr, size, align);
+      return;
+    }
   }
   let buf = null;
   let block;
@@ -1134,8 +1142,11 @@ function _dealloc_unwrap(p) {
 }
 
 globalThis.__rt.realloc = (p, size, align, new_size) => {
-  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
-    return globalThis.__rt._w2.realloc(p, size, align, new_size);
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      return globalThis.__rt._w2.realloc(w2Addr, size, align, new_size);
+    }
   }
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p);
@@ -1278,6 +1289,14 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
 // instead of mutating detached temporary objects returned by a `pod_view` Proxy.
 // Existing byte buffers (`&[u8]`, initialized `Vec<u8>`) fall back to `pod_view`.
 globalThis.__rt.unscale_1_ind = (p, mk, rd, wr, tag) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      const live = { $b: globalThis.__rt._w2.live_bytes(), $o: w2Addr & 0x7fffffff };
+      if (p !== null && typeof p === "object" && p.$l !== undefined) live.$l = p.$l;
+      p = live;
+    }
+  }
   if (typeof p === "number") {
     return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
   }
@@ -1527,9 +1546,12 @@ globalThis.__rt.t_realloc_arr_checked = (p, old_cap, new_cap, es) => {
 };
 
 globalThis.__rt.t_dealloc_maybe = (p) => {
-  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof p === "number" && (p | 0) < 0) {
-    globalThis.__rt._w2.dealloc(p, 0, 1);
-    return;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const w2Addr = globalThis.__rt._w2.recover_addr(p);
+    if (w2Addr !== 0) {
+      globalThis.__rt._w2.dealloc(w2Addr, 0, 1);
+      return;
+    }
   }
   if (globalThis.__rt._blocks !== null) {
     if (p !== null && typeof p === "object" && p.$pr === undefined && p.$pv === undefined) {
@@ -1556,8 +1578,11 @@ function _t_dealloc_maybe_slow(p) {
 // `Rc::from_raw` / `Weak::from_raw` has already applied `byte_sub(offset)`).
 globalThis.__rt.rc_str_from_raw = (p) => {
   if (p !== null && typeof p === "object" && p.$b !== undefined) {
-    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && p.$b === globalThis.__rt._w2.u8) {
-      return { $p: (2147483648 + p.$o) >>> 0, $m: p.$l };
+    if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+      const w2Addr = globalThis.__rt._w2.recover_addr(p);
+      if (w2Addr !== 0) {
+        return { $p: w2Addr, $m: p.$l };
+      }
     }
     let buf = p.$b;
     while (buf !== null && buf !== undefined && typeof buf === "object") {

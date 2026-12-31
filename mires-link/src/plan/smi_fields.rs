@@ -281,11 +281,13 @@ impl SmiScanState {
         audit: &TypeEscapeAudit,
     ) -> BTreeSet<(TypeId, u32)> {
         let flat_embeddable_children = collect_flat_embeddable_children(global_types, audit);
+        let union_by_value = collect_union_by_value_types(global_types);
         let mut out = BTreeSet::new();
         for (&id, desc) in global_types {
             if desc.js.peeled != id
                 || !self.high_bit_structs.contains(&id)
                 || flat_embeddable_children.contains(&id)
+                || union_by_value.contains(&id)
                 || audit.is_smi_disqualified(id)
                 || desc.abi() == NominalAbi::C
                 || desc.boundary() != PinnedBoundary::None
@@ -335,9 +337,11 @@ impl SmiScanState {
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
         audit: &TypeEscapeAudit,
     ) -> BTreeSet<(TypeId, u32)> {
+        let union_by_value = collect_union_by_value_types(global_types);
         let mut out = BTreeSet::new();
         for (&id, desc) in global_types {
             if desc.js.peeled != id
+                || union_by_value.contains(&id)
                 || audit.is_smi_disqualified(id)
                 || desc.abi() == NominalAbi::C
                 || desc.boundary() != PinnedBoundary::None
@@ -987,6 +991,87 @@ fn collect_flat_embeddable_children(
     embeddable
 }
 
+/// Collects every type reachable by value inside any non-transparent / multi-field
+/// `AdtKind::Union` (stopping at references, raw pointers, function pointers, slices, and
+/// dynamic/foreign types) so `smi_u32_fields` and `split_i64_fields` never alter structs whose
+/// layout may be reinterpreted by `pod_codec` or union byte views.
+fn collect_union_by_value_types(
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+) -> BTreeSet<TypeId> {
+    let mut stack: Vec<TypeId> = Vec::new();
+    for (&ty, desc) in global_types {
+        let TypeKind::Adt {
+            kind: AdtKind::Union { fields, opaque, .. },
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        let non_zst_fields = fields
+            .iter()
+            .filter(|f| global_types.get(&f.ty).is_none_or(|d| !d.layout.is_zst()))
+            .count();
+        if *opaque || desc.js.transparent.is_none() || non_zst_fields > 1 {
+            stack.push(ty);
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        out.insert(cur);
+        let peeled = peel_global(cur, global_types);
+        out.insert(peeled);
+        if peeled != cur {
+            stack.push(peeled);
+        }
+        let Some(desc) = global_types.get(&cur) else {
+            continue;
+        };
+        match &desc.kind {
+            TypeKind::Array { element, .. } => stack.push(*element),
+            TypeKind::Tuple(elems)
+            | TypeKind::Closure { upvars: elems, .. }
+            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+                stack.extend(elems.iter().copied());
+            }
+            TypeKind::Pattern(inner) => stack.push(*inner),
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|l| l.ty));
+            }
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    stack.extend(fields.iter().map(|f| f.ty));
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        stack.extend(v.fields.iter().map(|f| f.ty));
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_)
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::FnDef { .. }
+            | TypeKind::Opaque => {}
+        }
+    }
+    out
+}
+
 fn is_u32_ty(
     ty: TypeId,
     local_table: &TypeTable,
@@ -1583,6 +1668,169 @@ mod tests {
         assert!(
             selected.contains(&(REPRC_CHILD, 0)) && selected.contains(&(REPRC_CHILD, 1)),
             "child embedded only in a #[repr(C)] parent must keep smi_u32_fields: {selected:?}"
+        );
+    }
+
+    #[test]
+    fn structs_inside_multi_field_union_are_disqualified_from_smi_and_split_i64() {
+        const U64: TypeId = TypeId(20);
+        const UNION_CHILD: TypeId = TypeId(21);
+        const PTR_TARGET: TypeId = TypeId(22);
+        const PTR_TO_TARGET: TypeId = TypeId(23);
+        const MULTI_UNION: TypeId = TypeId(24);
+        const STANDALONE_I64: TypeId = TypeId(25);
+
+        let (mut local, mut global) = make_types();
+        let u64_desc = TypeDescriptor {
+            id: U64,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W64,
+                }),
+                ..JsFacts::plain(U64)
+            },
+        };
+        let make_mixed_struct = |id: TypeId, hash: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(1)),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(2)),
+                            ty: U64,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        };
+        let mut ptr_desc = TypeDescriptor {
+            id: PTR_TO_TARGET,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: PTR_TARGET,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(PTR_TO_TARGET),
+        };
+        ptr_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+
+        let union_desc = TypeDescriptor {
+            id: MULTI_UNION,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 204,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(1)),
+                            ty: UNION_CHILD,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(2)),
+                            ty: PTR_TO_TARGET,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(MULTI_UNION)
+            },
+        };
+
+        for desc in [
+            u64_desc,
+            make_mixed_struct(UNION_CHILD, 201),
+            make_mixed_struct(PTR_TARGET, 202),
+            ptr_desc,
+            union_desc,
+            make_mixed_struct(STANDALONE_I64, 205),
+        ] {
+            local.insert(desc.clone());
+            global.insert(desc.id, desc);
+        }
+
+        let locals = vec![
+            Local {
+                role: LocalRole::Return,
+                ty: NODE,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+        ];
+        let mut state = SmiScanState::default();
+        {
+            let mut scanner = state.for_function(&local, &locals);
+            scanner.record_bit31_assign(&local_place(1, U32), true, &global);
+            for ty in [UNION_CHILD, PTR_TARGET, STANDALONE_I64] {
+                scanner.record_aggregate_operand(
+                    ty,
+                    &Operand {
+                        ty: U32,
+                        kind: OperandKind::Copy(local_place(1, U32)),
+                    },
+                    &global,
+                );
+            }
+        }
+
+        let audit = TypeEscapeAudit::default();
+        let smi = state.select(&global, &audit);
+        let split_i64 = state.select_split_i64_fields(&global, &audit);
+
+        assert!(
+            !smi.contains(&(UNION_CHILD, 0)) && !split_i64.contains(&(UNION_CHILD, 1)),
+            "by-value struct inside multi-field union must be excluded from smi_u32 and split_i64: smi={smi:?}, split={split_i64:?}"
+        );
+        assert!(
+            smi.contains(&(PTR_TARGET, 0)) && split_i64.contains(&(PTR_TARGET, 1)),
+            "struct only behind a raw pointer field in a union must not be over-disqualified: smi={smi:?}, split={split_i64:?}"
+        );
+        assert!(
+            smi.contains(&(STANDALONE_I64, 0)) && split_i64.contains(&(STANDALONE_I64, 1)),
+            "standalone struct must stay eligible: smi={smi:?}, split={split_i64:?}"
         );
     }
 }

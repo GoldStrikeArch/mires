@@ -53,6 +53,9 @@ impl<'a> JsCx<'a> {
                 .nth(inner.field.as_usize())
                 .unwrap_or_else(jsast::undefined));
         }
+        if let Some(size) = self.byte_layout_union_size(ty) {
+            return self.aggregate_byte_layout_union(ty, size, active_field, values);
+        }
         if let Some(layout) = self.pod_flat_layout(ty) {
             return self.aggregate_pod_flat(layout, values);
         }

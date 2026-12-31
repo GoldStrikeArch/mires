@@ -128,6 +128,10 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
         while ((next = globalThis.__rt._nv_alias_of.get(buf)) !== undefined) buf = next;
       }
       if (ok && (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(buf) === undefined)) {
+        if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && buf[globalThis.__rt._w2.bufSym] === 1) {
+          const res = (2147483648 + byteOff) >>> 0;
+          return mask !== undefined ? (res & mask) : res;
+        }
         const align = _has_dangling && Array.isArray(buf) && buf.length === 0 ? globalThis.__rt._dangling_of.get(buf) : undefined;
         if (align !== undefined) {
           const res = (align + byteOff) >>> 0;
@@ -468,6 +472,15 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       return null;
     }
   }
+  if (
+    globalThis.__rt._w2 !== null &&
+    globalThis.__rt._w2.active &&
+    typeof key === "object" && key !== null &&
+    key[globalThis.__rt._w2.bufSym] === 1
+  ) {
+    const res = (2147483648 + byteOff) >>> 0;
+    return mask !== undefined ? (res & mask) : res;
+  }
   const align = _has_dangling && key.length === 0 ? globalThis.__rt._dangling_of.get(key) : undefined;
   if (align !== undefined) {
     const res = (align + byteOff) >>> 0;
@@ -585,6 +598,9 @@ globalThis.__rt.addr = (p, size, expose) => {
           while ((next = globalThis.__rt._nv_alias_of.get(k)) !== undefined) k = next;
         }
         if (k !== undefined && (globalThis.__rt._boxes === null || globalThis.__rt._boxes.get(k) === undefined)) {
+          if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && k[globalThis.__rt._w2.bufSym] === 1) {
+            return (2147483648 + off * size) >>> 0;
+          }
           key = k;
           byteOff = off * size;
           mintEs = size;
@@ -707,6 +723,50 @@ globalThis.__rt.resolve_fn_addr = (() => {
   };
 })();
 
+function _resolve_nested_arr(buf, es, byteOff, elemSize) {
+  let cur = buf;
+  let curEs = es;
+  let off = byteOff;
+  while (
+    elemSize > 0 &&
+    curEs > elemSize &&
+    curEs % elemSize === 0 &&
+    Array.isArray(cur) &&
+    cur.length > 0
+  ) {
+    const idx = Math.floor(off / curEs);
+    const rem = off - idx * curEs;
+    if (idx === cur.length && rem === 0) {
+      const last = cur[cur.length - 1];
+      if ((Array.isArray(last) || ArrayBuffer.isView(last)) && last.length > 0 && curEs % last.length === 0) {
+        const subEs = curEs / last.length;
+        if (subEs === elemSize) return { $b: last, $o: last.length };
+        if (subEs > elemSize && subEs % elemSize === 0) {
+          cur = last;
+          curEs = subEs;
+          off = curEs * last.length;
+          continue;
+        }
+      }
+      return undefined;
+    }
+    if (idx < 0 || idx >= cur.length) return undefined;
+    const inner = cur[idx];
+    if ((!Array.isArray(inner) && !ArrayBuffer.isView(inner)) || inner.length === 0 || curEs % inner.length !== 0) {
+      return undefined;
+    }
+    const subEs = curEs / inner.length;
+    if (subEs === elemSize) {
+      return rem % elemSize === 0 ? { $b: inner, $o: rem / elemSize } : undefined;
+    }
+    if (subEs < elemSize || subEs % elemSize !== 0) return undefined;
+    cur = inner;
+    curEs = subEs;
+    off = rem;
+  }
+  return undefined;
+}
+
 // resolve_addr(addr, elemSize): lazy reverse lookup from a live minted synthetic address back to
 // its owning buffer slot. Stays O(1) when `_live_addrs === null` (zero cost when no addresses
 // have been minted, or when `resolve_addr` is tree-shaken out of a program's minimal shim) and
@@ -780,6 +840,10 @@ globalThis.__rt.resolve_addr = (() => {
         if (byteOff % es === 0) return { $b: active, $o: byteOff / es };
         return addr;
       }
+      if (elemSize < es) {
+        const nested = _resolve_nested_arr(active, es, byteOff, elemSize);
+        if (nested !== undefined) return nested;
+      }
       if (es === 1 && blk.fresh && byteOff === 0) {
         return { $b: active, $o: 0 };
       }
@@ -831,6 +895,10 @@ globalThis.__rt.resolve_addr = (() => {
     if (elemSize === es) {
       if (byteOff % es === 0) return { $b: buf, $o: byteOff / es };
       return addr;
+    }
+    if (elemSize < es) {
+      const nested = _resolve_nested_arr(buf, es, byteOff, elemSize);
+      if (nested !== undefined) return nested;
     }
     if (elemSize === 1 && es > 1) {
       return { $b: buf, $o: byteOff, $s: es };

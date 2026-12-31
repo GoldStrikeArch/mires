@@ -24,7 +24,8 @@ use super::types::{
     is_w2_metadata_or_addr_only_byte_slice_ref, is_wide_scalar_ty, sig_structural_hash,
     sig_types_structural_hash, single_ptr_field_enum, single_ptr_field_tuple, static_name_hash,
     static_path_w2_byte_offset, ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee,
-    ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr, ty_may_carry_ptr, type_structural_hash,
+    ty_is_packed_w2_pod, ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr, ty_is_w2_pod_aggregate,
+    ty_may_carry_ptr, type_structural_hash, w2_deref_field_view_safe,
 };
 use super::uf::{LocalNodeId, LocalUf, PointeeTarget};
 use super::{classify_raw_alloc_call, PtrItemLookup, PtrSkipContext, RawAllocOpKind};
@@ -872,11 +873,18 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     self.table(),
                     res,
                 ));
+        let root_ty = match root {
+            Root::Value(v) => self.func.ty(v),
+            Root::Cell(c) => self.func.cells.get(c).map(|cd| cd.ty),
+        };
+        let w2_field_view = root_ty.is_some_and(|rt| {
+            w2_deref_field_view_safe(self.table(), rt, path, is_borrow, self.func.ty(res))
+        });
         match root {
             Root::Value(v) => {
                 if has_deref {
                     self.uf.union(self.uf.val(v), r);
-                    if (is_borrow && !w2_scalar_borrow) || path.len() > 1 {
+                    if !w2_field_view && ((is_borrow && !w2_scalar_borrow) || path.len() > 1) {
                         self.uf
                             .add_flag(r, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
                     }
@@ -913,7 +921,7 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             Root::Cell(c) => {
                 if has_deref {
                     self.uf.union(self.uf.cell(c), r);
-                    if (is_borrow && !w2_scalar_borrow) || path.len() > 1 {
+                    if !w2_field_view && ((is_borrow && !w2_scalar_borrow) || path.len() > 1) {
                         self.uf
                             .add_flag(r, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
                     }
@@ -1681,15 +1689,25 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
     }
 
     fn visit_copy_intrinsic(&mut self, src: ValueId, dst: ValueId) {
-        self.uf.union(self.uf.val(src), self.uf.val(dst));
-        let Some(sty) = self
-            .func
-            .ty(src)
-            .and_then(|t| value::pointee_of(self.table(), t))
-        else {
+        let table = self.table();
+        let sty = self.func.ty(src).and_then(|t| value::pointee_of(table, t));
+        let linear_ptr_free = sty.is_some_and(|pt| {
+            ty_is_linear_storable_pointee(table, pt) && !ty_may_carry_ptr(table, pt, self.memo)
+        });
+        if !linear_ptr_free {
+            self.uf.union(self.uf.val(src), self.uf.val(dst));
+        }
+        let Some(sty) = sty else {
             return;
         };
         self.mark_pointee_type_hazards(self.uf.val(src), sty);
+        self.mark_pointee_type_hazards(self.uf.val(dst), sty);
+        if ty_is_w2_pod_aggregate(table, sty) {
+            self.uf
+                .add_flag(self.uf.val(src), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
+            self.uf
+                .add_flag(self.uf.val(dst), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
+        }
         // Connect copied pointees without conflating the outer `*const T`/`*mut T` (e.g. a
         // `Vec<Map>` buffer pointer) with pointer fields stored inside `T` (e.g. `RawTableInner.ctrl`),
         // matching `visit_typed_swap_intrinsic`. If `sty` itself is linear-storable (a thin raw
@@ -1915,6 +1933,10 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     f.join_byte_view(ComponentByteView::RawByteDerefs);
                     f.set(ComponentFlags::TOUCHES_RAW_BYTES);
                     f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, t_wide);
+                    f.set_if(
+                        ComponentFlags::HAS_W2_DEMAND,
+                        ty_is_packed_w2_pod(table, tp),
+                    );
                     if !ty_is_linear_storable_pointee(table, tp) {
                         f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
                     }
@@ -1951,14 +1973,21 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             });
         } else if (f_byte && !t_zst) || (t_byte && !f_zst) {
             // Non-scalar <-> byte pointer cast (`scale` / `unscale` / `retype_rc` / `unscale_1_ind`),
-            // or byte <-> thin-pointer cast (linear-storable in World-2 if stored pointer is W2).
+            // or byte <-> thin-pointer / W2-POD aggregate cast.
+            let f_w2_pod = ty_is_w2_pod_aggregate(table, fp);
+            let t_w2_pod = ty_is_w2_pod_aggregate(table, tp);
             let both_linear = ty_is_linear_storable_pointee(table, fp)
                 && ty_is_linear_storable_pointee(table, tp);
             self.uf.add_flag(node, |f| {
                 f.join_byte_view(ComponentByteView::RawByteDerefs);
                 f.set(ComponentFlags::TOUCHES_RAW_BYTES);
                 if both_linear {
-                    f.set(ComponentFlags::HAS_W2_DEMAND);
+                    let demands_w2 = if f_w2_pod || t_w2_pod {
+                        ty_is_packed_w2_pod(table, fp) || ty_is_packed_w2_pod(table, tp)
+                    } else {
+                        true
+                    };
+                    f.set_if(ComponentFlags::HAS_W2_DEMAND, demands_w2);
                 } else {
                     f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
                 }
@@ -1968,15 +1997,22 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             // (e.g. collapsed `*mut [u8] -> *mut Struct` or `*mut [u8; N] -> *mut T`), which may
             // lower to `__rt.unscale` / `_unscale_refuse_view` or byte-view Proxies and must
             // never stay `ProxyFreeElideScalar`.
+            let f_w2_pod = ty_is_w2_pod_aggregate(table, fp);
+            let t_w2_pod = ty_is_w2_pod_aggregate(table, tp);
             let both_linear = ty_is_linear_storable_pointee(table, fp)
                 && ty_is_linear_storable_pointee(table, tp);
             self.uf.add_flag(node, |f| {
                 f.join_byte_view(ComponentByteView::RawByteDerefs);
                 f.set(ComponentFlags::TOUCHES_RAW_BYTES);
                 f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, f_byte_seq && t_wide);
-                if both_linear && t_byte_seq {
-                    f.set(ComponentFlags::HAS_W2_DEMAND);
-                } else if !both_linear {
+                if both_linear {
+                    let demands_w2 = if f_w2_pod || t_w2_pod {
+                        ty_is_packed_w2_pod(table, fp) || ty_is_packed_w2_pod(table, tp)
+                    } else {
+                        t_byte_seq
+                    };
+                    f.set_if(ComponentFlags::HAS_W2_DEMAND, demands_w2);
+                } else {
                     f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
                 }
             });

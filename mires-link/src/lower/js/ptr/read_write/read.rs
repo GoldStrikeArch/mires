@@ -73,10 +73,12 @@ impl<'a> JsCx<'a> {
                     };
                 }
                 Expr::Binary(BinOp::UShr, lhs, rhs) if matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0) => {
-                    if let Expr::Binary(BinOp::Add | BinOp::BitAnd, base, _) = lhs.as_ref() {
+                    if let Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::BitAnd, base, _) =
+                        lhs.as_ref()
+                    {
                         cur = base;
                     } else {
-                        break;
+                        cur = lhs;
                     }
                 }
                 _ => break,
@@ -267,6 +269,53 @@ impl<'a> JsCx<'a> {
         }
         if let Some(layout) = self.soa_layout(pointee) {
             return self.soa_deref_read(layout, pointer.into_expr());
+        }
+        if is_slot_pointee(table, pointee)
+            && super::super::super::place::is_w2_pod_aggregate(table, pointee)
+        {
+            let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, pointer.as_expr());
+            if ptr_summary.world.is_world2_linear() {
+                if let Some(inlined) =
+                    self.try_emit_world2_pod_read_val(pointee, pointer.as_expr(), ptr_val, true)
+                {
+                    return inlined;
+                }
+            }
+            if ptr_summary.world.needs_w2_guard() {
+                let mut outer_seq = Vec::new();
+                let p = if matches!(pointer.as_expr(), Expr::Ident(_)) {
+                    pointer.as_expr().clone()
+                } else {
+                    let (bind_p, id_p) = self.temp(pointer.as_expr().clone());
+                    if let Stmt::ExprStmt(e) = bind_p {
+                        outer_seq.push(e);
+                    }
+                    id_p
+                };
+                if let Some(w2_expr) = self.emit_world2_pod_read_expr(pointee, &p, ptr_val) {
+                    let w1_expr = if let Some((_, length)) = self.flat_array_shape(pointee) {
+                        let raw = RawPtrExpr::from_expr(p.clone())
+                            .into_window_unchecked()
+                            .read_array(length);
+                        if let Some(layout) = self.pod_flat_layout(pointee) {
+                            self.coerce_pod_flat_typed_array(raw, layout.elem)
+                        } else {
+                            raw
+                        }
+                    } else {
+                        SlotExpr::from_expr(p.clone()).read(self)
+                    };
+                    return sequenced_vec(
+                        outer_seq,
+                        jsast::cond(Self::world2_ptr_guard(&p), w2_expr, w1_expr),
+                    );
+                }
+            }
+        }
+        if let Some(size) = self.byte_layout_union_size(pointee) {
+            if is_slot_pointee(table, pointee) {
+                return self.read_byte_layout_slot_whole(pointer.into_expr(), size);
+            }
         }
         if let Some((element, length)) = self.flat_array_shape(pointee) {
             if is_slot_pointee(table, pointee) {
@@ -491,6 +540,9 @@ impl<'a> JsCx<'a> {
         ptr_val: Option<ValueId>,
         unconditional_w2: bool,
     ) -> Option<Expr> {
+        if super::super::super::place::is_w2_pod_aggregate(self.table, pointee) {
+            return self.try_emit_world2_pod_read_val(pointee, raw_ptr, ptr_val, unconditional_w2);
+        }
         let peeled = self.table.peeled(pointee);
         let kind = value::kind(self.table, peeled)?.clone();
         let is_thin_ptr = self.is_thin_raw_ptr_kind(&kind);
@@ -668,6 +720,276 @@ impl<'a> JsCx<'a> {
             seq,
             jsast::cond(Self::world2_ptr_guard(&p), w2_load, world1_fallback),
         ))
+    }
+
+    /// Emits an inline World-2 `DataView` / `_w2_u8` unpack expression for a pure-data W2-POD
+    /// aggregate (`#[repr(C)]`/`#[repr(packed)]` struct, tuple, or fixed-size array).
+    pub(in super::super::super) fn try_emit_world2_pod_read_val(
+        &mut self,
+        pointee: TypeId,
+        raw_ptr: &Expr,
+        ptr_val: Option<ValueId>,
+        unconditional_w2: bool,
+    ) -> Option<Expr> {
+        let mut outer_seq = Vec::new();
+        let p = if matches!(raw_ptr, Expr::Ident(_)) {
+            raw_ptr.clone()
+        } else {
+            let (bind_p, id_p) = self.temp(raw_ptr.clone());
+            if let Stmt::ExprStmt(e) = bind_p {
+                outer_seq.push(e);
+            }
+            id_p
+        };
+        let w2_expr = self.emit_world2_pod_read_expr(pointee, &p, ptr_val)?;
+        if unconditional_w2 {
+            return Some(sequenced_vec(outer_seq, w2_expr));
+        }
+        let w1_fallback = SlotExpr::from_expr(p.clone()).read(self);
+        Some(sequenced_vec(
+            outer_seq,
+            jsast::cond(Self::world2_ptr_guard(&p), w2_expr, w1_fallback),
+        ))
+    }
+
+    fn emit_world2_pod_read_expr(
+        &mut self,
+        pointee: TypeId,
+        p: &Expr,
+        ptr_val: Option<ValueId>,
+    ) -> Option<Expr> {
+        let node = super::super::super::pod_codec::classify_pod_with_pod_flat(
+            self.table,
+            self.interns,
+            pointee,
+            super::super::super::pod_codec::ThinPtrPolicy::Forbid,
+            self.plans.pod_flat,
+        )?;
+        let check_uaf = self.w2_deref_needs_uaf_check(pointee, ptr_val, p);
+        let mut w2_seq = Vec::new();
+        if check_uaf {
+            w2_seq.push(shim_call(ShimHelper::W2CheckLive, vec![p.clone()]));
+        }
+        let off_name = self.alloc_temp();
+        w2_seq.push(jsast::assign(
+            jsast::AssignTarget::ident(off_name.clone()),
+            jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32)),
+        ));
+        let base_off = jsast::id(off_name);
+        let unpacked = self.emit_w2_pod_unpack_node(&mut w2_seq, &base_off, 0, &node)?;
+        Some(sequenced_vec(w2_seq, unpacked))
+    }
+
+    fn emit_w2_pod_unpack_node(
+        &mut self,
+        seq: &mut Vec<Expr>,
+        base_off: &Expr,
+        delta: u64,
+        node: &super::super::super::pod_codec::PodNode,
+    ) -> Option<Expr> {
+        use super::super::super::pod_codec::{PodFieldAccess, PodNode, PodScalar};
+        let w2_view = |h: ShimHelper| jsast::member(jsast::id("__rt"), h.name());
+        let at = add_const_offset(base_off, delta);
+        match node {
+            PodNode::Zst => Some(jsast::undefined()),
+            PodNode::FlatBytes { signed, length } => {
+                let (view, ctor) = if *signed {
+                    (ShimHelper::W2I8, "Int8Array")
+                } else {
+                    (ShimHelper::W2U8, "Uint8Array")
+                };
+                let end = add_const_offset(base_off, delta.checked_add(*length)?);
+                let sub = jsast::method_call(w2_view(view), "subarray", vec![at, end]);
+                Some(jsast::new(jsast::id(ctor), vec![sub]))
+            }
+            PodNode::Scalar(scalar) => match *scalar {
+                PodScalar::Bool => Some(jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::index(w2_view(ShimHelper::W2U8), at),
+                    jsast::num(0),
+                )),
+                PodScalar::Int {
+                    signed: false,
+                    bits: 8,
+                } => Some(jsast::index(w2_view(ShimHelper::W2U8), at)),
+                PodScalar::Int {
+                    signed: true,
+                    bits: 8,
+                } => Some(jsast::index(w2_view(ShimHelper::W2I8), at)),
+                PodScalar::Int {
+                    signed: false,
+                    bits: 16,
+                } => Some(jsast::method_call(
+                    w2_view(ShimHelper::W2Dv),
+                    "getUint16",
+                    vec![at, Expr::Bool(true)],
+                )),
+                PodScalar::Int {
+                    signed: true,
+                    bits: 16,
+                } => Some(jsast::method_call(
+                    w2_view(ShimHelper::W2Dv),
+                    "getInt16",
+                    vec![at, Expr::Bool(true)],
+                )),
+                PodScalar::Int {
+                    signed: false,
+                    bits: 32,
+                }
+                | PodScalar::Char => Some(jsast::method_call(
+                    w2_view(ShimHelper::W2Dv),
+                    "getUint32",
+                    vec![at, Expr::Bool(true)],
+                )),
+                PodScalar::Int {
+                    signed: true,
+                    bits: 32,
+                } => Some(jsast::method_call(
+                    w2_view(ShimHelper::W2Dv),
+                    "getInt32",
+                    vec![at, Expr::Bool(true)],
+                )),
+                PodScalar::Float { bits: 32 } => Some(jsast::method_call(
+                    w2_view(ShimHelper::W2Dv),
+                    "getFloat32",
+                    vec![at, Expr::Bool(true)],
+                )),
+                PodScalar::Float { bits: 64 } => Some(jsast::method_call(
+                    w2_view(ShimHelper::W2Dv),
+                    "getFloat64",
+                    vec![at, Expr::Bool(true)],
+                )),
+                PodScalar::Int { signed, bits: 64 } => {
+                    let lo_var = self.alloc_temp();
+                    let hi_var = self.alloc_temp();
+                    let hi_at = add_const_offset(base_off, delta.checked_add(4)?);
+                    seq.push(jsast::assign(
+                        jsast::AssignTarget::ident(lo_var.clone()),
+                        jsast::method_call(
+                            w2_view(ShimHelper::W2Dv),
+                            "getInt32",
+                            vec![at, Expr::Bool(true)],
+                        ),
+                    ));
+                    seq.push(jsast::assign(
+                        jsast::AssignTarget::ident(hi_var.clone()),
+                        jsast::method_call(
+                            w2_view(ShimHelper::W2Dv),
+                            "getInt32",
+                            vec![hi_at, Expr::Bool(true)],
+                        ),
+                    ));
+                    let pair =
+                        super::super::super::i64_pair::I64PairExpr::from_names(lo_var, hi_var);
+                    Some(pair.into_bigint(signed).into_expr())
+                }
+                PodScalar::Int { .. }
+                | PodScalar::Float { .. }
+                | PodScalar::NumberEnum { .. }
+                | PodScalar::ThinPtr { .. } => None,
+            },
+            PodNode::Struct { zst_keys, fields } => {
+                let mut entries = Vec::with_capacity(fields.len() + zst_keys.len());
+                for field in fields {
+                    let PodFieldAccess::Name(ref name) = field.access else {
+                        return None;
+                    };
+                    let val = self.emit_w2_pod_unpack_node(
+                        seq,
+                        base_off,
+                        delta.checked_add(field.offset)?,
+                        &field.node,
+                    )?;
+                    entries.push((name.clone(), val));
+                }
+                for z in zst_keys {
+                    entries.push((z.clone(), jsast::undefined()));
+                }
+                Some(jsast::object(entries))
+            }
+            PodNode::Tuple { arity, fields } => {
+                let mut elems = vec![jsast::undefined(); *arity];
+                for field in fields {
+                    let PodFieldAccess::Index(idx) = field.access else {
+                        return None;
+                    };
+                    let val = self.emit_w2_pod_unpack_node(
+                        seq,
+                        base_off,
+                        delta.checked_add(field.offset)?,
+                        &field.node,
+                    )?;
+                    if (idx as usize) >= elems.len() {
+                        return None;
+                    }
+                    elems[idx as usize] = val;
+                }
+                Some(jsast::array(elems))
+            }
+            PodNode::Array {
+                elem,
+                elem_size,
+                length,
+            } => {
+                if *length <= 8 {
+                    let mut elems = Vec::with_capacity(*length as usize);
+                    for i in 0..*length {
+                        let elem_delta = delta.checked_add(i.checked_mul(*elem_size)?)?;
+                        elems.push(self.emit_w2_pod_unpack_node(seq, base_off, elem_delta, elem)?);
+                    }
+                    return Some(jsast::array(elems));
+                }
+                let arr_name = self.alloc_temp();
+                let idx_name = self.alloc_temp();
+                let elem_off_name = self.alloc_temp();
+                let param_name = self.alloc_temp();
+                let arr_id = jsast::id(arr_name.clone());
+                let idx_id = jsast::id(idx_name.clone());
+                let elem_off_id = jsast::id(elem_off_name.clone());
+                let param_id = jsast::id(param_name.clone());
+                let step = if *elem_size == 1 {
+                    idx_id.clone()
+                } else {
+                    jsast::call(
+                        jsast::member(jsast::id("Math"), "imul"),
+                        vec![idx_id.clone(), jsast::num(*elem_size as f64)],
+                    )
+                };
+                let mut elem_seq = Vec::new();
+                let elem_val =
+                    self.emit_w2_pod_unpack_node(&mut elem_seq, &elem_off_id, 0, elem)?;
+                let mut loop_body = vec![jsast::const_(
+                    elem_off_name,
+                    jsast::binary(BinOp::Add, param_id, step),
+                )];
+                loop_body.extend(elem_seq.into_iter().map(jsast::expr_stmt));
+                loop_body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(arr_id.clone(), idx_id.clone()),
+                    elem_val,
+                ));
+                loop_body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(idx_name.clone()),
+                    jsast::binary(BinOp::Add, idx_id.clone(), jsast::num(1)),
+                ));
+                let iife_body = vec![
+                    jsast::const_(
+                        arr_name,
+                        jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)]),
+                    ),
+                    jsast::let_(idx_name, jsast::num(0)),
+                    jsast::while_(
+                        jsast::binary(BinOp::Lt, idx_id, jsast::num(*length as f64)),
+                        loop_body,
+                    ),
+                    jsast::ret(arr_id),
+                ];
+                Some(jsast::call(
+                    jsast::arrow_block(vec![param_name], iife_body),
+                    vec![at],
+                ))
+            }
+            PodNode::FieldlessEnum { .. } | PodNode::NicheEnum { .. } => None,
+        }
     }
 
     fn emit_pod_flat_slice(
@@ -962,7 +1284,10 @@ impl<'a> JsCx<'a> {
         ptr_val: Option<ValueId>,
     ) -> Expr {
         let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, &pointer);
-        if ptr_summary.world.is_world2_linear() {
+        if ptr_summary.world.is_world2_linear()
+            || (super::super::super::place::is_w2_pod_aggregate(self.table, pointee)
+                && !ptr_summary.world.needs_w2_guard())
+        {
             if let Some(inlined) =
                 self.try_emit_world2_scalar_read_val(pointee, &pointer, ptr_val, true)
             {

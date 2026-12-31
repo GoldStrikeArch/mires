@@ -457,12 +457,18 @@ impl<'a> JsCx<'a> {
             let reference = if self.soa_layout(from).is_none()
                 && table.unsized_tail(from).is_none()
                 && is_slot_pointee(table, from)
-                && table.is_indirect(from)
+                && (table.is_indirect(from) || self.byte_layout_union_size(from).is_some())
             {
                 match unwrap_rt_box(unwrap_offset_cond(value)) {
                     Ok((prefix, inner)) => sequenced_vec(prefix, inner),
                     Err(raw) => {
-                        if let Some((element, length)) = self.flat_array_shape(from) {
+                        if let Some(size) = self.byte_layout_union_size(from) {
+                            let mut args = vec![raw, jsast::num(size as f64), jsast::num(1.0)];
+                            if size > 1 {
+                                args.push(jsast::num(size as f64));
+                            }
+                            shim_call(ShimHelper::EraseArray, args)
+                        } else if let Some((element, length)) = self.flat_array_shape(from) {
                             let mut args = vec![
                                 raw,
                                 jsast::num(length as f64),
@@ -504,7 +510,12 @@ impl<'a> JsCx<'a> {
                 }
             }
             return Ok(match size_of(table, erase_ty) {
-                Some(size) if size > 1 && (is_slice_src || !table.is_indirect(erase_ty)) => {
+                Some(size)
+                    if size > 1
+                        && (is_slice_src
+                            || (!table.is_indirect(erase_ty)
+                                && self.byte_layout_union_size(erase_ty).is_none())) =>
+                {
                     let mut arguments = vec![reference, jsast::num(size as f64)];
                     if !table.is_indirect(erase_ty) {
                         if let Some(kind) = self.scalar_view_kind(erase_pointee) {
@@ -794,6 +805,54 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Unwraps a `_w2.bufSym`-tagged byte slice `{ $b: _w2_u8, $o, $l }` back to its `grow()`-
+    /// invariant World-2 numeric address `(off | -2147483648) >>> 0` while leaving World-1 slices
+    /// untouched (`MixedStraddling { needs_w2_guard: true }`).
+    fn unwrap_mixed_world2_byte_slice_addr(&mut self, value: Expr) -> Expr {
+        let (setup, slice_expr) = self.reread(value, &[BUF, OFF]);
+        let w2 = jsast::member(jsast::id("__rt"), ShimHelper::W2State.name());
+        let s_buf = ptr::slot_buf(slice_expr.clone());
+        let is_w2_slice = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, slice_expr.clone(), Expr::Null),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, slice_expr.clone()),
+                    jsast::string("object"),
+                ),
+            ),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, w2.clone(), Expr::Null),
+                    jsast::member(w2.clone(), "active"),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Ne, s_buf.clone(), Expr::Null),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::index(s_buf, jsast::member(w2, "bufSym")),
+                        jsast::num(1),
+                    ),
+                ),
+            ),
+        );
+        let w2_addr = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(
+                BinOp::BitOr,
+                ptr::slot_off(slice_expr.clone()),
+                jsast::num(-2_147_483_648.0),
+            ),
+            jsast::num(0),
+        );
+        sequenced(setup, jsast::cond(is_w2_slice, w2_addr, slice_expr))
+    }
+
     fn cast_pointer_sized(&mut self, cast: PointerCast) -> Res<Expr> {
         let table = self.table;
         let from_pointee = cast.from_pointee;
@@ -833,8 +892,10 @@ impl<'a> JsCx<'a> {
                     let to_size = size_of(table, to).unwrap_or(0);
                     let to_is_w2_arr =
                         crate::analysis::ptr_world::w2_byte_array_shape(table, to).is_some();
+                    let to_is_w2_pod = super::super::super::place::is_w2_pod_aggregate(table, to);
                     if table.peeled(*element) == to
                         || to_is_w2_arr
+                        || to_is_w2_pod
                         || (!table.is_indirect(to)
                             && (to_size == 1 || self.scalar_view_kind(to_pointee).is_some()))
                     {
@@ -844,6 +905,18 @@ impl<'a> JsCx<'a> {
                         *element,
                         to,
                         extracted,
+                        depth + 1,
+                        materialization.nested(),
+                    );
+                }
+                if self.ptr_world_of_expr(&cast.value).needs_w2_guard()
+                    && crate::analysis::ptr_world::is_byte_scalar_ty(table, *element)
+                {
+                    let unwrapped = self.unwrap_mixed_world2_byte_slice_addr(cast.value);
+                    return self.cast_pointer_at(
+                        *element,
+                        to,
+                        unwrapped,
                         depth + 1,
                         materialization.nested(),
                     );
@@ -890,10 +963,14 @@ impl<'a> JsCx<'a> {
         }
         let from_is_w2_arr = crate::analysis::ptr_world::w2_byte_array_shape(table, from).is_some();
         let to_is_w2_arr = crate::analysis::ptr_world::w2_byte_array_shape(table, to).is_some();
+        let from_is_w2_pod = super::super::super::place::is_w2_pod_aggregate(table, from);
+        let to_is_w2_pod = super::super::super::place::is_w2_pod_aggregate(table, to);
         let from_w2_ok = from_is_w2_arr
+            || from_is_w2_pod
             || (!table.is_indirect(from)
                 && (from_size == 1 || self.scalar_view_kind(from_pointee).is_some()));
         let to_w2_ok = to_is_w2_arr
+            || to_is_w2_pod
             || (!table.is_indirect(to)
                 && (to_size == 1 || self.scalar_view_kind(to_pointee).is_some()));
         if self.cast_expr_is_world2_linear(&cast.value) && from_w2_ok && to_w2_ok {
@@ -915,8 +992,20 @@ impl<'a> JsCx<'a> {
                     | mires_object::jir::semantic::StandardOperation::TypedDealloc
             )
         );
+        if let Some(windowed) =
+            self.cast_pointer_to_byte_layout_union(&cast, from_size, is_vec_alloc_hook)?
+        {
+            return Ok(windowed);
+        }
         if let Some(windowed) = self.cast_pointer_to_array(&cast, from_size, is_vec_alloc_hook)? {
             return Ok(windowed);
+        }
+        if let Some(size) = self.byte_layout_union_size(from) {
+            if let Some(expr) =
+                self.cast_byte_layout_union_pointer(&cast, size, to_size, is_vec_alloc_hook)?
+            {
+                return Ok(expr);
+            }
         }
         if let Some((element, length)) = self.flat_array_shape(from) {
             if let Some(expr) =
@@ -1112,6 +1201,187 @@ impl<'a> JsCx<'a> {
                     jsast::null(),
                 ],
             )));
+        }
+        Ok(None)
+    }
+
+    /// Handles casts from a Tier-1 `BYTE_LAYOUT` union pointer (`*const/mut Union`), checking
+    /// reverse field projections (`container_of`) before unwindowing into the union's backing
+    /// byte buffer and casting onward to `to` without requiring `u8` to exist in `TypeTable`.
+    fn cast_byte_layout_union_pointer(
+        &mut self,
+        cast: &PointerCast,
+        size: u64,
+        to_size: u64,
+        is_vec_alloc_hook: bool,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let rev_fields = self.nonzero_offset_fields(cast.to, Some(cast.from));
+        if !rev_fields.is_empty() {
+            return Ok(Some(shim_call(
+                ShimHelper::UnprojectField,
+                vec![
+                    cast.value.clone(),
+                    self.field_offset_pairs_expr(&rev_fields)?,
+                ],
+            )));
+        }
+        if is_vec_alloc_hook {
+            return Ok(None);
+        }
+        if same_array_repr(table, self.plans.pod_flat, cast.from, cast.to, 0) {
+            return Ok(Some(cast.value.clone()));
+        }
+        let byte_slot = self
+            .lower_unwindow_cx(WindowSlotExpr::from_expr(cast.value.clone()), size)
+            .into_expr();
+        if to_size == 1 && !table.is_indirect(cast.to) {
+            if let Some(signed) =
+                super::super::super::byte_layout_union::one_byte_int_signedness(table, cast.to)
+            {
+                return Ok(Some(if signed {
+                    shim_call(ShimHelper::ByteSign, vec![byte_slot, Expr::Bool(true)])
+                } else {
+                    byte_slot
+                }));
+            }
+            if let Some((tag, sz)) =
+                super::super::super::byte_layout_union::scalar_view_tag_for_union_leaf(
+                    table, cast.to,
+                )
+            {
+                return Ok(Some(shim_call(
+                    ShimHelper::ScalarView,
+                    vec![byte_slot, jsast::num(sz as f64), jsast::string(tag)],
+                )));
+            }
+            return Ok(Some(byte_slot));
+        }
+        if let Some(to_union_size) = self.byte_layout_union_size(cast.to) {
+            return Ok(Some(shim_call(
+                ShimHelper::PodWindowSlot,
+                vec![byte_slot, jsast::num(to_union_size as f64)],
+            )));
+        }
+        if let Some((tag, sz)) =
+            super::super::super::byte_layout_union::scalar_view_tag_for_union_leaf(table, cast.to)
+        {
+            return Ok(Some(shim_call(
+                ShimHelper::ScalarView,
+                vec![byte_slot, jsast::num(sz as f64), jsast::string(tag)],
+            )));
+        }
+        if let Some((to_elem, to_len)) = self.flat_array_shape(cast.to) {
+            if let Some(signed) =
+                super::super::super::byte_layout_union::one_byte_int_signedness(table, to_elem)
+            {
+                let slot = if signed {
+                    shim_call(ShimHelper::ByteSign, vec![byte_slot, Expr::Bool(true)])
+                } else {
+                    byte_slot
+                };
+                return Ok(Some(shim_call(
+                    ShimHelper::PodWindowSlot,
+                    vec![slot, jsast::num(to_len as f64)],
+                )));
+            }
+        }
+        if let Some((es, dag)) =
+            pod_codec::classify_union_pod_dag(table, self.interns, cast.to, self.plans.pod_flat)
+        {
+            let dag = self.hoist_ptr_const("$udag", dag);
+            return Ok(Some(shim_call(
+                ShimHelper::PodUnbyteView,
+                vec![byte_slot, jsast::num(es as f64), dag, Expr::Bool(true)],
+            )));
+        }
+        if let Some(u8_ty) = crate::plan::pod_flat::PodFlatPlan::find_byte_type_id(
+            table,
+            crate::plan::pod_flat::PodFlatElem::U8,
+        ) {
+            return self
+                .cast_pointer_at(
+                    u8_ty,
+                    cast.to,
+                    byte_slot,
+                    cast.depth + 1,
+                    cast.materialization.nested(),
+                )
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Windows a byte (or same-size scalar/POD) pointer into a `*const/mut ByteLayoutUnion(size)`.
+    fn cast_pointer_to_byte_layout_union(
+        &mut self,
+        cast: &PointerCast,
+        from_size: u64,
+        is_vec_alloc_hook: bool,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let Some(size) = self.byte_layout_union_size(cast.to) else {
+            return Ok(None);
+        };
+        if self.byte_layout_union_size(cast.from).is_some() {
+            return Ok(None);
+        }
+        if is_vec_alloc_hook {
+            return Ok(None);
+        }
+        if same_array_repr(table, self.plans.pod_flat, cast.from, cast.to, 0) {
+            return Ok(Some(cast.value.clone()));
+        }
+        if from_size == 1 && !table.is_indirect(cast.from) {
+            let byte_slot = if super::super::super::byte_layout_union::one_byte_int_signedness(
+                table, cast.from,
+            ) == Some(true)
+            {
+                shim_call(
+                    ShimHelper::ByteSign,
+                    vec![cast.value.clone(), Expr::Bool(false)],
+                )
+            } else {
+                cast.value.clone()
+            };
+            return Ok(Some(shim_call(
+                ShimHelper::PodWindowSlot,
+                vec![byte_slot, jsast::num(size as f64)],
+            )));
+        }
+        if from_size == size && !table.is_indirect(cast.from) {
+            if let Some(kind) = self.scalar_view_kind(cast.from_pointee) {
+                let scaled = shim_call(
+                    ShimHelper::ScaleScalar,
+                    vec![
+                        cast.value.clone(),
+                        jsast::num(from_size as f64),
+                        kind,
+                        Expr::Bool(false),
+                    ],
+                );
+                return Ok(Some(shim_call(
+                    ShimHelper::PodWindowSlot,
+                    vec![scaled, jsast::num(size as f64)],
+                )));
+            }
+        }
+        if from_size == size && table.is_indirect(cast.from) {
+            if let Some((_, dag_size, dag)) = self.classify_pod_byte_dag(cast.from) {
+                let bv = shim_call(
+                    ShimHelper::PodByteView,
+                    vec![
+                        cast.value.clone(),
+                        jsast::num(dag_size as f64),
+                        dag,
+                        Expr::Bool(false),
+                    ],
+                );
+                return Ok(Some(shim_call(
+                    ShimHelper::PodWindowSlot,
+                    vec![bv, jsast::num(size as f64)],
+                )));
+            }
         }
         Ok(None)
     }
@@ -3107,6 +3377,7 @@ impl<'a> JsCx<'a> {
         skip_zero_factory: bool,
     ) -> SlotExpr {
         let table = self.table;
+        let needs_w2_guard = self.ptr_world_of_expr(value.as_expr()).needs_w2_guard();
         let elide_scale_scalar = self
             .ptr_byte_view_of_expr(value.as_expr())
             .elide_scale_scalar();
@@ -3114,6 +3385,7 @@ impl<'a> JsCx<'a> {
         if !table.crosses_transparent_union(from_pointee)
             && self.scalar_view_kind(to_pointee).is_none()
             && self.pod_flat_layout(to).is_none()
+            && self.byte_layout_union_size(to).is_none()
         {
             if let Some((kind, size, dag)) = self.classify_pod_byte_dag(to) {
                 let is_nested_pod_array = matches!(
@@ -3126,8 +3398,8 @@ impl<'a> JsCx<'a> {
                 );
                 if kind == pod_codec::PodByteKind::HomogeneousBytes
                     || (kind == pod_codec::PodByteKind::PodScalars
-                        && !skip_zero_factory
-                        && (!elide_scale_scalar || is_nested_pod_array))
+                        && ((!skip_zero_factory && (!elide_scale_scalar || is_nested_pod_array))
+                            || needs_w2_guard))
                 {
                     return SlotExpr::from_expr(shim_call(
                         ShimHelper::PodUnbyteView,

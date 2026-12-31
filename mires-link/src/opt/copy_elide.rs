@@ -3855,11 +3855,11 @@ fn audit_dead_single_owner_cell(
     }
 
     // Whether `CellStore(cell_id, new_val)` cleanly rebinds `cell_id` to a fresh JS object rather
-    // than overwriting the previous JS object's fields in place (`cell_preserves_identity`).
-    // Unboxed bare-borrowed cells with `preserve_identity` lower `CellStore`s as in-place
-    // `overwrite_indirect`, so subsequent `CellStore`s mutate in place rather than killing.
-    // `CellAlloc` emits nothing in JS and never kills a cell.
-    let cell_rebinds_cleanly = cell_def.boxed || !cell_def.preserve_identity || !bare_borrowed;
+    // than overwriting the previous JS object or `Uint8Array` in place (`cell_preserves_identity`).
+    // Any cell with `preserve_identity` (unboxed indirect aggregates or boxed `ByteLayoutUnion`s)
+    // lowers `CellStore`s as in-place overwrites when `bare_borrowed`, so subsequent `CellStore`s
+    // mutate in place rather than killing. `CellAlloc` emits nothing in JS and never kills a cell.
+    let cell_rebinds_cleanly = !cell_def.preserve_identity || !bare_borrowed;
 
     // 2. Kill-aware forward reachability from right after `(copy_bb, copy_idx)`, stopping ONLY at
     //    a clean-rebinding `CellStore { cell: cell_id, .. }`. Any reachable read, borrow, in-place

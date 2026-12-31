@@ -996,7 +996,9 @@ globalThis.__rt._byte_load = (buf, elem, lane, parts, signed) => {
   const v = typeof elem === "string" && !Object.prototype.hasOwnProperty.call(buf, elem) ? undefined : buf[elem];
   if (v === undefined) return undefined;
   let b;
-  if (parts.kind === "f") {
+  if (parts.kind === "b") {
+    b = v ? 1 : 0;
+  } else if (parts.kind === "f") {
     const dv = _fbuf || (_fbuf = new DataView(new ArrayBuffer(8)));
     if (parts.bits === 32) dv.setFloat32(0, v, true);
     else dv.setFloat64(0, v, true);
@@ -1014,7 +1016,9 @@ globalThis.__rt._byte_store = (buf, elem, lane, parts, byte) => {
   const b = byte & 255;
   const cur = typeof elem === "string" && !Object.prototype.hasOwnProperty.call(buf, elem) ? undefined : buf[elem];
   let out;
-  if (parts.kind === "f") {
+  if (parts.kind === "b") {
+    out = b !== 0;
+  } else if (parts.kind === "f") {
     const dv = _fbuf_w || (_fbuf_w = new DataView(new ArrayBuffer(8)));
     if (parts.bits === 32) {
       dv.setFloat32(0, cur === undefined ? 0 : cur, true);

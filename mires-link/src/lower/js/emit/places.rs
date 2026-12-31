@@ -116,6 +116,9 @@ fn cell_type_eligible_for_identity(
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
     cell_ty: TypeId,
 ) -> bool {
+    if super::super::byte_layout_union::byte_layout_union_size_table(table, cell_ty).is_some() {
+        return true;
+    }
     table.is_indirect(cell_ty)
         && table.needs_clone(cell_ty)
         && !table.is_zst(cell_ty)
@@ -868,6 +871,34 @@ impl<'a> JsCx<'a> {
             if let Some(soa_expr) = self.try_emit_soa_field_proj(base, field, result, result_ty)? {
                 return Ok(soa_expr);
             }
+            if !matches!(descriptor.key, FieldKey::Transparent)
+                && self.byte_layout_union_size(base_ty).is_some()
+            {
+                if self.is_inline(base) {
+                    if let Some(Op {
+                        kind:
+                            OpKind::Aggregate {
+                                active_field: Some(active),
+                                fields,
+                                ..
+                            },
+                        ..
+                    }) = self.def_of(base)
+                    {
+                        if *active == field && self.is_union_chain_strictly_readonly(&[base]) {
+                            if let Some(&val) = fields.first() {
+                                return self.expr_of(val);
+                            }
+                        }
+                    }
+                }
+                let base_expr = self.expr_of(base)?;
+                return Ok(self.read_byte_layout_sub(
+                    base_expr,
+                    jsast::num(descriptor.offset as f64),
+                    result_ty,
+                ));
+            }
             if let Some(punned) =
                 self.try_emit_union_field_pun(base, base_ty, field, descriptor.key, result_ty)?
             {
@@ -1619,7 +1650,7 @@ impl<'a> JsCx<'a> {
     /// Clears every non-ZST sibling field of a multi-field `AdtKind::Union` to `undefined` before
     /// writing `written_field`, preserving the single-active-property invariant required by dynamic
     /// union punning and `clone_struct_inline`.
-    fn emit_clear_union_sibling_fields(
+    pub(in super::super) fn emit_clear_union_sibling_fields(
         &mut self,
         stmts: &mut Vec<Stmt>,
         base: &super::super::Atom,
@@ -2284,6 +2315,16 @@ impl<'a> JsCx<'a> {
             }
         }
         if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
+            if self.byte_layout_union_size(base_ty).is_some() {
+                let base_expr = self.expr_of(base)?;
+                let val_expr = self.expr_of(v)?;
+                return self.write_byte_layout_sub_stmts(
+                    base_expr,
+                    jsast::num(descriptor.offset as f64),
+                    descriptor.ty,
+                    val_expr,
+                );
+            }
             if let Some(layout) = self.pod_flat_layout(base_ty) {
                 let Some(field_kind) = layout.fields.get(field as usize).cloned() else {
                     return Err(decline(
@@ -2509,42 +2550,40 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        let inline_whole_indirect_borrow = self.is_inline(pointer)
-            && matches!(
-                self.def_of(pointer),
-                Some(Op {
-                    kind: OpKind::BorrowView {
-                        root: Root::Value(_),
-                        path,
-                        ..
-                    },
-                    ..
-                }) if path.is_empty()
-            );
-        let inline_indirect_field_borrow = self.is_inline(pointer)
-            && match self.def_of(pointer) {
-                Some(Op {
-                    kind:
-                        OpKind::BorrowView {
-                            root: Root::Value(_),
-                            path,
-                            ..
-                        },
-                    ..
-                }) => single_field_proj(path).is_some(),
-                Some(Op {
-                    kind:
-                        OpKind::BorrowView {
-                            root: Root::Cell(cell),
-                            path,
-                            ..
-                        },
-                    ..
-                }) => single_field_proj(path).is_some_and(|(downcast, field)| {
-                    self.cell_field_has_external_borrow(*cell, pointer, downcast, field)
-                }),
-                _ => false,
+        let unfolded_inline_borrow = self
+            .unfold_inline_view(pointer)
+            .filter(|(any_raw, _, _)| !*any_raw);
+        let inline_whole_indirect_borrow = unfolded_inline_borrow
+            .as_ref()
+            .is_some_and(|(_, root, path)| matches!(root, Root::Value(_)) && path.is_empty());
+        let root_is_ref = |root: Root| -> bool {
+            let root_ty = match root {
+                Root::Value(v) => self.ty_of(v).ok(),
+                Root::Cell(c) => self.cell_ty(c).ok(),
             };
+            root_ty.is_some_and(|ty| {
+                matches!(
+                    value::kind(self.table, self.table.peeled(ty)),
+                    Some(TypeKind::Reference { .. })
+                )
+            })
+        };
+        let inline_indirect_field_borrow =
+            unfolded_inline_borrow
+                .as_ref()
+                .is_some_and(|(_, root, path)| match root {
+                    Root::Value(_) => {
+                        (matches!(path.first(), Some(Proj::Deref)) && root_is_ref(*root))
+                            || single_field_proj(path).is_some()
+                    }
+                    Root::Cell(cell) => match path.first() {
+                        Some(Proj::Deref) => root_is_ref(*root),
+                        Some(_) => single_field_proj(path).is_some_and(|(downcast, field)| {
+                            self.cell_field_has_external_borrow(*cell, pointer, downcast, field)
+                        }),
+                        None => false,
+                    },
+                });
         let walk = self.pointee_place(pointer)?;
         if let super::super::place::JsPlace::SplitI64Field {
             base,
@@ -2575,7 +2614,7 @@ impl<'a> JsCx<'a> {
             }
         };
         if inline_whole_indirect_borrow
-            && self.table.is_indirect(walk.ty)
+            && (self.table.is_indirect(walk.ty) || self.byte_layout_union_size(walk.ty).is_some())
             && matches!(
                 walk.place,
                 JsPlace::Local(_)
@@ -2585,6 +2624,9 @@ impl<'a> JsCx<'a> {
             )
         {
             let target = self.read_place(&walk.place);
+            if self.byte_layout_union_size(walk.ty).is_some() {
+                return Ok(self.overwrite_byte_layout_union_stmts(target, value));
+            }
             return self.overwrite_indirect(walk.ty, target, value);
         }
         let walk_peeled = self.table.peeled(walk.ty);
@@ -2608,6 +2650,58 @@ impl<'a> JsCx<'a> {
                     union_access,
                     inline_indirect_field_borrow && !walk_is_native_map_or_iter,
                 );
+            }
+        }
+        if self.byte_layout_union_size(walk.ty).is_some()
+            && matches!(walk.place, JsPlace::Field { .. } | JsPlace::Elem { .. })
+        {
+            let raw_deref = self.store_through_derefs_raw_pointer(pointer)?;
+            if inline_indirect_field_borrow || raw_deref {
+                let mut stmts = if raw_deref {
+                    self.raw_slot_field_init_guards(&walk.place)
+                } else {
+                    Vec::new()
+                };
+                let (cur_expr, fallback_place) = match walk.place {
+                    JsPlace::Field { base, name } => {
+                        let base_id = self.bind_ident_or_temp(base, &mut stmts);
+                        let cur = jsast::member(base_id.clone(), name.clone());
+                        (
+                            cur,
+                            JsPlace::Field {
+                                base: base_id,
+                                name,
+                            },
+                        )
+                    }
+                    JsPlace::Elem { base, index } => {
+                        let base_id = self.bind_ident_or_temp(base, &mut stmts);
+                        let idx_id = self.bind_ident_or_temp(index, &mut stmts);
+                        let cur = jsast::index(base_id.clone(), idx_id.clone());
+                        (
+                            cur,
+                            JsPlace::Elem {
+                                base: base_id,
+                                index: idx_id,
+                            },
+                        )
+                    }
+                    _ => unreachable!("matched Field | Elem above"),
+                };
+                let val_id = self.bind_ident_or_temp(value, &mut stmts);
+                let cur_id = self.bind_ident_or_temp(cur_expr, &mut stmts);
+                let is_view = jsast::call(
+                    jsast::member(jsast::id("ArrayBuffer"), "isView"),
+                    vec![cur_id.clone()],
+                );
+                let then_body = vec![jsast::expr_stmt(jsast::method_call(
+                    cur_id,
+                    "set",
+                    vec![val_id.clone()],
+                ))];
+                let else_body = self.write_place(fallback_place, walk.ty, val_id)?;
+                stmts.push(jsast::if_else(is_view, then_body, else_body));
+                return Ok(stmts);
             }
         }
         if inline_indirect_field_borrow
@@ -3050,7 +3144,12 @@ impl<'a> JsCx<'a> {
                             ..
                         } if eligible.get(*c).copied().unwrap_or(false)
                             && !bare_borrowed[*c]
-                            && path_stays_on_root(env.table, env.func.cells[*c].ty, path) =>
+                            && (path_stays_on_root(env.table, env.func.cells[*c].ty, path)
+                                || super::super::byte_layout_union::byte_layout_union_size_table(
+                                    env.table,
+                                    env.func.cells[*c].ty,
+                                )
+                                .is_some()) =>
                         {
                             bare_borrowed[*c] = true;
                         }
@@ -3108,6 +3207,87 @@ impl<'a> JsCx<'a> {
             }
         }
         false
+    }
+
+    /// Unfolds chains of inline `BorrowView`/`RawView` + leading `Proj::Deref`, returning
+    /// `(any_raw, eff_root, eff_path)` so `emit_store_through_stmts` and `pointee_place_inner`
+    /// agree on the exact target root and projection path.
+    pub(in super::super) fn unfold_inline_view(
+        &self,
+        pointer: ValueId,
+    ) -> Option<(bool, Root, Vec<Proj>)> {
+        if !self.is_inline(pointer) {
+            return None;
+        }
+        let skips_fat_ptr_unwrap = self
+            .ty_of(pointer)
+            .ok()
+            .and_then(|ty| value::pointee_of(self.table, ty))
+            .map(|pt| self.table.peeled(pt))
+            .is_some_and(|shape| {
+                matches!(
+                    value::kind(self.table, shape),
+                    Some(TypeKind::Dynamic { .. })
+                ) || self.table.unsized_tail(shape).is_some()
+            });
+        if skips_fat_ptr_unwrap {
+            return None;
+        }
+        let (mut any_raw, mut eff_root, mut eff_path) = match self.def_of(pointer) {
+            Some(Op {
+                kind: OpKind::BorrowView { root, path, .. },
+                ..
+            }) => (false, *root, path.clone()),
+            Some(Op {
+                kind: OpKind::RawView { root, path, .. },
+                ..
+            }) => (true, *root, path.clone()),
+            _ => return None,
+        };
+        for _ in 0..8 {
+            let (Root::Value(v), Some(Proj::Deref)) = (eff_root, eff_path.first()) else {
+                break;
+            };
+            if !self.is_inline(v) || self.state.has_soa_elem_or_sub(v) || self.is_inline_soa_view(v)
+            {
+                break;
+            }
+            let Ok(v_ty) = self.ty_of(v) else {
+                break;
+            };
+            let Some(pt) = value::pointee_of(self.table, v_ty) else {
+                break;
+            };
+            let pt_peeled = self.table.peeled(pt);
+            let can_unfold = self.table.get(pt_peeled).is_some_and(|d| {
+                d.layout.is_sized()
+                    && !matches!(
+                        d.kind,
+                        TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str
+                    )
+            }) && self.table.unsized_tail(pt_peeled).is_none()
+                && self.soa_layout(pt).is_none();
+            if !can_unfold {
+                break;
+            }
+            let (inner_raw, inner_root, inner_path) = match self.def_of(v) {
+                Some(Op {
+                    kind: OpKind::BorrowView { root, path, .. },
+                    ..
+                }) => (false, *root, path),
+                Some(Op {
+                    kind: OpKind::RawView { root, path, .. },
+                    ..
+                }) => (true, *root, path),
+                _ => break,
+            };
+            any_raw |= inner_raw;
+            let mut combined = inner_path.clone();
+            combined.extend_from_slice(&eff_path[1..]);
+            eff_root = inner_root;
+            eff_path = combined;
+        }
+        Some((any_raw, eff_root, eff_path))
     }
 
     fn value_only_used_as_store_through_ptr(&self, target: ValueId) -> bool {
@@ -3281,86 +3461,12 @@ impl<'a> JsCx<'a> {
                 unboxed_string: false,
             });
         }
-        if self.is_inline(pointer) {
-            let skips_fat_ptr_unwrap = self
-                .ty_of(pointer)
-                .ok()
-                .and_then(|ty| value::pointee_of(self.table, ty))
-                .map(|pt| self.table.peeled(pt))
-                .is_some_and(|shape| {
-                    matches!(
-                        value::kind(self.table, shape),
-                        Some(TypeKind::Dynamic { .. })
-                    ) || self.table.unsized_tail(shape).is_some()
-                });
-            if !skips_fat_ptr_unwrap {
-                if let Some(Op {
-                    kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
-                    ..
-                }) = self.def_of(pointer)
-                {
-                    let mut eff_root = *root;
-                    let mut eff_path_owned: Option<Vec<Proj>> = None;
-                    for _ in 0..8 {
-                        let cur_path = eff_path_owned.as_deref().unwrap_or(path);
-                        let (Root::Value(v), Some(Proj::Deref)) = (eff_root, cur_path.first())
-                        else {
-                            break;
-                        };
-                        if !self.is_inline(v)
-                            || self.state.has_soa_elem_or_sub(v)
-                            || self.is_inline_soa_view(v)
-                        {
-                            break;
-                        }
-                        let Ok(v_ty) = self.ty_of(v) else {
-                            break;
-                        };
-                        let Some(pt) = value::pointee_of(self.table, v_ty) else {
-                            break;
-                        };
-                        let pt_peeled = self.table.peeled(pt);
-                        let can_unfold = self.table.get(pt_peeled).is_some_and(|d| {
-                            d.layout.is_sized()
-                                && !matches!(
-                                    d.kind,
-                                    TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str
-                                )
-                        }) && self.table.unsized_tail(pt_peeled).is_none()
-                            && self.soa_layout(pt).is_none();
-                        if !can_unfold {
-                            break;
-                        }
-                        let Some(Op {
-                            kind:
-                                OpKind::BorrowView {
-                                    root: inner_root,
-                                    path: inner_path,
-                                    ..
-                                }
-                                | OpKind::RawView {
-                                    root: inner_root,
-                                    path: inner_path,
-                                    ..
-                                },
-                            ..
-                        }) = self.def_of(v)
-                        else {
-                            break;
-                        };
-                        let mut combined = inner_path.clone();
-                        combined.extend_from_slice(&cur_path[1..]);
-                        eff_root = *inner_root;
-                        eff_path_owned = Some(combined);
-                    }
-                    let eff_path = eff_path_owned.as_deref().unwrap_or(path);
-                    return if for_read {
-                        self.walk_place_for_read(&eff_root, eff_path)
-                    } else {
-                        self.walk_place(&eff_root, eff_path)
-                    };
-                }
-            }
+        if let Some((_, eff_root, eff_path)) = self.unfold_inline_view(pointer) {
+            return if for_read {
+                self.walk_place_for_read(&eff_root, &eff_path)
+            } else {
+                self.walk_place(&eff_root, &eff_path)
+            };
         }
         if let Some((prefix, sub_ty)) = self.resolve_flat_fields_sub_ref(pointer) {
             let base = self.expr_of(pointer)?;

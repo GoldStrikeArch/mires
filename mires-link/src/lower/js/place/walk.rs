@@ -583,6 +583,12 @@ impl<'a> JsCx<'a> {
         }
         let value = self.read_place(&state.current);
         let shape = table.peeled(pointee);
+        let ptr_is_w2_linear = (step == 0
+            && matches!(root, Root::Value(v) if self.ptr_world_of_val(Some(*v)).is_world2_linear()))
+            || self
+                .ptr_summary_of_val_or_expr(None, &value)
+                .world
+                .is_world2_linear();
         state.current = match value::kind(table, shape) {
             Some(TypeKind::Dynamic { .. }) => {
                 state.meta = PlaceMeta::FatIdentity(value.clone());
@@ -638,6 +644,27 @@ impl<'a> JsCx<'a> {
                     OpClass::Place,
                     "slot pointer dereference of committed FlatI64Array",
                 ));
+            }
+            _ if is_slot(table, state.ty)
+                && !self.is_unboxed_box_deref(root, step, state.ty)
+                && ptr_is_w2_linear
+                && super::is_w2_pod_aggregate(table, pointee)
+                && crate::analysis::ptr_world::w2_byte_array_shape(table, pointee).is_none() =>
+            {
+                JsPlace::Slot {
+                    pointer: value,
+                    access: SlotAccess::DirectScalar(pointee),
+                }
+            }
+            _ if is_slot(table, state.ty)
+                && !self.is_unboxed_box_deref(root, step, state.ty)
+                && self.byte_layout_union_size(shape).is_some() =>
+            {
+                let size = self.byte_layout_union_size(shape).expect("checked");
+                JsPlace::ByteLayoutSlot {
+                    pointer: value,
+                    size,
+                }
             }
             _ if is_slot(table, state.ty)
                 && self.flat_array_shape(shape).is_some()
@@ -1179,37 +1206,41 @@ impl<'a> JsCx<'a> {
         let is_smi = state.variant.is_none() && self.is_smi_u32_field(state.ty, field);
         let was_transparent_object =
             matches!(key, FieldKey::Transparent) && prev_meta.is_object_value();
-        if matches!(state.current, JsPlace::SoaElem { .. }) {
-            if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
-                state.meta = PlaceMeta::Plain;
-                state.ty = field_ty;
-                state.variant = None;
-                return Ok(());
-            }
-            return self.step_soa_field(field, field_ty, field_offset, is_smi, state);
+        if matches!(state.current, JsPlace::ByteLayoutSub { .. }) {
+            self.step_inside_byte_layout_sub(key, field_ty, field_offset, carried, state);
+            return Ok(());
         }
-        if matches!(state.current, JsPlace::FlatFieldsSub { .. }) {
+        if matches!(
+            state.current,
+            JsPlace::SoaElem { .. }
+                | JsPlace::FlatFieldsSub { .. }
+                | JsPlace::FlatArrayDynElem { .. }
+        ) {
             if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
-                state.carry = carried;
+                if !matches!(state.current, JsPlace::SoaElem { .. }) {
+                    state.carry = carried;
+                }
                 state.meta = PlaceMeta::Plain;
                 state.ty = field_ty;
                 state.variant = None;
                 return Ok(());
             }
-            return self.step_flat_fields_sub_field(field, field_ty, state);
+            return match state.current {
+                JsPlace::SoaElem { .. } => {
+                    self.step_soa_field(field, field_ty, field_offset, is_smi, state)
+                }
+                JsPlace::FlatFieldsSub { .. } => {
+                    self.step_flat_fields_sub_field(field, field_ty, state)
+                }
+                JsPlace::FlatArrayDynElem { .. } => Err(decline(
+                    OpClass::Place,
+                    "non-transparent field projection on dynamically indexed FlatFields array element",
+                )),
+                _ => unreachable!("matched above"),
+            };
         }
-        if matches!(state.current, JsPlace::FlatArrayDynElem { .. }) {
-            if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
-                state.carry = carried;
-                state.meta = PlaceMeta::Plain;
-                state.ty = field_ty;
-                state.variant = None;
-                return Ok(());
-            }
-            return Err(decline(
-                OpClass::Place,
-                "non-transparent field projection on dynamically indexed FlatFields array element",
-            ));
+        if self.try_step_w2_pod_field(field_ty, field_offset, state) {
+            return Ok(());
         }
         if matches!(state.current, JsPlace::Unit(_)) {
             // Still no storage, and still the same address.
@@ -1281,6 +1312,12 @@ impl<'a> JsCx<'a> {
                 has_non_transparent_more,
                 state,
             )?;
+        } else if state.variant.is_none()
+            && !matches!(key, FieldKey::Transparent)
+            && self.byte_layout_union_size(state.ty).is_some()
+        {
+            self.step_enter_byte_layout_union(field_ty, field_offset, state);
+            return Ok(());
         } else if state.variant.is_none()
             && !matches!(key, FieldKey::Transparent)
             && self.pod_flat_layout(state.ty).is_some()
@@ -1390,6 +1427,47 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
+    fn try_step_w2_pod_field(
+        &self,
+        field_ty: TypeId,
+        field_offset: u64,
+        state: &mut WalkState<'_>,
+    ) -> bool {
+        let JsPlace::Slot {
+            pointer,
+            access: SlotAccess::DirectScalar(slot_ty),
+        } = &state.current
+        else {
+            return false;
+        };
+        let table = self.table;
+        if !super::is_w2_pod_aggregate(table, *slot_ty) {
+            return false;
+        }
+        let next_ptr = super::w2_add_byte_offset(pointer.clone(), field_offset);
+        state.current = if table.is_zst(field_ty) {
+            JsPlace::Unit(next_ptr)
+        } else if let Some(TypeKind::Integer {
+            width: mires_object::jir::types::IntWidth::W8,
+            signed,
+        }) = value::kind(table, table.peeled(field_ty))
+        {
+            JsPlace::Slot {
+                pointer: next_ptr,
+                access: SlotAccess::DirectByte { signed: *signed },
+            }
+        } else {
+            JsPlace::Slot {
+                pointer: next_ptr,
+                access: SlotAccess::DirectScalar(field_ty),
+            }
+        };
+        state.meta = PlaceMeta::Plain;
+        state.ty = field_ty;
+        state.variant = None;
+        true
+    }
+
     fn step_zst_field(
         &mut self,
         key: FieldKey,
@@ -1407,7 +1485,9 @@ impl<'a> JsCx<'a> {
         // containers via `__rt.box`). Otherwise, skip `__rt.box` so hot zero-sized fields
         // like `&self.alloc` (`Global`) and `HashSet`'s `()` pay zero WeakMap/slot overhead.
         let preserve_zst_addr = self.heap().zst_field_needs_addr(table, field_ty);
-        if let JsPlace::FlatSub { buf, off, .. } = &state.current {
+        if let JsPlace::FlatSub { buf, off, .. } | JsPlace::ByteLayoutSub { buf, off, .. } =
+            &state.current
+        {
             let addr = if preserve_zst_addr {
                 let (pre, buf_tail) = super::super::ptr::peel_seq(buf.clone());
                 super::super::ptr::sequenced_vec(
@@ -1431,7 +1511,11 @@ impl<'a> JsCx<'a> {
         let parent_slot = if parent_size > 0 {
             match &state.current {
                 JsPlace::Slot { pointer, .. } if preserve_zst_addr => Some(pointer.clone()),
-                JsPlace::Array { pointer, .. } if preserve_zst_addr => Some(pointer.clone()),
+                JsPlace::Array { pointer, .. } | JsPlace::ByteLayoutSlot { pointer, .. }
+                    if preserve_zst_addr =>
+                {
+                    Some(pointer.clone())
+                }
                 JsPlace::SoaElem { buf, off, .. } if preserve_zst_addr => {
                     Some(ptr::slot(buf.clone(), off.clone()))
                 }
@@ -1497,6 +1581,7 @@ impl<'a> JsCx<'a> {
                 smi_u32: false,
                 owned_slot: true,
                 parent_slot: None,
+                track_parent_slot: None,
                 field_offset,
                 parent_size,
                 needs_zero_offset_addr_meta: false,
@@ -1539,7 +1624,6 @@ impl<'a> JsCx<'a> {
             }
             _ => None,
         };
-        let base = self.read_place(&state.current);
         let is_multi_field_union = state.variant.is_none()
             && !matches!(key, FieldKey::Transparent)
             && matches!(
@@ -1549,6 +1633,37 @@ impl<'a> JsCx<'a> {
                     ..
                 }) if fields.len() > 1
             );
+        let base = if state.track_addr
+            && !has_more
+            && field_offset == 0
+            && parent_size > 0
+            && !is_multi_field_union
+            && matches!(
+                state.current,
+                JsPlace::Slot {
+                    access: SlotAccess::IndirectAggregate,
+                    ..
+                }
+            )
+            && self
+                .heap()
+                .ty_needs_field_box_tracking(table, parent_peeled)
+        {
+            if let Some(ps) = slot_parent.as_ref().filter(|e| matches!(e, Expr::Ident(_))) {
+                shim_call(
+                    ShimHelper::TrackElem,
+                    vec![
+                        ptr::slot_buf(ps.clone()),
+                        ptr::slot_off(ps.clone()),
+                        jsast::num(parent_size as f64),
+                    ],
+                )
+            } else {
+                self.read_place(&state.current)
+            }
+        } else {
+            self.read_place(&state.current)
+        };
         if state.purpose == WalkPurpose::ReadValue
             && is_multi_field_union
             && !table.is_zst(field_ty)
@@ -1599,7 +1714,11 @@ impl<'a> JsCx<'a> {
                 jsast::num(field_offset as f64),
                 jsast::num(parent_size as f64),
             ];
-            if let Some(ps) = slot_parent.filter(|e| matches!(e, Expr::Ident(_))) {
+            if let Some(ps) = slot_parent
+                .as_ref()
+                .filter(|e| matches!(e, Expr::Ident(_)))
+                .cloned()
+            {
                 args.push(ps);
             }
             JsPlace::Value(shim_call(ShimHelper::TrackField, args))
@@ -1629,6 +1748,7 @@ impl<'a> JsCx<'a> {
                 smi_u32: is_smi,
                 owned_slot,
                 parent_slot,
+                track_parent_slot: slot_parent,
                 field_offset,
                 parent_size,
                 needs_zero_offset_addr_meta: is_tuple_idx || parent_needs_bo0,
@@ -1638,6 +1758,108 @@ impl<'a> JsCx<'a> {
             PlaceMeta::Plain
         };
         Ok(())
+    }
+
+    fn step_inside_byte_layout_sub(
+        &self,
+        key: FieldKey,
+        field_ty: TypeId,
+        field_offset: u64,
+        carried: DerefCarry,
+        state: &mut WalkState<'_>,
+    ) {
+        let JsPlace::ByteLayoutSub { buf, off, .. } =
+            std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()))
+        else {
+            unreachable!("step_inside_byte_layout_sub called on non-ByteLayoutSub");
+        };
+        let next_off = if matches!(key, FieldKey::Transparent) && !self.table.is_zst(field_ty) {
+            state.carry = carried;
+            off
+        } else {
+            super::super::byte_layout_union::add_byte_offset(off, field_offset)
+        };
+        state.current = self.collapse_byte_layout_sub(buf, next_off, field_ty);
+        state.meta = PlaceMeta::Plain;
+        state.ty = field_ty;
+        state.variant = None;
+    }
+
+    fn step_enter_byte_layout_union(
+        &mut self,
+        field_ty: TypeId,
+        field_offset: u64,
+        state: &mut WalkState<'_>,
+    ) {
+        let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
+        let (buf, off) = match current {
+            JsPlace::ByteLayoutSlot { pointer, size } => {
+                self.unwrap_byte_layout_slot(pointer, size)
+            }
+            other => (self.read_place(&other), jsast::num(0.0)),
+        };
+        let next_off = super::super::byte_layout_union::add_byte_offset(off, field_offset);
+        state.current = self.collapse_byte_layout_sub(buf, next_off, field_ty);
+        state.meta = PlaceMeta::Plain;
+        state.ty = field_ty;
+        state.variant = None;
+    }
+
+    /// Collapses a byte-offset sub-place inside a Tier-1 `BYTE_LAYOUT` union's `Uint8Array` to
+    /// `Unit` (ZST), `Elem` (unsigned `u8`), `FlatSub` (indirect `[u8; N]` / `PodFlat(U8)`), or
+    /// `ByteLayoutSub` (any other POD scalar or composite).
+    pub(super) fn collapse_byte_layout_sub(&self, buf: Expr, off: Expr, ty: TypeId) -> JsPlace {
+        let table = self.table;
+        if table.is_zst(ty) {
+            let addr = if self.heap().zst_field_needs_addr(table, ty) {
+                let (pre, buf_tail) = super::super::ptr::peel_seq(buf);
+                super::super::ptr::sequenced_vec(pre, ptr::slot(buf_tail, off))
+            } else {
+                jsast::undefined()
+            };
+            return JsPlace::Unit(addr);
+        }
+        let peeled = table.peeled(ty);
+        let scalar = super::super::byte_layout_union::peel_pod_scalar(table, peeled);
+        if matches!(
+            table.get(scalar).map(|d| &d.kind),
+            Some(TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            })
+        ) {
+            return JsPlace::elem(buf, off);
+        }
+        if table.is_indirect(ty) {
+            if let Some(layout) = self.pod_flat_layout(peeled) {
+                if layout.elem == crate::plan::pod_flat::PodFlatElem::U8 {
+                    return JsPlace::FlatSub {
+                        buf,
+                        off,
+                        width: layout.len,
+                        ty,
+                    };
+                }
+            }
+            if let Some(TypeKind::Array { element, length }) = table.get(peeled).map(|d| &d.kind) {
+                let elem_scalar = super::super::byte_layout_union::peel_pod_scalar(table, *element);
+                if matches!(
+                    table.get(elem_scalar).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    })
+                ) {
+                    return JsPlace::FlatSub {
+                        buf,
+                        off,
+                        width: *length,
+                        ty,
+                    };
+                }
+            }
+        }
+        JsPlace::ByteLayoutSub { buf, off, ty }
     }
 
     fn step_soa_field(

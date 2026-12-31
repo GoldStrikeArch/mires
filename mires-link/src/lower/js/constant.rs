@@ -474,6 +474,9 @@ impl<'a> JsCx<'a> {
         if let TypeKind::Pattern(base) = descriptor.kind {
             return self.scalar_expr_at(bits, base, depth + 1);
         }
+        if let Some(size) = self.byte_layout_union_size(ty) {
+            return super::byte_layout_union::scalar_bits_to_uint8_array(bits, size);
+        }
         if let Some(layout) = self.pod_flat_layout(ty) {
             return pod_flat_scalar_expr(bits, layout);
         }
@@ -854,6 +857,23 @@ impl<'a> JsCx<'a> {
                 },
                 ..
             } => {
+                if let Some(size) = self.byte_layout_union_size(ty) {
+                    if !fields.is_empty() && fields.len() != ufields.len() {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "a union constant that is not transparent",
+                        ));
+                    }
+                    let Some(bytes) =
+                        super::byte_layout_union::pack_union_const_bytes(table, ty, fields, size)
+                    else {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "unsupported constant tree for ByteLayoutUnion",
+                        ));
+                    };
+                    return Ok(super::byte_layout_union::new_uint8_array_const(&bytes));
+                }
                 if fields.is_empty() {
                     return Ok(jsast::object(Vec::new()));
                 }
@@ -863,19 +883,45 @@ impl<'a> JsCx<'a> {
                         "a union constant that is not transparent",
                     ));
                 }
-                let mut entries = Vec::new();
-                for (field, tree) in ufields.iter().zip(fields) {
-                    if matches!(field.key, FieldKey::Transparent) {
-                        continue;
-                    }
-                    if matches!(tree, ConstTree::Unit) && !table.is_zst(field.ty) {
-                        continue;
-                    }
+                // Preserve the single-active-field invariant for Tier-2 object-backed multi-field
+                // unions by emitting only the largest initialized decodable field.
+                let mut candidates: Vec<(usize, bool, u64)> = ufields
+                    .iter()
+                    .zip(fields)
+                    .enumerate()
+                    .filter(|(_, (field, tree))| {
+                        !matches!(field.key, FieldKey::Transparent)
+                            && !(matches!(tree, ConstTree::Unit) && !table.is_zst(field.ty))
+                    })
+                    .map(|(idx, (field, _))| {
+                        let non_zst = !table.is_zst(field.ty);
+                        let sz = value::size_of(table, field.ty).unwrap_or(0);
+                        (idx, non_zst, sz)
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                let mut first_err = None;
+                for (idx, _, _) in candidates {
+                    let field = &ufields[mires_object::jir::types::FieldIdx(idx as u32)];
+                    let tree = &fields[idx];
                     let key = self.field_key_name(field.key)?;
-                    let val = self.const_expr_at(tree, field.ty, depth + 1)?;
-                    entries.push((key, val));
+                    match self.const_expr_at(tree, field.ty, depth + 1) {
+                        Ok(val) => return Ok(jsast::object(vec![(key, val)])),
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
                 }
-                Ok(jsast::object(entries))
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(jsast::object(Vec::new()))
             }
             TypeKind::Tuple(elements) => {
                 if elements.is_empty() {

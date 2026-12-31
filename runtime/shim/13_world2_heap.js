@@ -25,6 +25,7 @@ globalThis.__rt._w2_enable = (() => {
   const HDR_MASK = -65536; // 0xFFFF0000 | 0
   const MIN_BLK = 24; // Minimum physical block size (multiple of 8: hdr + prev + next + footer)
   const FL_COUNT = 25; // fl = 0 (<128B exact 8B steps) + fl = 1..24 (128B .. 1GiB)
+  const _w2_buf = Symbol("mires.w2buf");
 
   let ab = null;
   let u8 = null;
@@ -37,6 +38,7 @@ globalThis.__rt._w2_enable = (() => {
   let f64 = null;
   let dv = null;
   let liveBits = null;
+  let liveBytesProxy = null;
 
   let top = STACK_TOP;
   let dirtyTop = STACK_TOP;
@@ -55,6 +57,8 @@ globalThis.__rt._w2_enable = (() => {
     ab = nextAb;
     u8 = new Uint8Array(nextAb);
     i8 = new Int8Array(nextAb);
+    u8[_w2_buf] = 1;
+    i8[_w2_buf] = 1;
     i16 = new Int16Array(nextAb);
     u16 = new Uint16Array(nextAb);
     i32 = new Int32Array(nextAb);
@@ -514,20 +518,133 @@ globalThis.__rt._w2_enable = (() => {
     return nextAddr;
   };
 
+  const getLiveBytes = () => {
+    ensureInit();
+    if (liveBytesProxy === null) {
+      const vs = globalThis.__rt._view_sym;
+      liveBytesProxy = new Proxy([], {
+        get(target, prop, receiver) {
+          if (prop === _w2_buf || prop === vs) return 1;
+          if (prop === "length") return u8.length;
+          if (typeof prop === "string") {
+            const idx = +prop;
+            if (idx === (idx >>> 0) && String(idx) === prop) return u8[idx];
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+        set(target, prop, value, receiver) {
+          if (typeof prop === "string") {
+            const idx = +prop;
+            if (idx === (idx >>> 0) && String(idx) === prop) {
+              u8[idx] = value & 255;
+              return true;
+            }
+          }
+          return Reflect.set(target, prop, value, receiver);
+        },
+        has(target, prop) {
+          if (typeof prop === "string") {
+            const idx = +prop;
+            if (idx === (idx >>> 0) && String(idx) === prop) return idx < u8.length;
+          }
+          return Reflect.has(target, prop);
+        },
+      });
+    }
+    return liveBytesProxy;
+  };
+
+  const recoverAddr = (p) => {
+    if (typeof p === "number") {
+      return (p | 0) < 0 ? (p >>> 0) : 0;
+    }
+    if (p === null || typeof p !== "object") return 0;
+    let cur = p;
+    while (cur !== null && typeof cur === "object" && (cur.$pr !== undefined || cur.$pv !== undefined)) {
+      cur = cur.$pv !== undefined ? cur.$pv : cur.$pr;
+    }
+    if (cur === null || typeof cur !== "object") return 0;
+    if (typeof cur.$b === "number") {
+      const a = (cur.$b + (typeof cur.$o === "number" ? cur.$o : 0)) >>> 0;
+      return (a | 0) < 0 ? a : 0;
+    }
+    let buf = cur.$b;
+    let byteOff = typeof cur.$o === "number" ? cur.$o : 0;
+    let scale = cur.$s !== undefined ? 1 : (cur.$es !== undefined ? cur.$es : 1);
+    while (buf != null && typeof buf === "object") {
+      if (buf[_w2_buf] === 1) {
+        return (W2_BASE + byteOff * scale) >>> 0;
+      }
+      if (globalThis.__rt._pod_unbyte_of !== null) {
+        const ub = globalThis.__rt._pod_unbyte_of.get(buf);
+        if (ub !== undefined) {
+          byteOff = ub.off + byteOff * ub.size;
+          scale = 1;
+          buf = ub.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._scalar_view_of !== null) {
+        const sc = globalThis.__rt._scalar_view_of.get(buf);
+        if (sc !== undefined) {
+          byteOff = sc.phase + byteOff * sc.size;
+          scale = 1;
+          buf = sc.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._sign_view_of !== null) {
+        const sv = globalThis.__rt._sign_view_of.get(buf);
+        if (sv !== undefined) {
+          buf = sv;
+          continue;
+        }
+      }
+      if (globalThis.__rt._pod_view_of !== null) {
+        const pv = globalThis.__rt._pod_view_of.get(buf);
+        if (pv !== undefined) {
+          byteOff = (pv.off || 0) + byteOff * (pv.size || 1);
+          scale = 1;
+          buf = pv.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._element_view_of !== null) {
+        const ev = globalThis.__rt._element_view_of.get(buf);
+        if (ev !== undefined) {
+          byteOff = ev.off + byteOff;
+          buf = ev.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._bv !== null) {
+        const u = globalThis.__rt._bv.unwrap_buf(buf);
+        if (u !== buf) {
+          buf = u;
+          continue;
+        }
+      }
+      break;
+    }
+    return 0;
+  };
+
   const copyRaw = (dst, src, count, _clone, _plain, elemSize) => {
     if (count === 0) return;
     const es = elemSize > 1 ? elemSize : 1;
     const bytes = count * es;
-    const dW2 = typeof dst === "number" && (dst | 0) < 0;
-    const sW2 = typeof src === "number" && (src | 0) < 0;
+    const dAddr = recoverAddr(dst);
+    const sAddr = recoverAddr(src);
+    const dW2 = dAddr !== 0;
+    const sW2 = sAddr !== 0;
     if (dW2 && sW2) {
-      const doff = dst & W2_MASK;
-      const soff = src & W2_MASK;
+      const doff = dAddr & W2_MASK;
+      const soff = sAddr & W2_MASK;
       if (doff !== soff) u8.copyWithin(doff, soff, soff + bytes);
       return;
     }
     if (dW2 && src !== null && typeof src === "object" && src.$b !== undefined) {
-      const doff = dst & W2_MASK;
+      const doff = dAddr & W2_MASK;
       const sb = src.$b;
       const soff = src.$o;
       if (es === 1) {
@@ -541,6 +658,19 @@ globalThis.__rt._w2_enable = (() => {
         }
         for (let i = 0; i < bytes; i++) u8[doff + i] = sb[soff + i] & 255;
         return;
+      }
+      if (globalThis.__rt._pod_unbyte_of !== null && sb !== null && typeof sb === "object") {
+        const ub = globalThis.__rt._pod_unbyte_of.get(sb);
+        if (ub !== undefined && ub.size === es) {
+          const sBase = ub.off + soff * es;
+          const sRaw = ub.buf;
+          if (sRaw instanceof Uint8Array) {
+            u8.set(sRaw.subarray(sBase, sBase + bytes), doff);
+          } else {
+            for (let i = 0; i < bytes; i++) u8[doff + i] = sRaw[sBase + i] & 255;
+          }
+          return;
+        }
       }
       if (
         ArrayBuffer.isView(sb) &&
@@ -569,7 +699,7 @@ globalThis.__rt._w2_enable = (() => {
       return;
     }
     if (sW2 && dst !== null && typeof dst === "object" && dst.$b !== undefined) {
-      const soff = src & W2_MASK;
+      const soff = sAddr & W2_MASK;
       const db = dst.$b;
       const doff = dst.$o;
       if (es === 1) {
@@ -583,6 +713,19 @@ globalThis.__rt._w2_enable = (() => {
         }
         for (let i = 0; i < bytes; i++) db[doff + i] = u8[soff + i];
         return;
+      }
+      if (globalThis.__rt._pod_unbyte_of !== null && db !== null && typeof db === "object") {
+        const ub = globalThis.__rt._pod_unbyte_of.get(db);
+        if (ub !== undefined && ub.size === es) {
+          const dBase = ub.off + doff * es;
+          const dRaw = ub.buf;
+          if (dRaw instanceof Uint8Array) {
+            dRaw.set(u8.subarray(soff, soff + bytes), dBase);
+          } else {
+            for (let i = 0; i < bytes; i++) dRaw[dBase + i] = u8[soff + i];
+          }
+          return;
+        }
       }
       if (
         ArrayBuffer.isView(db) &&
@@ -720,6 +863,7 @@ globalThis.__rt._w2_enable = (() => {
   const w2 = {
     active: false,
     all_raw: false,
+    bufSym: _w2_buf,
     u8: null,
     i8: null,
     i16: null,
@@ -730,6 +874,8 @@ globalThis.__rt._w2_enable = (() => {
     f64: null,
     dv: null,
     live: null,
+    recover_addr: recoverAddr,
+    live_bytes: getLiveBytes,
     alloc: (size, align) => allocRaw(size, align, false),
     alloc_zeroed: (size, align) => allocRaw(size, align, true),
     static_alloc: staticAlloc,
