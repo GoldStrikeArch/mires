@@ -1297,9 +1297,13 @@ impl<'a> WitnessCheckCx<'a> {
             OpKind::CellAlloc(c) => {
                 !root_matches_cell(*c)
                     && (self.is_non_escaped_cell(*c)
-                        || check
-                            .target_root
-                            .is_some_and(|r| matches!(r.base, VecContainerBase::Cell(_))))
+                        || check.target_root.is_some_and(|r| match r.base {
+                            VecContainerBase::Cell(_) => true,
+                            VecContainerBase::Value(v) => self
+                                .def_use()
+                                .param_site(self.peel(v))
+                                .is_some_and(|(blk, _)| blk.0 == 0),
+                        }))
             }
             OpKind::SetDiscriminant { .. } => true,
             OpKind::Drop {
