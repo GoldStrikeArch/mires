@@ -63,6 +63,7 @@ function parseArgs(argv) {
   let useSkiplist = true;
   let only = null;
   let witness = process.env.MIRES_WITNESS_CHECK ?? "1";
+  let dynamicWitness = process.env.MIRES_DYNAMIC_WITNESS === "1";
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let miresRoot = MIRES_ROOT;
   let cargoMires = null;
@@ -112,6 +113,10 @@ function parseArgs(argv) {
       witness = argv[++i].trim();
     } else if (a.startsWith("--witness=")) {
       witness = a.slice("--witness=".length).trim();
+    } else if (a === "--dynamic-witness") {
+      dynamicWitness = true;
+    } else if (a === "--no-dynamic-witness") {
+      dynamicWitness = false;
     } else if (a === "--out-dir" && i + 1 < argv.length) {
       outDir = path.resolve(argv[++i]);
     } else if (a.startsWith("--out-dir=")) {
@@ -143,6 +148,8 @@ Options:
   --no-skiplist              Ignore skiplist.json (run every test)
   --only <t1,t2,...>         Run only specific integration test target(s)
   --witness <0|1>            Set MIRES_WITNESS_CHECK (default: 1)
+  --dynamic-witness          Enable MIRES_DYNAMIC_WITNESS=1 shadow checks (uses -dw target dir)
+  --no-dynamic-witness       Disable MIRES_DYNAMIC_WITNESS even if set in env
   --out-dir <path>           Output directory (default: build/oracle)
   --mires-root <path>        Mires root directory (default: $MIRES_ROOT or repo root)
   --cargo-mires <path>       Path to cargo-mires binary
@@ -220,6 +227,7 @@ Options:
     useSkiplist,
     only,
     witness,
+    dynamicWitness,
     outDir,
     miresRoot,
     cargoMires: resolvedCargoMires,
@@ -863,7 +871,10 @@ function runRefBaseline(channel, targets, release, refTarget, compareStdout, ver
 
 function compileMiresProfile(opts, profile, targets) {
   const started = Date.now();
-  const targetDir = path.join(WORK_DIR, `mires-target-${profile}`);
+  const targetDir = path.join(
+    WORK_DIR,
+    opts.dynamicWitness ? `mires-target-${profile}-dw` : `mires-target-${profile}`,
+  );
   const args = [
     "test",
     "--no-run",
@@ -888,6 +899,14 @@ function compileMiresProfile(opts, profile, targets) {
     MIRES_ROOT: opts.miresRoot,
     MIRES_WITNESS_CHECK: opts.witness,
   };
+  if (opts.dynamicWitness) {
+    env.MIRES_DYNAMIC_WITNESS = "1";
+    if (opts.witness === "1") {
+      env.MIRES_WITNESS_STRICT = "1";
+    }
+  } else {
+    delete env.MIRES_DYNAMIC_WITNESS;
+  }
 
   const res = spawnSync(opts.cargoMires, args, {
     cwd: REPO_ROOT,
@@ -1307,7 +1326,9 @@ function main() {
 
   console.log(`==> Mires Adversarial Safe-Rust Stress Suite (${forbidUnsafeFiles.length} #![forbid(unsafe_code)] files verified)`);
   console.log(`    Targets:  ${targets.join(", ")}`);
-  console.log(`    Profiles: ${opts.profiles.join(", ")} (MIRES_WITNESS_CHECK=${opts.witness})`);
+  console.log(
+    `    Profiles: ${opts.profiles.join(", ")} (MIRES_WITNESS_CHECK=${opts.witness}${opts.dynamicWitness ? ", MIRES_DYNAMIC_WITNESS=1" : ""})`,
+  );
   console.log(
     `    Engines:  ${activeEngines.map((e) => `${e.name} (${e.version})`).join(", ")}${skippedEngines.length ? ` [skipped: ${skippedEngines.map((e) => e.name).join(", ")}]` : ""}`,
   );
@@ -1399,6 +1420,7 @@ function main() {
     gitSha,
     rustcVersion,
     witnessCheck: opts.witness,
+    dynamicWitness: opts.dynamicWitness,
     refTarget: opts.refTarget,
     compareStdout: opts.compareStdout,
     forbidUnsafeFiles,

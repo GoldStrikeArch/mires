@@ -8,7 +8,7 @@
 //
 // Usage:
 //   node oracle/run-standalone-diff.mjs [--profiles dev,release-fast,release-speed,release-size]
-//                                       [--filter substr] [-j N]
+//                                       [--filter substr] [-j N] [--dynamic-witness] [--dump-js dir]
 
 import { execFile } from "node:child_process";
 import {
@@ -33,6 +33,8 @@ const argv = process.argv.slice(2);
 let profiles = ["dev", "release-fast", "release-speed", "release-size"];
 let filter = "";
 let jobs = Math.min(4, Math.max(1, os.cpus().length > 2 ? 3 : 1));
+let dynamicWitness = process.env.MIRES_DYNAMIC_WITNESS === "1";
+let dumpJsDir = "";
 
 for (let i = 0; i < argv.length; i += 1) {
   const arg = argv[i];
@@ -54,9 +56,15 @@ for (let i = 0; i < argv.length; i += 1) {
   } else if ((arg === "-j" || arg === "--jobs") && i + 1 < argv.length) {
     const parsed = Number.parseInt(argv[++i], 10);
     if (Number.isFinite(parsed) && parsed > 0) jobs = parsed;
+  } else if (arg === "--dynamic-witness") {
+    dynamicWitness = true;
+  } else if (arg === "--dump-js" && i + 1 < argv.length) {
+    dumpJsDir = path.resolve(argv[++i]);
+  } else if (arg.startsWith("--dump-js=")) {
+    dumpJsDir = path.resolve(arg.slice("--dump-js=".length));
   } else if (arg === "--help" || arg === "-h") {
     console.log(
-      "Usage: node oracle/run-standalone-diff.mjs [--profiles dev,release-fast,release-speed,release-size] [--filter substr] [-j N]"
+      "Usage: node oracle/run-standalone-diff.mjs [--profiles dev,release-fast,release-speed,release-size] [--filter substr] [-j N] [--dynamic-witness] [--dump-js dir]"
     );
     process.exit(0);
   } else {
@@ -260,6 +268,11 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
   const buildEnv = {};
   if (activeReprChecks.length > 0) buildEnv.MIRES_EXPLAIN_REPR = "1";
   if (isMirInline) buildEnv.RUSTFLAGS = "-Zinline-mir=yes";
+  if (dynamicWitness) {
+    buildEnv.MIRES_DYNAMIC_WITNESS = "1";
+    buildEnv.MIRES_WITNESS_CHECK = "1";
+    buildEnv.MIRES_WITNESS_STRICT = "1";
+  }
   const built = await execAsync(
     cargoMires,
     buildArgs,
@@ -268,6 +281,12 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
   );
   if (!built.ok) {
     return `mires build failed (${profile}): ${built.stderr.slice(-500)}`;
+  }
+
+  if (dumpJsDir) {
+    const profileDumpDir = path.join(dumpJsDir, profile);
+    mkdirSync(profileDumpDir, { recursive: true });
+    copyFileSync(path.join(outDir, "case.mjs"), path.join(profileDumpDir, `${name}.mjs`));
   }
 
   if (activeReprChecks.length > 0) {

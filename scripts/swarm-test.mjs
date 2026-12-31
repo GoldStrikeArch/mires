@@ -7,10 +7,12 @@
  * Examples:
  *   node scripts/swarm-test.mjs --corpus standalone --seed 42 --configs 4 --fast
  *   node scripts/swarm-test.mjs --corpus core --seed 7 --configs 6 --only 11_fmt,21_vec -j 4
- *   node scripts/swarm-test.mjs --corpus both --full --seed 1 --configs 8 --json build/swarm.json
+ *   node scripts/swarm-test.mjs --corpus matrix --seed 3 --configs 3 --only chess-perft,fflate
+ *   node scripts/swarm-test.mjs --corpus all --full --seed 1 --configs 8 --json build/swarm.json
  */
 
 import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -29,6 +31,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const STANDALONE_DIR = path.join(REPO_ROOT, 'oracle', 'standalone-diff', 'cases');
 const CORE_DIR = path.join(REPO_ROOT, 'examples', 'core-tests');
+const MATRIX_DIR = path.join(REPO_ROOT, 'experiments', 'library-matrix');
 const CARGO_MIRES = path.join(
   REPO_ROOT,
   'target',
@@ -41,6 +44,8 @@ const MIRES_LINK = path.join(
   'release',
   process.platform === 'win32' ? 'mires-link.exe' : 'mires-link',
 );
+
+export const MATRIX_WORKLOADS = ['chess-perft', 'fflate', 'zod', 'acorn'];
 
 export const ALL_PASS_GROUPS = [
   'loop_opt',
@@ -231,7 +236,8 @@ Deterministic Mulberry32 swarm tester across randomized valid combinations of
 MIRES_DISABLE_PASSES, MIRES_JIR_PASSES, all 12 tier kill-switches, and profiles.
 
 Options:
-  --corpus <standalone|core|both>  Fixture corpus to test (default: both)
+  --corpus <standalone|core|both|matrix|all>
+                                   Fixture corpus to test (default: both; matrix=chess-perft,fflate,zod,acorn; all=standalone+core+matrix)
   --seed <N>                       Mulberry32 seed (default: 1)
   --configs <N>                    Random compiler configs per fixture (default: 3 fast, 8 full)
   --fast                           Use curated high-signal fixture subset (default)
@@ -307,8 +313,10 @@ function parseArgs(argv) {
     }
   }
 
-  if (!['standalone', 'core', 'both'].includes(opts.corpus)) {
-    throw new Error(`invalid --corpus '${opts.corpus}'; expected standalone, core, or both`);
+  if (!['standalone', 'core', 'both', 'matrix', 'all'].includes(opts.corpus)) {
+    throw new Error(
+      `invalid --corpus '${opts.corpus}'; expected standalone, core, both, matrix, or all`,
+    );
   }
   if (!Number.isInteger(opts.seed)) {
     throw new Error('--seed must be an integer');
@@ -387,7 +395,7 @@ function matchesOnly(name, filters) {
 }
 
 function discoverStandaloneCases(opts) {
-  if (opts.corpus === 'core') return [];
+  if (!['standalone', 'both', 'all'].includes(opts.corpus)) return [];
   let names = readdirSync(STANDALONE_DIR)
     .filter((f) => f.endsWith('.rs'))
     .map((f) => f.slice(0, -3))
@@ -402,7 +410,7 @@ function discoverStandaloneCases(opts) {
 }
 
 function discoverCoreCases(opts) {
-  if (opts.corpus === 'standalone') return [];
+  if (!['core', 'both', 'all'].includes(opts.corpus)) return [];
   const panicAbort = process.env.MIRES_PANIC === 'abort';
   let names = readdirSync(CORE_DIR)
     .filter((f) => f.endsWith('.rs') && f !== 'prelude.rs')
@@ -421,6 +429,312 @@ function discoverCoreCases(opts) {
     names = names.filter((n) => fastSet.has(n));
   }
   return names;
+}
+
+export function discoverMatrixCases(opts) {
+  if (!['matrix', 'all'].includes(opts.corpus)) return [];
+  let names = [...MATRIX_WORKLOADS];
+  if (opts.only.length > 0) {
+    names = names.filter((n) => matchesOnly(n, opts.only));
+  }
+  return names;
+}
+
+function sha256Bytes(u8) {
+  return createHash('sha256').update(u8).digest('hex');
+}
+
+function hydrateAcornIfNeeded() {
+  const acornLibDir = path.join(MATRIX_DIR, 'libraries', 'acorn');
+  const corpusPath = path.join(acornLibDir, 'corpus.json');
+  const restrictedPath = path.join(acornLibDir, 'restricted', 'acorn.mjs');
+  const prepareScript = path.join(acornLibDir, 'prepare.mjs');
+  if ((!existsSync(corpusPath) || !existsSync(restrictedPath)) && existsSync(prepareScript)) {
+    const res = spawnSync(process.execPath, [prepareScript], {
+      cwd: acornLibDir,
+      encoding: 'utf8',
+    });
+    if (res.status !== 0 && !existsSync(corpusPath)) {
+      throw new Error(`acorn prepare.mjs failed:\n${res.stderr}`);
+    }
+  }
+  return corpusPath;
+}
+
+function stageMatrixCrate(workload, runDir) {
+  const srcDir = path.join(runDir, 'src');
+  mkdirSync(srcDir, { recursive: true });
+  copyFileSync(path.join(REPO_ROOT, 'rust-toolchain.toml'), path.join(runDir, 'rust-toolchain.toml'));
+
+  if (workload === 'chess-perft') {
+    const crateName = 'gate_chess_perft';
+    writeFileSync(
+      path.join(runDir, 'Cargo.toml'),
+      `[package]
+name = "${crateName}"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = ${JSON.stringify(path.join(REPO_ROOT, 'mires'))} }
+mires-oracle-chess-perft = { path = ${JSON.stringify(path.join(REPO_ROOT, 'oracle', 'chess-perft'))} }
+`,
+    );
+    writeFileSync(
+      path.join(srcDir, 'lib.rs'),
+      `use mires::js_export;
+use mires_oracle_chess_perft::perft::perft;
+use mires_oracle_chess_perft::position::Position;
+
+const STARTPOS: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+#[js_export]
+pub fn run_perft(depth: u32) -> f64 {
+    let mut pos = Position::from_fen(STARTPOS).expect("valid startpos FEN");
+    perft(&mut pos, depth, false).nodes as f64
+}
+`,
+    );
+    return {
+      workload,
+      crateName,
+      manifestPath: path.join(runDir, 'Cargo.toml'),
+    };
+  }
+
+  const portDir = path.join(MATRIX_DIR, 'ports', workload, 'rust');
+  const portJson = JSON.parse(readFileSync(path.join(portDir, 'port.json'), 'utf8'));
+  const crateName = portJson.crateName || `matrix_${workload.replaceAll('-', '_')}`;
+  const entryPath = path.join(portDir, portJson.entry || 'src/lib.rs');
+  const extraDeps = Object.entries(portJson.dependencies || {})
+    .map(([depName, spec]) => {
+      if (typeof spec === 'string' && spec.startsWith('workspace:')) {
+        return `${depName} = { path = ${JSON.stringify(path.resolve(REPO_ROOT, spec.slice(10)))} }`;
+      }
+      if (typeof spec === 'string' && spec.startsWith('{')) {
+        return `${depName} = ${spec}`;
+      }
+      return `${depName} = ${JSON.stringify(spec)}`;
+    })
+    .join('\n');
+
+  writeFileSync(
+    path.join(runDir, 'Cargo.toml'),
+    `[package]
+name = "${crateName}"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = ${JSON.stringify(entryPath)}
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = ${JSON.stringify(path.join(REPO_ROOT, 'mires'))} }
+${extraDeps}
+`,
+  );
+
+  return {
+    workload,
+    crateName,
+    manifestPath: path.join(runDir, 'Cargo.toml'),
+  };
+}
+
+async function prepareMatrixOracle(workload, opts, tmpRoot) {
+  const oracleDir = path.join(tmpRoot, 'matrix-oracles');
+  mkdirSync(oracleDir, { recursive: true });
+  const oraclePath = path.join(oracleDir, `${workload}.json`);
+
+  if (workload === 'chess-perft') {
+    writeFileSync(
+      oraclePath,
+      JSON.stringify({ workload: 'chess-perft', expected: 197281 }),
+      'utf8',
+    );
+    return { workload, oraclePath, caseCount: 1 };
+  }
+
+  const corpusPath =
+    workload === 'acorn'
+      ? hydrateAcornIfNeeded()
+      : path.join(MATRIX_DIR, 'libraries', workload, 'corpus.json');
+  if (!existsSync(corpusPath)) {
+    throw new Error(
+      `missing corpus for matrix/${workload}: ${corpusPath}; run \`npm ci --prefix experiments/library-matrix --ignore-scripts && node experiments/library-matrix/tools/prepare-references.mjs\` first.`,
+    );
+  }
+  const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'));
+  let selectedEntries;
+  if (workload === 'fflate') {
+    if (opts.full) {
+      selectedEntries = corpus.cases;
+    } else {
+      selectedEntries = ['bench-compress', 'bench-decompress'].map((id) => {
+        const entry = corpus.cases.find((c) => c.id === id);
+        if (!entry) throw new Error(`fflate corpus missing case ${id}`);
+        return entry;
+      });
+    }
+  } else if (workload === 'zod') {
+    selectedEntries = opts.full
+      ? corpus.cases
+      : corpus.cases.filter((c) => String(c.id).startsWith('bench-'));
+    if (selectedEntries.length === 0) {
+      throw new Error('zod corpus has no matching cases');
+    }
+  } else if (workload === 'acorn') {
+    if (opts.full) {
+      selectedEntries = corpus.cases;
+    } else {
+      const entry = corpus.cases.find((c) => c.id === 'bench-large');
+      if (!entry) throw new Error('acorn corpus missing bench-large');
+      selectedEntries = [entry];
+    }
+  } else {
+    throw new Error(`unknown matrix workload: ${workload}`);
+  }
+
+  const refPath = path.join(MATRIX_DIR, 'libraries', workload, 'reference.mjs');
+  if (!existsSync(refPath)) {
+    throw new Error(`missing reference.mjs for matrix/${workload}: ${refPath}`);
+  }
+  let refRun;
+  try {
+    refRun = (await import(pathToFileURL(refPath).href)).run;
+  } catch (err) {
+    throw new Error(
+      `failed to load matrix/${workload} reference.mjs (${err.message}); run \`npm ci --ignore-scripts && npm ci --prefix experiments/library-matrix --ignore-scripts && node experiments/library-matrix/tools/prepare-references.mjs\` first.`,
+    );
+  }
+  if (typeof refRun !== 'function') {
+    throw new Error(`matrix/${workload} reference.mjs missing run() export`);
+  }
+
+  const cases = [];
+  for (const entry of selectedEntries) {
+    try {
+      const out = refRun(entry.input);
+      if (workload === 'fflate') {
+        if (!(out instanceof Uint8Array)) {
+          throw new Error(`reference.mjs returned non-Uint8Array for fflate/${entry.id}`);
+        }
+        cases.push({
+          id: entry.id,
+          expectThrow: false,
+          len: out.length,
+          sha256: sha256Bytes(out),
+        });
+      } else {
+        cases.push({
+          id: entry.id,
+          expectThrow: false,
+          expectedJson: JSON.stringify(out),
+        });
+      }
+    } catch {
+      cases.push({ id: entry.id, expectThrow: true });
+    }
+  }
+
+  writeFileSync(oraclePath, JSON.stringify({ workload, corpusPath, cases }), 'utf8');
+  return { workload, oraclePath, caseCount: cases.length };
+}
+
+function writeMatrixVerifierScript(tmpRoot) {
+  const verifierPath = path.join(tmpRoot, 'matrix-verify.mjs');
+  writeFileSync(
+    verifierPath,
+    `import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const [mjsPath, oraclePath] = process.argv.slice(2);
+if (!mjsPath || !oraclePath) {
+  console.error('usage: matrix-verify.mjs <bundle.mjs> <oracle.json>');
+  process.exit(2);
+}
+
+const oracle = JSON.parse(readFileSync(oraclePath, 'utf8'));
+const mod = await import(pathToFileURL(mjsPath).href);
+
+function sha256Bytes(u8) {
+  return createHash('sha256').update(u8).digest('hex');
+}
+
+if (oracle.workload === 'chess-perft') {
+  const runPerft = mod.runPerft ?? mod.run_perft;
+  if (typeof runPerft !== 'function') {
+    throw new Error('chess-perft bundle missing runPerft / run_perft export');
+  }
+  const nodes = runPerft(4);
+  if (nodes !== oracle.expected) {
+    throw new Error(\`chess-perft perft(4) mismatch: got \${nodes}, expected \${oracle.expected}\`);
+  }
+  process.exit(0);
+}
+
+const runFn = mod.matrixRun ?? mod.matrix_run;
+if (typeof runFn !== 'function') {
+  throw new Error(\`\${oracle.workload} bundle missing matrixRun / matrix_run export\`);
+}
+
+const corpus = JSON.parse(readFileSync(oracle.corpusPath, 'utf8'));
+const byId = new Map(corpus.cases.map((c) => [c.id, c]));
+
+for (const expected of oracle.cases) {
+  const entry = byId.get(expected.id);
+  if (!entry) {
+    throw new Error(\`\${oracle.workload} corpus missing case \${expected.id}\`);
+  }
+  if (expected.expectThrow) {
+    let threw = false;
+    try {
+      runFn(entry.input);
+    } catch {
+      threw = true;
+    }
+    if (!threw) {
+      throw new Error(
+        \`\${oracle.workload} \${expected.id}: expected throw matching reference.mjs, but returned normally\`,
+      );
+    }
+    continue;
+  }
+  const out = runFn(entry.input);
+  if (oracle.workload === 'fflate') {
+    if (!(out instanceof Uint8Array)) {
+      throw new Error(\`\${oracle.workload} \${expected.id}: expected Uint8Array, got \${typeof out}\`);
+    }
+    const actualHash = sha256Bytes(out);
+    if (out.length !== expected.len || actualHash !== expected.sha256) {
+      throw new Error(
+        \`\${oracle.workload} \${expected.id}: SHA-256 mismatch (got len=\${out.length} sha256=\${actualHash}, expected len=\${expected.len} sha256=\${expected.sha256})\`,
+      );
+    }
+  } else {
+    const actualJson = JSON.stringify(out);
+    if (actualJson !== expected.expectedJson) {
+      throw new Error(
+        \`\${oracle.workload} \${expected.id}: JSON mismatch against reference.mjs (got \${String(actualJson).slice(0, 200)}, expected \${String(expected.expectedJson).slice(0, 200)})\`,
+      );
+    }
+  }
+}
+`,
+    'utf8',
+  );
+  return verifierPath;
 }
 
 async function buildNativeStandaloneOracle(name, tmpRoot) {
@@ -680,6 +994,96 @@ async function runCoreTask(task, coreEnv, tmpRoot) {
   return { ok: true, corpus: 'core', name, config };
 }
 
+async function runMatrixTask(task, oracle, verifierPath, tmpRoot, slot, opts) {
+  const { name, config } = task;
+  const runDir = path.join(tmpRoot, 'matrix', `${name}_c${config.index}`);
+  const outDir = path.join(runDir, 'out');
+  const spec = stageMatrixCrate(name, runDir);
+  const ecmaTarget = config.profile === 'release-size' ? '2018' : '2020';
+
+  const buildArgs = [
+    'build',
+    '--manifest-path',
+    spec.manifestPath,
+    '--mires-root',
+    REPO_ROOT,
+    '--profile',
+    config.profile,
+    '--no-dev-esm',
+    '--panic',
+    'abort',
+    '--ecma-target',
+    ecmaTarget,
+    '--runtime',
+    'inline',
+    '--out-dir',
+    outDir,
+    '--no-dts',
+    '--no-source-map',
+    '--target-dir',
+    path.join(tmpRoot, `matrix-target-slot-${slot}`),
+  ];
+
+  const envPrefix = formatEnvPrefix(config.env);
+  const gateCmd = `node scripts/arch-perf-gate.mjs --only ${name} --profile ${config.profile} --warmup 0 --samples 1`;
+  const fullSwarmCmd = `node scripts/swarm-test.mjs --corpus ${opts.corpus} --full --seed ${opts.seed} --configs ${opts.configs}${opts.only.length > 0 ? ` --only ${opts.only.join(',')}` : ''}${opts.witness ? '' : ' --no-witness'}`;
+  const compileReproCmd = `${envPrefix} ${gateCmd}`;
+  const verifyReproCmd = !opts.full || name === 'chess-perft' ? compileReproCmd : fullSwarmCmd;
+  const bisectCmd = `${envPrefix} node scripts/bisect-fn.mjs --pass all --cmd ${shellQuote(gateCmd)}`;
+
+  const built = await execAsync(CARGO_MIRES, buildArgs, REPO_ROOT, config.env, 300_000);
+  if (!built.ok) {
+    return {
+      ok: false,
+      corpus: 'matrix',
+      name,
+      config,
+      stage: 'compile',
+      detail: built.stderr.trim().slice(-600),
+      reproCmd: compileReproCmd,
+      bisectCmd,
+    };
+  }
+
+  const mjsPath = path.join(outDir, `${spec.crateName}.mjs`);
+  if (!existsSync(mjsPath)) {
+    return {
+      ok: false,
+      corpus: 'matrix',
+      name,
+      config,
+      stage: 'missing_output',
+      detail: `missing emitted bundle: ${mjsPath}`,
+      reproCmd: compileReproCmd,
+      bisectCmd,
+    };
+  }
+
+  const run = await execAsync(
+    process.execPath,
+    [verifierPath, mjsPath, oracle.oraclePath],
+    runDir,
+    {},
+    180_000,
+  );
+  if (!run.ok) {
+    const errText = (run.stderr || run.stdout).trim();
+    const isMismatch = /mismatch|expected throw|expected Uint8Array/i.test(errText);
+    return {
+      ok: false,
+      corpus: 'matrix',
+      name,
+      config,
+      stage: isMismatch ? 'output_mismatch' : 'runtime',
+      detail: errText.slice(-600),
+      reproCmd: verifyReproCmd,
+      bisectCmd,
+    };
+  }
+
+  return { ok: true, corpus: 'matrix', name, config };
+}
+
 async function main() {
   let opts;
   try {
@@ -700,7 +1104,8 @@ async function main() {
 
   const standaloneNames = discoverStandaloneCases(opts);
   const coreNames = discoverCoreCases(opts);
-  if (standaloneNames.length === 0 && coreNames.length === 0) {
+  const matrixNames = discoverMatrixCases(opts);
+  if (standaloneNames.length === 0 && coreNames.length === 0 && matrixNames.length === 0) {
     console.error('swarm-test.mjs: no fixtures matched selection');
     process.exit(2);
   }
@@ -715,6 +1120,11 @@ async function main() {
   for (const name of coreNames) {
     for (let c = 0; c < opts.configs; c++) {
       tasks.push({ corpus: 'core', name, config: generateSwarmConfig(rng, c, { witness: opts.witness }) });
+    }
+  }
+  for (const name of matrixNames) {
+    for (let c = 0; c < opts.configs; c++) {
+      tasks.push({ corpus: 'matrix', name, config: generateSwarmConfig(rng, c, { witness: opts.witness }) });
     }
   }
 
@@ -739,6 +1149,12 @@ async function main() {
 
     const coreEnv = coreNames.length > 0 ? prepareCoreRuntimeAndExterns(tmpRoot) : null;
 
+    const matrixOracles = new Map();
+    const matrixVerifierPath = matrixNames.length > 0 ? writeMatrixVerifierScript(tmpRoot) : null;
+    for (const name of matrixNames) {
+      matrixOracles.set(name, await prepareMatrixOracle(name, opts, tmpRoot));
+    }
+
     const results = new Array(tasks.length);
     let nextIdx = 0;
     let completed = 0;
@@ -753,7 +1169,16 @@ async function main() {
           const res =
             task.corpus === 'standalone'
               ? await runStandaloneTask(task, standaloneOracles.get(task.name), tmpRoot, slot)
-              : await runCoreTask(task, coreEnv, tmpRoot);
+              : task.corpus === 'core'
+                ? await runCoreTask(task, coreEnv, tmpRoot)
+                : await runMatrixTask(
+                    task,
+                    matrixOracles.get(task.name),
+                    matrixVerifierPath,
+                    tmpRoot,
+                    slot,
+                    opts,
+                  );
           results[idx] = res;
           completed++;
           if (!res.ok) {

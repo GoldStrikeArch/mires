@@ -289,6 +289,10 @@ jobs:
           bash scripts/fuzz/run.sh 8 --std-ast --single-tier --all-profiles --no-shrink -j 4
       - name: Standalone combinatorial differential fuzz smoke (30 deterministic seeds, tier-verified)
         run: node scripts/fuzz/run-standalone.mjs 30 --seed 0 --verify-tiers --no-shrink -j 4
+      - name: Deterministic compiler swarm smoke (standalone + core, 2 configs/fixture)
+        run: node scripts/swarm-test.mjs --corpus both --fast --seed 1 --configs 2 -j 4 --json build/fuzz/swarm-ci.json
+      - name: Custom-MIR differential fuzz smoke (10 deterministic seeds)
+        run: node scripts/fuzz/run-custom-mir.mjs 10 --seed 0 --profiles dev,release-speed,release-size --no-shrink -j 4
       - name: Grammar-directed no_std AST differential fuzz smoke (Node)
         run: bash scripts/fuzz/run.sh 12 --ast --all-profiles --no-shrink -j 4
       - name: Grammar-directed std AST differential fuzz smoke (Node)
@@ -407,6 +411,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            experiments/library-matrix/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-e2e
@@ -437,6 +444,11 @@ jobs:
         run: bash scripts/apps-e2e.sh
       - name: Run deterministic perf, bundle-size, fat_str & hygiene gate
         run: node scripts/perf-size-gate.mjs
+      - name: Run arch compile-time, size, and runtime measurement gate (chess-perft, fflate, zod, acorn)
+        run: |
+          npm ci --prefix experiments/library-matrix --ignore-scripts
+          node experiments/library-matrix/tools/prepare-references.mjs
+          node scripts/arch-perf-gate.mjs --warmup 1 --samples 3 --out-dir build/oracle/arch-gate
       - name: Run release-fast benchmark checksum & witness smoke
         run: node oracle/run-bench.mjs --only toml,serde_json,dioxus --profiles release-fast --no-wasm --engines node --warmup 1 --samples 1 --witness 1 --assert-zero-witness-failures
       - name: Run incremental edit-then-rebuild & daemon parity E2E suite

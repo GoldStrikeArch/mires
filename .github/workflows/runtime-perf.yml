@@ -47,11 +47,16 @@ jobs:
         env:
           SUITE: ${{ inputs.suite || 'full' }}
         run: npm run perf -- "--$SUITE"
+      - name: Measure arch compile-time, size, and runtime gate
+        run: node scripts/arch-perf-gate.mjs --samples 5 --warmup 2 --out-dir build/runtime-perf/arch-gate
       - name: Publish comparison
         if: always()
         run: |
           if compgen -G 'build/runtime-perf/runs/*/summary.md' > /dev/null; then
             cat build/runtime-perf/runs/*/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f build/runtime-perf/arch-gate/arch-perf-gate.md ]; then
+            cat build/runtime-perf/arch-gate/arch-perf-gate.md >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
@@ -60,5 +65,6 @@ jobs:
           path: |
             build/runtime-perf/runs/
             build/runtime-perf/frameworks/
+            build/runtime-perf/arch-gate/
           retention-days: 30
           if-no-files-found: warn
