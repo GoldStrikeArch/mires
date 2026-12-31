@@ -3,7 +3,7 @@
 set -euo pipefail
 unset CARGO_INCREMENTAL CARGO_TARGET_DIR
 cd "$(git rev-parse --show-toplevel)"
-baseline=fd8d7dba59c3b453b8ebe6bfc0e6343145acf1a8
+baseline=8b34192317f3e81921e33f7ed33d57bb2600ce7c
 root=$PWD
 work="$root/build/runtime-perf"
 base="$work/$baseline"
