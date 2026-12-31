@@ -21,15 +21,16 @@ use std::sync::OnceLock;
 
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
+use crate::analysis::field_effects::FieldEffects;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{CellId, Func, RBlockId, ValueId};
 use crate::jir::semantic::{BinaryOp, DefinitionId, ItemId};
 use crate::jir::TypeTable;
 
-#[cfg(test)]
-pub use anchored::check_anchored_with_context;
 pub(crate) use anchored::corrupt_anchored;
-pub use anchored::{check_anchored, check_anchored_with_effects, AnchoredWitness};
+pub use anchored::{check_anchored, check_anchored_with_all_facts, AnchoredWitness};
+#[cfg(test)]
+pub use anchored::{check_anchored_with_context, check_anchored_with_effects};
 pub(crate) use closed::corrupt_closed;
 pub use closed::{check_closed, ClosedWitness};
 pub(crate) use epoch::WitnessedPass;
@@ -476,8 +477,30 @@ impl WitnessBatch {
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
     ) -> Result<(), RecordedWitnessError> {
+        self.check_with_all_facts(func, table, interns, arena_facts, effects, None)
+    }
+
+    /// Verifies every witness in this batch with optional [`Interns`], [`ProgramBoundsFacts`],
+    /// interprocedural [`EffectsSummaries`], and whole-program [`FieldEffects`].
+    pub fn check_with_all_facts(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        arena_facts: Option<&ProgramBoundsFacts>,
+        effects: Option<&EffectsSummaries>,
+        field_effects: Option<&FieldEffects>,
+    ) -> Result<(), RecordedWitnessError> {
         check_closed(&self.closed, table)?;
-        check_anchored_with_effects(&self.anchored, func, table, interns, arena_facts, effects)
+        check_anchored_with_all_facts(
+            &self.anchored,
+            func,
+            table,
+            interns,
+            arena_facts,
+            effects,
+            field_effects,
+        )
     }
 }
 

@@ -3382,7 +3382,9 @@ fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
         "expected both 8*h+7 < 128 and wrapping_mul(h,8)+7 < 128 bounds checks eliminated"
     );
     assert_eq!(asserts(&func), 0);
-    witnesses.check(&func, &tbl).expect("witness checks");
+    witnesses
+        .check_with_interns(&func, &tbl, Some(&interns), None)
+        .expect("witness checks");
 
     // 2. Positive (SmiEstimate without Vec): `nonneg_i31_u32_values` proves `8 * h` (h < 16)
     //    fits in `[0, i32::MAX]` while skipping VecLenTracker.
@@ -3537,7 +3539,7 @@ fn range_folds_from_fn_scaled_slice_bounds_checks() {
     );
     assert_eq!(asserts(&func), 0);
     witnesses
-        .check(&func, &tbl)
+        .check_with_interns(&func, &tbl, Some(&interns), None)
         .expect("from_fn scaled bounds witnesses must replay cleanly");
 
     // 2. Negative: `wrapping_add` that CAN wrap (`x < u32::MAX`, `wrapping_add(x, 2) < 10`)
@@ -8432,7 +8434,7 @@ fn field_effects_preserves_vec_bce_across_non_resizing_call_and_fails_closed() {
         let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
         func.verify(&t.table).expect("post-range verifies");
         witnesses
-            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .check_with_all_facts(&func, &t.table, Some(&t.interns), None, None, Some(&fe))
             .expect("FieldEffects cross-call BCE witness must verify under strict mode");
         assert_eq!(
             stats.asserts_removed, 1,
@@ -9500,7 +9502,7 @@ fn check_dirty_inlined_dominated_sub1_bounds_elides_across_element_write_intrins
         let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
         func.verify(&t.table).expect("post-range verifies");
         witnesses
-            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .check_with_all_facts(&func, &t.table, Some(&t.interns), None, None, Some(&fe))
             .expect("check_dirty dominated sub1 BCE witness must verify under strict mode");
         assert_eq!(
             stats.asserts_removed, 1,

@@ -1,20 +1,274 @@
-//! Independent unsigned/signed bound evaluators used by witness verification.
+//! Independent unsigned/signed interval bound evaluators used by witness verification.
 
-use crate::analysis::arena::ProgramBoundsFacts;
-use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
-use crate::jir::repr::{OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use std::collections::BTreeSet;
+
+use crate::analysis::arena::{
+    adt_slice_field_of_len, adt_slice_field_of_slice, ProgramBoundsFacts, ReturnVecLen,
+};
+use crate::analysis::effects::{classify_pure_js_string_op, PureJsStringOp};
+use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, is_vec_len_field};
+use crate::jir::repr::{OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation, TypeId,
     UnaryOp,
 };
-use crate::jir::types::TypeKind;
+use crate::jir::types::{AdtKind, EnumTagLayout, FieldIdx, TypeKind, VariantIdx};
 
 use super::super::cfg::{mask, sign_extend};
-use super::anchored::{width_max, GuardPolarity, WitnessCheckCx};
-use super::value_equiv::{
-    peel_witness_slice_source, same_ssa_value, witness_aggregate_field_is_mutated,
-    witness_peel_affine,
+use super::super::range;
+use super::anchored::{
+    width_max, GuardPolarity, MemoryCheckMode, OpLoc, VecLenCheck, WitnessCheckCx,
 };
+use super::value_equiv::{
+    def_op_loc, len_snapshot_site, peel_witness_slice_source, resolve_container_len_origin,
+    same_ssa_value, same_vec_container_root, vec_container_root, vec_container_root_of_ref,
+    witness_aggregate_field_is_mutated, witness_peel_affine, witness_vec_len_meta, WitnessVecLen,
+};
+
+const MAX_EVAL_DEPTH: u8 = 10;
+
+/// Decodes a masked shift count when `r` is any scalar constant (including signed `i32` literals
+/// produced by Rust MIR shifts such as `x >> 1` or `b >> 4`).
+fn witness_const_shift_amount(cx: &WitnessCheckCx<'_>, r: ValueId, bits: u32) -> Option<u32> {
+    if bits == 0 || !bits.is_power_of_two() {
+        return None;
+    }
+    let OpKind::Const(ConstTree::Scalar {
+        bits: shift_raw,
+        width,
+    }) = cx.def_kind(cx.peel(r))?
+    else {
+        return None;
+    };
+    Some((mask(*shift_raw, width.bytes()) as u32) & (bits - 1))
+}
+
+#[derive(Clone, Copy)]
+struct EvalCx<'a> {
+    cx: &'a WitnessCheckCx<'a>,
+    arena_facts: Option<&'a ProgramBoundsFacts>,
+    skip_loop_param: Option<ValueId>,
+}
+
+/// Conservative lower bound `[lo, _]` for an unsigned integer `v` at `block`.
+pub(super) fn witness_lower_bound_at(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    block: RBlockId,
+    v: ValueId,
+) -> Option<u128> {
+    witness_bounds_at_depth(
+        EvalCx {
+            cx,
+            arena_facts,
+            skip_loop_param: None,
+        },
+        block,
+        v,
+        0,
+    )
+    .map(|(lo, _)| lo)
+}
+
+/// Conservative upper bound `[_, hi]` for an unsigned integer `v` at `block`.
+pub(super) fn witness_upper_bound_at(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    block: RBlockId,
+    v: ValueId,
+) -> Option<u128> {
+    witness_bounds_at_depth(
+        EvalCx {
+            cx,
+            arena_facts,
+            skip_loop_param: None,
+        },
+        block,
+        v,
+        0,
+    )
+    .map(|(_, hi)| hi)
+}
+
+fn witness_bounds_at_depth(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    v: ValueId,
+    depth: u8,
+) -> Option<(u128, u128)> {
+    let cx = eval.cx;
+    let param_b = if depth < MAX_EVAL_DEPTH {
+        cx.unsigned_bits(v)
+            .and_then(|bits| bounds_from_param(eval, block, v, bits, depth))
+    } else {
+        None
+    };
+    let p = cx.peel(v);
+    if let Some(c) = cx.const_unsigned(p) {
+        return Some((c, c));
+    }
+    let bits = cx.unsigned_bits(p)?;
+    let max = width_max(bits);
+    let mut def = bounds_from_def(eval, block, p, bits, depth);
+    if let Some(pb) = param_b {
+        def = intersect_bounds(def, pb);
+    }
+    if is_unsigned_nonzero_ty(cx, cx.func.values[p].ty) {
+        def.0 = def.0.max(1).min(def.1);
+    }
+    let dom = bounds_from_dominators(eval, block, p, bits, depth);
+    let lo = def.0.max(dom.0).min(max);
+    let hi = def.1.min(dom.1).min(max);
+    if lo <= hi {
+        Some((lo, hi))
+    } else {
+        Some(def)
+    }
+}
+
+fn is_unsigned_nonzero_ty(cx: &WitnessCheckCx<'_>, ty: TypeId) -> bool {
+    if !matches!(cx.table.int_info(ty), Some((false, _))) {
+        return false;
+    }
+    let Some(interns) = cx.interns else {
+        return false;
+    };
+    let mut cur = ty;
+    for _ in 0..8 {
+        let Some(desc) = cx.table.get(cur) else {
+            return false;
+        };
+        if let Some(name) = desc.name.and_then(|id| interns.str(id)) {
+            if name.starts_with("core::num::nonzero::NonZero<")
+                || name.starts_with("std::num::nonzero::NonZero<")
+            {
+                return true;
+            }
+        }
+        if let Some(tf) = cx.table.transparent_field(cur) {
+            cur = tf.ty;
+            continue;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            cur = inner;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn niche_field_valid_range(
+    cx: &WitnessCheckCx<'_>,
+    enum_ty: TypeId,
+    variant: Option<u32>,
+    field: u32,
+    bits: u32,
+) -> Option<(u128, u128)> {
+    let variant = variant?;
+    let TypeKind::Adt {
+        kind:
+            AdtKind::Enum {
+                variants,
+                tag_layout: EnumTagLayout::Niche(niche),
+                ..
+            },
+        ..
+    } = &cx.table.get(enum_ty)?.kind
+    else {
+        return None;
+    };
+    if niche.untagged_variant.0 != variant {
+        return None;
+    }
+    let first_field = *niche.niche_field.first()?;
+    if first_field.0 != field {
+        return None;
+    }
+    let mut cur_ty = variants
+        .get(VariantIdx(variant))?
+        .fields
+        .get(FieldIdx(field))?
+        .ty;
+    for &step in &niche.niche_field[1..] {
+        let tf = cx.table.transparent_field(cur_ty)?;
+        if tf.field != step {
+            return None;
+        }
+        cur_ty = tf.ty;
+    }
+    if cx.table.int_info(cur_ty) != Some((false, bits)) {
+        return None;
+    }
+    let (lo, hi) = niche.valid_range;
+    if lo <= hi && hi <= width_max(bits) {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+fn niche_deref_valid_range(
+    cx: &WitnessCheckCx<'_>,
+    root: Root,
+    path: &[Proj],
+    bits: u32,
+) -> Option<(u128, u128)> {
+    let mut cur_ty = match root {
+        Root::Cell(c) => cx.func.cells.get(c)?.ty,
+        Root::Value(v) => cx.func.values.get(v)?.ty,
+    };
+    let mut idx = 0usize;
+    while idx < path.len() {
+        match path[idx] {
+            Proj::Deref => {
+                cur_ty = cx.table.pointee(cur_ty)?;
+                idx += 1;
+            }
+            Proj::Field { ty, .. } => {
+                cur_ty = ty;
+                idx += 1;
+            }
+            Proj::Downcast { variant } => {
+                let Proj::Field { field, ty: mut fty } = *path.get(idx + 1)? else {
+                    return None;
+                };
+                for step in &path[idx + 2..] {
+                    let Proj::Field { field: sf, ty: sty } = *step else {
+                        return None;
+                    };
+                    let tf = cx.table.transparent_field(fty)?;
+                    if tf.field.0 != sf {
+                        return None;
+                    }
+                    fty = sty;
+                }
+                return niche_field_valid_range(cx, cur_ty, Some(variant), field, bits);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn next_pow2_mask(v: u128) -> u128 {
+    if v == 0 {
+        0
+    } else {
+        let bits = 128 - v.leading_zeros();
+        width_max(bits)
+    }
+}
+
+fn intersect_bounds(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    let lo = a.0.max(b.0);
+    let hi = a.1.min(b.1);
+    if lo <= hi {
+        (lo, hi)
+    } else {
+        a
+    }
+}
 
 fn witness_slice_metadata_max(
     cx: &WitnessCheckCx<'_>,
@@ -53,12 +307,49 @@ fn witness_vec_len_max(cx: &WitnessCheckCx<'_>, vec_ty: TypeId, bits: u32) -> Op
     Some(width_max(bits - 1) / u128::from(es))
 }
 
-fn witness_const_lut_upper_bound(
-    cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    ptr: ValueId,
-    max: u128,
-) -> Option<u128> {
+fn is_unmutated_const_aggregate(cx: &WitnessCheckCx<'_>, root_val: ValueId) -> bool {
+    for block in &cx.func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: false,
+                    ..
+                } if *v == root_val => {}
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    mutable: false,
+                    ..
+                } if *v == root_val => {}
+                OpKind::Drop { .. } => {}
+                _ => {
+                    let mut used = false;
+                    op.kind.for_each_use(|u| {
+                        if u == root_val {
+                            used = true;
+                        }
+                    });
+                    if used {
+                        return false;
+                    }
+                }
+            }
+        }
+        let mut used_in_term = false;
+        block.term.for_each_use(|u| {
+            if u == root_val {
+                used_in_term = true;
+            }
+        });
+        if used_in_term {
+            return false;
+        }
+    }
+    true
+}
+
+fn witness_const_lut_bounds(eval: EvalCx<'_>, ptr: ValueId, max: u128) -> Option<(u128, u128)> {
+    let cx = eval.cx;
     let (root_val, path) = match cx.def_kind(cx.peel(ptr))? {
         OpKind::BorrowView {
             root: Root::Value(v),
@@ -82,21 +373,23 @@ fn witness_const_lut_upper_bound(
     let OpKind::Const(root_tree) = cx.def_kind(root_p)? else {
         return None;
     };
-    if is_deref_index
-        && !matches!(
+    if is_deref_index {
+        if !matches!(
             cx.table
                 .get(cx.table.peeled(cx.func.values[root_val].ty))
                 .map(|d| &d.kind),
             Some(TypeKind::Reference { mutable: false, .. })
-        )
-    {
+        ) {
+            return None;
+        }
+    } else if root_val != root_p || !is_unmutated_const_aggregate(cx, root_val) {
         return None;
     }
     let mut tree = root_tree;
     while let ConstTree::Reference(inner) = tree {
         tree = inner.as_ref();
     }
-    if let Some(af) = arena_facts {
+    if let Some(af) = eval.arena_facts {
         let static_def = match tree {
             ConstTree::Global {
                 target: GlobalReference::Static(stat),
@@ -108,11 +401,24 @@ fn witness_const_lut_upper_bound(
             _ => None,
         };
         if let Some(def) = static_def {
-            if let Some(&(_, hi)) = af.static_array_bounds.get(def) {
-                return Some(hi.min(max));
+            if let Some(&(lo, hi)) = af.static_array_bounds.get(def) {
+                let lo = lo.min(max);
+                let hi = hi.min(max);
+                if lo <= hi {
+                    return Some((lo, hi));
+                }
             }
             if let Some(elems) = af.static_array_small_elems.get(def) {
-                return elems.iter().copied().map(|e| e.min(max)).max();
+                if !elems.is_empty() {
+                    let mut lo = u128::MAX;
+                    let mut hi = 0u128;
+                    for &e in elems {
+                        let v = e.min(max);
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    return Some((lo, hi));
+                }
             }
         }
     }
@@ -124,112 +430,356 @@ fn witness_const_lut_upper_bound(
         }
         _ => return None,
     };
+    let mut lo = u128::MAX;
     let mut hi = 0u128;
     for item in items {
         let ConstTree::Scalar { bits: raw, width } = item else {
             return None;
         };
-        hi = hi.max(mask(*raw, width.bytes()).min(max));
+        let v = mask(*raw, width.bytes()).min(max);
+        lo = lo.min(v);
+        hi = hi.max(v);
     }
-    Some(hi)
+    Some((lo, hi))
 }
 
-fn witness_signed_nonneg_upper_at(
+fn witness_const_lut_masked_bounds(
+    eval: EvalCx<'_>,
+    val: ValueId,
+    mask_val: u128,
+    max: u128,
+) -> Option<(u128, u128)> {
+    let cx = eval.cx;
+    let mut cur = cx.peel(val);
+    for _ in 0..3 {
+        match cx.def_kind(cur)? {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = cx.peel(*src),
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v,
+                from,
+                to,
+            } => {
+                let (Some((false, fb)), Some((false, tb))) =
+                    (cx.table.int_info(*from), cx.table.int_info(*to))
+                else {
+                    return None;
+                };
+                if tb < fb {
+                    return None;
+                }
+                cur = cx.peel(*v);
+            }
+            OpKind::Deref(ptr) => {
+                let (root_val, path) = match cx.def_kind(cx.peel(*ptr))? {
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        path,
+                        mutable: false,
+                        ..
+                    } => (*v, path),
+                    _ => return None,
+                };
+                let is_deref_index = matches!(path.as_slice(), [Proj::Deref, Proj::Index(_)]);
+                let is_direct_index = matches!(path.as_slice(), [Proj::Index(_)]);
+                if !is_deref_index && !is_direct_index {
+                    return None;
+                }
+                let root_p = cx.peel(root_val);
+                let OpKind::Const(root_tree) = cx.def_kind(root_p)? else {
+                    return None;
+                };
+                if is_deref_index {
+                    if !matches!(
+                        cx.table
+                            .get(cx.table.peeled(cx.func.values[root_val].ty))
+                            .map(|d| &d.kind),
+                        Some(TypeKind::Reference { mutable: false, .. })
+                    ) {
+                        return None;
+                    }
+                } else if root_val != root_p || !is_unmutated_const_aggregate(cx, root_val) {
+                    return None;
+                }
+                let mut tree = root_tree;
+                while let ConstTree::Reference(inner) = tree {
+                    tree = inner.as_ref();
+                }
+                if let Some(af) = eval.arena_facts {
+                    let static_def = match tree {
+                        ConstTree::Global {
+                            target: GlobalReference::Static(stat),
+                            offset: 0,
+                        } => Some(&stat.definition),
+                        ConstTree::StaticSlice { target, path, .. } if path.is_empty() => {
+                            Some(&target.definition)
+                        }
+                        _ => None,
+                    };
+                    if let Some(def) = static_def {
+                        if let Some(elems) = af.static_array_small_elems.get(def) {
+                            if !elems.is_empty() {
+                                let mut lo = u128::MAX;
+                                let mut hi = 0u128;
+                                for &e in elems {
+                                    let mv = (e & mask_val).min(max);
+                                    lo = lo.min(mv);
+                                    hi = hi.max(mv);
+                                }
+                                return Some((lo, hi));
+                            }
+                        }
+                    }
+                }
+                let items = match tree {
+                    ConstTree::Aggregate(items) | ConstTree::Slice(items)
+                        if !items.is_empty() && items.len() <= 512 =>
+                    {
+                        items
+                    }
+                    _ => return None,
+                };
+                let mut lo = u128::MAX;
+                let mut hi = 0u128;
+                for item in items {
+                    let ConstTree::Scalar { bits: raw, width } = item else {
+                        return None;
+                    };
+                    let mv = (mask(*raw, width.bytes()) & mask_val).min(max);
+                    lo = lo.min(mv);
+                    hi = hi.max(mv);
+                }
+                return Some((lo, hi));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn witness_signed_bounds_at(
     cx: &WitnessCheckCx<'_>,
     block: RBlockId,
     v: ValueId,
     from_bits: u32,
-) -> Option<u128> {
+    depth: u8,
+) -> Option<(i128, i128)> {
+    if from_bits == 0 || from_bits > 128 {
+        return None;
+    }
     let p = cx.peel(v);
-    let const_signed = |val: ValueId| -> Option<i128> {
+    let const_signed = |val: ValueId, bits: u32| -> Option<i128> {
         let pv = cx.peel(val);
         let OpKind::Const(ConstTree::Scalar { bits: raw, width }) = cx.def_kind(pv)? else {
             return None;
         };
-        Some(sign_extend(mask(*raw, width.bytes()), from_bits))
+        Some(sign_extend(mask(*raw, width.bytes()), bits))
     };
-    if let Some(c) = const_signed(p) {
-        return u128::try_from(c).ok();
+    if let Some(c) = const_signed(p, from_bits) {
+        return Some((c, c));
     }
-    let max_signed = if from_bits >= 128 {
-        i128::MAX
+    let (min_signed, max_signed) = if from_bits >= 128 {
+        (i128::MIN, i128::MAX)
     } else {
-        (1i128 << (from_bits - 1)) - 1
+        let half = 1i128 << (from_bits - 1);
+        (-half, half - 1)
     };
-    let mut lo: Option<i128> = None;
+    let mut lo: i128 = min_signed;
     let mut hi: i128 = max_signed;
-    if let Some(OpKind::Binary {
-        op: BinaryOp::BitAnd,
-        l,
-        r,
-        ty,
+
+    // 1. Definition-based signed interval (including `Field(0)` of `*WithOverflow`, `Add`, `Sub`,
+    //    `BitAnd`, `Shr`, and signed widening `Cast::IntToInt`).
+    let signed_bin = match cx.def_kind(p) {
+        Some(OpKind::Binary { op, l, r, ty })
+            if cx.table.int_info(*ty) == Some((true, from_bits)) =>
+        {
+            Some((*op, *l, *r))
+        }
+        Some(OpKind::Field {
+            base,
+            variant: None,
+            field: 0,
+        }) => match cx.def_kind(cx.peel(*base)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((true, from_bits)) => {
+                Some((BinaryOp::Add, *l, *r))
+            }
+            Some(OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((true, from_bits)) => {
+                Some((BinaryOp::Sub, *l, *r))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Some((op, l, r)) = signed_bin {
+        match op {
+            BinaryOp::BitAnd => {
+                for side in [l, r] {
+                    if let Some(k) = const_signed(side, from_bits).filter(|&k| k >= 0) {
+                        lo = lo.max(0);
+                        hi = hi.min(k);
+                    }
+                }
+            }
+            BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+                if let Some(shift) = witness_const_shift_amount(cx, r, from_bits) {
+                    if depth < MAX_EVAL_DEPTH {
+                        if let Some((l_lo, l_hi)) =
+                            witness_signed_bounds_at(cx, block, l, from_bits, depth + 1)
+                        {
+                            lo = lo.max(l_lo >> shift);
+                            hi = hi.min(l_hi >> shift);
+                        }
+                    }
+                }
+            }
+            BinaryOp::Add | BinaryOp::AddUnchecked if depth < MAX_EVAL_DEPTH => {
+                if let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) = (
+                    witness_signed_bounds_at(cx, block, l, from_bits, depth + 1),
+                    witness_signed_bounds_at(cx, block, r, from_bits, depth + 1),
+                ) {
+                    if let (Some(s_lo), Some(s_hi)) =
+                        (l_lo.checked_add(r_lo), l_hi.checked_add(r_hi))
+                    {
+                        if s_lo >= min_signed && s_hi <= max_signed {
+                            lo = lo.max(s_lo);
+                            hi = hi.min(s_hi);
+                        }
+                    }
+                }
+            }
+            BinaryOp::Sub | BinaryOp::SubUnchecked if depth < MAX_EVAL_DEPTH => {
+                if let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) = (
+                    witness_signed_bounds_at(cx, block, l, from_bits, depth + 1),
+                    witness_signed_bounds_at(cx, block, r, from_bits, depth + 1),
+                ) {
+                    if let (Some(d_lo), Some(d_hi)) =
+                        (l_lo.checked_sub(r_hi), l_hi.checked_sub(r_lo))
+                    {
+                        if d_lo >= min_signed && d_hi <= max_signed {
+                            lo = lo.max(d_lo);
+                            hi = hi.min(d_hi);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if let Some(OpKind::Cast {
+        kind: CastKind::IntToInt,
+        v: src,
+        from,
+        ..
     }) = cx.def_kind(p)
     {
-        if cx.table.int_info(*ty) == Some((true, from_bits)) {
-            for side in [*l, *r] {
-                if let Some(k) = const_signed(side).filter(|&k| k >= 0) {
-                    lo = Some(lo.map_or(0, |cur| cur.max(0)));
-                    hi = hi.min(k);
+        if let Some((true, src_bits)) = cx.table.int_info(*from) {
+            if src_bits <= from_bits && depth < MAX_EVAL_DEPTH {
+                if let Some((s_lo, s_hi)) =
+                    witness_signed_bounds_at(cx, block, *src, src_bits, depth + 1)
+                {
+                    lo = lo.max(s_lo);
+                    hi = hi.min(s_hi);
                 }
             }
         }
     }
-    let mut observe_cmp = |expected: bool, bop: BinaryOp, l: ValueId, r: ValueId, ty: TypeId| {
+
+    // 2. Dominating signed comparisons on `p`.
+    let other_signed = |at_blk: RBlockId, other: ValueId| -> Option<(i128, i128)> {
+        if let Some(c) = const_signed(other, from_bits) {
+            return Some((c, c));
+        }
+        if depth < MAX_EVAL_DEPTH && !same_ssa_value(cx, other, p, 0) {
+            return witness_signed_bounds_at(cx, at_blk, other, from_bits, depth + 1);
+        }
+        None
+    };
+    let observe_cmp = |at_blk: RBlockId,
+                       expected: bool,
+                       bop: BinaryOp,
+                       l: ValueId,
+                       r: ValueId,
+                       ty: TypeId,
+                       lo: &mut i128,
+                       hi: &mut i128| {
         if cx.table.int_info(ty) != Some((true, from_bits)) {
             return;
         }
         match (expected, bop) {
             (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if same_ssa_value(cx, l, p, 0) => {
-                if let Some(c) = const_signed(r) {
-                    lo = Some(lo.map_or(c, |cur| cur.max(c)));
+                if let Some((ol, _)) = other_signed(at_blk, r) {
+                    *lo = (*lo).max(ol);
                 }
             }
             (true, BinaryOp::Gt) | (false, BinaryOp::Le) if same_ssa_value(cx, l, p, 0) => {
-                if let Some(c) = const_signed(r).and_then(|c| c.checked_add(1)) {
-                    lo = Some(lo.map_or(c, |cur| cur.max(c)));
+                if let Some((ol, _)) = other_signed(at_blk, r) {
+                    if let Some(b) = ol.checked_add(1) {
+                        *lo = (*lo).max(b);
+                    }
                 }
             }
             (true, BinaryOp::Le) | (false, BinaryOp::Gt) if same_ssa_value(cx, r, p, 0) => {
-                if let Some(c) = const_signed(l) {
-                    lo = Some(lo.map_or(c, |cur| cur.max(c)));
+                if let Some((ol, _)) = other_signed(at_blk, l) {
+                    *lo = (*lo).max(ol);
                 }
             }
             (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if same_ssa_value(cx, r, p, 0) => {
-                if let Some(c) = const_signed(l).and_then(|c| c.checked_add(1)) {
-                    lo = Some(lo.map_or(c, |cur| cur.max(c)));
+                if let Some((ol, _)) = other_signed(at_blk, l) {
+                    if let Some(b) = ol.checked_add(1) {
+                        *lo = (*lo).max(b);
+                    }
                 }
             }
             (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if same_ssa_value(cx, l, p, 0) => {
-                if let Some(c) = const_signed(r).and_then(|c| c.checked_sub(1)) {
-                    hi = hi.min(c);
+                if let Some((_, oh)) = other_signed(at_blk, r) {
+                    if let Some(b) = oh.checked_sub(1) {
+                        *hi = (*hi).min(b);
+                    }
                 }
             }
             (true, BinaryOp::Le) | (false, BinaryOp::Gt) if same_ssa_value(cx, l, p, 0) => {
-                if let Some(c) = const_signed(r) {
-                    hi = hi.min(c);
+                if let Some((_, oh)) = other_signed(at_blk, r) {
+                    *hi = (*hi).min(oh);
                 }
             }
             (true, BinaryOp::Gt) | (false, BinaryOp::Le) if same_ssa_value(cx, r, p, 0) => {
-                if let Some(c) = const_signed(l).and_then(|c| c.checked_sub(1)) {
-                    hi = hi.min(c);
+                if let Some((_, oh)) = other_signed(at_blk, l) {
+                    if let Some(b) = oh.checked_sub(1) {
+                        *hi = (*hi).min(b);
+                    }
                 }
             }
             (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if same_ssa_value(cx, r, p, 0) => {
-                if let Some(c) = const_signed(l) {
-                    hi = hi.min(c);
+                if let Some((_, oh)) = other_signed(at_blk, l) {
+                    *hi = (*hi).min(oh);
                 }
             }
             (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
-                let c = if same_ssa_value(cx, l, p, 0) {
-                    const_signed(r)
+                let ob = if same_ssa_value(cx, l, p, 0) {
+                    other_signed(at_blk, r)
                 } else if same_ssa_value(cx, r, p, 0) {
-                    const_signed(l)
+                    other_signed(at_blk, l)
                 } else {
                     None
                 };
-                if let Some(c) = c {
-                    lo = Some(lo.map_or(c, |cur| cur.max(c)));
-                    hi = hi.min(c);
+                if let Some((ol, oh)) = ob {
+                    *lo = (*lo).max(ol);
+                    *hi = (*hi).min(oh);
                 }
             }
             _ => {}
@@ -240,7 +790,7 @@ fn witness_signed_nonneg_upper_at(
         for op in cx.func.blocks[b].all_ops() {
             if let OpKind::Assert { cond, expected, .. } = &op.kind {
                 if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*cond)) {
-                    observe_cmp(*expected, *bop, *l, *r, *ty);
+                    observe_cmp(b, *expected, *bop, *l, *r, *ty, &mut lo, &mut hi);
                 }
             }
         }
@@ -251,7 +801,7 @@ fn witness_signed_nonneg_upper_at(
                     {
                         for pol in cx.established_polarities(b, *scrut) {
                             if let GuardPolarity::Bool(expected) = pol {
-                                observe_cmp(expected, *bop, *l, *r, *ty);
+                                observe_cmp(b, expected, *bop, *l, *r, *ty, &mut lo, &mut hi);
                             }
                         }
                     }
@@ -260,284 +810,971 @@ fn witness_signed_nonneg_upper_at(
         }
         cur = cx.cfg().doms.idom[b];
     }
-    if lo.is_some_and(|l| l >= 0) && hi >= 0 {
-        u128::try_from(hi).ok()
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn witness_signed_nonneg_bounds_at(
+    cx: &WitnessCheckCx<'_>,
+    block: RBlockId,
+    v: ValueId,
+    from_bits: u32,
+) -> Option<(u128, u128)> {
+    let (lo, hi) = witness_signed_bounds_at(cx, block, v, from_bits, 0)?;
+    if lo >= 0 && lo <= hi {
+        Some((u128::try_from(lo).ok()?, u128::try_from(hi).ok()?))
     } else {
         None
     }
 }
 
-/// Conservative lower-bound check for non-underflowing unsigned subtraction in `witness_upper_bound_at`
-/// (dominating `>= k` / `> k` / `== k` / `!= 0` guards and non-wrapping upward loop induction params).
-fn witness_lower_bound_at(
-    cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    block: RBlockId,
-    v: ValueId,
-    depth: u8,
-) -> Option<u128> {
-    let p = cx.peel(v);
-    if let Some(c) = cx.const_unsigned(p) {
-        return Some(c);
+fn witness_vec_has_dominating_push(eval: EvalCx<'_>, len_val: ValueId) -> bool {
+    let cx = eval.cx;
+    let Some(read_loc) = len_snapshot_site(cx, len_val) else {
+        return false;
+    };
+    let Some(target_root) = vec_container_root(cx, len_val) else {
+        return false;
+    };
+    let (target_vec_ty, target_elem_def, is_plain_slice) = witness_vec_len_meta(cx, len_val);
+    let check = VecLenCheck {
+        allow_monotone_push: true,
+        target_root: Some(&target_root),
+        target_vec_ty,
+        target_elem_def,
+        is_plain_slice,
+    };
+    let mut cur = Some(read_loc.block);
+    while let Some(b) = cur {
+        let limit = if b == read_loc.block {
+            read_loc.index
+        } else {
+            usize::MAX
+        };
+        for (oi, op) in cx.func.blocks[b].all_ops().enumerate() {
+            if oi >= limit {
+                break;
+            }
+            if let OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::VecPush
+                        | StandardOperation::VecPushMut
+                        | StandardOperation::NativeVecPush
+                        | StandardOperation::NativeVecPushMut,
+                    ),
+                args,
+                ..
+            } = &op.kind
+            {
+                if let Some(&a0) = args.first() {
+                    if let Some(push_root) = vec_container_root_of_ref(cx, a0) {
+                        if same_vec_container_root(cx, &push_root, &target_root)
+                            && cx.memory_preserved_between(
+                                OpLoc {
+                                    block: b,
+                                    index: oi,
+                                },
+                                read_loc,
+                                MemoryCheckMode::VecOrSliceLen(check),
+                                eval.arena_facts,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        cur = cx.cfg().doms.idom[b];
     }
-    let bits = cx.unsigned_bits(p)?;
+    false
+}
+
+fn eval_return_vec_len_bounds(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    args: &[ValueId],
+    ret_len: &ReturnVecLen,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let max = width_max(bits);
+    if depth >= MAX_EVAL_DEPTH {
+        return (0, max);
+    }
+    match ret_len {
+        ReturnVecLen::Const(c) => {
+            let v = (*c).min(max);
+            (v, v)
+        }
+        ReturnVecLen::Param(pi) => args
+            .get(*pi)
+            .and_then(|&a| witness_bounds_at_depth(eval, block, a, depth + 1))
+            .map_or((0, max), |(lo, hi)| (lo.min(max), hi.min(max))),
+        ReturnVecLen::ParamSliceLen(pi) => args.get(*pi).map_or((0, max), |&s| {
+            witness_slice_len_bounds_at(eval, block, s, bits, depth + 1)
+        }),
+        ReturnVecLen::OneShlParam { bits: sb, .. } => {
+            let hi = if *sb >= 2 && *sb <= bits {
+                1u128 << (*sb - 1)
+            } else {
+                max
+            };
+            (1.min(hi), hi)
+        }
+        ReturnVecLen::CondBoolParam {
+            cond_param,
+            when_true,
+            when_false,
+        } => {
+            if let Some(&cond) = args.get(*cond_param) {
+                if let Some(OpKind::Const(ConstTree::Scalar { bits: cb, .. })) =
+                    eval.cx.def_kind(eval.cx.peel(cond))
+                {
+                    let branch = if *cb != 0 { when_true } else { when_false };
+                    return eval_return_vec_len_bounds(eval, block, args, branch, bits, depth + 1);
+                }
+            }
+            let t = eval_return_vec_len_bounds(eval, block, args, when_true, bits, depth + 1);
+            let f = eval_return_vec_len_bounds(eval, block, args, when_false, bits, depth + 1);
+            (t.0.min(f.0), t.1.max(f.1))
+        }
+    }
+}
+
+fn bounds_from_vec_origin(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    origin: WitnessVecLen,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let max = width_max(bits);
+    match origin {
+        WitnessVecLen::Const(c) => {
+            let v = c.min(max);
+            (v, v)
+        }
+        WitnessVecLen::Dynamic(n) => {
+            if depth < MAX_EVAL_DEPTH {
+                witness_bounds_at_depth(eval, block, n, depth + 1)
+                    .map_or((0, max), |(lo, hi)| (lo.min(max), hi.min(max)))
+            } else {
+                (0, max)
+            }
+        }
+        WitnessVecLen::SliceOf(s) => {
+            if depth < MAX_EVAL_DEPTH {
+                witness_slice_len_bounds_at(eval, block, s, bits, depth + 1)
+            } else {
+                (0, max)
+            }
+        }
+        WitnessVecLen::OneShl { bits: sb, .. } => {
+            let hi = if sb >= 2 && sb <= bits {
+                1u128 << (sb - 1)
+            } else {
+                max
+            };
+            (1.min(hi), hi)
+        }
+    }
+}
+
+fn witness_vec_len_bounds_at(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    len_val: ValueId,
+    vec_ty: Option<TypeId>,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let cx = eval.cx;
     let max = width_max(bits);
     let mut lo = 0u128;
+    let mut hi = vec_ty
+        .and_then(|vt| witness_vec_len_max(cx, vt, bits))
+        .unwrap_or(max);
 
-    let mut observe_cmp = |expected: bool, bop: BinaryOp, l: ValueId, r: ValueId, ty: TypeId| {
-        if !matches!(cx.table.int_info(ty), Some((false, _))) {
-            return;
-        }
-        let bound = match (expected, bop) {
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if same_ssa_value(cx, l, p, 0) => {
-                cx.const_unsigned(r)
-            }
-            (true, BinaryOp::Gt) | (false, BinaryOp::Le) if same_ssa_value(cx, l, p, 0) => {
-                cx.const_unsigned(r).and_then(|c| c.checked_add(1))
-            }
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if same_ssa_value(cx, r, p, 0) => {
-                cx.const_unsigned(l)
-            }
-            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if same_ssa_value(cx, r, p, 0) => {
-                cx.const_unsigned(l).and_then(|c| c.checked_add(1))
-            }
-            (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
-                if same_ssa_value(cx, l, p, 0) {
-                    cx.const_unsigned(r)
-                } else if same_ssa_value(cx, r, p, 0) {
-                    cx.const_unsigned(l)
-                } else {
-                    None
+    if let Some(origin_lo) = resolve_container_len_origin(cx, eval.arena_facts, len_val, true) {
+        let (olo, _) = bounds_from_vec_origin(eval, block, origin_lo, bits, depth);
+        lo = lo.max(olo);
+    }
+    if let Some(origin_eq) = resolve_container_len_origin(cx, eval.arena_facts, len_val, false) {
+        let (olo, ohi) = bounds_from_vec_origin(eval, block, origin_eq, bits, depth);
+        lo = lo.max(olo);
+        hi = hi.min(ohi);
+    } else if let Some(af) = eval.arena_facts {
+        // Handle `ReturnVecLen::CondBoolParam` when the condition isn't constant.
+        if let Some(root) = vec_container_root(cx, len_val) {
+            let call_and_loc: Option<(ValueId, OpLoc)> = match (root.base, root.steps.as_slice()) {
+                (super::value_equiv::VecContainerBase::Value(v), []) => {
+                    def_op_loc(cx, cx.peel(v)).map(|loc| (cx.peel(v), loc))
                 }
-            }
-            (true, BinaryOp::Ne) | (false, BinaryOp::Eq) => {
-                let zero = (same_ssa_value(cx, l, p, 0) && cx.const_unsigned(r) == Some(0))
-                    || (same_ssa_value(cx, r, p, 0) && cx.const_unsigned(l) == Some(0));
-                zero.then_some(1)
-            }
-            _ => None,
-        };
-        if let Some(b) = bound {
-            lo = lo.max(b.min(max));
-        }
-    };
-
-    let mut cur = Some(block);
-    while let Some(b) = cur {
-        for op in cx.func.blocks[b].all_ops() {
-            if let OpKind::Assert { cond, expected, .. } = &op.kind {
-                if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*cond)) {
-                    observe_cmp(*expected, *bop, *l, *r, *ty);
+                (super::value_equiv::VecContainerBase::Cell(cid), []) => {
+                    let mut unique = None;
+                    let mut multi = false;
+                    for (bid, blk) in cx.func.blocks.iter_enumerated() {
+                        for (oi, op) in blk.all_ops().enumerate() {
+                            if let OpKind::CellStore { cell, v } = &op.kind {
+                                if *cell == cid {
+                                    if unique.is_some() {
+                                        multi = true;
+                                        break;
+                                    }
+                                    unique = Some((
+                                        cx.peel(*v),
+                                        OpLoc {
+                                            block: bid,
+                                            index: oi,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        if multi {
+                            break;
+                        }
+                    }
+                    if multi {
+                        None
+                    } else {
+                        unique
+                    }
                 }
-            }
-        }
-        if b.0 != 0 {
-            if let [pred] = cx.cfg().preds[b].as_slice() {
-                if let RTerm::Switch { scrut, .. } = &cx.func.blocks[*pred].term {
-                    if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*scrut))
-                    {
-                        for pol in cx.established_polarities(b, *scrut) {
-                            if let GuardPolarity::Bool(expected) = pol {
-                                observe_cmp(expected, *bop, *l, *r, *ty);
+                _ => None,
+            };
+            if let Some((call_val, init_loc)) = call_and_loc {
+                if let Some(OpKind::Call {
+                    callee: RCallee::Direct { item, .. },
+                    semantic: CallSemantic::Ordinary,
+                    args,
+                    ..
+                }) = cx.def_kind(call_val)
+                {
+                    if let Some(ret_len) = af.return_vec_len.get(item) {
+                        if let Some(read_loc) = len_snapshot_site(cx, len_val) {
+                            let (tv, te, ps) = witness_vec_len_meta(cx, len_val);
+                            let check_lo = VecLenCheck {
+                                allow_monotone_push: true,
+                                target_root: Some(&root),
+                                target_vec_ty: tv,
+                                target_elem_def: te,
+                                is_plain_slice: ps,
+                            };
+                            if cx.memory_preserved_between(
+                                init_loc,
+                                read_loc,
+                                MemoryCheckMode::VecOrSliceLen(check_lo),
+                                eval.arena_facts,
+                            ) {
+                                let (rlo, rhi) = eval_return_vec_len_bounds(
+                                    eval, block, args, ret_len, bits, depth,
+                                );
+                                lo = lo.max(rlo);
+                                let check_eq = VecLenCheck {
+                                    allow_monotone_push: false,
+                                    ..check_lo
+                                };
+                                if cx.memory_preserved_between(
+                                    init_loc,
+                                    read_loc,
+                                    MemoryCheckMode::VecOrSliceLen(check_eq),
+                                    eval.arena_facts,
+                                ) {
+                                    hi = hi.min(rhi);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        cur = cx.cfg().doms.idom[b];
     }
 
-    // Inductive upward non-wrapping loop parameter: every entry edge passes a constant >= min_init,
-    // and every backedge passes `p + step` where `p_hi <= max - step` at the backedge block.
-    if depth < 3 {
-        if let Some((header, pos)) = cx.def_use().param_site(p).filter(|(h, _)| h.0 != 0) {
-            if cx.cfg().doms.dominates(header, block) {
-                let mut entry_min: Option<u128> = None;
-                let mut saw_back = false;
-                let mut ok = true;
-                for &pred in &cx.cfg().preds[header] {
-                    let is_back = cx.cfg().doms.dominates(header, pred);
-                    for (target, args) in cx.func.blocks[pred].term.edges() {
-                        if target != header {
-                            continue;
+    if lo == 0 && witness_vec_has_dominating_push(eval, len_val) {
+        lo = 1;
+    }
+    if lo == 0 {
+        if let Some(af) = eval.arena_facts {
+            if !af.nonempty_adt_slice_fields.is_empty()
+                && adt_slice_field_of_len(
+                    cx.func,
+                    cx.table,
+                    cx.interns,
+                    &|v| cx.def_kind(v),
+                    len_val,
+                )
+                .is_some_and(|key| af.nonempty_adt_slice_fields.contains(&key))
+            {
+                lo = 1;
+            }
+        }
+    }
+    (lo.min(hi), hi)
+}
+
+fn array_pointer_length(cx: &WitnessCheckCx<'_>, ty: TypeId) -> Option<u64> {
+    let pointee = cx.table.pointee(ty)?;
+    match &cx.table.get(cx.table.peeled(pointee))?.kind {
+        TypeKind::Array { length, .. } => Some(*length),
+        _ => None,
+    }
+}
+
+fn slice_explicit_len_val(
+    cx: &WitnessCheckCx<'_>,
+    cur: ValueId,
+    cur_ty: TypeId,
+) -> Option<ValueId> {
+    match cx.def_kind(cur) {
+        Some(OpKind::SliceView { len, .. }) if range::is_slice_pointer(cx.table, cur_ty) => {
+            Some(*len)
+        }
+        Some(OpKind::Aggregate { ty, fields, .. })
+            if fields.len() == 2 && range::is_slice_pointer(cx.table, *ty) =>
+        {
+            Some(fields[1])
+        }
+        Some(OpKind::Intrinsic { name, args, .. })
+            if args.len() == 2
+                && range::is_slice_pointer(cx.table, cur_ty)
+                && cx
+                    .interns
+                    .is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
+        {
+            Some(args[1])
+        }
+        Some(OpKind::Call {
+            callee:
+                RCallee::Runtime {
+                    member,
+                    sysroot: true,
+                },
+            semantic: CallSemantic::RawParts,
+            args,
+            ..
+        }) if args.len() == 2
+            && range::is_slice_pointer(cx.table, cur_ty)
+            && cx
+                .interns
+                .is_none_or(|i| i.str(*member) == Some("slice_from_parts")) =>
+        {
+            Some(args[1])
+        }
+        _ => None,
+    }
+}
+
+fn slice_param_len_bounds(
+    eval: EvalCx<'_>,
+    cur: ValueId,
+    bits: u32,
+    depth: u8,
+) -> Option<(u128, u128)> {
+    let cx = eval.cx;
+    let (pblk, pos) = cx.def_use().param_site(cur).filter(|(b, _)| b.0 != 0)?;
+    let mut joined: Option<(u128, u128)> = None;
+    for &pred in &cx.cfg().preds[pblk] {
+        if !cx.cfg().doms.is_reachable(pred) {
+            continue;
+        }
+        for (target, args) in cx.func.blocks[pred].term.edges() {
+            if target != pblk {
+                continue;
+            }
+            let &arg = args.get(pos)?;
+            let arg_p = cx.peel(arg);
+            if arg_p == cur {
+                continue;
+            }
+            let ab = witness_slice_len_bounds_at(eval, pred, arg_p, bits, depth + 1);
+            joined = Some(match joined {
+                None => ab,
+                Some((lo, hi)) => (lo.min(ab.0), hi.max(ab.1)),
+            });
+        }
+    }
+    joined
+}
+
+fn witness_slice_len_bounds_at(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    slice: ValueId,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let mut cur = cx.peel(slice);
+    let mut trim = 0u128;
+    let sub_trim = |(lo, hi): (u128, u128), t: u128| {
+        (lo.saturating_sub(t).min(max), hi.saturating_sub(t).min(max))
+    };
+
+    for _ in 0..8 {
+        let Some(cur_ty) = cx.func.values.get(cur).map(|d| d.ty) else {
+            break;
+        };
+        let meta_hi = witness_slice_metadata_max(cx, cur, bits).unwrap_or(max);
+        if let Some(len_v) = slice_explicit_len_val(cx, cur, cur_ty) {
+            let b = if depth < MAX_EVAL_DEPTH {
+                witness_bounds_at_depth(eval, block, len_v, depth + 1).unwrap_or((0, meta_hi))
+            } else {
+                (0, meta_hi)
+            };
+            let (lo, hi) = sub_trim(b, trim);
+            return (lo.min(meta_hi), hi.min(meta_hi));
+        }
+        match cx.def_kind(cur) {
+            Some(OpKind::Const(ConstTree::StaticSlice { length, .. })) => {
+                let v = u128::from(*length).saturating_sub(trim).min(max);
+                return (v, v);
+            }
+            Some(OpKind::Const(ConstTree::Slice(items))) => {
+                let v = (items.len() as u128).saturating_sub(trim).min(max);
+                return (v, v);
+            }
+            Some(OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Static(stat),
+                offset: 0,
+            })) => {
+                if let Some(&len) = eval
+                    .arena_facts
+                    .and_then(|af| af.static_array_lens.get(&stat.definition))
+                {
+                    let v = len.saturating_sub(trim).min(max);
+                    return (v, v);
+                }
+                break;
+            }
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 1
+                    && cx.interns.is_some_and(|i| {
+                        matches!(i.str(*name), Some("transmute" | "transmute_unchecked"))
+                    })
+                    && range::same_slice_or_str_pointer(
+                        cx.table,
+                        cur_ty,
+                        cx.func.values[args[0]].ty,
+                    ) =>
+            {
+                cur = cx.peel(args[0]);
+            }
+            Some(OpKind::Call {
+                callee:
+                    RCallee::Runtime {
+                        member,
+                        sysroot: true,
+                    },
+                semantic: CallSemantic::Ordinary | CallSemantic::RawParts,
+                args,
+                ..
+            }) if args.len() == 1
+                && range::same_slice_or_str_pointer(
+                    cx.table,
+                    cur_ty,
+                    cx.func.values[args[0]].ty,
+                )
+                && cx
+                    .interns
+                    .is_none_or(|i| i.str(*member) == Some("byte_slice_ref")) =>
+            {
+                cur = cx.peel(args[0]);
+            }
+            Some(OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::VecAsSlice
+                        | StandardOperation::NativeVecAsSlice
+                        | StandardOperation::VecAsMutSlice
+                        | StandardOperation::NativeVecAsMutSlice,
+                    ),
+                args,
+                ..
+            }) if !args.is_empty() => {
+                let vec_ty = cx
+                    .table
+                    .pointee(cx.func.values[args[0]].ty)
+                    .unwrap_or(cx.func.values[args[0]].ty);
+                let vb =
+                    witness_vec_as_slice_bounds(eval, block, cur, args[0], vec_ty, bits, depth);
+                let (lo, hi) = sub_trim(vb, trim);
+                return (lo.min(meta_hi), hi.min(meta_hi));
+            }
+            Some(
+                OpKind::BorrowView {
+                    root: Root::Value(source),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(source),
+                    path,
+                    ..
+                },
+            ) => match path.as_slice() {
+                [Proj::Deref] => cur = cx.peel(*source),
+                [Proj::Deref, Proj::Subslice {
+                    from,
+                    to,
+                    from_end: false,
+                }] => {
+                    let v = u128::from(to.saturating_sub(*from))
+                        .saturating_sub(trim)
+                        .min(max);
+                    return (v, v);
+                }
+                [Proj::Deref, Proj::Subslice {
+                    from,
+                    to,
+                    from_end: true,
+                }] => {
+                    let Some(next) = trim.checked_add(u128::from(*from) + u128::from(*to)) else {
+                        return (0, max);
+                    };
+                    trim = next;
+                    cur = cx.peel(*source);
+                }
+                _ => break,
+            },
+            Some(OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: source,
+                from,
+                to,
+            }) if range::is_slice_pointer(cx.table, *to) => {
+                if let Some(arr_len) = array_pointer_length(cx, *from) {
+                    let v = u128::from(arr_len).saturating_sub(trim).min(max);
+                    return (v, v);
+                }
+                if range::same_slice_or_str_pointer(cx.table, *to, *from) {
+                    cur = cx.peel(*source);
+                    continue;
+                }
+                break;
+            }
+            Some(OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::Transmute,
+                v: source,
+                from,
+                to,
+            }) if range::same_slice_or_str_pointer(cx.table, *to, *from) => {
+                cur = cx.peel(*source);
+            }
+            Some(OpKind::Field {
+                base,
+                variant,
+                field,
+            }) if range::is_slice_pointer(cx.table, cur_ty) => {
+                let base_p = cx.peel(*base);
+                if let Some(OpKind::Aggregate {
+                    variant: agg_v,
+                    active_field: None,
+                    fields,
+                    ..
+                }) = cx.def_kind(base_p)
+                {
+                    if variant.unwrap_or(0) == *agg_v
+                        && !witness_aggregate_field_is_mutated(cx, base_p, *field)
+                    {
+                        if let Some(&fv) = fields.get(*field as usize) {
+                            if range::same_slice_or_str_pointer(
+                                cx.table,
+                                cur_ty,
+                                cx.func.values[fv].ty,
+                            ) {
+                                cur = cx.peel(fv);
+                                continue;
+                            }
                         }
-                        let Some(&arg) = args.get(pos) else {
-                            ok = false;
-                            break;
-                        };
-                        if is_back {
-                            saw_back = true;
-                            let step = witness_add_const_of_base(cx, arg, p);
-                            if let Some(k) = step.filter(|&k| k >= 1) {
-                                let nonwrap = max.checked_sub(k).is_some_and(|lim| {
-                                    witness_upper_bound_at_depth(
-                                        cx,
-                                        arena_facts,
-                                        pred,
-                                        p,
-                                        depth + 1,
-                                    )
-                                    .is_some_and(|hi| hi <= lim)
-                                });
-                                if !nonwrap {
-                                    ok = false;
-                                    break;
-                                }
-                            } else if !same_ssa_value(cx, arg, p, 0) {
-                                ok = false;
+                    }
+                }
+                break;
+            }
+            None if depth < 2 && range::is_slice_pointer(cx.table, cur_ty) => {
+                if let Some(j) = slice_param_len_bounds(eval, cur, bits, depth) {
+                    return sub_trim(j, trim);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    let hi = witness_slice_metadata_max(cx, cur, bits)
+        .unwrap_or(max)
+        .saturating_sub(trim);
+    let mut lo = 0u128;
+    if trim == 0 {
+        if let Some(af) = eval.arena_facts {
+            if !af.nonempty_adt_slice_fields.is_empty()
+                && adt_slice_field_of_slice(cx.func, cx.table, cx.interns, &|v| cx.def_kind(v), cur)
+                    .is_some_and(|key| af.nonempty_adt_slice_fields.contains(&key))
+            {
+                lo = 1.min(hi);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn witness_vec_as_slice_bounds(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    slice_call: ValueId,
+    vec_arg: ValueId,
+    vec_ty: TypeId,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let mut lo = 0u128;
+    let mut hi = witness_vec_len_max(cx, vec_ty, bits).unwrap_or(max);
+    let Some(read_loc) = def_op_loc(cx, slice_call) else {
+        return (lo, hi);
+    };
+    let Some(root) = vec_container_root(cx, vec_arg) else {
+        return (lo, hi);
+    };
+    let elem_def = global_vec_elem_ty(cx.table, vec_ty).and_then(|e| {
+        match &cx.table.get(cx.table.peeled(e))?.kind {
+            TypeKind::Adt { def, .. } => Some(*def),
+            _ => None,
+        }
+    });
+    let check_preserved = |init_loc: OpLoc, allow_monotone_push: bool| {
+        cx.memory_preserved_between(
+            init_loc,
+            read_loc,
+            MemoryCheckMode::VecOrSliceLen(VecLenCheck {
+                allow_monotone_push,
+                target_root: Some(&root),
+                target_vec_ty: Some(vec_ty),
+                target_elem_def: elem_def,
+                is_plain_slice: false,
+            }),
+            eval.arena_facts,
+        )
+    };
+
+    // Unboxed SSA Vec or unique dominating CellStore.
+    let init_info: Option<(ValueId, OpLoc)> = match (root.base, root.steps.as_slice()) {
+        (super::value_equiv::VecContainerBase::Value(v), []) => {
+            def_op_loc(cx, cx.peel(v)).map(|loc| (cx.peel(v), loc))
+        }
+        (super::value_equiv::VecContainerBase::Cell(cid), []) => {
+            let mut unique = None;
+            let mut multi = false;
+            for (bid, blk) in cx.func.blocks.iter_enumerated() {
+                for (oi, op) in blk.all_ops().enumerate() {
+                    if let OpKind::CellStore { cell, v } = &op.kind {
+                        if *cell == cid {
+                            if unique.is_some() {
+                                multi = true;
                                 break;
                             }
-                        } else if let Some(c) = cx.const_unsigned(arg) {
-                            entry_min = Some(entry_min.map_or(c, |m| m.min(c)));
-                        } else {
-                            ok = false;
-                            break;
+                            unique = Some((
+                                cx.peel(*v),
+                                OpLoc {
+                                    block: bid,
+                                    index: oi,
+                                },
+                            ));
                         }
                     }
-                    if !ok {
-                        break;
-                    }
                 }
-                if ok && saw_back {
-                    if let Some(m) = entry_min {
-                        lo = lo.max(m);
+                if multi {
+                    break;
+                }
+            }
+            if multi {
+                None
+            } else {
+                unique
+            }
+        }
+        _ => None,
+    };
+
+    if let Some((ctor_v, init_loc)) = init_info {
+        if let Some(origin) = super::value_equiv::witness_vec_ctor_len(cx, eval.arena_facts, ctor_v)
+        {
+            if check_preserved(init_loc, true) {
+                let (olo, ohi) = bounds_from_vec_origin(eval, block, origin, bits, depth);
+                lo = lo.max(olo);
+                if check_preserved(init_loc, false) {
+                    hi = hi.min(ohi);
+                }
+            }
+        } else if let (
+            Some(af),
+            Some(OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                semantic: CallSemantic::Ordinary,
+                args,
+                ..
+            }),
+        ) = (eval.arena_facts, cx.def_kind(ctor_v))
+        {
+            if let Some(ret_len) = af.return_vec_len.get(item) {
+                if check_preserved(init_loc, true) {
+                    let (rlo, rhi) =
+                        eval_return_vec_len_bounds(eval, block, args, ret_len, bits, depth);
+                    lo = lo.max(rlo);
+                    if check_preserved(init_loc, false) {
+                        hi = hi.min(rhi);
                     }
                 }
             }
         }
     }
-    Some(lo)
-}
 
-fn witness_add_const_of_base(cx: &WitnessCheckCx<'_>, val: ValueId, base: ValueId) -> Option<u128> {
-    let p = cx.peel(val);
-    let (l, r, ty) = match cx.def_kind(p)? {
-        OpKind::Binary {
-            op: BinaryOp::Add | BinaryOp::AddUnchecked,
-            l,
-            r,
-            ty,
-        } => (*l, *r, *ty),
-        OpKind::Field {
-            base: fbase,
-            variant: None,
-            field: 0,
-        } => match cx.def_kind(cx.peel(*fbase))? {
-            OpKind::Binary {
-                op: BinaryOp::AddWithOverflow,
-                l,
-                r,
-                ty,
-            } => (*l, *r, *ty),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    if !matches!(cx.table.int_info(ty), Some((false, _))) {
-        return None;
+    // Dominating `VecPush` on the same container with no intervening shrinking mutation.
+    if lo == 0 {
+        let mut cur = Some(read_loc.block);
+        'dom: while let Some(b) = cur {
+            let limit = if b == read_loc.block {
+                read_loc.index
+            } else {
+                usize::MAX
+            };
+            for (oi, op) in cx.func.blocks[b].all_ops().enumerate() {
+                if oi >= limit {
+                    break;
+                }
+                if let OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::VecPush
+                            | StandardOperation::VecPushMut
+                            | StandardOperation::NativeVecPush
+                            | StandardOperation::NativeVecPushMut,
+                        ),
+                    args,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(&a0) = args.first() {
+                        if let Some(pr) = vec_container_root_of_ref(cx, a0) {
+                            if same_vec_container_root(cx, &pr, &root)
+                                && check_preserved(
+                                    OpLoc {
+                                        block: b,
+                                        index: oi,
+                                    },
+                                    true,
+                                )
+                            {
+                                lo = 1;
+                                break 'dom;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = cx.cfg().doms.idom[b];
+        }
     }
-    if same_ssa_value(cx, l, base, 0) {
-        cx.const_unsigned(r)
-    } else if same_ssa_value(cx, r, base, 0) {
-        cx.const_unsigned(l)
-    } else {
-        None
-    }
+    (lo.min(hi), hi)
 }
 
-/// Conservative upper-bound check used for interval-bridged `Dominating`, `AddSubMonotone`, and
-/// `HashCapacityCheckElided` witnesses.
-pub(super) fn witness_upper_bound_at(
-    cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
+fn bounds_from_field_op(
+    eval: EvalCx<'_>,
     block: RBlockId,
-    v: ValueId,
-) -> Option<u128> {
-    witness_upper_bound_at_depth(cx, arena_facts, block, v, 0)
-}
-
-fn witness_upper_bound_at_depth(
-    cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    block: RBlockId,
-    v: ValueId,
+    p: ValueId,
+    (base, variant, field): (ValueId, Option<u32>, u32),
+    bits: u32,
     depth: u8,
-) -> Option<u128> {
-    let p = cx.peel(v);
-    if let Some(c) = cx.const_unsigned(p) {
-        return Some(c);
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let mut out = (0u128, max);
+    let recurse = |val: ValueId| -> Option<(u128, u128)> {
+        if depth >= MAX_EVAL_DEPTH {
+            cx.const_unsigned(val).map(|c| (c, c))
+        } else {
+            witness_bounds_at_depth(eval, block, val, depth + 1)
+        }
+    };
+    let base_p = cx.peel(base);
+    let base_ty = cx.func.values[base].ty;
+    let is_transparent_int_field = variant.is_none()
+        && cx
+            .table
+            .transparent_field(base_ty)
+            .is_some_and(|tf| tf.field.0 == field)
+        && cx.unsigned_bits(base) == Some(bits);
+    if is_transparent_int_field && is_unsigned_nonzero_ty(cx, base_ty) {
+        out = intersect_bounds(out, (1, max));
     }
-    let bits = cx.unsigned_bits(p)?;
-    let from_def = upper_bound_from_def(cx, arena_facts, block, p, bits, depth);
-    let from_doms = upper_bound_from_dominators(cx, arena_facts, block, p, depth);
-    Some(from_def.min(from_doms))
+    if variant.is_none()
+        && cx
+            .interns
+            .is_some_and(|i| is_vec_len_field(cx.table, i, base_ty, field))
+    {
+        out = intersect_bounds(
+            out,
+            witness_vec_len_bounds_at(eval, block, p, Some(base_ty), bits, depth),
+        );
+    }
+    if let Some(niche) = niche_field_valid_range(cx, base_ty, variant, field, bits) {
+        out = intersect_bounds(out, niche);
+    }
+    match cx.def_kind(base_p) {
+        Some(OpKind::Aggregate {
+            variant: agg_v,
+            fields,
+            ..
+        }) if variant.unwrap_or(0) == *agg_v
+            && !witness_aggregate_field_is_mutated(cx, base_p, field) =>
+        {
+            if let Some(&fv) = fields.get(field as usize) {
+                if let Some(fb) = recurse(fv) {
+                    out = intersect_bounds(out, fb);
+                }
+            }
+        }
+        Some(OpKind::Const(tree)) if !witness_aggregate_field_is_mutated(cx, base_p, field) => {
+            let items = match (tree, variant) {
+                (ConstTree::Aggregate(items), None) => Some(items.as_slice()),
+                (
+                    ConstTree::Variant {
+                        variant: cv,
+                        fields,
+                    },
+                    Some(v),
+                ) if cv.0 == v => Some(fields.as_slice()),
+                (
+                    ConstTree::Variant {
+                        variant: cv,
+                        fields,
+                    },
+                    None,
+                ) if cv.0 == 0 => Some(fields.as_slice()),
+                _ => None,
+            };
+            if let Some(ConstTree::Scalar { bits: raw, width }) =
+                items.and_then(|it| it.get(field as usize))
+            {
+                let v = mask(*raw, width.bytes()).min(max);
+                out = intersect_bounds(out, (v, v));
+            }
+        }
+        _ => {
+            if is_transparent_int_field {
+                if let Some(bb) = recurse(base) {
+                    out = intersect_bounds(out, bb);
+                }
+            }
+        }
+    }
+    out
 }
 
-fn upper_bound_from_def(
-    cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
+fn bounds_from_deref_op(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    p: ValueId,
+    ptr: ValueId,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let mut out = (0u128, max);
+    if let Some(lut) = witness_const_lut_bounds(eval, ptr, max) {
+        out = intersect_bounds(out, lut);
+    }
+    if let Some(OpKind::BorrowView { root, path, .. }) = cx.def_kind(cx.peel(ptr)) {
+        if let Some(niche) = niche_deref_valid_range(cx, *root, path, bits) {
+            out = intersect_bounds(out, niche);
+        }
+        if let Some(i) = cx.interns {
+            if let Some((
+                Proj::Field {
+                    field: len_field, ..
+                },
+                prefix,
+            )) = path.split_last()
+            {
+                let mut cur_ty = match *root {
+                    Root::Cell(c) => cx.func.cells.get(c).map(|d| d.ty),
+                    Root::Value(v) => cx.func.values.get(v).map(|d| d.ty),
+                };
+                for step in prefix {
+                    cur_ty = match (cur_ty, step) {
+                        (Some(t), Proj::Deref) => cx.table.pointee(t),
+                        (Some(_), Proj::Field { ty, .. }) => Some(*ty),
+                        _ => None,
+                    };
+                }
+                if let Some(vty) = cur_ty.filter(|&t| {
+                    is_direct_global_vec_ty(cx.table, t)
+                        && is_vec_len_field(cx.table, i, t, *len_field)
+                }) {
+                    out = intersect_bounds(
+                        out,
+                        witness_vec_len_bounds_at(eval, block, p, Some(vty), bits, depth),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bounds_from_def(
+    eval: EvalCx<'_>,
     block: RBlockId,
     p: ValueId,
     bits: u32,
     depth: u8,
-) -> u128 {
+) -> (u128, u128) {
+    let cx = eval.cx;
     let max = width_max(bits);
-    let mut hi = max;
-    let recurse = |val: ValueId| -> Option<u128> {
-        if depth >= 4 {
-            cx.const_unsigned(val)
+    let mut out = (0u128, max);
+    let recurse = |val: ValueId| -> Option<(u128, u128)> {
+        if depth >= MAX_EVAL_DEPTH {
+            cx.const_unsigned(val).map(|c| (c, c))
         } else {
-            witness_upper_bound_at_depth(cx, arena_facts, block, val, depth + 1)
+            witness_bounds_at_depth(eval, block, val, depth + 1)
         }
     };
 
-    // Unwrap `Field(0)` of `*WithOverflow` into the underlying `(BinaryOp, l, r, ty)`.
-    let overflow_bin = if let Some(OpKind::Field {
+    // Unwrap `Field(0)` of `*WithOverflow`.
+    if let Some(OpKind::Field {
         base,
         variant: None,
         field: 0,
     }) = cx.def_kind(p)
     {
-        match cx.def_kind(cx.peel(*base)) {
-            Some(OpKind::Binary {
-                op:
-                    op @ (BinaryOp::AddWithOverflow
-                    | BinaryOp::SubWithOverflow
-                    | BinaryOp::MulWithOverflow),
-                l,
-                r,
-                ty,
-            }) => Some((*op, *l, *r, *ty)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    if let Some((op, l, r, ty)) = overflow_bin {
-        let mapped = match op {
-            BinaryOp::AddWithOverflow => Some(BinaryOp::Add),
-            BinaryOp::SubWithOverflow => Some(BinaryOp::Sub),
-            BinaryOp::MulWithOverflow => Some(BinaryOp::Mul),
-            _ => None,
-        };
-        if let Some(bin_op) = mapped {
-            if cx.table.int_info(ty) == Some((false, bits)) {
-                if let Some(bin_hi) = upper_bound_from_binary(
-                    cx,
-                    arena_facts,
-                    block,
-                    BinUpperOp {
-                        op: bin_op,
-                        l,
-                        r,
-                        ty,
-                        bits,
-                    },
-                    depth,
-                ) {
-                    hi = hi.min(bin_hi);
+        if let Some(OpKind::Binary { op, l, r, ty }) = cx.def_kind(cx.peel(*base)) {
+            let mapped = match op {
+                BinaryOp::AddWithOverflow => Some(BinaryOp::Add),
+                BinaryOp::SubWithOverflow => Some(BinaryOp::Sub),
+                BinaryOp::MulWithOverflow => Some(BinaryOp::Mul),
+                _ => None,
+            };
+            if let Some(bin_op) = mapped {
+                if cx.table.int_info(*ty) == Some((false, bits)) {
+                    if let Some(b) = bounds_from_binary(
+                        eval,
+                        block,
+                        BinEvalOp {
+                            op: bin_op,
+                            l: *l,
+                            r: *r,
+                            ty: *ty,
+                            bits,
+                        },
+                        depth,
+                    ) {
+                        out = intersect_bounds(out, b);
+                    }
+                    return out;
                 }
             }
         }
@@ -545,11 +1782,10 @@ fn upper_bound_from_def(
 
     match cx.def_kind(p) {
         Some(OpKind::Binary { op, l, r, ty }) => {
-            if let Some(bin_hi) = upper_bound_from_binary(
-                cx,
-                arena_facts,
+            if let Some(b) = bounds_from_binary(
+                eval,
                 block,
-                BinUpperOp {
+                BinEvalOp {
                     op: *op,
                     l: *l,
                     r: *r,
@@ -558,7 +1794,12 @@ fn upper_bound_from_def(
                 },
                 depth,
             ) {
-                hi = hi.min(bin_hi);
+                out = intersect_bounds(out, b);
+            }
+        }
+        Some(OpKind::Intrinsic { name, args, .. }) => {
+            if let Some(b) = bounds_from_intrinsic(eval, block, *name, args, bits, depth) {
+                out = intersect_bounds(out, b);
             }
         }
         Some(OpKind::Unary {
@@ -566,16 +1807,17 @@ fn upper_bound_from_def(
             v: slice,
             ..
         }) => {
-            if let Some(m) = witness_slice_metadata_max(cx, *slice, bits) {
-                hi = hi.min(m);
-            }
+            let sb = witness_slice_len_bounds_at(eval, block, *slice, bits, depth);
+            out = intersect_bounds(out, sb);
             if let Ok(len) = peel_witness_slice_source(cx, *slice) {
                 if !same_ssa_value(cx, len, p, 0) {
-                    if let Some(lh) = recurse(len) {
-                        hi = hi.min(lh);
+                    if let Some(lb) = recurse(len) {
+                        out = intersect_bounds(out, lb);
                     }
                 }
             }
+            let vb = witness_vec_len_bounds_at(eval, block, p, None, bits, depth);
+            out = intersect_bounds(out, vb);
         }
         Some(OpKind::Call { semantic, args, .. }) => match semantic {
             CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
@@ -583,16 +1825,40 @@ fn upper_bound_from_def(
                     .table
                     .pointee(cx.func.values[args[0]].ty)
                     .unwrap_or(cx.func.values[args[0]].ty);
-                if let Some(m) = witness_vec_len_max(cx, vec_ty, bits) {
-                    hi = hi.min(m);
-                }
+                out = intersect_bounds(
+                    out,
+                    witness_vec_len_bounds_at(eval, block, p, Some(vec_ty), bits, depth),
+                );
             }
             CallSemantic::Standard(
                 StandardOperation::StrLen
                 | StandardOperation::StringLen
                 | StandardOperation::NativeStrLen,
             ) if bits >= 2 => {
-                hi = hi.min(width_max(bits - 1));
+                out = intersect_bounds(out, (0, width_max(bits - 1)));
+                if let Some(af) = eval.arena_facts {
+                    if !af.nonempty_adt_slice_fields.is_empty()
+                        && adt_slice_field_of_len(
+                            cx.func,
+                            cx.table,
+                            cx.interns,
+                            &|v| cx.def_kind(v),
+                            p,
+                        )
+                        .is_some_and(|key| af.nonempty_adt_slice_fields.contains(&key))
+                    {
+                        out = intersect_bounds(out, (1, out.1));
+                    }
+                }
+            }
+            CallSemantic::Host(_)
+                if bits >= 32
+                    && cx.interns.is_some_and(|i| {
+                        classify_pure_js_string_op(cx.func, cx.table, i, semantic, args, Some(p))
+                            == Some(PureJsStringOp::Len)
+                    }) =>
+            {
+                out = intersect_bounds(out, (0, width_max(bits - 1)));
             }
             _ => {}
         },
@@ -600,93 +1866,124 @@ fn upper_bound_from_def(
             base,
             variant,
             field,
-        }) if overflow_bin.is_none() => {
-            let base_p = cx.peel(*base);
-            if variant.is_none()
-                && cx.interns.is_some_and(|i| {
-                    is_vec_len_field(cx.table, i, cx.func.values[*base].ty, *field)
-                })
-            {
-                if let Some(m) = witness_vec_len_max(cx, cx.func.values[*base].ty, bits) {
-                    hi = hi.min(m);
-                }
-            }
-            if let Some(OpKind::Aggregate {
-                variant: agg_v,
-                fields,
-                ..
-            }) = cx.def_kind(base_p)
-            {
-                if variant.unwrap_or(0) == *agg_v
-                    && !witness_aggregate_field_is_mutated(cx, base_p, *field)
-                {
-                    if let Some(&fv) = fields.get(*field as usize) {
-                        if let Some(fh) = recurse(fv) {
-                            hi = hi.min(fh);
-                        }
-                    }
-                }
-            }
-        }
-        Some(OpKind::Intrinsic { name, args, .. })
-            if args.len() == 2
-                && cx
-                    .interns
-                    .and_then(|i| i.str(*name))
-                    .is_some_and(|n| n == "integer_min")
-                && cx.unsigned_bits(args[0]) == Some(bits)
-                && cx.unsigned_bits(args[1]) == Some(bits) =>
-        {
-            if let Some(ah) = recurse(args[0]) {
-                hi = hi.min(ah);
-            }
-            if let Some(bh) = recurse(args[1]) {
-                hi = hi.min(bh);
-            }
+        }) => {
+            out = intersect_bounds(
+                out,
+                bounds_from_field_op(eval, block, p, (*base, *variant, *field), bits, depth),
+            );
         }
         Some(OpKind::Deref(ptr)) => {
-            if let Some(lut_hi) = witness_const_lut_upper_bound(cx, arena_facts, *ptr, max) {
-                hi = hi.min(lut_hi);
-            }
+            out = intersect_bounds(out, bounds_from_deref_op(eval, block, p, *ptr, bits, depth));
         }
         Some(OpKind::Cast {
-            kind: CastKind::IntToInt,
+            kind: kind @ (CastKind::IntToInt | CastKind::Transmute | CastKind::Subtype),
             v: src,
             from,
             ..
         }) => {
-            if matches!(
+            if matches!(kind, CastKind::Transmute | CastKind::Subtype) {
+                if cx.table.int_info(*from) == Some((false, bits)) {
+                    if let Some(sb) = recurse(*src) {
+                        out = intersect_bounds(out, sb);
+                    }
+                }
+            } else if matches!(
                 cx.table.get(cx.table.peeled(*from)).map(|d| &d.kind),
                 Some(TypeKind::Bool)
             ) {
-                hi = hi.min(1);
+                out = intersect_bounds(out, (0, 1u128.min(max)));
             } else if let Some((false, from_bits)) = cx.table.int_info(*from) {
-                hi = hi.min(width_max(from_bits));
-                if let Some(sh) = recurse(*src) {
-                    if sh <= max {
-                        hi = hi.min(sh);
+                out = intersect_bounds(out, (0, width_max(from_bits).min(max)));
+                if let Some((slo, shi)) = recurse(*src) {
+                    if shi <= max {
+                        out = intersect_bounds(out, (slo, shi));
                     }
                 }
             } else if let Some((true, from_bits)) = cx.table.int_info(*from) {
-                if let Some(sh) = witness_signed_nonneg_upper_at(cx, block, *src, from_bits) {
-                    if sh <= max {
-                        hi = hi.min(sh);
+                if let Some((slo, shi)) =
+                    witness_signed_nonneg_bounds_at(cx, block, *src, from_bits)
+                {
+                    if shi <= max {
+                        out = intersect_bounds(out, (slo, shi));
                     }
                 }
             }
         }
-        None if depth < 4 => {
-            if let Some(param_hi) = upper_bound_from_param(cx, arena_facts, p, bits, depth) {
-                hi = hi.min(param_hi);
+        None if depth < MAX_EVAL_DEPTH => {
+            if let Some(pb) = bounds_from_param(eval, block, p, bits, depth) {
+                out = intersect_bounds(out, pb);
             }
         }
         _ => {}
     }
-    hi
+    out
+}
+
+fn bounds_from_intrinsic(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    name: crate::jir::interns::StrId,
+    args: &[ValueId],
+    bits: u32,
+    depth: u8,
+) -> Option<(u128, u128)> {
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let iname = cx.interns.and_then(|i| i.str(name))?;
+    if matches!(
+        iname,
+        "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop"
+    ) {
+        return Some((0, 128u128.min(max)));
+    }
+    if args.len() != 2 || cx.unsigned_bits(args[0]) != Some(bits) {
+        return None;
+    }
+    let ty = cx.func.values[args[0]].ty;
+    let mapped_bin = match iname {
+        "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
+        "wrapping_sub" | "unchecked_sub" => Some(BinaryOp::Sub),
+        "wrapping_mul" | "unchecked_mul" => Some(BinaryOp::Mul),
+        "unchecked_div" | "exact_div" => Some(BinaryOp::Div),
+        "unchecked_rem" => Some(BinaryOp::Rem),
+        "unchecked_shl" => Some(BinaryOp::Shl),
+        "unchecked_shr" => Some(BinaryOp::Shr),
+        "disjoint_bitor" => Some(BinaryOp::BitOr),
+        _ => None,
+    };
+    if let Some(op) = mapped_bin {
+        return bounds_from_binary(
+            eval,
+            block,
+            BinEvalOp {
+                op,
+                l: args[0],
+                r: args[1],
+                ty,
+                bits,
+            },
+            depth,
+        );
+    }
+    if cx.unsigned_bits(args[1]) != Some(bits) || depth >= MAX_EVAL_DEPTH {
+        return None;
+    }
+    let (l_lo, l_hi) = witness_bounds_at_depth(eval, block, args[0], depth + 1)?;
+    let (r_lo, r_hi) = witness_bounds_at_depth(eval, block, args[1], depth + 1)?;
+    match iname {
+        "saturating_add" => Some((
+            l_lo.saturating_add(r_lo).min(max),
+            l_hi.saturating_add(r_hi).min(max),
+        )),
+        "saturating_sub" => Some((l_lo.saturating_sub(r_hi), l_hi.saturating_sub(r_lo))),
+        "integer_min" => Some((l_lo.min(r_lo), l_hi.min(r_hi))),
+        "integer_max" => Some((l_lo.max(r_lo), l_hi.max(r_hi))),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
-struct BinUpperOp {
+struct BinEvalOp {
     op: BinaryOp,
     l: ValueId,
     r: ValueId,
@@ -694,159 +1991,503 @@ struct BinUpperOp {
     bits: u32,
 }
 
-fn upper_bound_from_binary(
+fn peel_wrapping_unsigned_const(cx: &WitnessCheckCx<'_>, v: ValueId, bits: u32) -> (ValueId, u128) {
+    let max = width_max(bits);
+    let mut cur = cx.peel(v);
+    let mut off = 0u128;
+    for _ in 0..8 {
+        let bin = match cx.def_kind(cur) {
+            Some(OpKind::Binary {
+                op:
+                    op @ (BinaryOp::Add
+                    | BinaryOp::AddUnchecked
+                    | BinaryOp::Sub
+                    | BinaryOp::SubUnchecked),
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((false, bits)) => Some((*op, *l, *r)),
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            }) => match cx.def_kind(cx.peel(*base)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if cx.table.int_info(*ty) == Some((false, bits)) => {
+                    Some((BinaryOp::Add, *l, *r))
+                }
+                Some(OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if cx.table.int_info(*ty) == Some((false, bits)) => {
+                    Some((BinaryOp::Sub, *l, *r))
+                }
+                _ => None,
+            },
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 2 && cx.unsigned_bits(cur) == Some(bits) =>
+            {
+                match cx.interns.and_then(|i| i.str(*name)) {
+                    Some("wrapping_add" | "unchecked_add") => {
+                        Some((BinaryOp::Add, args[0], args[1]))
+                    }
+                    Some("wrapping_sub" | "unchecked_sub") => {
+                        Some((BinaryOp::Sub, args[0], args[1]))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match bin {
+            Some((BinaryOp::Add | BinaryOp::AddUnchecked, l, r)) => {
+                if let Some(c) = cx.const_unsigned(r) {
+                    off = off.wrapping_add(c) & max;
+                    cur = cx.peel(l);
+                    continue;
+                }
+                if let Some(c) = cx.const_unsigned(l) {
+                    off = off.wrapping_add(c) & max;
+                    cur = cx.peel(r);
+                    continue;
+                }
+            }
+            Some((BinaryOp::Sub | BinaryOp::SubUnchecked, l, r)) => {
+                if let Some(c) = cx.const_unsigned(r) {
+                    off = off.wrapping_sub(c) & max;
+                    cur = cx.peel(l);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    (cur, off)
+}
+
+fn extract_wrapping_add_operands(
     cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    block: RBlockId,
-    bin: BinUpperOp,
-    depth: u8,
-) -> Option<u128> {
-    let max = width_max(bin.bits);
-    let recurse = |val: ValueId| -> Option<u128> {
-        if depth >= 4 {
-            cx.const_unsigned(val)
-        } else {
-            witness_upper_bound_at_depth(cx, arena_facts, block, val, depth + 1)
-        }
-    };
-    let same_unsigned = cx.table.int_info(bin.ty) == Some((false, bin.bits));
-    match bin.op {
-        BinaryOp::BitAnd => match (recurse(bin.l), recurse(bin.r)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    v: ValueId,
+    bits: u32,
+) -> Option<(ValueId, ValueId)> {
+    let p = cx.peel(v);
+    match cx.def_kind(p) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Add | BinaryOp::AddUnchecked,
+            l,
+            r,
+            ty,
+        }) if cx.table.int_info(*ty) == Some((false, bits)) => Some((*l, *r)),
+        Some(OpKind::Field {
+            base,
+            variant: None,
+            field: 0,
+        }) => match cx.def_kind(cx.peel(*base)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((false, bits)) => Some((*l, *r)),
+            _ => None,
         },
-        BinaryOp::Rem => cx.const_unsigned(bin.r).filter(|&d| d > 0).map(|d| d - 1),
-        BinaryOp::Div => {
-            let lh = recurse(bin.l)?;
-            let d = cx.const_unsigned(bin.r).filter(|&d| d > 0)?;
-            Some(lh / d)
-        }
-        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-            let (false, b) = cx.table.int_info(bin.ty)? else {
-                return None;
-            };
-            let shift = cx.const_unsigned(bin.r)?;
-            if shift < u128::from(b) {
-                let l_hi = recurse(bin.l).unwrap_or_else(|| width_max(b));
-                Some(l_hi >> shift)
-            } else {
-                None
-            }
-        }
-        BinaryOp::Add | BinaryOp::AddUnchecked if same_unsigned => recurse(bin.l)?
-            .checked_add(recurse(bin.r)?)
-            .filter(|&s| s <= max),
-        BinaryOp::Mul | BinaryOp::MulUnchecked if same_unsigned => recurse(bin.l)?
-            .checked_mul(recurse(bin.r)?)
-            .filter(|&m| m <= max),
-        BinaryOp::Shl | BinaryOp::ShlUnchecked if same_unsigned => {
-            let lh = recurse(bin.l)?;
-            let shift = cx.const_unsigned(bin.r)?;
-            if shift < u128::from(bin.bits) {
-                lh.checked_mul(1u128 << shift).filter(|&m| m <= max)
-            } else {
-                None
-            }
-        }
-        BinaryOp::Sub | BinaryOp::SubUnchecked if same_unsigned => {
-            let lh = recurse(bin.l)?;
-            let k = cx.const_unsigned(bin.r)?;
-            witness_lower_bound_at(cx, arena_facts, block, bin.l, depth)
-                .filter(|&ll| ll >= k)
-                .map(|_| lh - k)
+        Some(OpKind::Intrinsic { name, args, .. })
+            if args.len() == 2
+                && cx.unsigned_bits(p) == Some(bits)
+                && cx
+                    .interns
+                    .and_then(|i| i.str(*name))
+                    .is_some_and(|n| matches!(n, "wrapping_add" | "unchecked_add")) =>
+        {
+            Some((args[0], args[1]))
         }
         _ => None,
     }
 }
 
-fn upper_bound_from_param(
-    cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    p: ValueId,
-    bits: u32,
-    depth: u8,
-) -> Option<u128> {
-    let (pblk, pos) = cx.def_use().param_site(p).filter(|(b, _)| b.0 != 0)?;
-    let preds = &cx.cfg().preds[pblk];
-    if preds.is_empty() {
-        return None;
+fn is_even_unsigned(cx: &WitnessCheckCx<'_>, v: ValueId, depth: u8) -> bool {
+    if depth >= 4 {
+        return false;
     }
-    if !preds.iter().any(|&pr| cx.cfg().doms.dominates(pblk, pr)) {
-        // Acyclic merge block parameter: upper bound is max of incoming edges.
-        let mut joined: Option<u128> = None;
-        for &pr in preds {
-            for (target, args) in cx.func.blocks[pr].term.edges() {
-                if target != pblk {
-                    continue;
-                }
-                let &arg = args.get(pos)?;
-                let ah = witness_upper_bound_at_depth(cx, arena_facts, pr, arg, depth + 1)?;
-                joined = Some(joined.map_or(ah, |m| m.max(ah)));
-            }
-        }
-        joined
-    } else {
-        witness_loop_param_upper_bound(
-            cx,
-            arena_facts,
-            LoopParamSlot {
-                block: pblk,
-                val: p,
-                pos,
-            },
-            bits,
-            depth,
-        )
+    let p = cx.peel(v);
+    if let Some(c) = cx.const_unsigned(p) {
+        return (c & 1) == 0;
+    }
+    match cx.def_kind(p) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Mul | BinaryOp::MulUnchecked,
+            l,
+            r,
+            ..
+        }) => is_even_unsigned(cx, *l, depth + 1) || is_even_unsigned(cx, *r, depth + 1),
+        Some(OpKind::Binary {
+            op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
+            r,
+            ty,
+            ..
+        }) => cx
+            .table
+            .int_info(*ty)
+            .and_then(|(signed, bits)| (!signed).then_some(bits))
+            .and_then(|bits| witness_const_shift_amount(cx, *r, bits))
+            .is_some_and(|s| s >= 1),
+        Some(OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l,
+            r,
+            ..
+        }) => is_even_unsigned(cx, *l, depth + 1) || is_even_unsigned(cx, *r, depth + 1),
+        Some(OpKind::Binary {
+            op: BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Sub | BinaryOp::SubUnchecked,
+            l,
+            r,
+            ..
+        }) => is_even_unsigned(cx, *l, depth + 1) && is_even_unsigned(cx, *r, depth + 1),
+        _ => false,
     }
 }
 
-fn upper_bound_from_dominators(
+fn dominating_proves_le(
     cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
+    block: RBlockId,
+    lo_val: ValueId,
+    hi_val: ValueId,
+) -> Option<bool> {
+    if same_ssa_value(cx, lo_val, hi_val, 0) {
+        return Some(false);
+    }
+    let mut best: Option<bool> = None;
+    let mut check_cmp = |expected: bool, bop: BinaryOp, l: ValueId, r: ValueId, ty: TypeId| {
+        if !matches!(cx.table.int_info(ty), Some((false, _))) {
+            return;
+        }
+        let strict = match (expected, bop) {
+            (true, BinaryOp::Lt) | (false, BinaryOp::Ge)
+                if same_ssa_value(cx, l, lo_val, 0) && same_ssa_value(cx, r, hi_val, 0) =>
+            {
+                Some(true)
+            }
+            (true, BinaryOp::Gt) | (false, BinaryOp::Le)
+                if same_ssa_value(cx, r, lo_val, 0) && same_ssa_value(cx, l, hi_val, 0) =>
+            {
+                Some(true)
+            }
+            (true, BinaryOp::Le) | (false, BinaryOp::Gt)
+                if same_ssa_value(cx, l, lo_val, 0) && same_ssa_value(cx, r, hi_val, 0) =>
+            {
+                Some(false)
+            }
+            (true, BinaryOp::Ge) | (false, BinaryOp::Lt)
+                if same_ssa_value(cx, r, lo_val, 0) && same_ssa_value(cx, l, hi_val, 0) =>
+            {
+                Some(false)
+            }
+            (true, BinaryOp::Eq) | (false, BinaryOp::Ne)
+                if (same_ssa_value(cx, l, lo_val, 0) && same_ssa_value(cx, r, hi_val, 0))
+                    || (same_ssa_value(cx, r, lo_val, 0) && same_ssa_value(cx, l, hi_val, 0)) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        };
+        if let Some(s) = strict {
+            best = Some(best.is_some_and(|prev| prev) || s);
+        }
+    };
+    let mut cur = Some(block);
+    while let Some(b) = cur {
+        for op in cx.func.blocks[b].all_ops() {
+            if let OpKind::Assert { cond, expected, .. } = &op.kind {
+                if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*cond)) {
+                    check_cmp(*expected, *bop, *l, *r, *ty);
+                }
+            }
+        }
+        if b.0 != 0 {
+            if let [pred] = cx.cfg().preds[b].as_slice() {
+                if let RTerm::Switch { scrut, .. } = &cx.func.blocks[*pred].term {
+                    if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*scrut))
+                    {
+                        for pol in cx.established_polarities(b, *scrut) {
+                            if let GuardPolarity::Bool(expected) = pol {
+                                check_cmp(expected, *bop, *l, *r, *ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = cx.cfg().doms.idom[b];
+    }
+    best
+}
+
+fn bounds_from_binary(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    bin: BinEvalOp,
+    depth: u8,
+) -> Option<(u128, u128)> {
+    let cx = eval.cx;
+    let max = width_max(bin.bits);
+    let recurse = |val: ValueId| -> Option<(u128, u128)> {
+        if depth >= MAX_EVAL_DEPTH {
+            cx.const_unsigned(val).map(|c| (c, c))
+        } else {
+            witness_bounds_at_depth(eval, block, val, depth + 1)
+        }
+    };
+    let same_unsigned = cx.table.int_info(bin.ty) == Some((false, bin.bits));
+    match bin.op {
+        BinaryOp::BitAnd if same_unsigned => {
+            let lb = recurse(bin.l).unwrap_or((0, max));
+            let rb = recurse(bin.r).unwrap_or((0, max));
+            let mut out = (0, lb.1.min(rb.1));
+            let lut = match (cx.const_unsigned(bin.l), cx.const_unsigned(bin.r)) {
+                (Some(m), None) => witness_const_lut_masked_bounds(eval, bin.r, m, max),
+                (None, Some(m)) => witness_const_lut_masked_bounds(eval, bin.l, m, max),
+                _ => None,
+            };
+            if let Some(lb_lut) = lut {
+                out = intersect_bounds(out, lb_lut);
+            }
+            Some(out)
+        }
+        BinaryOp::BitOr if same_unsigned => {
+            let (l_lo, l_hi) = recurse(bin.l)?;
+            let (r_lo, r_hi) = recurse(bin.r)?;
+            let lo = l_lo.max(r_lo);
+            let hi = next_pow2_mask(l_hi.max(r_hi)).min(max);
+            Some((lo.min(hi), hi))
+        }
+        BinaryOp::BitXor if same_unsigned => {
+            if same_ssa_value(cx, bin.l, bin.r, 0) {
+                return Some((0, 0));
+            }
+            let (l_lo, l_hi) = recurse(bin.l).unwrap_or((0, max));
+            let (r_lo, r_hi) = recurse(bin.r).unwrap_or((0, max));
+            if r_lo == 0 && r_hi == 0 {
+                return Some((l_lo, l_hi));
+            }
+            if l_lo == 0 && l_hi == 0 {
+                return Some((r_lo, r_hi));
+            }
+            let hi = next_pow2_mask(l_hi.max(r_hi)).min(max);
+            Some((0, hi))
+        }
+        BinaryOp::Rem if same_unsigned => {
+            let (_, l_hi) = recurse(bin.l).unwrap_or((0, max));
+            let (r_lo, r_hi) = recurse(bin.r)?;
+            if r_lo == 0 {
+                return None;
+            }
+            let mut hi = (r_hi - 1).min(l_hi);
+            if r_lo == r_hi && r_lo >= 2 && (r_lo & 1) == 0 && is_even_unsigned(cx, bin.l, 0) {
+                hi = hi.min(r_lo - 2);
+            }
+            Some((0, hi))
+        }
+        BinaryOp::Div if same_unsigned => {
+            let (l_lo, l_hi) = recurse(bin.l)?;
+            let (r_lo, r_hi) = recurse(bin.r)?;
+            if r_lo == 0 {
+                return None;
+            }
+            Some((l_lo / r_hi, l_hi / r_lo))
+        }
+        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+            let (false, b) = cx.table.int_info(bin.ty)? else {
+                return None;
+            };
+            let (l_lo, l_hi) = recurse(bin.l).unwrap_or((0, width_max(b)));
+            if let Some(shift) = witness_const_shift_amount(cx, bin.r, b) {
+                Some((l_lo >> shift, l_hi >> shift))
+            } else {
+                Some((0, l_hi))
+            }
+        }
+        BinaryOp::Shl | BinaryOp::ShlUnchecked if same_unsigned => {
+            if let Some(shift) = witness_const_shift_amount(cx, bin.r, bin.bits) {
+                if let Some((l_lo, l_hi)) = recurse(bin.l) {
+                    if l_hi <= (max >> shift) {
+                        return Some((l_lo << shift, l_hi << shift));
+                    }
+                }
+            }
+            if cx.const_unsigned(bin.l) == Some(1) && bin.bits >= 2 {
+                return Some((1, 1u128 << (bin.bits - 1)));
+            }
+            None
+        }
+        BinaryOp::Add | BinaryOp::AddUnchecked if same_unsigned => {
+            let (l_lo, l_hi) = recurse(bin.l)?;
+            let (r_lo, r_hi) = recurse(bin.r)?;
+            let hi = l_hi.checked_add(r_hi).filter(|&s| s <= max)?;
+            let lo = l_lo.saturating_add(r_lo).min(hi);
+            Some((lo, hi))
+        }
+        BinaryOp::Mul | BinaryOp::MulUnchecked if same_unsigned => {
+            if cx.const_unsigned(bin.l) == Some(0) || cx.const_unsigned(bin.r) == Some(0) {
+                return Some((0, 0));
+            }
+            let (l_lo, l_hi) = recurse(bin.l)?;
+            let (r_lo, r_hi) = recurse(bin.r)?;
+            let hi = l_hi.checked_mul(r_hi).filter(|&m| m <= max)?;
+            let lo = l_lo.saturating_mul(r_lo).min(hi);
+            Some((lo, hi))
+        }
+        BinaryOp::Sub | BinaryOp::SubUnchecked if same_unsigned => {
+            // Same-base wrapping cancellation in Z / 2^W Z: `(base + c1) - (base + c2)`.
+            let (wl_base, wl_off) = peel_wrapping_unsigned_const(cx, bin.l, bin.bits);
+            let (wr_base, wr_off) = peel_wrapping_unsigned_const(cx, bin.r, bin.bits);
+            if same_ssa_value(cx, wl_base, wr_base, 0) {
+                let diff = wl_off.wrapping_sub(wr_off) & max;
+                return Some((diff, diff));
+            }
+            // `(r + x) - r` -> bounds(x).
+            if let Some((al, ar)) = extract_wrapping_add_operands(cx, bin.l, bin.bits) {
+                if same_ssa_value(cx, al, bin.r, 0) {
+                    if let Some(xb) = recurse(ar) {
+                        return Some(xb);
+                    }
+                }
+                if same_ssa_value(cx, ar, bin.r, 0) {
+                    if let Some(xb) = recurse(al) {
+                        return Some(xb);
+                    }
+                }
+            }
+            let (l_lo, l_hi) = recurse(bin.l)?;
+            let (r_lo, r_hi) = recurse(bin.r)?;
+            if l_lo >= r_hi {
+                return Some((l_lo - r_hi, l_hi - r_lo));
+            }
+            if l_hi >= r_lo {
+                if let Some(strict) = dominating_proves_le(cx, block, bin.r, bin.l) {
+                    let lo = if strict && l_hi > r_lo { 1 } else { 0 };
+                    return Some((lo, l_hi - r_lo));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn bounds_from_dominators(
+    eval: EvalCx<'_>,
     block: RBlockId,
     p: ValueId,
+    bits: u32,
     depth: u8,
-) -> u128 {
-    let mut hi = u128::MAX;
-    let rhs_bound = |at_blk: RBlockId, rhs: ValueId| -> Option<u128> {
-        if let Some(c) = cx.const_unsigned(rhs) {
-            return Some(c);
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let mut lo = 0u128;
+    let mut hi = max;
+    let mut ne_vals: Vec<u128> = Vec::new();
+
+    let other_bounds = |at_blk: RBlockId, other: ValueId| -> Option<(u128, u128)> {
+        if let Some(c) = cx.const_unsigned(other) {
+            return Some((c, c));
         }
-        if depth < 4 && !same_ssa_value(cx, rhs, p, 0) {
-            return witness_upper_bound_at_depth(cx, arena_facts, at_blk, rhs, depth + 1);
+        if depth < MAX_EVAL_DEPTH && !same_ssa_value(cx, other, p, 0) {
+            return witness_bounds_at_depth(eval, at_blk, other, depth + 1);
         }
         None
     };
-    let cmp_upper_bound = |at_blk: RBlockId, cond: ValueId, expected: bool| -> Option<u128> {
-        let OpKind::Binary { op: bop, l, r, ty } = cx.def_kind(cx.peel(cond))? else {
-            return None;
+
+    let observe_cmp = |at_blk: RBlockId,
+                       cond: ValueId,
+                       expected: bool,
+                       lo: &mut u128,
+                       hi: &mut u128,
+                       ne_vals: &mut Vec<u128>| {
+        let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(cond)) else {
+            return;
         };
         if !matches!(cx.table.int_info(*ty), Some((false, _))) {
-            return None;
+            return;
         }
-        match (expected, bop) {
-            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if same_ssa_value(cx, *l, p, 0) => {
-                rhs_bound(at_blk, *r).and_then(|c| c.checked_sub(1))
-            }
-            (true, BinaryOp::Gt) | (false, BinaryOp::Le) if same_ssa_value(cx, *r, p, 0) => {
-                rhs_bound(at_blk, *l).and_then(|c| c.checked_sub(1))
-            }
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if same_ssa_value(cx, *l, p, 0) => {
-                rhs_bound(at_blk, *r)
-            }
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if same_ssa_value(cx, *r, p, 0) => {
-                rhs_bound(at_blk, *l)
-            }
-            (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
-                if same_ssa_value(cx, *l, p, 0) {
-                    rhs_bound(at_blk, *r)
-                } else if same_ssa_value(cx, *r, p, 0) {
-                    rhs_bound(at_blk, *l)
-                } else {
-                    None
+        let l_is_p = same_ssa_value(cx, *l, p, 0);
+        let r_is_p = !l_is_p && same_ssa_value(cx, *r, p, 0);
+        if !l_is_p && !r_is_p {
+            return;
+        }
+        match (expected, bop, l_is_p) {
+            // Upper bounds on `p`:
+            (true, BinaryOp::Lt, true) | (false, BinaryOp::Ge, true) => {
+                if let Some((_, oh)) = other_bounds(at_blk, *r) {
+                    if let Some(b) = oh.checked_sub(1) {
+                        *hi = (*hi).min(b);
+                    }
                 }
             }
-            _ => None,
+            (true, BinaryOp::Gt, false) | (false, BinaryOp::Le, false) => {
+                if let Some((_, oh)) = other_bounds(at_blk, *l) {
+                    if let Some(b) = oh.checked_sub(1) {
+                        *hi = (*hi).min(b);
+                    }
+                }
+            }
+            (true, BinaryOp::Le, true) | (false, BinaryOp::Gt, true) => {
+                if let Some((_, oh)) = other_bounds(at_blk, *r) {
+                    *hi = (*hi).min(oh);
+                }
+            }
+            (true, BinaryOp::Ge, false) | (false, BinaryOp::Lt, false) => {
+                if let Some((_, oh)) = other_bounds(at_blk, *l) {
+                    *hi = (*hi).min(oh);
+                }
+            }
+            // Lower bounds on `p`:
+            (true, BinaryOp::Ge, true) | (false, BinaryOp::Lt, true) => {
+                if let Some((ol, _)) = other_bounds(at_blk, *r) {
+                    *lo = (*lo).max(ol);
+                }
+            }
+            (true, BinaryOp::Le, false) | (false, BinaryOp::Gt, false) => {
+                if let Some((ol, _)) = other_bounds(at_blk, *l) {
+                    *lo = (*lo).max(ol);
+                }
+            }
+            (true, BinaryOp::Gt, true) | (false, BinaryOp::Le, true) => {
+                if let Some((ol, _)) = other_bounds(at_blk, *r) {
+                    if let Some(b) = ol.checked_add(1) {
+                        *lo = (*lo).max(b);
+                    }
+                }
+            }
+            (true, BinaryOp::Lt, false) | (false, BinaryOp::Ge, false) => {
+                if let Some((ol, _)) = other_bounds(at_blk, *l) {
+                    if let Some(b) = ol.checked_add(1) {
+                        *lo = (*lo).max(b);
+                    }
+                }
+            }
+            // Equality:
+            (true, BinaryOp::Eq, _) | (false, BinaryOp::Ne, _) => {
+                let other = if l_is_p { *r } else { *l };
+                if let Some((ol, oh)) = other_bounds(at_blk, other) {
+                    *lo = (*lo).max(ol);
+                    *hi = (*hi).min(oh);
+                }
+            }
+            // Disequality:
+            (true, BinaryOp::Ne, _) | (false, BinaryOp::Eq, _) => {
+                let other = if l_is_p { *r } else { *l };
+                if let Some(c) = cx.const_unsigned(other) {
+                    ne_vals.push(c);
+                }
+            }
+            _ => {}
         }
     };
 
@@ -854,9 +2495,7 @@ fn upper_bound_from_dominators(
     while let Some(b) = cur {
         for op in cx.func.blocks[b].all_ops() {
             if let OpKind::Assert { cond, expected, .. } = &op.kind {
-                if let Some(bound) = cmp_upper_bound(b, *cond, *expected) {
-                    hi = hi.min(bound);
-                }
+                observe_cmp(b, *cond, *expected, &mut lo, &mut hi, &mut ne_vals);
             }
         }
         if b.0 != 0 {
@@ -872,19 +2511,29 @@ fn upper_bound_from_dominators(
                     if matches!(cx.def_kind(cx.peel(*scrut)), Some(OpKind::Binary { .. })) {
                         for pol in pols {
                             if let GuardPolarity::Bool(expected) = pol {
-                                if let Some(bound) = cmp_upper_bound(b, *scrut, expected) {
-                                    hi = hi.min(bound);
-                                }
+                                observe_cmp(b, *scrut, expected, &mut lo, &mut hi, &mut ne_vals);
                             }
                         }
-                    } else if same_ssa_value(cx, *scrut, p, 0) && default.block != b {
-                        if let Some(max_case) = cases
-                            .iter()
-                            .filter(|c| c.target.block == b)
-                            .map(|c| c.value)
-                            .max()
-                        {
-                            hi = hi.min(max_case);
+                    } else if same_ssa_value(cx, *scrut, p, 0) {
+                        if default.block != b {
+                            let mut min_c = u128::MAX;
+                            let mut max_c = 0u128;
+                            let mut any = false;
+                            for c in cases {
+                                if c.target.block == b {
+                                    min_c = min_c.min(c.value);
+                                    max_c = max_c.max(c.value);
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                lo = lo.max(min_c);
+                                hi = hi.min(max_c);
+                            }
+                        } else if cases.iter().all(|c| c.target.block != b) {
+                            for c in cases {
+                                ne_vals.push(c.value);
+                            }
                         }
                     }
                 }
@@ -892,7 +2541,22 @@ fn upper_bound_from_dominators(
         }
         cur = cx.cfg().doms.idom[b];
     }
-    hi
+
+    // Disequality endpoint exclusion fixpoint (e.g. `s != 0 && s != 1 => s >= 2`).
+    if !ne_vals.is_empty() && lo <= hi {
+        let mut excl: BTreeSet<u128> = BTreeSet::new();
+        for c in ne_vals {
+            excl.insert(c);
+        }
+        while lo < hi && excl.contains(&lo) {
+            lo += 1;
+        }
+        while lo < hi && excl.contains(&hi) {
+            hi -= 1;
+        }
+    }
+
+    (lo.min(max), hi.min(max))
 }
 
 #[derive(Clone, Copy)]
@@ -902,33 +2566,383 @@ struct LoopParamSlot {
     pos: usize,
 }
 
-/// Inductive upper bound for an unsigned loop-header parameter `slot`:
-/// if every entry edge satisfies `p <= entry_hi` and every backedge either preserves `p` or
-/// steps `p + step` under a dominating guard `(p + k) </<= rhs` with `bound + max(k, step) <= max`,
-/// then `p <= bound` holds inductively without wrap on every iteration.
-fn witness_loop_param_upper_bound(
+/// Refines unsigned bounds for `v` along a specific outgoing `Switch` edge `pred -> target`.
+fn bounds_from_switch_edge(
+    eval: EvalCx<'_>,
+    pred: RBlockId,
+    target: RBlockId,
+    v: ValueId,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let p = cx.peel(v);
+    let max = width_max(bits);
+    let RTerm::Switch {
+        scrut,
+        scrut_ty,
+        cases,
+        default,
+    } = &cx.func.blocks[pred].term
+    else {
+        return (0, max);
+    };
+    let mut lo = 0u128;
+    let mut hi = max;
+    let mut ne_vals: Vec<u128> = Vec::new();
+    let is_bool_scrut = matches!(
+        cx.table.get(cx.table.peeled(*scrut_ty)).map(|d| &d.kind),
+        Some(TypeKind::Bool)
+    );
+    let mut entering: Vec<Option<u128>> = cases
+        .iter()
+        .filter(|c| c.target.block == target)
+        .map(|c| Some(c.value))
+        .collect();
+    if default.block == target {
+        entering.push(None);
+    }
+
+    if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*scrut)) {
+        if matches!(cx.table.int_info(*ty), Some((false, _))) {
+            let expected = match entering.as_slice() {
+                [Some(0)] => Some(false),
+                [Some(1)] => Some(true),
+                [None] if cases.iter().all(|c| c.value == 0) => Some(true),
+                [None]
+                    if is_bool_scrut && !cases.is_empty() && cases.iter().all(|c| c.value == 1) =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            };
+            if let Some(expected) = expected {
+                let l_is_p = same_ssa_value(cx, *l, p, 0);
+                let r_is_p = !l_is_p && same_ssa_value(cx, *r, p, 0);
+                if l_is_p || r_is_p {
+                    let other_b = |other: ValueId| -> Option<(u128, u128)> {
+                        if let Some(c) = cx.const_unsigned(other) {
+                            return Some((c, c));
+                        }
+                        if depth < MAX_EVAL_DEPTH && !same_ssa_value(cx, other, p, 0) {
+                            return witness_bounds_at_depth(eval, pred, other, depth + 1);
+                        }
+                        None
+                    };
+                    match (expected, bop, l_is_p) {
+                        (true, BinaryOp::Lt, true) | (false, BinaryOp::Ge, true) => {
+                            if let Some((_, oh)) = other_b(*r) {
+                                if let Some(b) = oh.checked_sub(1) {
+                                    hi = hi.min(b);
+                                }
+                            }
+                        }
+                        (true, BinaryOp::Gt, false) | (false, BinaryOp::Le, false) => {
+                            if let Some((_, oh)) = other_b(*l) {
+                                if let Some(b) = oh.checked_sub(1) {
+                                    hi = hi.min(b);
+                                }
+                            }
+                        }
+                        (true, BinaryOp::Le, true) | (false, BinaryOp::Gt, true) => {
+                            if let Some((_, oh)) = other_b(*r) {
+                                hi = hi.min(oh);
+                            }
+                        }
+                        (true, BinaryOp::Ge, false) | (false, BinaryOp::Lt, false) => {
+                            if let Some((_, oh)) = other_b(*l) {
+                                hi = hi.min(oh);
+                            }
+                        }
+                        (true, BinaryOp::Ge, true) | (false, BinaryOp::Lt, true) => {
+                            if let Some((ol, _)) = other_b(*r) {
+                                lo = lo.max(ol);
+                            }
+                        }
+                        (true, BinaryOp::Le, false) | (false, BinaryOp::Gt, false) => {
+                            if let Some((ol, _)) = other_b(*l) {
+                                lo = lo.max(ol);
+                            }
+                        }
+                        (true, BinaryOp::Gt, true) | (false, BinaryOp::Le, true) => {
+                            if let Some((ol, _)) = other_b(*r) {
+                                if let Some(b) = ol.checked_add(1) {
+                                    lo = lo.max(b);
+                                }
+                            }
+                        }
+                        (true, BinaryOp::Lt, false) | (false, BinaryOp::Ge, false) => {
+                            if let Some((ol, _)) = other_b(*l) {
+                                if let Some(b) = ol.checked_add(1) {
+                                    lo = lo.max(b);
+                                }
+                            }
+                        }
+                        (true, BinaryOp::Eq, _) | (false, BinaryOp::Ne, _) => {
+                            let other = if l_is_p { *r } else { *l };
+                            if let Some((ol, oh)) = other_b(other) {
+                                lo = lo.max(ol);
+                                hi = hi.min(oh);
+                            }
+                        }
+                        (true, BinaryOp::Ne, _) | (false, BinaryOp::Eq, _) => {
+                            let other = if l_is_p { *r } else { *l };
+                            if let Some(c) = cx.const_unsigned(other) {
+                                ne_vals.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    } else if same_ssa_value(cx, *scrut, p, 0) {
+        if default.block != target {
+            let mut min_c = u128::MAX;
+            let mut max_c = 0u128;
+            let mut any = false;
+            for c in cases {
+                if c.target.block == target {
+                    min_c = min_c.min(c.value);
+                    max_c = max_c.max(c.value);
+                    any = true;
+                }
+            }
+            if any {
+                lo = lo.max(min_c);
+                hi = hi.min(max_c);
+            }
+        } else if cases.iter().all(|c| c.target.block != target) {
+            for c in cases {
+                ne_vals.push(c.value);
+            }
+        }
+    }
+
+    if !ne_vals.is_empty() && lo <= hi {
+        let mut excl: BTreeSet<u128> = BTreeSet::new();
+        for c in ne_vals {
+            excl.insert(c);
+        }
+        while lo < hi && excl.contains(&lo) {
+            lo += 1;
+        }
+        while lo < hi && excl.contains(&hi) {
+            hi -= 1;
+        }
+    }
+    (lo.min(max), hi.min(max))
+}
+
+fn bounds_from_param(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    p: ValueId,
+    bits: u32,
+    depth: u8,
+) -> Option<(u128, u128)> {
+    if eval.skip_loop_param == Some(p) {
+        return None;
+    }
+    let cx = eval.cx;
+    let (pblk, pos) = cx.def_use().param_site(p).filter(|(b, _)| b.0 != 0)?;
+    let preds: Vec<RBlockId> = cx.cfg().preds[pblk]
+        .iter()
+        .copied()
+        .filter(|&pr| cx.cfg().doms.is_reachable(pr))
+        .collect();
+    if preds.is_empty() {
+        return None;
+    }
+    if !preds.iter().any(|&pr| cx.cfg().doms.dominates(pblk, pr)) {
+        // Acyclic merge block parameter: lo = min(incoming), hi = max(incoming).
+        let mut joined: Option<(u128, u128)> = None;
+        for &pr in &preds {
+            for (target, args) in cx.func.blocks[pr].term.edges() {
+                if target != pblk {
+                    continue;
+                }
+                let &arg = args.get(pos)?;
+                let edge_b = bounds_from_switch_edge(eval, pr, pblk, arg, bits, depth + 1);
+                let ab =
+                    intersect_bounds(witness_bounds_at_depth(eval, pr, arg, depth + 1)?, edge_b);
+                joined = Some(match joined {
+                    None => ab,
+                    Some((lo, hi)) => (lo.min(ab.0), hi.max(ab.1)),
+                });
+            }
+        }
+        joined
+    } else if cx.cfg().doms.dominates(pblk, block) {
+        let slot = LoopParamSlot {
+            block: pblk,
+            val: p,
+            pos,
+        };
+        let lo = witness_loop_param_lower_bound(eval, slot, bits, depth).unwrap_or(0);
+        let hi = witness_loop_param_upper_bound(eval, slot, bits, depth)
+            .unwrap_or_else(|| width_max(bits));
+        Some((lo.min(hi), hi))
+    } else {
+        None
+    }
+}
+
+fn extract_loop_const_add(
     cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
+    val: ValueId,
+    base: ValueId,
+    bits: u32,
+) -> Option<u128> {
+    let (l, r) = extract_wrapping_add_operands(cx, val, bits)?;
+    if same_ssa_value(cx, l, base, 0) {
+        cx.const_unsigned(r)
+    } else if same_ssa_value(cx, r, base, 0) {
+        cx.const_unsigned(l)
+    } else {
+        None
+    }
+}
+
+fn extract_loop_const_sub(
+    cx: &WitnessCheckCx<'_>,
+    val: ValueId,
+    base: ValueId,
+    bits: u32,
+) -> Option<u128> {
+    let (l, k, sb) = super::value_equiv::extract_const_sub_peeled(cx, val)?;
+    if sb == bits && same_ssa_value(cx, l, super::value_equiv::peel_transparent_int(cx, base), 0) {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+fn witness_loop_param_lower_bound(
+    eval: EvalCx<'_>,
     slot: LoopParamSlot,
     bits: u32,
     depth: u8,
 ) -> Option<u128> {
+    if depth >= 6 {
+        return None;
+    }
+    let cx = eval.cx;
     let (pblk, p, pos) = (slot.block, slot.val, slot.pos);
     let max = width_max(bits);
-    let preds = &cx.cfg().preds[pblk];
-    let mut entry_hi: Option<u128> = None;
+    let mut entry_lo: Option<u128> = None;
     let mut backedges: Vec<(RBlockId, ValueId)> = Vec::new();
-    for &pr in preds {
+    for &pr in &cx.cfg().preds[pblk] {
+        if !cx.cfg().doms.is_reachable(pr) {
+            continue;
+        }
         let is_back = cx.cfg().doms.dominates(pblk, pr);
         for (target, args) in cx.func.blocks[pr].term.edges() {
             if target != pblk {
                 continue;
             }
-            let arg = *args.get(pos)?;
+            let &arg = args.get(pos)?;
             if is_back {
                 backedges.push((pr, arg));
             } else {
-                let ah = witness_upper_bound_at_depth(cx, arena_facts, pr, arg, depth + 1)?;
+                let (alo, _) = witness_bounds_at_depth(eval, pr, arg, depth + 1)?;
+                entry_lo = Some(entry_lo.map_or(alo, |m| m.min(alo)));
+            }
+        }
+    }
+    let init_lo = entry_lo?;
+    if backedges.is_empty() || init_lo == 0 {
+        return None;
+    }
+
+    let mut floor = init_lo;
+    for (pr, arg) in backedges {
+        if same_ssa_value(cx, arg, p, 0) {
+            continue;
+        }
+        // Case 1: upward non-wrapping `p + k` (k >= 1) with `p_hi <= max - k` at `pr`.
+        if let Some(k) = extract_loop_const_add(cx, arg, p, bits).filter(|&k| k >= 1) {
+            let nonwrap = max.checked_sub(k).is_some_and(|lim| {
+                witness_bounds_at_depth(eval, pr, p, depth + 1).is_some_and(|(_, hi)| hi <= lim)
+            });
+            if nonwrap {
+                continue;
+            }
+        }
+        // Case 2: doubling `p << s` (`1 <= s < bits`) with `p_hi <= max >> s` at `pr`.
+        if let Some(OpKind::Binary {
+            op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
+            l,
+            r,
+            ty,
+        }) = cx.def_kind(cx.peel(arg))
+        {
+            if cx.table.int_info(*ty) == Some((false, bits)) && same_ssa_value(cx, *l, p, 0) {
+                if let Some(s) = witness_const_shift_amount(cx, *r, bits).filter(|&s| s >= 1) {
+                    let nonwrap = witness_bounds_at_depth(eval, pr, p, depth + 1)
+                        .is_some_and(|(_, hi)| hi <= (max >> s));
+                    if nonwrap {
+                        continue;
+                    }
+                }
+            }
+        }
+        // Case 3: guarded downward decrement `p - k` where `p >= b_lo >= k` at `pr`.
+        if let Some(k) = extract_loop_const_sub(cx, arg, p, bits) {
+            let (dom_lo, _) = bounds_from_dominators(eval, pr, p, bits, depth + 1);
+            if dom_lo >= k {
+                floor = floor.min(dom_lo - k);
+                if floor > 0 {
+                    continue;
+                }
+            }
+        }
+        // Case 4: backedge arg itself has a dominating or edge-guarded lower bound on `pr -> pblk`.
+        let edge_lo = bounds_from_switch_edge(eval, pr, pblk, arg, bits, depth + 1).0;
+        let blk_lo = witness_bounds_at_depth(eval, pr, arg, depth + 1).map_or(0, |(alo, _)| alo);
+        let alo = edge_lo.max(blk_lo);
+        if alo > 0 {
+            floor = floor.min(alo);
+            continue;
+        }
+        return None;
+    }
+    Some(floor)
+}
+
+/// Inductive upper bound for an unsigned loop-header parameter `slot`:
+/// handles upward non-wrapping steps `p + step` under dominating `(p + k) </<= rhs` AND
+/// downward non-underflowing steps `p - step` with `p >= step`.
+fn witness_loop_param_upper_bound(
+    eval: EvalCx<'_>,
+    slot: LoopParamSlot,
+    bits: u32,
+    depth: u8,
+) -> Option<u128> {
+    if depth >= 6 {
+        return None;
+    }
+    let cx = eval.cx;
+    let (pblk, p, pos) = (slot.block, slot.val, slot.pos);
+    let max = width_max(bits);
+    let mut entry_hi: Option<u128> = None;
+    let mut backedges: Vec<(RBlockId, ValueId)> = Vec::new();
+    for &pr in &cx.cfg().preds[pblk] {
+        if !cx.cfg().doms.is_reachable(pr) {
+            continue;
+        }
+        let is_back = cx.cfg().doms.dominates(pblk, pr);
+        for (target, args) in cx.func.blocks[pr].term.edges() {
+            if target != pblk {
+                continue;
+            }
+            let &arg = args.get(pos)?;
+            if is_back {
+                backedges.push((pr, arg));
+            } else {
+                let edge_hi = bounds_from_switch_edge(eval, pr, pblk, arg, bits, depth + 1).1;
+                let blk_hi = witness_bounds_at_depth(eval, pr, arg, depth + 1)?.1;
+                let ah = edge_hi.min(blk_hi);
                 entry_hi = Some(entry_hi.map_or(ah, |m| m.max(ah)));
             }
         }
@@ -938,48 +2952,102 @@ fn witness_loop_param_upper_bound(
         return None;
     }
 
-    let extract_step = |arg: ValueId| -> Option<u128> {
-        let ap = cx.peel(arg);
-        let (l, r, ty) = match cx.def_kind(ap) {
-            Some(OpKind::Binary {
-                op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                l,
-                r,
-                ty,
-            }) => (*l, *r, *ty),
-            Some(OpKind::Field {
-                base,
-                variant: None,
-                field: 0,
-            }) => match cx.def_kind(cx.peel(*base)) {
-                Some(OpKind::Binary {
-                    op: BinaryOp::AddWithOverflow,
-                    l,
-                    r,
-                    ty,
-                }) => (*l, *r, *ty),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        if cx.table.int_info(ty) != Some((false, bits)) {
-            return None;
-        }
-        if same_ssa_value(cx, l, p, 0) {
-            cx.const_unsigned(r)
-        } else if same_ssa_value(cx, r, p, 0) {
-            cx.const_unsigned(l)
-        } else {
-            None
-        }
+    let eval_skip_p = EvalCx {
+        skip_loop_param: Some(p),
+        ..eval
     };
+    // Expand backedge arguments through acyclic inner-merge `BlockParam`s (e.g. an outer loop
+    // carried `best_len` updated via `phi(best_len, inner_match_len)`). Any leaf equal to `p`
+    // itself is an inductive pass-through (`p <= bound`); every non-self leaf must satisfy the
+    // bound independently or via a bounded step from `p`.
+    let mut flat_backedges: Vec<(RBlockId, ValueId)> = Vec::new();
+    let mut work: Vec<(RBlockId, ValueId)> = backedges;
+    let mut seen_merges: BTreeSet<ValueId> = BTreeSet::new();
+    let mut expansions = 0usize;
+    while let Some((pr, arg)) = work.pop() {
+        let ap = cx.peel(arg);
+        if same_ssa_value(cx, ap, p, 0) {
+            continue;
+        }
+        if expansions < 16 {
+            if let Some((mpblk, mpos)) = cx.def_use().param_site(ap).filter(|(b, _)| b.0 != 0) {
+                let mpreds: Vec<RBlockId> = cx.cfg().preds[mpblk]
+                    .iter()
+                    .copied()
+                    .filter(|&mpr| cx.cfg().doms.is_reachable(mpr))
+                    .collect();
+                if !mpreds.is_empty()
+                    && !mpreds
+                        .iter()
+                        .any(|&mpr| cx.cfg().doms.dominates(mpblk, mpr))
+                    && seen_merges.insert(ap)
+                {
+                    expansions += 1;
+                    let mut ok = true;
+                    let mut arms = Vec::new();
+                    for mpr in mpreds {
+                        for (t, args) in cx.func.blocks[mpr].term.edges() {
+                            if t == mpblk {
+                                if let Some(&ma) = args.get(mpos) {
+                                    arms.push((mpr, ma));
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if ok && !arms.is_empty() {
+                        work.extend(arms);
+                        continue;
+                    }
+                }
+            }
+        }
+        flat_backedges.push((pr, arg));
+    }
 
     let mut req_headroom: u128 = 0;
-    for (pr, arg) in backedges {
+    for (pr, arg) in flat_backedges {
         if same_ssa_value(cx, arg, p, 0) {
             continue;
         }
-        let step = extract_step(arg)?;
+        // Downward non-underflowing decrement `p - k` with dominating `p >= k` or inductive
+        // lower bound `p >= k` preserves `bound`.
+        if let Some(k) = extract_loop_const_sub(cx, arg, p, bits) {
+            let (dom_lo, _) = bounds_from_dominators(eval, pr, p, bits, depth + 1);
+            if dom_lo >= k
+                || witness_loop_param_lower_bound(eval, slot, bits, depth + 1)
+                    .is_some_and(|lo| lo >= k)
+            {
+                continue;
+            }
+        }
+        // Monotonically non-increasing unsigned division `p / d` (`d >= 1`) or right shift `p >> s`
+        // preserves `bound`.
+        if let Some(OpKind::Binary { op, l, r, ty }) = cx.def_kind(cx.peel(arg)) {
+            if cx.table.int_info(*ty) == Some((false, bits)) && same_ssa_value(cx, *l, p, 0) {
+                let non_increasing = match op {
+                    BinaryOp::Shr | BinaryOp::ShrUnchecked => true,
+                    BinaryOp::Div => witness_bounds_at_depth(eval, pr, *r, depth + 1)
+                        .is_some_and(|(r_lo, _)| r_lo >= 1),
+                    _ => false,
+                };
+                if non_increasing {
+                    continue;
+                }
+            }
+        }
+        // Self-bounded backedge arg (e.g. `(pos + stride) & mask`, `x % k`, `u8 as usize`, LUT, or
+        // edge-guarded `arg < c`) independently bounds the backedge without assuming `p`'s bound.
+        let edge_hi = bounds_from_switch_edge(eval_skip_p, pr, pblk, arg, bits, depth + 1).1;
+        let blk_hi =
+            witness_bounds_at_depth(eval_skip_p, pr, arg, depth + 1).map_or(max, |(_, h)| h);
+        let self_hi = edge_hi.min(blk_hi);
+        if self_hi < max {
+            bound = bound.max(self_hi);
+            continue;
+        }
+        let step = extract_loop_const_add(cx, arg, p, bits)?;
         let mut best: Option<(u128, u128)> = None;
         let mut try_rel = |lhs: ValueId, rhs: ValueId, strict: bool| {
             let (lbase, lk) = witness_peel_affine(cx, lhs);
@@ -990,8 +3058,7 @@ fn witness_loop_param_upper_bound(
             if same_ssa_value(cx, rhs, p, 0) {
                 return;
             }
-            let Some(rhs_hi) = witness_upper_bound_at_depth(cx, arena_facts, pr, rhs, depth + 1)
-            else {
+            let Some((_, rhs_hi)) = witness_bounds_at_depth(eval, pr, rhs, depth + 1) else {
                 return;
             };
             let raw_b = if strict {
@@ -1014,36 +3081,33 @@ fn witness_loop_param_upper_bound(
             }
         };
 
+        let mut observe_guard = |cond: ValueId, expected: bool| {
+            if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(cond)) {
+                if cx.table.int_info(*ty) == Some((false, bits)) {
+                    match (expected, bop) {
+                        (true, BinaryOp::Lt) | (false, BinaryOp::Ge) => try_rel(*l, *r, true),
+                        (true, BinaryOp::Gt) | (false, BinaryOp::Le) => try_rel(*r, *l, true),
+                        (true, BinaryOp::Le) | (false, BinaryOp::Gt) => try_rel(*l, *r, false),
+                        (true, BinaryOp::Ge) | (false, BinaryOp::Lt) => try_rel(*r, *l, false),
+                        _ => {}
+                    }
+                }
+            }
+        };
+
         let mut cur = Some(pr);
         while let Some(b) = cur {
+            for op in cx.func.blocks[b].all_ops() {
+                if let OpKind::Assert { cond, expected, .. } = &op.kind {
+                    observe_guard(*cond, *expected);
+                }
+            }
             if b.0 != 0 {
                 if let [pred] = cx.cfg().preds[b].as_slice() {
                     if let RTerm::Switch { scrut, .. } = &cx.func.blocks[*pred].term {
-                        let pols = cx.established_polarities(b, *scrut);
-                        if let Some(OpKind::Binary { op: bop, l, r, ty }) =
-                            cx.def_kind(cx.peel(*scrut))
-                        {
-                            if cx.table.int_info(*ty) == Some((false, bits)) {
-                                for pol in pols {
-                                    let GuardPolarity::Bool(expected) = pol else {
-                                        continue;
-                                    };
-                                    match (expected, bop) {
-                                        (true, BinaryOp::Lt) | (false, BinaryOp::Ge) => {
-                                            try_rel(*l, *r, true);
-                                        }
-                                        (true, BinaryOp::Gt) | (false, BinaryOp::Le) => {
-                                            try_rel(*r, *l, true);
-                                        }
-                                        (true, BinaryOp::Le) | (false, BinaryOp::Gt) => {
-                                            try_rel(*l, *r, false);
-                                        }
-                                        (true, BinaryOp::Ge) | (false, BinaryOp::Lt) => {
-                                            try_rel(*r, *l, false);
-                                        }
-                                        _ => {}
-                                    }
-                                }
+                        for pol in cx.established_polarities(b, *scrut) {
+                            if let GuardPolarity::Bool(expected) = pol {
+                                observe_guard(*scrut, expected);
                             }
                         }
                     }

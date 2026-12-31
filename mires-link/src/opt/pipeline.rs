@@ -1299,8 +1299,14 @@ fn checked(
             witnesses.corrupt(target);
         }
     }
-    let check_res =
-        witnesses.check_with_effects(func, cx.table, Some(cx.interns), cx.facts, cx.effects);
+    let check_res = witnesses.check_with_all_facts(
+        func,
+        cx.table,
+        Some(cx.interns),
+        cx.facts,
+        cx.effects,
+        cx.field_effects,
+    );
     if let Err(err) = check_res {
         if witness::strict_zero_failures() {
             eprintln!("[witness] failure: {err:?}");

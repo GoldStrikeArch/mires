@@ -1557,3 +1557,1359 @@ fn witnessed_pass_drop_with_unchecked_witnesses_panics() {
         result: true,
     });
 }
+
+#[test]
+fn numeric_bounds_rejects_unconstrained_index_or_length() {
+    const U32: TypeId = TypeId(300);
+    const BOOL: TypeId = TypeId(301);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 1,
+        },
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32, U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let body = b.block();
+    let p_idx = b.param(U32, OriginId(0));
+    let p_len = b.param(U32, OriginId(0));
+    let c3 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 3,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c8 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 8,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let masked = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: p_idx,
+            r: c3,
+            ty: U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let len_ge_8 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Ge,
+            l: p_len,
+            r: c8,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: len_ge_8,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(1, body)],
+            default: BlockTarget::bare(e),
+        },
+    );
+    b.terminate(body, RTerm::Return(Some(masked)));
+    let func = b.finish();
+
+    let bound = NumericBound::try_new(3, 8).expect("3 < 8");
+    let mk = |blk, index, length| {
+        [AnchoredWitness::BoundsRemoved {
+            block: blk,
+            index,
+            length,
+            fact: BoundsFact::Numeric(bound),
+        }]
+    };
+
+    // Unconstrained operands must fail closed even when `NumericBound` itself is well-formed.
+    assert!(check_anchored(&mk(e, p_idx, p_len), &func, &tbl).is_err());
+    assert!(check_anchored(&mk(e, c3, p_len), &func, &tbl).is_err());
+    assert!(check_anchored(&mk(e, p_idx, c8), &func, &tbl).is_err());
+    assert!(check_anchored(&mk(e, masked, p_len), &func, &tbl).is_err());
+
+    // Positive control: `masked <= 3` and dominating `p_len >= 8` verify in `body`.
+    assert!(check_anchored(&mk(body, masked, p_len), &func, &tbl).is_ok());
+}
+
+#[test]
+fn bitmask_rejects_wrong_mask_unrelated_index_and_potentially_zero_len() {
+    const U32: TypeId = TypeId(310);
+    const BOOL: TypeId = TypeId(311);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 2,
+        },
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32, U32, U32, U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let body = b.block();
+    let x = b.param(U32, OriginId(0));
+    let y = b.param(U32, OriginId(0));
+    let len = b.param(U32, OriginId(0));
+    let other_len = b.param(U32, OriginId(0));
+    let zero = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let one = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let mask_ok = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: len,
+            r: one,
+            ty: U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let and_ok = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: x,
+            r: mask_ok,
+            ty: U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let and_wrong_mask = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: x,
+            r: len,
+            ty: U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let other_nz = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Ne,
+            l: other_len,
+            r: zero,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    let len_nz = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Ne,
+            l: len,
+            r: zero,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: other_nz,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: other_len,
+                index: zero,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: len_nz,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(1, body)],
+            default: BlockTarget::bare(e),
+        },
+    );
+    b.terminate(body, RTerm::Return(Some(and_ok)));
+    let func = b.finish();
+
+    // 1. Wrong mask (`x & len` instead of `x & (len - 1)`).
+    let wrong_mask = [AnchoredWitness::BoundsRemoved {
+        block: body,
+        index: and_wrong_mask,
+        length: len,
+        fact: BoundsFact::Bitmask {
+            and_val: and_wrong_mask,
+            mask_val: len,
+            len_val: len,
+            nonzero_guard: Some(GuardSite {
+                block: body,
+                cond: len_nz,
+            }),
+        },
+    }];
+    assert!(check_anchored(&wrong_mask, &func, &tbl).is_err());
+
+    // 2. Unrelated `index` (`y` instead of `and_ok`).
+    let unrelated_idx = [AnchoredWitness::BoundsRemoved {
+        block: body,
+        index: y,
+        length: len,
+        fact: BoundsFact::Bitmask {
+            and_val: and_ok,
+            mask_val: mask_ok,
+            len_val: len,
+            nonzero_guard: Some(GuardSite {
+                block: body,
+                cond: len_nz,
+            }),
+        },
+    }];
+    assert!(check_anchored(&unrelated_idx, &func, &tbl).is_err());
+
+    // 3. Potentially zero `len` with bogus `nonzero_guard` checking `other_len != 0`.
+    let bogus_nz = [AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: and_ok,
+        length: len,
+        fact: BoundsFact::Bitmask {
+            and_val: and_ok,
+            mask_val: mask_ok,
+            len_val: len,
+            nonzero_guard: Some(GuardSite {
+                block: e,
+                cond: other_nz,
+            }),
+        },
+    }];
+    assert!(check_anchored(&bogus_nz, &func, &tbl).is_err());
+
+    // 4. Positive control: `and_ok` with real dominating `len != 0` guard verifies in `body`.
+    let valid = [AnchoredWitness::BoundsRemoved {
+        block: body,
+        index: and_ok,
+        length: len,
+        fact: BoundsFact::Bitmask {
+            and_val: and_ok,
+            mask_val: mask_ok,
+            len_val: len,
+            nonzero_guard: Some(GuardSite {
+                block: body,
+                cond: len_nz,
+            }),
+        },
+    }];
+    assert!(check_anchored(&valid, &func, &tbl).is_ok());
+}
+
+#[test]
+fn downward_loop_rejects_unrelated_index_and_underflowing_backedge() {
+    const U32: TypeId = TypeId(320);
+    const BOOL: TypeId = TypeId(321);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let build_loop = |guard_before_dec: bool| {
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 3,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![U32, U32, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let pre = b.block();
+        let header = b.block();
+        let dec_blk = b.block();
+        let exit = b.block();
+        let init = b.param(U32, OriginId(0));
+        let other = b.param(U32, OriginId(0));
+        let len = b.param(U32, OriginId(0));
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let init_lt_len = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: init,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: init_lt_len,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, pre)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        b.terminate(pre, RTerm::Goto(BlockTarget::new(header, vec![init])));
+
+        let param = b.block_param(header, U32, OriginId(0));
+        if guard_before_dec {
+            let gt_zero = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: param,
+                    r: zero,
+                    ty: U32,
+                },
+                BOOL,
+                OriginId(0),
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: gt_zero,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, dec_blk)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+        } else {
+            b.terminate(header, RTerm::Goto(BlockTarget::bare(dec_blk)));
+        }
+        let next = b.op(
+            dec_blk,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: param,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(dec_blk, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(zero)));
+        (b.finish(), pre, header, param, other, len, init_lt_len)
+    };
+
+    // 1. Underflowing backedge (no `param > 0` guard before `param - 1`) MUST be rejected.
+    let (bad_func, bad_pre, bad_hdr, bad_param, _, bad_len, bad_cond) = build_loop(false);
+    let underflow_w = [AnchoredWitness::BoundsRemoved {
+        block: bad_hdr,
+        index: bad_param,
+        length: bad_len,
+        fact: BoundsFact::DownwardLoop {
+            header: bad_hdr,
+            param: bad_param,
+            guard: GuardSite {
+                block: bad_pre,
+                cond: bad_cond,
+            },
+            sub_offset: 0,
+            strict: true,
+        },
+    }];
+    assert!(check_anchored(&underflow_w, &bad_func, &tbl).is_err());
+
+    // 2. Guarded loop: valid on `param`, rejected on unrelated `other` or mismatched `sub_offset`.
+    let (ok_func, ok_pre, ok_hdr, ok_param, ok_other, ok_len, ok_cond) = build_loop(true);
+    let mk_ok = |idx, sub_offset| {
+        [AnchoredWitness::BoundsRemoved {
+            block: ok_hdr,
+            index: idx,
+            length: ok_len,
+            fact: BoundsFact::DownwardLoop {
+                header: ok_hdr,
+                param: ok_param,
+                guard: GuardSite {
+                    block: ok_pre,
+                    cond: ok_cond,
+                },
+                sub_offset,
+                strict: true,
+            },
+        }]
+    };
+    assert!(check_anchored(&mk_ok(ok_param, 0), &ok_func, &tbl).is_ok());
+    assert!(check_anchored(&mk_ok(ok_other, 0), &ok_func, &tbl).is_err());
+    assert!(check_anchored(&mk_ok(ok_param, 1), &ok_func, &tbl).is_err());
+}
+
+#[test]
+fn same_ssa_value_rejects_deref_across_store_and_effectful_call() {
+    use crate::analysis::{callgraph, effects};
+
+    const U32: TypeId = TypeId(330);
+    const BOOL: TypeId = TypeId(331);
+    const MUT_REF_U32: TypeId = TypeId(332);
+
+    let mut interns = Interns::new();
+    interns.intern_type(mk_int_desc(U32, false, 32));
+    interns.intern_type(mk_bool_desc(BOOL));
+    interns.intern_type(TypeDescriptor {
+        id: MUT_REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js_facts(MUT_REF_U32, None),
+    });
+    let callee_sym = interns.intern_str("helper_readonly");
+    let callee_item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 331,
+        },
+        instantiation: 0,
+    };
+
+    let mut hb = FuncBuilder::new(
+        callee_item,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: U32,
+        },
+    );
+    let hz = hb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hz)));
+    let helper_func = hb.finish();
+
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    let mut interns_map: BTreeMap<JsName, &Interns> = BTreeMap::new();
+    funcs.insert(JsName::from("helper_readonly"), Ok(helper_func));
+    interns_map.insert(JsName::from("helper_readonly"), &interns);
+    let cg = callgraph::build(&funcs, &interns_map);
+    let summaries = effects::compute(&funcs, &interns_map, &cg);
+
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 330,
+        },
+        instantiation: 0,
+    };
+    let build_deref = |intervene: u8| {
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![MUT_REF_U32, U32, U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let ptr = b.param(MUT_REF_U32, OriginId(0));
+        let len = b.param(U32, OriginId(0));
+        let new_val = b.param(U32, OriginId(0));
+        let v1 = b.op(e, OpKind::Deref(ptr), U32, OriginId(0));
+        let cmp = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: v1,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond: cmp,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: v1,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        match intervene {
+            1 => b.effect(e, OpKind::StoreThrough { ptr, v: new_val }, OriginId(0)),
+            2 => {
+                let _ = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_item,
+                            link_name: callee_sym,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        args: Vec::new(),
+                        track_caller: CallerLocation::None,
+                    },
+                    U32,
+                    OriginId(0),
+                );
+            }
+            _ => {}
+        }
+        let v2 = b.op(e, OpKind::Deref(ptr), U32, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(v2)));
+        let w = [AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: v2,
+            length: len,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite {
+                    block: e,
+                    cond: cmp,
+                },
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }];
+        (b.finish(), w)
+    };
+
+    // Intervening `StoreThrough` to `ptr` invalidates `same_ssa_value(v1, v2)`.
+    let (f_store, w_store) = build_deref(1);
+    assert!(check_anchored_with_effects(
+        &w_store,
+        &f_store,
+        &interns.types,
+        Some(&interns),
+        None,
+        Some(&summaries),
+    )
+    .is_err());
+
+    // Intervening direct call fails closed without `EffectsSummaries`, passes with read-only summary.
+    let (f_call, w_call) = build_deref(2);
+    assert!(check_anchored_with_effects(
+        &w_call,
+        &f_call,
+        &interns.types,
+        Some(&interns),
+        None,
+        None,
+    )
+    .is_err());
+    assert!(check_anchored_with_effects(
+        &w_call,
+        &f_call,
+        &interns.types,
+        Some(&interns),
+        None,
+        Some(&summaries),
+    )
+    .is_ok());
+}
+
+#[test]
+fn same_ssa_value_rejects_cell_load_across_cell_store() {
+    const U32: TypeId = TypeId(335);
+    const BOOL: TypeId = TypeId(336);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 335,
+        },
+        instantiation: 0,
+    };
+    let build_cell = |overwrite_same: bool| {
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![U32, U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, OriginId(0));
+        let len = b.param(U32, OriginId(0));
+        let c1 = b.cell(U32, false, OriginId(0));
+        let c2 = b.cell(U32, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(c1), OriginId(0));
+        b.effect(e, OpKind::CellAlloc(c2), OriginId(0));
+        b.effect(e, OpKind::CellStore { cell: c1, v: x }, OriginId(0));
+        let l1 = b.op(e, OpKind::CellLoad(c1), U32, OriginId(0));
+        let cmp = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: l1,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond: cmp,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: l1,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        let target_cell = if overwrite_same { c1 } else { c2 };
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: target_cell,
+                v: len,
+            },
+            OriginId(0),
+        );
+        let l2 = b.op(e, OpKind::CellLoad(c1), U32, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(l2)));
+        let w = [AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: l2,
+            length: len,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite {
+                    block: e,
+                    cond: cmp,
+                },
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }];
+        (b.finish(), w)
+    };
+    let (f_same, w_same) = build_cell(true);
+    assert!(check_anchored(&w_same, &f_same, &tbl).is_err());
+    let (f_other, w_other) = build_cell(false);
+    assert!(check_anchored(&w_other, &f_other, &tbl).is_ok());
+}
+
+fn mk_vec_u32_test_table(
+    u32_ty: TypeId,
+    bool_ty: TypeId,
+    vec_ty: TypeId,
+    ref_vec_ty: TypeId,
+    mut_ref_vec_ty: TypeId,
+    unit_ty: TypeId,
+) -> TypeTable {
+    use crate::jir::types::{
+        AdtKind, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::StrId;
+
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(u32_ty, false, 32));
+    tbl.insert(mk_bool_desc(bool_ty));
+    tbl.insert(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+        js: mk_js_facts(unit_ty, None),
+    });
+    tbl.insert(TypeDescriptor {
+        id: vec_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 342,
+            },
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(vec_ty),
+    });
+    for (id, mutable) in [(ref_vec_ty, false), (mut_ref_vec_ty, true)] {
+        tbl.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: vec_ty,
+                mutable,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js_facts(id, None),
+        });
+    }
+    tbl
+}
+
+#[test]
+fn same_length_value_rejects_distinct_local_vec_cells_and_with_capacity() {
+    use crate::jir::semantic::StandardOperation;
+
+    const U32: TypeId = TypeId(340);
+    const BOOL: TypeId = TypeId(341);
+    const VEC_U32: TypeId = TypeId(342);
+    const REF_VEC_U32: TypeId = TypeId(343);
+    const MUT_REF_VEC_U32: TypeId = TypeId(344);
+    const UNIT: TypeId = TypeId(345);
+
+    let tbl = mk_vec_u32_test_table(U32, BOOL, VEC_U32, REF_VEC_U32, MUT_REF_VEC_U32, UNIT);
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 340,
+        },
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32, U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let idx = b.param(U32, OriginId(0));
+    let n = b.param(U32, OriginId(0));
+    let zero = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c_a = b.cell(VEC_U32, true, OriginId(0));
+    let c_b = b.cell(VEC_U32, true, OriginId(0));
+    let c_init = b.cell(VEC_U32, true, OriginId(0));
+    for c in [c_a, c_b, c_init] {
+        b.effect(e, OpKind::CellAlloc(c), OriginId(0));
+    }
+
+    let std_call = |b: &mut FuncBuilder, op: StandardOperation, args: Vec<ValueId>, ty: TypeId| {
+        b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(op),
+                args,
+                track_caller: CallerLocation::None,
+            },
+            ty,
+            OriginId(0),
+        )
+    };
+    let vec_cap = std_call(&mut b, StandardOperation::VecWithCapacity, vec![n], VEC_U32);
+    let vec_empty = std_call(&mut b, StandardOperation::VecNew, Vec::new(), VEC_U32);
+    let vec_from_elem = std_call(
+        &mut b,
+        StandardOperation::VecFromElem,
+        vec![zero, n],
+        VEC_U32,
+    );
+    b.effect(
+        e,
+        OpKind::CellStore {
+            cell: c_a,
+            v: vec_cap,
+        },
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::CellStore {
+            cell: c_b,
+            v: vec_empty,
+        },
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::CellStore {
+            cell: c_init,
+            v: vec_from_elem,
+        },
+        OriginId(0),
+    );
+
+    let borrow_cell = |b: &mut FuncBuilder, cell, mutable, ty| {
+        b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable,
+            },
+            ty,
+            OriginId(0),
+        )
+    };
+    let ref_a = borrow_cell(&mut b, c_a, false, REF_VEC_U32);
+    let ref_b = borrow_cell(&mut b, c_b, false, REF_VEC_U32);
+    let ref_init = borrow_cell(&mut b, c_init, false, REF_VEC_U32);
+    let mut_ref_a = borrow_cell(&mut b, c_a, true, MUT_REF_VEC_U32);
+
+    let len_a_before = std_call(&mut b, StandardOperation::VecLen, vec![ref_a], U32);
+    let _push = std_call(
+        &mut b,
+        StandardOperation::VecPush,
+        vec![mut_ref_a, zero],
+        UNIT,
+    );
+    let len_a_after = std_call(&mut b, StandardOperation::VecLen, vec![ref_a], U32);
+    let len_b = std_call(&mut b, StandardOperation::VecLen, vec![ref_b], U32);
+    let len_init = std_call(&mut b, StandardOperation::VecLen, vec![ref_init], U32);
+
+    let mk_lt = |b: &mut FuncBuilder, r: ValueId| {
+        let cond = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: r,
+                    index: idx,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        cond
+    };
+    let cmp_idx_n = mk_lt(&mut b, n);
+    let cmp_idx_a_before = mk_lt(&mut b, len_a_before);
+    let cmp_idx_a_after = mk_lt(&mut b, len_a_after);
+    let cmp_idx_init = mk_lt(&mut b, len_init);
+    b.terminate(e, RTerm::Return(Some(len_init)));
+    let func = b.finish();
+
+    let mk = |guard_cond, site_len| {
+        [AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: idx,
+            length: site_len,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite {
+                    block: e,
+                    cond: guard_cond,
+                },
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }]
+    };
+
+    // 1. Distinct local Vec cells MUST NOT unify (`c_a` vs `c_b`, `c_init` vs `c_b`).
+    assert!(check_anchored(&mk(cmp_idx_a_after, len_b), &func, &tbl).is_err());
+    assert!(check_anchored(&mk(cmp_idx_init, len_b), &func, &tbl).is_err());
+
+    // 2. `Vec::with_capacity(n)` has length 0, NOT `n`.
+    assert!(check_anchored(&mk(cmp_idx_n, len_a_before), &func, &tbl).is_err());
+
+    // 3. Reversed push direction (`len_a_after` does NOT bound `len_a_before`).
+    assert!(check_anchored(&mk(cmp_idx_a_after, len_a_before), &func, &tbl).is_err());
+
+    // 4. Positive controls: forward push (`len_a_before <= len_a_after`) and `VecFromElem(0, n)`.
+    assert!(check_anchored(&mk(cmp_idx_a_before, len_a_after), &func, &tbl).is_ok());
+    assert!(check_anchored(&mk(cmp_idx_n, len_init), &func, &tbl).is_ok());
+}
+
+#[test]
+fn dominating_switch_arm_rejects_bool_false_and_oversized_offsets() {
+    const U32: TypeId = TypeId(350);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 350,
+        },
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let zero_arm = b.block();
+    let nz_arm = b.block();
+    let four_arm = b.block();
+    let len = b.param(U32, OriginId(0));
+    let c0 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c2 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c3 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 3,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c5 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 5,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: len,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, zero_arm), SwitchCase::bare(4, four_arm)],
+            default: BlockTarget::bare(nz_arm),
+        },
+    );
+    b.terminate(zero_arm, RTerm::Return(Some(c0)));
+    b.terminate(four_arm, RTerm::Return(Some(c3)));
+    b.terminate(nz_arm, RTerm::Return(Some(c2)));
+    let func = b.finish();
+
+    let mk = |blk, index, oi, of, strict| {
+        [AnchoredWitness::BoundsRemoved {
+            block: blk,
+            index,
+            length: len,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite {
+                    block: blk,
+                    cond: len,
+                },
+                offset_index: oi,
+                offset_fact: of,
+                strict,
+            },
+        }]
+    };
+
+    // `case 0` (`len == 0`) must NEVER certify any bounds check.
+    assert!(check_anchored(&mk(zero_arm, c0, 0, 0, true), &func, &tbl).is_err());
+    // `case 4` (`IntCase`) must reject `offset_fact = 6 > 4` and strict mode.
+    assert!(check_anchored(&mk(four_arm, c5, 5, 6, false), &func, &tbl).is_err());
+    assert!(check_anchored(&mk(four_arm, c3, 3, 4, true), &func, &tbl).is_err());
+    // Positive control: `case 4` certifies `3 < 4 <= len`.
+    assert!(check_anchored(&mk(four_arm, c3, 3, 4, false), &func, &tbl).is_ok());
+
+    // Separate `Switch(len)` with `[0 -> zero_arm], default -> nz_arm` (`Bool(true)` = `len >= 1`).
+    let mut b2 = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32],
+            result: U32,
+        },
+    );
+    let e2 = FuncBuilder::ENTRY;
+    let z2 = b2.block();
+    let nz2 = b2.block();
+    let len2 = b2.param(U32, OriginId(0));
+    let k0 = b2.op(
+        e2,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let k2 = b2.op(
+        e2,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    b2.terminate(
+        e2,
+        RTerm::Switch {
+            scrut: len2,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, z2)],
+            default: BlockTarget::bare(nz2),
+        },
+    );
+    b2.terminate(z2, RTerm::Return(Some(k0)));
+    b2.terminate(nz2, RTerm::Return(Some(k2)));
+    let func2 = b2.finish();
+
+    let mk2 = |blk, index, oi, of, strict| {
+        [AnchoredWitness::BoundsRemoved {
+            block: blk,
+            index,
+            length: len2,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite {
+                    block: blk,
+                    cond: len2,
+                },
+                offset_index: oi,
+                offset_fact: of,
+                strict,
+            },
+        }]
+    };
+    assert!(check_anchored(&mk2(nz2, k2, 2, 2, true), &func2, &tbl).is_err());
+    assert!(check_anchored(&mk2(nz2, k0, 0, 0, true), &func2, &tbl).is_ok());
+}
+
+#[test]
+fn invoke_pruning_independent_verifier_rejects_direct_and_transitive_throwing_callees() {
+    use std::sync::Arc;
+
+    use mires_object::item::ItemKind;
+    use mires_object::jir::interns::StrId;
+    use mires_object::jir::origin::OriginTable;
+    use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
+    use mires_object::jir::summary::ItemSummary;
+
+    use crate::item::{ItemMap, LinkItem, LinkJir, Linkage};
+
+    let mut interns = Interns::new();
+    interns.intern_type(mk_int_desc(I32, true, 32));
+    let sym_throws = interns.intern_str("callee_throws");
+    let sym_wrapper = interns.intern_str("callee_wrapper");
+    let sym_even = interns.intern_str("mutrec_even");
+    let sym_odd = interns.intern_str("mutrec_odd");
+    let shared_interns = Arc::new(interns);
+
+    let sig = Signature {
+        abi: AbiSignature::default(),
+        arguments: Vec::new(),
+        result: I32,
+    };
+    let mk_item_id = |hash| ItemId {
+        definition: DefinitionId {
+            crate_id: 4,
+            local_hash: hash,
+        },
+        instantiation: 0,
+    };
+    let id_throws = mk_item_id(1);
+    let id_wrapper = mk_item_id(2);
+    let id_even = mk_item_id(3);
+    let id_odd = mk_item_id(4);
+    let id_caller = mk_item_id(5);
+
+    let mk_link_item = |name: &str, item_id: ItemId| -> (JsName, LinkItem) {
+        let js_name = JsName::new(name.to_owned());
+        let body = Body::Function(FnBody {
+            item: item_id,
+            locals: Default::default(),
+            blocks: Default::default(),
+            semantic: BodySemantic::Ordinary,
+            signature: sig.clone(),
+        });
+        let jir = LinkJir::from_decoded(
+            ItemSummary::synthetic_available(js_name.clone(), Some(item_id))
+                .with_kind(ItemKind::Fn),
+            body,
+            OriginTable::empty(StrId(0)),
+            Arc::clone(&shared_interns),
+        );
+        let li = LinkItem {
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: String::new(),
+            crate_name: String::new(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir,
+        };
+        (js_name, li)
+    };
+
+    // 1. `callee_throws`: executes `RTerm::Throw(None)`.
+    let mut b_throws = FuncBuilder::new(id_throws, sig.clone());
+    b_throws.terminate(FuncBuilder::ENTRY, RTerm::Throw(None));
+    let f_throws = b_throws.finish();
+
+    // 2. `callee_wrapper`: calls `callee_throws` transitively.
+    let mut b_wrap = FuncBuilder::new(id_wrapper, sig.clone());
+    let r_wrap = b_wrap.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: id_throws,
+                link_name: sym_throws,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+        },
+        I32,
+        OriginId(0),
+    );
+    b_wrap.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r_wrap)));
+    let f_wrap = b_wrap.finish();
+
+    // 3. `mutrec_even` <-> `mutrec_odd`: mutually recursive, neither can throw.
+    let mut b_even = FuncBuilder::new(id_even, sig.clone());
+    let r_even = b_even.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: id_odd,
+                link_name: sym_odd,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+        },
+        I32,
+        OriginId(0),
+    );
+    b_even.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r_even)));
+    let f_even = b_even.finish();
+
+    let mut b_odd = FuncBuilder::new(id_odd, sig.clone());
+    let r_odd = b_odd.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: id_even,
+                link_name: sym_even,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+        },
+        I32,
+        OriginId(0),
+    );
+    b_odd.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r_odd)));
+    let f_odd = b_odd.finish();
+
+    let build_caller = |callee_id: ItemId, callee_sym: StrId| {
+        let mut bc = FuncBuilder::new(id_caller, sig.clone());
+        let normal = bc.block();
+        let unwind = bc.block();
+        bc.invoke_effect(
+            FuncBuilder::ENTRY,
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_id,
+                    link_name: callee_sym,
+                },
+                semantic: CallSemantic::Ordinary,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+            BlockTarget::bare(normal),
+            BlockTarget::bare(unwind),
+        );
+        let zero = bc.op(
+            normal,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            I32,
+            OriginId(0),
+        );
+        bc.terminate(normal, RTerm::Return(Some(zero)));
+        bc.terminate(unwind, RTerm::Throw(None));
+        bc.finish()
+    };
+
+    let mut table = BTreeMap::new();
+    let mut pre_funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (name, id, func) in [
+        ("callee_throws", id_throws, f_throws),
+        ("callee_wrapper", id_wrapper, f_wrap),
+        ("mutrec_even", id_even, f_even),
+        ("mutrec_odd", id_odd, f_odd),
+    ] {
+        let (js_name, li) = mk_link_item(name, id);
+        table.insert(js_name.clone(), li);
+        pre_funcs.insert(js_name.clone(), Ok(func));
+        live.insert(js_name);
+    }
+
+    let site = [InvokePrunedSite {
+        block: FuncBuilder::ENTRY,
+        reason: InvokePruneReason::ProtectedOpCannotThrow,
+    }];
+
+    // Direct throwing callee MUST fail.
+    let caller_direct = build_caller(id_throws, sym_throws);
+    assert!(check_invoke_pruning(
+        &caller_direct,
+        &shared_interns,
+        &site,
+        &table,
+        &pre_funcs,
+        &live,
+        &[],
+    )
+    .is_err());
+
+    // Transitive throwing callee MUST fail.
+    let caller_trans = build_caller(id_wrapper, sym_wrapper);
+    assert!(check_invoke_pruning(
+        &caller_trans,
+        &shared_interns,
+        &site,
+        &table,
+        &pre_funcs,
+        &live,
+        &[],
+    )
+    .is_err());
+
+    // Positive control: mutually recursive non-throwing cycle MUST pass.
+    let caller_mutrec = build_caller(id_even, sym_even);
+    assert!(check_invoke_pruning(
+        &caller_mutrec,
+        &shared_interns,
+        &site,
+        &table,
+        &pre_funcs,
+        &live,
+        &[],
+    )
+    .is_ok());
+}
