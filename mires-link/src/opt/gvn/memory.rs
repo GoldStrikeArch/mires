@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::effects::{
-    classify_pure_js_string_op, Purity as EffectsPurity, Summaries as EffectsSummaries,
-};
+use crate::analysis::effects::{classify_pure_js_string_op, Purity, Summaries as EffectsSummaries};
 use crate::analysis::field_effects::{FnEffectSummary, VecResizeEffect};
 use crate::analysis::heap::{is_global_vec_ty, is_unsafe_cell_descriptor};
 use crate::jir::interns::Interns;
@@ -1196,7 +1194,7 @@ pub(in crate::opt) fn places_provably_disjoint(
     false
 }
 
-/// Exhaustive soundness check: returns `true` if `op` may mutate memory or observe a barrier that
+/// Soundness check: returns `true` if `op` may mutate memory or observe a barrier that
 /// invalidates cached loads in Table 2.
 pub(in crate::opt) fn may_mutate_memory(
     op: &Op,
@@ -1205,41 +1203,20 @@ pub(in crate::opt) fn may_mutate_memory(
     interns: Option<&Interns>,
     effects: Option<&EffectsSummaries>,
 ) -> bool {
+    let fx = op.kind.effects();
+    if !fx.may_mutate_memory() {
+        return false;
+    }
+    if !fx.needs_context_refinement() {
+        return true;
+    }
     let is_read_only_callee = |link_name| {
         interns
             .zip(effects)
             .and_then(|(i, e)| e.callee(i, link_name))
-            .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+            .is_some_and(|summary| summary.purity <= Purity::Read)
     };
     match &op.kind {
-        OpKind::Const(_)
-        | OpKind::Copy(_)
-        | OpKind::Move(_)
-        | OpKind::Aggregate { .. }
-        | OpKind::Repeat { .. }
-        | OpKind::Field { .. }
-        | OpKind::Discriminant(_)
-        | OpKind::CellLoad(_)
-        | OpKind::BorrowView { .. }
-        | OpKind::RawView { .. }
-        | OpKind::SliceView { .. }
-        | OpKind::Deref(_)
-        | OpKind::Binary { .. }
-        | OpKind::Unary { .. }
-        | OpKind::VtableEq { .. }
-        | OpKind::Cast { .. }
-        | OpKind::Assert { .. }
-        | OpKind::SpillRead(_) => false,
-
-        OpKind::SetField { .. }
-        | OpKind::SetDiscriminant { .. }
-        | OpKind::CellAlloc(_)
-        | OpKind::CellStore { .. }
-        | OpKind::StoreThrough { .. }
-        | OpKind::Host { .. }
-        | OpKind::SpillWrite { .. } => true,
-        OpKind::NativeMap(m) => m.action.is_mutating(),
-
         OpKind::Drop { glue, .. } => match glue {
             DropGlue::None => false,
             DropGlue::Direct(target) => !is_read_only_callee(target.link_name),
@@ -1291,6 +1268,9 @@ pub(in crate::opt) fn may_mutate_memory(
                 | RCallee::Runtime { .. } => true,
             },
         },
+
+        // `OpKind::Host` and any future context-refinable op fail closed.
+        _ => true,
     }
 }
 

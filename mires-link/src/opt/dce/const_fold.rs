@@ -22,7 +22,6 @@ use crate::jir::types::{
     VariantIdx, WireEnumRepr,
 };
 use crate::jir::TypeTable;
-use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::{mask, mask_bits};
 use super::super::witness::{ClosedWitness, CmpOp, ConstArithOp, IntBytes, ScalarBits};
@@ -6782,12 +6781,7 @@ fn op_is_absent_map_barrier(op: &Op, ctx: &AbsentMapBarrierCtx<'_>) -> bool {
                 | NativeMapAction::SlotReadRef { mutable: false, .. }
                 | NativeMapAction::Tier1Field { .. }
         ),
-        OpKind::Assert { .. }
-        | OpKind::CellAlloc(_)
-        | OpKind::Drop {
-            glue: DropGlue::None,
-            ..
-        } => false,
+        OpKind::CellAlloc(_) => false,
         OpKind::CellStore { cell, .. } => {
             if matches!(recv_id, MapRecvIdentity::CellDeref(c) if c == *cell) {
                 return true;
@@ -6825,7 +6819,7 @@ fn op_is_absent_map_barrier(op: &Op, ctx: &AbsentMapBarrierCtx<'_>) -> bool {
                 )
             )
         }
-        kind => op_purity(kind) == Purity::Effect,
+        kind => kind.effects().may_mutate_memory(),
     }
 }
 

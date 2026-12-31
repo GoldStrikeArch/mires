@@ -273,10 +273,6 @@ fn thin_transmute_ptr_source(
 
 pub(in super::super) fn is_non_mutating_between(op: &Op, interns: &Interns) -> bool {
     match &op.kind {
-        OpKind::Drop {
-            glue: DropGlue::None,
-            ..
-        } => true,
         OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|n| {
             matches!(
                 n,
@@ -313,7 +309,7 @@ pub(in super::super) fn is_non_mutating_between(op: &Op, interns: &Interns) -> b
                     | "bitreverse"
             )
         }),
-        kind => crate::lower::fuse::op_purity(kind) != crate::lower::fuse::Purity::Effect,
+        kind => !kind.effects().is_effect_barrier(),
     }
 }
 
@@ -557,7 +553,7 @@ fn is_pure_to_elide_ptr_eval(
                     return false;
                 }
             }
-            kind if crate::lower::fuse::op_purity(kind) != crate::lower::fuse::Purity::Effect => {}
+            kind if !kind.effects().is_effect_barrier() => {}
             _ => return false,
         }
         let mut ok = true;

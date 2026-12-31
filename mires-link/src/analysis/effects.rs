@@ -34,8 +34,8 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{CellId, Func, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
-    TypeId,
+    BinaryOp, CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
+    StandardOperation, TypeId,
 };
 use crate::jir::types::{AllocatorIdentity, BoundaryKind, IntRepr, TypeKind, TypeTable};
 use crate::lower::semantic_ops;
@@ -110,16 +110,7 @@ pub(crate) fn classify_pure_js_string_op(
     }
 }
 
-/// Whether the caller's world can observe a call to the function.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum Purity {
-    /// Reads only its arguments' values and frame-local storage.
-    Const,
-    /// May read caller-reachable storage; writes none of it.
-    Read,
-    /// May write caller-reachable storage, call hosts, or otherwise be observed.
-    Effect,
-}
+pub use mires_jir_ssa::repr::Purity;
 
 /// One function's effects summary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -766,7 +757,35 @@ pub(crate) fn extract_local_effects(
                         }
                     }
                 }
-                _ => {}
+                // Frame-local storage and SSA value/address-forming ops never access
+                // caller-reachable memory on their own (actual accesses go through `Deref`,
+                // `StoreThrough`, `SetField`, and `SetDiscriminant`, checked above).
+                OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Copy(_)
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    ..
+                }
+                | OpKind::Cast { .. } => {}
+                // Pure value ops and any future `OpKind` fail closed via centralized `OpEffects`.
+                other => {
+                    let fx = other.effects();
+                    summary.purity = summary.purity.max(fx.purity());
+                    if fx.may_unwind() {
+                        summary.may_unwind = true;
+                    }
+                    if fx.may_abort() {
+                        summary.may_abort = true;
+                    }
+                }
             }
         }
         match &block.term {
@@ -1753,7 +1772,35 @@ impl Facts {
                 let kind = scan.classify(op.result, args, callee, semantic);
                 self.call(scan, &kind, args);
             }
-            _ => {}
+            // Frame-local storage and SSA value/address-forming ops never access caller-reachable
+            // memory on their own (actual accesses go through `Deref`, `StoreThrough`, `SetField`,
+            // and `SetDiscriminant`, checked above).
+            OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::Copy(_)
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Binary {
+                op: BinaryOp::Offset,
+                ..
+            }
+            | OpKind::Cast { .. } => {}
+            // Pure value ops and any future `OpKind` fail closed via centralized `OpEffects`.
+            other => {
+                let fx = other.effects();
+                self.purity(fx.purity());
+                if fx.may_unwind() {
+                    self.summary.may_unwind = true;
+                }
+                if fx.may_abort() {
+                    self.summary.may_abort = true;
+                }
+            }
         }
     }
 

@@ -47,88 +47,19 @@ use super::plan::{
     origin_opt, CopyOperand, EdgeCopy, EdgeKey, InvokePlan, Plan, RScrut, CALLER_LOCATION_NAME,
 };
 
-/// How freely an expression may be moved.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum Purity {
-    /// Depends on nothing that can change, changes nothing.
-    Const,
-    /// Reads memory that something else could write.
-    Read,
-    /// Writes, calls, or anything the pass cannot see into.
-    Effect,
-}
+pub use mires_jir_ssa::repr::Purity;
 
 /// Whether evaluating `a` and `b` in either order gives the same result.
 pub fn commutes(a: Purity, b: Purity) -> bool {
-    a == Purity::Const || b == Purity::Const || (a == Purity::Read && b == Purity::Read)
+    Purity::commutes(a, b)
 }
 
 /// The purity of one op's own work, its operands aside (a value name reads as `Const`: SSA
 /// values are assigned once, and a block parameter only by the copies at a block's end).
 ///
-/// Classified over the JIR-R op according to the side effects of the JavaScript expression it
-/// lowers to. Errs towards `Effect`.
+/// Delegates to the centralized exhaustive [`mires_jir_ssa::repr::OpEffects`] classification.
 pub fn op_purity(kind: &OpKind) -> Purity {
-    match kind {
-        OpKind::Const(_) | OpKind::Move(_) | OpKind::Aggregate { .. } | OpKind::VtableEq { .. } => {
-            Purity::Const
-        }
-        // `Object.assign({}, v)` / a structural clone reads memory something else may write.
-        OpKind::Copy(_) => Purity::Read,
-        // `new Array(n).fill(v)`: a fresh array and nothing else.
-        OpKind::Repeat { .. } => Purity::Read,
-        // A spill register is written by the call that returns into it, so a read may not move
-        // across another call — which is exactly what `Read` forbids against `Effect`.
-        OpKind::SpillRead(_) => Purity::Read,
-        OpKind::Field { .. }
-        | OpKind::Discriminant(_)
-        | OpKind::CellLoad(_)
-        | OpKind::BorrowView { .. }
-        | OpKind::RawView { .. }
-        | OpKind::SliceView { .. }
-        | OpKind::Deref(_) => Purity::Read,
-        // Arithmetic over names; `Offset` builds a pointer record out of another (`__rt.offset`).
-        OpKind::Binary { op, .. } => match op {
-            crate::jir::semantic::BinaryOp::Offset => Purity::Read,
-            _ => Purity::Const,
-        },
-        OpKind::Unary { .. } => Purity::Const,
-        OpKind::Cast { kind, .. } => match kind {
-            CastKind::IntToInt
-            | CastKind::FloatToFloat
-            | CastKind::IntToFloat
-            | CastKind::Subtype => Purity::Const,
-            // `__rt.f2i`, the pointer shims: functions of their arguments over memory.
-            CastKind::FloatToInt
-            | CastKind::PointerExposeProvenance
-            | CastKind::PointerWithExposedProvenance
-            | CastKind::PointerCoercion
-            | CastKind::DynUpcast { .. }
-            | CastKind::PtrToPtr
-            | CastKind::FnPtrToPtr
-            | CastKind::Transmute => Purity::Read,
-        },
-        OpKind::SetField { .. }
-        | OpKind::SetDiscriminant { .. }
-        | OpKind::CellAlloc(_)
-        | OpKind::CellStore { .. }
-        | OpKind::StoreThrough { .. }
-        | OpKind::Call { .. }
-        | OpKind::Intrinsic { .. }
-        | OpKind::Host { .. }
-        | OpKind::Drop { .. }
-        | OpKind::Assert { .. }
-        | OpKind::SpillWrite { .. } => Purity::Effect,
-        OpKind::NativeMap(op) => {
-            if op.may_panic() || op.action.is_mutating() {
-                Purity::Effect
-            } else if op.action.is_pure_no_heap() {
-                Purity::Const
-            } else {
-                Purity::Read
-            }
-        }
-    }
+    kind.effects().purity()
 }
 
 fn is_scalar_int_to_byte_array_transmute(
@@ -2064,13 +1995,18 @@ impl<'a> Inliner<'a> {
         {
             return true;
         }
-        // `DropGlue::None` emits nothing (`call.rs`), erasing its root and any path index
-        // operands from the final spelling. Keep those operands materialized at their definitions
-        // so effectful calls (e.g. `Vec::remove` whose returned value has a no-op drop) still run.
+        // `DropGlue::None` and ordinary `RCallee::Nop` calls emit nothing (`call.rs`), erasing
+        // their operands from the final spelling. Keep those operands materialized at their
+        // definitions so effectful calls (e.g. `Vec::remove` whose returned value has a no-op
+        // drop) still run.
         if matches!(
             op.kind,
             OpKind::Drop {
                 glue: mires_object::jir::semantic::DropGlue::None,
+                ..
+            } | OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Ordinary,
                 ..
             }
         ) {

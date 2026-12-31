@@ -50,6 +50,7 @@
 
 mod block;
 mod builder;
+mod effects;
 mod loc;
 mod native_map;
 mod ops;
@@ -60,6 +61,7 @@ mod verify;
 
 pub use block::{BlockOps, BlockOpsMut, BlockTarget, OpMut, OpRef, RBlock, RTerm, SwitchCase};
 pub use builder::{Dominators, FuncBuilder};
+pub use effects::{OpEffects, Purity};
 pub use loc::{DefSite, Defs, OpLoc, OpSlot, OpSlotKind};
 pub use native_map::{
     NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage,

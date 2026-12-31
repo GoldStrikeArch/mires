@@ -323,6 +323,7 @@ pub(crate) enum DirectThrowReason<'a> {
     ThrowingSysrootRuntime(&'a str),
     UnwindingAssert,
     CapacityOverflow,
+    UnwindingOp,
 }
 
 impl fmt::Display for DirectThrowReason<'_> {
@@ -360,6 +361,7 @@ impl fmt::Display for DirectThrowReason<'_> {
             }
             Self::CapacityOverflow => f.write_str("capacity overflow may unwind"),
             Self::UnwindingAssert => f.write_str("assert may throw catchable panic"),
+            Self::UnwindingOp => f.write_str("op effects report MAY_UNWIND"),
         }
     }
 }
@@ -438,6 +440,10 @@ pub(crate) fn classify_op_throw<'a>(
     interns: &'a Interns,
     has_unwinding_panic: impl FnOnce() -> bool,
 ) -> OpThrow<'a> {
+    let fx = op.kind.effects();
+    if !fx.may_unwind() {
+        return OpThrow::CannotThrow;
+    }
     let resolve = |id: StrId, label: &'static str| match interns.str(id) {
         Some(name) => OpThrow::DirectCallee(name),
         None => OpThrow::DirectThrow(DirectThrowReason::UnresolvableStr { label, id }),
@@ -552,7 +558,13 @@ pub(crate) fn classify_op_throw<'a>(
                 OpThrow::DirectThrow(DirectThrowReason::UnwindingAssert)
             }
         }
-        _ => OpThrow::CannotThrow,
+        _ => {
+            if fx.may_unwind() {
+                OpThrow::DirectThrow(DirectThrowReason::UnwindingOp)
+            } else {
+                OpThrow::CannotThrow
+            }
+        }
     }
 }
 

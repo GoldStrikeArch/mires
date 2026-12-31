@@ -799,16 +799,7 @@ impl JsCx<'_> {
         if sites.is_empty() {
             return false;
         }
-        let is_non_mutating = |op: &Op| {
-            crate::lower::fuse::op_purity(&op.kind) != crate::lower::fuse::Purity::Effect
-                || matches!(
-                    op.kind,
-                    OpKind::Drop {
-                        glue: DropGlue::None,
-                        ..
-                    }
-                )
-        };
+        let is_non_mutating = |op: &Op| !op.kind.effects().is_effect_barrier();
         for (mat_blk, mat_idx) in sites {
             if mat_blk == enc_blk {
                 if mat_idx <= enc_idx {

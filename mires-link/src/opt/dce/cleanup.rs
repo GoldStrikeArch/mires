@@ -13,7 +13,6 @@ use crate::jir::semantic::{
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
-use crate::lower::fuse::{op_purity, Purity};
 
 use super::{is_rematerializable_const_ty, reset_index_vec, substitute, CfgCache, DceScratch};
 
@@ -309,7 +308,7 @@ fn is_deletable_value_op(
         OpKind::Intrinsic { name, args, .. } => interns.is_some_and(|interns| {
             is_deletable_pure_intrinsic(func, table, interns, *name, args, result)
         }),
-        kind => op_purity(kind) != Purity::Effect,
+        kind => !kind.effects().required_when_unused(),
     }
 }
 
@@ -453,8 +452,9 @@ fn push_dead(
 /// Uses a single `O(Ops)` backward def-use and cell-observation refcount worklist so arbitrarily
 /// deep chains of dead definitions and unobserved `CellLoad`/`CellStore`/`CellAlloc` trees are
 /// swept in one linear pass. When `pure_call` is provided, a `Call` with an unused result
-/// (normally `Effect` to [`op_purity`]) is also deleted if the effects-summary oracle vouches that
-/// its callee neither writes nor observes state.
+/// (normally required when unused per [`crate::jir::repr::OpEffects::required_when_unused`]) is
+/// also deleted if the effects-summary oracle vouches that its callee neither writes nor observes
+/// state.
 fn scan_dead_ops_inputs(
     func: &Func,
     table: &TypeTable,

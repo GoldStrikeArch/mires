@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, Root, ValueId};
 use mires_jsast::jsast::{self, ArgOrElem, ArrowBody, BinOp, Expr, Stmt};
-use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue};
+use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree};
 use mires_object::jir::types::{IntRepr, IntWidth, TypeId, TypeKind, TypeTable};
 
 use super::super::super::i64_pair::FusedBeBytesRole;
@@ -492,30 +492,7 @@ fn locate_def_pos(func: &Func, target: ValueId) -> Option<(RBlockId, usize)> {
 }
 
 fn is_side_effect_free_between_op(kind: &OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Const(_)
-            | OpKind::Copy(_)
-            | OpKind::Move(_)
-            | OpKind::Aggregate { .. }
-            | OpKind::Repeat { .. }
-            | OpKind::Field { .. }
-            | OpKind::Discriminant(_)
-            | OpKind::CellAlloc(_)
-            | OpKind::CellLoad(_)
-            | OpKind::BorrowView { .. }
-            | OpKind::RawView { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Deref(_)
-            | OpKind::Binary { .. }
-            | OpKind::Unary { .. }
-            | OpKind::Cast { .. }
-            | OpKind::SpillRead(_)
-            | OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            }
-    )
+    !kind.effects().is_effect_barrier() || matches!(kind, OpKind::CellAlloc(_))
 }
 
 fn count_value_uses(func: &Func, target: ValueId) -> u32 {

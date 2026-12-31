@@ -8,3 +8,4 @@ pub mod conflict;
 pub mod repr;
 
 pub use bitset::BitSet;
+pub use repr::{OpEffects, Purity};

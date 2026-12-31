@@ -3,7 +3,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroU128;
 
-use crate::analysis::effects::Purity as EffectsPurity;
 use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
@@ -2236,7 +2235,7 @@ impl Analysis {
             ctx.interns
                 .zip(ctx.effects)
                 .and_then(|(i, e)| e.callee(i, link_name))
-                .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+                .is_some_and(|summary| summary.purity <= Purity::Read)
         };
         match &op.kind {
             OpKind::Assert { .. }
@@ -2368,7 +2367,7 @@ impl Analysis {
             interns
                 .zip(effects)
                 .and_then(|(i, e)| e.callee(i, link_name))
-                .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+                .is_some_and(|summary| summary.purity <= Purity::Read)
         };
         let is_program_monotone_vec = allow_monotone_push
             && target_rk.is_some_and(|trk| {

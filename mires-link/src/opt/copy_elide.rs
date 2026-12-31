@@ -18,7 +18,6 @@ use crate::jir::types::{
     PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeKind, VariantIdx,
 };
 use crate::jir::TypeTable;
-use crate::lower::fuse::{op_purity, Purity};
 
 use super::cfg::{Cfg, DefUse, UseLoc};
 use super::dce::CfgCache;
@@ -133,30 +132,19 @@ pub(crate) fn is_ptr_or_ref(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-/// Whether `op` performs no memory write or mutable borrow.
+/// Whether `op` performs no memory write, effect barrier, or mutable borrow.
 pub(crate) fn is_pure_op_no_memory_write(op: &OpKind) -> bool {
-    matches!(
-        op,
-        OpKind::Const(_)
-            | OpKind::Copy(_)
-            | OpKind::Move(_)
-            | OpKind::Unary { .. }
-            | OpKind::VtableEq { .. }
-            | OpKind::Binary { .. }
-            | OpKind::Cast { .. }
-            | OpKind::Field { .. }
-            | OpKind::Discriminant(_)
-            | OpKind::Aggregate { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Deref(_)
-            | OpKind::CellLoad(_)
-            | OpKind::BorrowView { mutable: false, .. }
-            | OpKind::RawView { mutable: false, .. }
-            | OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            }
-    )
+    if op.effects().is_effect_barrier() {
+        return false;
+    }
+    match op {
+        OpKind::BorrowView { mutable: true, .. } | OpKind::RawView { mutable: true, .. } => false,
+        OpKind::NativeMap(m) => !matches!(
+            m.action,
+            crate::jir::repr::NativeMapAction::SlotReadRef { mutable: true, .. }
+        ),
+        _ => true,
+    }
 }
 
 /// Whether `ty` is not a union (directly or via transparent wrapper), so distinct fields do not
@@ -868,18 +856,7 @@ pub(crate) fn field_tags_overlap(
 /// Whether `op` could mutate memory or move `src`, acting as a barrier against forwarding a
 /// read-only/copy-only `Copy(src)` past `op`.
 pub(crate) fn is_copy_forward_barrier(op: &Op, src: ValueId) -> bool {
-    if matches!(op.kind, OpKind::Move(v) if v == src) {
-        return true;
-    }
-    matches!(op_purity(&op.kind), Purity::Effect)
-        && !matches!(
-            op.kind,
-            OpKind::Assert { .. }
-                | OpKind::Drop {
-                    glue: DropGlue::None,
-                    ..
-                }
-        )
+    matches!(op.kind, OpKind::Move(v) if v == src) || op.kind.effects().may_mutate_memory()
 }
 
 /// Verifies that every CFG path from `(def_block, def_idx)` to every site in `barrier_sites` is
@@ -1243,26 +1220,13 @@ fn is_primitive_none_variant_const(table: &TypeTable, ty: TypeId, tree: &ConstTr
 }
 
 fn is_pure_between_take_and_store(kind: &OpKind) -> bool {
-    matches!(
+    let fx = kind.effects();
+    if fx.is_effect_barrier() || fx.reads_spill() {
+        return false;
+    }
+    !matches!(
         kind,
-        OpKind::Const(_)
-            | OpKind::Copy(_)
-            | OpKind::Move(_)
-            | OpKind::Aggregate { .. }
-            | OpKind::Repeat { .. }
-            | OpKind::Cast { .. }
-            | OpKind::Field { .. }
-            | OpKind::Discriminant(_)
-            | OpKind::BorrowView { .. }
-            | OpKind::RawView { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::VtableEq { .. }
-            | OpKind::Unary { .. }
-            | OpKind::Binary { .. }
-            | OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            }
+        OpKind::Deref(_) | OpKind::CellLoad(_) | OpKind::NativeMap(_)
     )
 }
 

@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::effects::{
-    classify_pure_js_string_op, Purity as EffectsPurity, Summaries as EffectsSummaries,
-};
+use crate::analysis::effects::{classify_pure_js_string_op, Purity, Summaries as EffectsSummaries};
 use crate::analysis::field_effects::{FieldEffects, FnEffectSummary};
 use crate::analysis::graph::natural_loops;
 use crate::analysis::heap::is_global_vec_ty;
@@ -1095,23 +1093,12 @@ fn op_may_trap_or_diverge(
     interns: Option<&Interns>,
     effects: Option<&EffectsSummaries>,
 ) -> bool {
+    let fx = op.kind.effects();
     match &op.kind {
-        OpKind::Const(_)
-        | OpKind::Copy(_)
-        | OpKind::Move(_)
-        | OpKind::Aggregate { .. }
-        | OpKind::Field { .. }
-        | OpKind::SetField { .. }
-        | OpKind::Discriminant(_)
-        | OpKind::SetDiscriminant { .. }
-        | OpKind::CellAlloc(_)
-        | OpKind::CellLoad(_)
-        | OpKind::CellStore { .. }
-        | OpKind::SliceView { .. }
-        | OpKind::VtableEq { .. }
-        | OpKind::SpillRead(_)
-        | OpKind::SpillWrite { .. } => false,
-        OpKind::NativeMap(m) => m.may_panic(),
+        // Speculation-unsafe ops even when non-unwinding in base `OpEffects`:
+        // `Repeat` may OOM/RangeError on huge counts; `Deref`/`StoreThrough` may touch a
+        // dangling/OOB pointer on an unexecuted path.
+        OpKind::Repeat { .. } | OpKind::Deref(_) | OpKind::StoreThrough { .. } => true,
         OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path.iter().any(|step| {
             matches!(
                 step,
@@ -1135,13 +1122,7 @@ fn op_may_trap_or_diverge(
             _ => false,
         },
         OpKind::Cast { kind, from, to, .. } => {
-            !matches!(
-                kind,
-                CastKind::IntToInt
-                    | CastKind::FloatToFloat
-                    | CastKind::IntToFloat
-                    | CastKind::Subtype
-            ) && !is_pure_str_to_bytes_cast(table, *kind, *from, *to)
+            !fx.is_pure() && !is_pure_str_to_bytes_cast(table, *kind, *from, *to)
         }
         OpKind::Call {
             callee,
@@ -1170,7 +1151,7 @@ fn op_may_trap_or_diverge(
                 RCallee::Direct { link_name, .. } => !interns
                     .zip(effects)
                     .and_then(|(i, e)| e.callee(i, *link_name))
-                    .is_some_and(|s| s.purity <= EffectsPurity::Read && !s.may_unwind),
+                    .is_some_and(|s| s.purity <= Purity::Read && !s.may_unwind),
                 _ => true,
             },
             CallSemantic::Host(_) => !interns.is_some_and(|i| {
@@ -1178,26 +1159,14 @@ fn op_may_trap_or_diverge(
             }),
             CallSemantic::GlobalAllocator => true,
         },
-        OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
-        OpKind::Intrinsic { .. }
-            if op.result.is_some_and(|res| {
-                super::slice_forward::slice_view_parts(
-                    table,
-                    interns,
-                    &op.kind,
-                    func.values[res].ty,
-                )
+        OpKind::Intrinsic { .. } => !op.result.is_some_and(|res| {
+            super::slice_forward::slice_view_parts(table, interns, &op.kind, func.values[res].ty)
                 .is_some()
-            }) =>
-        {
-            false
-        }
-        OpKind::Repeat { .. }
-        | OpKind::Deref(_)
-        | OpKind::StoreThrough { .. }
-        | OpKind::Intrinsic { .. }
-        | OpKind::Host { .. }
-        | OpKind::Assert { .. } => true,
+        }),
+        // `Assert`, `NativeMap`, `Drop`, `Host`, pure/value/cell/spill ops, and any future
+        // `OpKind`: fail closed whenever `OpEffects` reports unwinding, aborting, or unrefined
+        // call/host effects.
+        _ => fx.may_panic_or_abort() || fx.needs_context_refinement(),
     }
 }
 

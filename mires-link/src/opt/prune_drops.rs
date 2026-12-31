@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    BlockTarget, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ThrowingOpMut, ValueId,
+    BlockTarget, Op, OpEffects, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root,
+    ThrowingOpMut, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{
@@ -1372,24 +1373,9 @@ impl<'a> DropPruner<'a> {
         mut on_direct: impl FnMut(DirectTarget<'b>) -> bool,
     ) -> bool {
         match kind {
-            OpKind::Copy(_)
-            | OpKind::Move(_)
-            | OpKind::Const(_)
-            | OpKind::Discriminant(_)
-            | OpKind::Field { .. }
-            | OpKind::BorrowView { .. }
-            | OpKind::RawView { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Deref(_)
-            | OpKind::CellAlloc(_)
-            | OpKind::CellLoad(_)
-            | OpKind::CellStore { .. }
-            | OpKind::Aggregate { .. }
-            | OpKind::Repeat { .. }
-            | OpKind::Cast { .. }
-            | OpKind::Unary { .. }
-            | OpKind::VtableEq { .. } => true,
+            OpKind::CellAlloc(_) | OpKind::CellStore { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
+            OpKind::NativeMap(_) => false,
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }
@@ -1450,7 +1436,9 @@ impl<'a> DropPruner<'a> {
                     _ => false,
                 }
             }
-            _ => false,
+            other => !other
+                .effects()
+                .intersects(OpEffects::EFFECT_BARRIER.union(OpEffects::READS_SPILL)),
         }
     }
 
@@ -3434,22 +3422,8 @@ impl<'a> DropPruner<'a> {
         noop_funcs: &BTreeSet<JsName>,
     ) -> bool {
         match kind {
-            OpKind::Copy(_)
-            | OpKind::Move(_)
-            | OpKind::Const(_)
-            | OpKind::Discriminant(_)
-            | OpKind::Field { .. }
-            | OpKind::BorrowView { .. }
-            | OpKind::RawView { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Deref(_)
-            | OpKind::CellLoad(_)
-            | OpKind::Aggregate { .. }
-            | OpKind::Repeat { .. }
-            | OpKind::Cast { .. }
-            | OpKind::Unary { .. }
-            | OpKind::VtableEq { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
+            OpKind::NativeMap(_) => false,
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }
@@ -3483,7 +3457,9 @@ impl<'a> DropPruner<'a> {
                     _ => false,
                 }
             }
-            _ => false,
+            other => !other
+                .effects()
+                .intersects(OpEffects::EFFECT_BARRIER.union(OpEffects::READS_SPILL)),
         }
     }
 }
