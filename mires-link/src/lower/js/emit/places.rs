@@ -1507,6 +1507,150 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Returns `true` iff every value in the traced union `Copy`/`Move` chain has strictly
+    /// read-only non-escaping uses across `self.func` (only `OpKind::Field` reads and `Copy`/`Move`
+    /// steps staying inside `chain`), guaranteeing the initial `Aggregate { active_field }` cannot
+    /// be overwritten in place before the read.
+    fn is_union_chain_strictly_readonly(&self, chain: &[ValueId]) -> bool {
+        let in_chain = |v: ValueId| chain.contains(&v);
+        for block in &self.func.blocks {
+            for op in &block.plain_ops {
+                let mut uses_chain = false;
+                op.kind.for_each_use(|u| {
+                    if in_chain(u) {
+                        uses_chain = true;
+                    }
+                });
+                if !uses_chain {
+                    continue;
+                }
+                let allowed = match &op.kind {
+                    OpKind::Field { base, .. } => in_chain(*base),
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        in_chain(*src) && op.result.is_some_and(in_chain)
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+            let mut term_uses_chain = false;
+            block.term.for_each_use(|u| {
+                if in_chain(u) {
+                    term_uses_chain = true;
+                }
+            });
+            if term_uses_chain {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Emits dynamic union-field punning for a multi-field `AdtKind::Union`: reads `u.<dst>`,
+    /// and if `undefined` checks each non-ZST sibling field that can be losslessly transmuted to
+    /// `result_ty`. Returns `Ok(None)` if no sibling field can transmute to `result_ty`.
+    pub(in super::super) fn emit_dynamic_union_field_pun(
+        &mut self,
+        base_expr: Expr,
+        union_ty: TypeId,
+        dst_field: u32,
+        dst_key: FieldKey,
+        result_ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let peeled_union = table.peeled(union_ty);
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Union {
+                fields: ufields, ..
+            },
+            ..
+        }) = table.get(peeled_union).map(|d| &d.kind)
+        else {
+            return Ok(None);
+        };
+        if ufields.len() <= 1 || matches!(dst_key, FieldKey::Transparent) {
+            return Ok(None);
+        }
+        let other_fields: Vec<(FieldKey, TypeId)> = ufields
+            .iter()
+            .enumerate()
+            .filter(|&(idx, f)| {
+                idx != dst_field as usize
+                    && !table.is_zst(f.ty)
+                    && !matches!(f.key, FieldKey::Transparent)
+            })
+            .map(|(_, f)| (f.key, f.ty))
+            .collect();
+        if other_fields.is_empty() {
+            return Ok(None);
+        }
+        let (setup, u_ref) = self.reread(base_expr, &[]);
+        let dst_read = value::field_expr(self.interns, u_ref.clone(), dst_key);
+        let mut alternatives: Vec<(Expr, Expr)> = Vec::new();
+        for (other_key, other_ty) in other_fields {
+            let other_read = value::field_expr(self.interns, u_ref.clone(), other_key);
+            if let Some(converted) =
+                self.try_transmute(other_ty, result_ty, other_read.clone(), 0)?
+            {
+                alternatives.push((other_read, converted));
+            }
+        }
+        if alternatives.is_empty() {
+            return Ok(None);
+        }
+        let mut fallback = dst_read.clone();
+        for (other_read, converted) in alternatives.into_iter().rev() {
+            fallback = jsast::cond(
+                jsast::binary(BinOp::StrictNe, other_read, jsast::undefined()),
+                converted,
+                fallback,
+            );
+        }
+        let expr = jsast::cond(
+            jsast::binary(BinOp::StrictNe, dst_read.clone(), jsast::undefined()),
+            dst_read,
+            fallback,
+        );
+        Ok(Some(super::super::ptr::sequenced(setup, expr)))
+    }
+
+    /// Clears every non-ZST sibling field of a multi-field `AdtKind::Union` to `undefined` before
+    /// writing `written_field`, preserving the single-active-property invariant required by dynamic
+    /// union punning and `clone_struct_inline`.
+    fn emit_clear_union_sibling_fields(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        base: &super::super::Atom,
+        union_ty: TypeId,
+        written_field: u32,
+    ) -> Res<()> {
+        let table = self.table;
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Union { fields, .. },
+            ..
+        }) = table.get(table.peeled(union_ty)).map(|d| &d.kind)
+        else {
+            return Ok(());
+        };
+        if fields.len() <= 1 {
+            return Ok(());
+        }
+        for (idx, desc) in fields.iter().enumerate() {
+            if idx == written_field as usize
+                || table.is_zst(desc.ty)
+                || matches!(desc.key, FieldKey::Transparent)
+            {
+                continue;
+            }
+            let sibling_place =
+                JsPlace::from_expr(value::field_expr(self.interns, base.to_expr(), desc.key));
+            stmts.extend(self.write_place(sibling_place, desc.ty, jsast::undefined())?);
+        }
+        Ok(())
+    }
+
     /// Reinterprets a read of an inactive field of a multi-field `union` (e.g.
     /// `zerocopy::util::transmute_unchecked`'s `Transmute { src: ManuallyDrop::new(x) }.dst`)
     /// by transmuting from the active field via [`Self::try_transmute`].
@@ -1534,10 +1678,13 @@ impl<'a> JsCx<'a> {
         }
 
         // 1. Static fast path: trace `base` through `Copy`/`Move` to an `Aggregate` with a known
-        //    `active_field`. If the active field differs from `dst_field`, transmute directly
-        //    without allocating or reading an undefined property.
+        //    `active_field`. Sound ONLY when `base` is an inline single-use `Aggregate` or every
+        //    value in the traced chain is strictly read-only across `self.func` (no `SetField`,
+        //    `BorrowView`, `RawView`, `StoreThrough`, `Call`, etc. that could overwrite another
+        //    union field in place before this read).
         let mut cur = base;
         let mut hops = 0usize;
+        let mut chain = vec![base];
         let mut static_active: Option<(u32, Option<ValueId>, bool)> = None;
         while hops < 8 {
             let Some(def) = self.def_of(cur) else {
@@ -1546,6 +1693,7 @@ impl<'a> JsCx<'a> {
             match &def.kind {
                 OpKind::Copy(v) | OpKind::Move(v) => {
                     cur = *v;
+                    chain.push(cur);
                     hops += 1;
                 }
                 OpKind::Aggregate {
@@ -1561,81 +1709,43 @@ impl<'a> JsCx<'a> {
             }
         }
         if let Some((active, active_val, can_bypass_union)) = static_active {
-            if active == dst_field {
-                return Ok(None);
-            }
-            let Some(src_desc) = ufields.get(mires_object::jir::types::FieldIdx(active)) else {
-                return Ok(None);
-            };
-            if table.is_zst(src_desc.ty) {
-                return Ok(None);
-            }
-            if can_bypass_union {
-                let Some(val) = active_val else {
+            if self.is_union_chain_strictly_readonly(&chain) {
+                if active == dst_field {
+                    return Ok(None);
+                }
+                let Some(src_desc) = ufields.get(mires_object::jir::types::FieldIdx(active)) else {
                     return Ok(None);
                 };
-                let src_expr = self.expr_of(val)?;
-                if let Some(converted) =
-                    self.try_transmute(src_desc.ty, result_ty, src_expr.clone(), 0)?
-                {
+                if table.is_zst(src_desc.ty) {
+                    return Ok(None);
+                }
+                if can_bypass_union {
+                    let Some(val) = active_val else {
+                        return Ok(None);
+                    };
+                    let src_expr = self.expr_of(val)?;
+                    if let Some(converted) =
+                        self.try_transmute(src_desc.ty, result_ty, src_expr.clone(), 0)?
+                    {
+                        return Ok(Some(converted));
+                    }
+                    let union_obj =
+                        self.aggregate(base_ty, 0, Some(active), vec![src_expr], None)?;
+                    return Ok(Some(value::field_expr(self.interns, union_obj, dst_key)));
+                }
+                let base_expr = self.expr_of(base)?;
+                let src_expr = value::field_expr(self.interns, base_expr.clone(), src_desc.key);
+                if let Some(converted) = self.try_transmute(src_desc.ty, result_ty, src_expr, 0)? {
                     return Ok(Some(converted));
                 }
-                let union_obj = self.aggregate(base_ty, 0, Some(active), vec![src_expr], None)?;
-                return Ok(Some(value::field_expr(self.interns, union_obj, dst_key)));
+                return Ok(Some(value::field_expr(self.interns, base_expr, dst_key)));
             }
-            let base_expr = self.expr_of(base)?;
-            let src_expr = value::field_expr(self.interns, base_expr.clone(), src_desc.key);
-            if let Some(converted) = self.try_transmute(src_desc.ty, result_ty, src_expr, 0)? {
-                return Ok(Some(converted));
-            }
-            return Ok(Some(value::field_expr(self.interns, base_expr, dst_key)));
         }
 
-        // 2. Dynamic fallback: `base` came from a cell, parameter, or deref so its active field is
-        //    only known at runtime. If `u.<dst>` is `undefined`, check any other non-ZST union
-        //    field that can be losslessly transmuted to `result_ty`.
-        let other_fields: Vec<(FieldKey, TypeId)> = ufields
-            .iter()
-            .enumerate()
-            .filter(|&(idx, f)| {
-                idx != dst_field as usize
-                    && !table.is_zst(f.ty)
-                    && !matches!(f.key, FieldKey::Transparent)
-            })
-            .map(|(_, f)| (f.key, f.ty))
-            .collect();
-        if other_fields.is_empty() {
-            return Ok(None);
-        }
+        // 2. Dynamic fallback: `base` came from a cell, parameter, deref, or was mutated in place
+        //    so its active field is only known at runtime.
         let base_expr = self.expr_of(base)?;
-        let (setup, u_ref) = self.reread(base_expr, &[]);
-        let dst_read = value::field_expr(self.interns, u_ref.clone(), dst_key);
-        let mut alternatives: Vec<(Expr, Expr)> = Vec::new();
-        for (other_key, other_ty) in other_fields {
-            let other_read = value::field_expr(self.interns, u_ref.clone(), other_key);
-            if let Some(converted) =
-                self.try_transmute(other_ty, result_ty, other_read.clone(), 0)?
-            {
-                alternatives.push((other_read, converted));
-            }
-        }
-        if alternatives.is_empty() {
-            return Ok(Some(super::super::ptr::sequenced(setup, dst_read)));
-        }
-        let mut fallback = dst_read.clone();
-        for (other_read, converted) in alternatives.into_iter().rev() {
-            fallback = jsast::cond(
-                jsast::binary(BinOp::StrictNe, other_read, jsast::undefined()),
-                converted,
-                fallback,
-            );
-        }
-        let expr = jsast::cond(
-            jsast::binary(BinOp::StrictNe, dst_read.clone(), jsast::undefined()),
-            dst_read,
-            fallback,
-        );
-        Ok(Some(super::super::ptr::sequenced(setup, expr)))
+        self.emit_dynamic_union_field_pun(base_expr, peeled_base, dst_field, dst_key, result_ty)
     }
 
     pub(super) fn emit_slice_view_op(
@@ -2011,7 +2121,7 @@ impl<'a> JsCx<'a> {
                 return Ok(self.emit_world2_byte_array_read(ptr_expr, result_ty));
             }
         }
-        let walk = self.pointee_place(pointer)?;
+        let walk = self.pointee_place_for_read(pointer)?;
         let expr = self.read_place(&walk.place);
         if walk.is_unboxed_string() || self.is_unboxed_string_borrow(pointer) {
             return Ok(jsast::object_of(vec![("s", expr)]));
@@ -2318,6 +2428,33 @@ impl<'a> JsCx<'a> {
         } else {
             self.expr_of(v)?
         };
+        if variant.is_none()
+            && !matches!(descriptor.key, FieldKey::Transparent)
+            && matches!(
+                table.get(table.peeled(base_ty)).map(|d| &d.kind),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { fields, .. },
+                    ..
+                }) if fields.len() > 1
+            )
+        {
+            let base_expr = self.expr_of(base)?;
+            let mut stmts = if self.originates_from_raw_deref(base)? {
+                self.raw_slot_parent_init_guards(&base_expr)
+            } else {
+                Vec::new()
+            };
+            let val_atom = self.bind_atom(&mut stmts, value);
+            let base_atom = self.bind_atom(&mut stmts, base_expr);
+            self.emit_clear_union_sibling_fields(&mut stmts, &base_atom, base_ty, field)?;
+            let target = JsPlace::from_expr(value::field_expr(
+                self.interns,
+                base_atom.into_expr(),
+                descriptor.key,
+            ));
+            stmts.extend(self.write_place(target, descriptor.ty, val_atom.into_expr())?);
+            return Ok(stmts);
+        }
         let target = JsPlace::from_expr(value::field_expr(
             self.interns,
             self.expr_of(base)?,
@@ -2461,6 +2598,18 @@ impl<'a> JsCx<'a> {
                 .repr
                 .native_map_iters
                 .is_some_and(|iters| iters.contains(&walk_peeled));
+        if let Some(union_access) = walk.meta.union_field() {
+            if matches!(walk.place, JsPlace::Field { .. } | JsPlace::Elem { .. }) {
+                return self.emit_union_store_through_stmts(
+                    pointer,
+                    walk.place,
+                    walk.ty,
+                    value,
+                    union_access,
+                    inline_indirect_field_borrow && !walk_is_native_map_or_iter,
+                );
+            }
+        }
         if inline_indirect_field_borrow
             && self.table.is_indirect(walk.ty)
             && !walk_is_native_map_or_iter
@@ -2539,6 +2688,86 @@ impl<'a> JsCx<'a> {
             }
         }
         stmts.extend(self.write_place(walk.place, walk.ty, value)?);
+        Ok(stmts)
+    }
+
+    fn emit_union_store_through_stmts(
+        &mut self,
+        pointer: ValueId,
+        place: JsPlace,
+        walk_ty: TypeId,
+        value: Expr,
+        union_access: super::super::place::UnionFieldAccess,
+        preserve_borrowed_obj: bool,
+    ) -> Res<Vec<Stmt>> {
+        let raw_deref = self.store_through_derefs_raw_pointer(pointer)?;
+        let mut stmts = if raw_deref {
+            self.raw_slot_field_init_guards(&place)
+        } else {
+            Vec::new()
+        };
+        // Evaluate RHS before clearing sibling union fields so expressions reading the
+        // previously active union field (`u.wide = u.pair[0] as u64`) observe its value.
+        let val_atom = self.bind_atom(&mut stmts, value);
+        let (base_atom, rebuilt_place, elem_idx_atom, is_proto_key) = match place {
+            JsPlace::Field { base, name } => {
+                let is_proto = name == jsast::PROTO_KEY;
+                let base_atom = self.bind_atom(&mut stmts, base);
+                let rebuilt = JsPlace::Field {
+                    base: base_atom.to_expr(),
+                    name,
+                };
+                (base_atom, rebuilt, None, is_proto)
+            }
+            JsPlace::Elem { base, index } => {
+                let is_proto = matches!(&index, Expr::Str(k) if k == jsast::PROTO_KEY);
+                let base_atom = self.bind_atom(&mut stmts, base);
+                let idx_atom = self.bind_atom(&mut stmts, index);
+                let rebuilt = JsPlace::Elem {
+                    base: base_atom.to_expr(),
+                    index: idx_atom.to_expr(),
+                };
+                (base_atom, rebuilt, Some(idx_atom), is_proto)
+            }
+            _ => unreachable!("emit_union_store_through_stmts expects Field | Elem"),
+        };
+        self.emit_clear_union_sibling_fields(
+            &mut stmts,
+            &base_atom,
+            union_access.union_ty,
+            union_access.field_idx,
+        )?;
+        if !raw_deref && !is_proto_key && preserve_borrowed_obj && self.table.is_indirect(walk_ty) {
+            let cur_expr = self.read_place(&rebuilt_place);
+            let cur_id = self.bind_ident_or_temp(cur_expr, &mut stmts);
+            let is_obj = jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(jsast::BinOp::StrictNe, cur_id.clone(), jsast::null()),
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, cur_id.clone()),
+                    jsast::string("object"),
+                ),
+            );
+            let then_body = self.overwrite_indirect(walk_ty, cur_id, val_atom.to_expr())?;
+            let else_body = self.write_place(rebuilt_place, walk_ty, val_atom.into_expr())?;
+            stmts.push(jsast::if_else(is_obj, then_body, else_body));
+            return Ok(stmts);
+        }
+        if raw_deref && self.table.is_indirect(walk_ty) {
+            if let Some(idx_atom) = elem_idx_atom {
+                stmts.extend(self.write_indirect(
+                    walk_ty,
+                    super::super::ptr::IndirectDest::Slot {
+                        base: base_atom.into_expr(),
+                        key: super::super::ptr::SlotKey::Index(idx_atom.into_expr()),
+                    },
+                    val_atom.into_expr(),
+                )?);
+                return Ok(stmts);
+            }
+        }
+        stmts.extend(self.write_place(rebuilt_place, walk_ty, val_atom.into_expr())?);
         Ok(stmts)
     }
 
@@ -2991,6 +3220,23 @@ impl<'a> JsCx<'a> {
     /// is spelled as a direct read/write of the place, never as a pointer record), and the `Deref`
     /// of the pointer expression otherwise.
     pub(crate) fn pointee_place(&mut self, pointer: ValueId) -> Res<super::super::place::Walk> {
+        self.pointee_place_inner(pointer, false)
+    }
+
+    /// Walks the pointee place for a pure value read (`OpKind::Deref`), enabling dynamic
+    /// union-field punning without mutating union objects.
+    pub(crate) fn pointee_place_for_read(
+        &mut self,
+        pointer: ValueId,
+    ) -> Res<super::super::place::Walk> {
+        self.pointee_place_inner(pointer, true)
+    }
+
+    fn pointee_place_inner(
+        &mut self,
+        pointer: ValueId,
+        for_read: bool,
+    ) -> Res<super::super::place::Walk> {
         if let Some(binding) = self.state.split_i64_view(pointer).cloned() {
             let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
                 .ok_or_else(|| decline(OpClass::Place, "split i64 view without pointee"))?;
@@ -3108,7 +3354,11 @@ impl<'a> JsCx<'a> {
                         eff_path_owned = Some(combined);
                     }
                     let eff_path = eff_path_owned.as_deref().unwrap_or(path);
-                    return self.walk_place(&eff_root, eff_path);
+                    return if for_read {
+                        self.walk_place_for_read(&eff_root, eff_path)
+                    } else {
+                        self.walk_place(&eff_root, eff_path)
+                    };
                 }
             }
         }
@@ -3141,7 +3391,11 @@ impl<'a> JsCx<'a> {
                 });
             }
         }
-        self.walk_place(&Root::Value(pointer), &[mires_jir_ssa::repr::Proj::Deref])
+        if for_read {
+            self.walk_place_for_read(&Root::Value(pointer), &[mires_jir_ssa::repr::Proj::Deref])
+        } else {
+            self.walk_place(&Root::Value(pointer), &[mires_jir_ssa::repr::Proj::Deref])
+        }
     }
 
     /// True when `value` is a `PodFlat` `SubBytes` `OpKind::Field` result whose uses are all

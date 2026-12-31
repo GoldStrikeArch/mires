@@ -63,6 +63,16 @@ pub enum StrPlace {
     },
 }
 
+/// Multi-field `AdtKind::Union` field selection metadata recorded on [`FieldPlaceMeta`] so
+/// `StoreThrough` writes clear stale sibling fields before assigning the newly active field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnionFieldAccess {
+    /// Peeled `TypeId` of the enclosing multi-field `AdtKind::Union`.
+    pub union_ty: TypeId,
+    /// Selected field index within `union_ty`.
+    pub field_idx: u32,
+}
+
 /// Field-projection metadata carried on [`PlaceMeta::Field`].
 #[derive(Clone, Debug)]
 pub struct FieldPlaceMeta {
@@ -89,6 +99,10 @@ pub struct FieldPlaceMeta {
     /// non-transparent aggregates. Pointer equality needs to distinguish a known zero byte
     /// offset from a named field whose layout is unknown, even for scalar fields.
     pub needs_zero_offset_addr_meta: bool,
+    /// When the final non-transparent storage step selected a field of a multi-field
+    /// `AdtKind::Union` (modulo trailing transparent wrappers like `ManuallyDrop`), records the
+    /// union type and field index so `StoreThrough` clears stale sibling fields before storing.
+    pub union_field: Option<UnionFieldAccess>,
 }
 
 impl FieldPlaceMeta {
@@ -136,6 +150,16 @@ impl PlaceMeta {
             self,
             Self::SmiU32Field | Self::Field(FieldPlaceMeta { smi_u32: true, .. })
         )
+    }
+
+    /// Returns enclosing multi-field union access metadata when the final storage step selected a
+    /// non-transparent field of a multi-field `AdtKind::Union` (modulo transparent wrappers).
+    #[must_use]
+    pub const fn union_field(&self) -> Option<UnionFieldAccess> {
+        match self {
+            Self::Field(FieldPlaceMeta { union_field, .. }) => *union_field,
+            _ => None,
+        }
     }
 }
 
@@ -306,6 +330,14 @@ impl Walk {
     }
 }
 
+/// Whether a place walk is lowering a pure value read (`Deref`) or an assignable/addressable place
+/// (`StoreThrough`, `BorrowView`, `RawView`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WalkPurpose {
+    Place,
+    ReadValue,
+}
+
 /// Mutable walk cursor threaded across projection steps in [`JsCx::walk_place`].
 struct WalkState<'p> {
     current: JsPlace,
@@ -315,6 +347,7 @@ struct WalkState<'p> {
     meta: PlaceMeta,
     unboxed_string: bool,
     track_addr: bool,
+    purpose: WalkPurpose,
     flat_fields: Option<&'p crate::plan::flat_fields::FlatFieldsPlan>,
 }
 

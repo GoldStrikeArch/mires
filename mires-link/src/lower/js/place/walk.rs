@@ -19,7 +19,8 @@ use super::slice::StepPos;
 use super::tail::{TailCarry, TailProj};
 use super::{
     field_descriptors, field_key_expr, flat_offset_const, is_object, reborrowed, DerefCarry,
-    FieldPlaceMeta, JsPlace, PlaceMeta, SlotAccess, StrPlace, Walk, WalkState,
+    FieldPlaceMeta, JsPlace, PlaceMeta, SlotAccess, StrPlace, UnionFieldAccess, Walk, WalkPurpose,
+    WalkState,
 };
 
 struct FieldStep {
@@ -28,6 +29,32 @@ struct FieldStep {
     carried: DerefCarry,
     prev_meta: PlaceMeta,
     has_more: bool,
+    has_non_transparent_more: bool,
+}
+
+/// Returns `true` when any projection remaining after a `Proj::Field` step is NOT a transparent
+/// non-ZST wrapper peel (e.g. `ManuallyDrop<T>.0`).
+fn path_has_non_transparent_more(
+    table: &mires_object::jir::types::TypeTable,
+    start_ty: TypeId,
+    rest: &[Proj],
+) -> bool {
+    let mut cur_ty = start_ty;
+    for step in rest {
+        match step {
+            Proj::Field { field, ty } => {
+                let is_trans = table
+                    .field(cur_ty, None, FieldIdx(*field))
+                    .is_some_and(|d| matches!(d.key, FieldKey::Transparent) && !table.is_zst(*ty));
+                if !is_trans {
+                    return true;
+                }
+                cur_ty = *ty;
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 impl<'a> JsCx<'a> {
@@ -171,6 +198,13 @@ impl<'a> JsCx<'a> {
         self.walk_place_with(root, path, false)
     }
 
+    /// Walks a place for a pure value read (`OpKind::Deref`), allowing multi-field union steps to
+    /// emit dynamic field punning without mutating the union object via `__rt.union_field`.
+    pub(crate) fn walk_place_for_read(&mut self, root: &Root, path: &[Proj]) -> Res<Walk> {
+        let flat_fields = self.flat_fields_plan();
+        self.walk_place_inner(root, path, false, WalkPurpose::ReadValue, flat_fields)
+    }
+
     /// Walks a place using an explicit [`crate::plan::flat_fields::FlatFieldsPlan`].
     #[cfg_attr(
         not(test),
@@ -185,7 +219,7 @@ impl<'a> JsCx<'a> {
         path: &[Proj],
         flat_fields: Option<&crate::plan::flat_fields::FlatFieldsPlan>,
     ) -> Res<Walk> {
-        self.walk_place_inner(root, path, false, flat_fields)
+        self.walk_place_inner(root, path, false, WalkPurpose::Place, flat_fields)
     }
 
     pub(super) fn walk_place_with(
@@ -195,7 +229,7 @@ impl<'a> JsCx<'a> {
         track_addr: bool,
     ) -> Res<Walk> {
         let flat_fields = self.flat_fields_plan();
-        self.walk_place_inner(root, path, track_addr, flat_fields)
+        self.walk_place_inner(root, path, track_addr, WalkPurpose::Place, flat_fields)
     }
 
     fn walk_place_inner(
@@ -203,6 +237,7 @@ impl<'a> JsCx<'a> {
         root: &Root,
         path: &[Proj],
         track_addr: bool,
+        purpose: WalkPurpose,
         flat_fields: Option<&crate::plan::flat_fields::FlatFieldsPlan>,
     ) -> Res<Walk> {
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
@@ -264,8 +299,13 @@ impl<'a> JsCx<'a> {
                 let (inner_root, inner_path) = self
                     .inline_flat_fields_sub_view_target(*v, flat_fields)
                     .expect("checked above");
-                let inner =
-                    self.walk_place_inner(inner_root, inner_path, track_addr, flat_fields)?;
+                let inner = self.walk_place_inner(
+                    inner_root,
+                    inner_path,
+                    track_addr,
+                    purpose,
+                    flat_fields,
+                )?;
                 (inner.place, inner.ty, PlaceMeta::Plain, 1usize)
             }
             (Root::Value(v), Some(Proj::Deref))
@@ -338,6 +378,7 @@ impl<'a> JsCx<'a> {
             meta,
             unboxed_string: false,
             track_addr,
+            purpose,
             flat_fields,
         };
 
@@ -357,16 +398,21 @@ impl<'a> JsCx<'a> {
                 Proj::Field {
                     field,
                     ty: field_ty,
-                } => self.step_field(
-                    FieldStep {
-                        field: *field,
-                        field_ty: *field_ty,
-                        carried,
-                        prev_meta,
-                        has_more,
-                    },
-                    &mut state,
-                )?,
+                } => {
+                    let has_non_transparent_more =
+                        path_has_non_transparent_more(self.table, *field_ty, &path[step + 1..]);
+                    self.step_field(
+                        FieldStep {
+                            field: *field,
+                            field_ty: *field_ty,
+                            carried,
+                            prev_meta,
+                            has_more,
+                            has_non_transparent_more,
+                        },
+                        &mut state,
+                    )?;
+                }
                 Proj::Index(index) => self.step_index(pos, *index, carried, &mut state)?,
                 Proj::ConstantIndex {
                     offset: idx_offset,
@@ -1106,6 +1152,7 @@ impl<'a> JsCx<'a> {
             carried,
             prev_meta,
             has_more,
+            has_non_transparent_more,
         } = step;
         let table = self.table;
         let (key, field_offset) =
@@ -1224,7 +1271,16 @@ impl<'a> JsCx<'a> {
                     return Ok(());
                 }
             }
-            self.step_regular_field(key, field_ty, field_offset, is_smi, has_more, state)?;
+            self.step_regular_field(
+                field,
+                key,
+                field_ty,
+                field_offset,
+                is_smi,
+                has_more,
+                has_non_transparent_more,
+                state,
+            )?;
         } else if state.variant.is_none()
             && !matches!(key, FieldKey::Transparent)
             && self.pod_flat_layout(state.ty).is_some()
@@ -1318,7 +1374,16 @@ impl<'a> JsCx<'a> {
                 "split i64 field missing property key metadata",
             ));
         } else {
-            self.step_regular_field(key, field_ty, field_offset, is_smi, has_more, state)?;
+            self.step_regular_field(
+                field,
+                key,
+                field_ty,
+                field_offset,
+                is_smi,
+                has_more,
+                has_non_transparent_more,
+                state,
+            )?;
         }
         state.ty = field_ty;
         state.variant = None;
@@ -1435,19 +1500,26 @@ impl<'a> JsCx<'a> {
                 field_offset,
                 parent_size,
                 needs_zero_offset_addr_meta: false,
+                union_field: None,
             });
         }
         state.ty = field_ty;
         state.variant = None;
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal step helper threading field index, metadata, and tail-step flags"
+    )]
     fn step_regular_field(
         &mut self,
+        field: u32,
         key: FieldKey,
         field_ty: TypeId,
         field_offset: u64,
         is_smi: bool,
         has_more: bool,
+        has_non_transparent_more: bool,
         state: &mut WalkState<'_>,
     ) -> Res<()> {
         let table = self.table;
@@ -1468,7 +1540,33 @@ impl<'a> JsCx<'a> {
             _ => None,
         };
         let base = self.read_place(&state.current);
-        let is_union_agg_step = has_more
+        let is_multi_field_union = state.variant.is_none()
+            && !matches!(key, FieldKey::Transparent)
+            && matches!(
+                value::kind(table, parent_peeled),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { fields, .. },
+                    ..
+                }) if fields.len() > 1
+            );
+        if state.purpose == WalkPurpose::ReadValue
+            && is_multi_field_union
+            && !table.is_zst(field_ty)
+        {
+            if let Some(punned) = self.emit_dynamic_union_field_pun(
+                base.clone(),
+                parent_peeled,
+                field,
+                key,
+                field_ty,
+            )? {
+                state.current = JsPlace::Value(punned);
+                state.meta = PlaceMeta::Plain;
+                return Ok(());
+            }
+        }
+        let is_union_agg_step = state.purpose == WalkPurpose::Place
+            && has_non_transparent_more
             && table.is_indirect(field_ty)
             && matches!(
                 value::kind(table, parent_peeled),
@@ -1514,11 +1612,19 @@ impl<'a> JsCx<'a> {
             JsPlace::from_expr(field_expr(self.interns, base, key))
         };
         let owned_slot = !is_union_agg_step;
+        let union_field = (is_multi_field_union
+            && !is_union_agg_step
+            && !has_non_transparent_more
+            && !table.is_zst(field_ty))
+        .then_some(UnionFieldAccess {
+            union_ty: parent_peeled,
+            field_idx: field,
+        });
         let parent_needs_bo0 = field_offset == 0
             && owned_slot
             && field_descriptors(table, parent_peeled, state.variant)
                 .is_some_and(|fs| fs.len() == 1 || fs.iter().any(|f| f.offset > 0));
-        state.meta = if owned_slot || is_smi || parent_slot.is_some() {
+        state.meta = if owned_slot || is_smi || parent_slot.is_some() || union_field.is_some() {
             PlaceMeta::Field(FieldPlaceMeta {
                 smi_u32: is_smi,
                 owned_slot,
@@ -1526,6 +1632,7 @@ impl<'a> JsCx<'a> {
                 field_offset,
                 parent_size,
                 needs_zero_offset_addr_meta: is_tuple_idx || parent_needs_bo0,
+                union_field,
             })
         } else {
             PlaceMeta::Plain

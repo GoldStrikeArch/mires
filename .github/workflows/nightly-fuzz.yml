@@ -26,7 +26,7 @@ jobs:
   nightly-fuzz:
     name: metamorphic-and-fuzz
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -87,6 +87,25 @@ jobs:
           echo "Rotating std AST seed window: --seed $start_seed (count=50, run_number=$RUN_NUMBER)"
           bash scripts/fuzz/run.sh 50 --std-ast --seed "$start_seed" --all-profiles --flag-matrix --max-shrinks-per-family 1 -j 4
 
+      - name: Run rotating single-tier differential fuzzer (gen.mjs + gen-ast.mjs)
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          start_seed=$(( (RUN_NUMBER % 500) * 40 ))
+          echo "Rotating single-tier seed window: --seed $start_seed (run_number=$RUN_NUMBER)"
+          bash scripts/fuzz/run.sh 40 --single-tier --seed "$start_seed" --all-profiles --max-shrinks-per-family 1 -j 4
+          bash scripts/fuzz/run.sh 24 --ast --single-tier --seed "$start_seed" --all-profiles --max-shrinks-per-family 1 -j 4
+          bash scripts/fuzz/run.sh 24 --std-ast --single-tier --seed "$start_seed" --all-profiles --max-shrinks-per-family 1 -j 4
+
+      - name: Run standalone combinatorial differential fuzzer (30 fixed + 200 rotating seeds, tier-verified)
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          node scripts/fuzz/run-standalone.mjs 30 --seed 0 --verify-tiers -j 4
+          start_seed=$(( 1000 + (RUN_NUMBER % 500) * 200 ))
+          echo "Rotating standalone combinatorial seed window: --seed $start_seed (count=200, run_number=$RUN_NUMBER)"
+          node scripts/fuzz/run-standalone.mjs 200 --seed "$start_seed" --verify-tiers -j 4
+
       - name: Run shipped-config smoke (no witness, fast_dev + release-fast)
         run: |
           env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
@@ -107,5 +126,6 @@ jobs:
             build/metamorphic/
             build/metamorphic-emi/
             build/fuzz/
+            build/fuzz-standalone/
           if-no-files-found: ignore
           retention-days: 14

@@ -2756,6 +2756,50 @@ impl<'a> ThinLtoMissRunner<'a> {
             .flat_fields
             .prune_soa_conflicts(self.table, &self.live, &soa_plan);
 
+        if crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr) {
+            let hp = &work.eff_heap.snapshot.heap;
+            eprintln!(
+                "[repr] heap: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} host_str={:?}",
+                hp.typed_heap_mode(),
+                hp.native_vec_enabled(),
+                hp.native_string_enabled(),
+                hp.world2_mode(),
+                hp.boxed_defs().exact_len(),
+                hp.packed_arr_vec_types().len(),
+                hp.smi_u32_fields().len(),
+                hp.split_i64_fields().len(),
+                hp.fat_str(),
+                match &post_o.str_region {
+                    InstalledStrRegion::HostUtf16Whole => "whole".to_owned(),
+                    InstalledStrRegion::HostUtf16Partition(p) => {
+                        format!("part({})", p.host_items.len())
+                    }
+                    InstalledStrRegion::UniformBytes
+                    | InstalledStrRegion::UniformFat
+                    | InstalledStrRegion::PartitionedFat(_) => "off".to_owned(),
+                },
+            );
+            eprintln!(
+                "[repr] plans: repr_touched={} soa_types={} null_niche={} sentinel_niche={} pod_flat_active={} flat_i64_arr_active={} flat_fields_active={}",
+                repr.touched.len(),
+                soa_plan.layouts().len(),
+                self.plan.enum_repr.null_niche_count(),
+                self.plan.enum_repr.sentinel_niche_count(),
+                !self.plan.pod_flat.is_empty(),
+                !post_o.flat_i64_array.is_empty(),
+                !eff_flat_fields.is_empty(),
+            );
+            for dec in &repr.block.decisions {
+                eprintln!(
+                    "[repr.decision] {} family={} chosen={} decline={:?}",
+                    dec.subject,
+                    dec.family,
+                    dec.choice.chosen_str(),
+                    dec.choice.decline_str(),
+                );
+            }
+        }
+
         // Step 3c: Partition-independent Phase C (LPT-sorted across all cores) + Stage 6/7 commit.
         let miss_out = crate::profile::time("thin_lto.phase_c", || {
             self.runner.lower_miss_batch(ThinLtoLowerBatchInput {

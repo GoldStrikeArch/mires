@@ -1341,7 +1341,7 @@ impl JsCx<'_> {
                             Some(TypeKind::Dynamic { principal: b, .. }),
                         ) = (value::kind(table, from_shape), value::kind(table, to_shape))
                         {
-                            if a == b || b.is_none() {
+                            if a.map(TraitRefKey::def) == b.map(TraitRefKey::def) || b.is_none() {
                                 return Ok(Some(value));
                             }
                         }
@@ -5054,6 +5054,401 @@ mod type_id_tests {
         assert!(
             js_dyn.contains("u.dst !== undefined") && js_dyn.contains("u.src"),
             "dynamic union `.dst` read must fall back to `.src` when `.dst` is undefined:\n{js_dyn}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SSA lowering and Node execution regression test covering local and struct union writes/puns"
+    )]
+    fn union_inplace_write_clears_siblings_and_invalidates_static_pun() {
+        // Soundness regression:
+        //   union U { pair: [u32; 2], wide: u64 }
+        //   1. `let mut u = U { pair: [13, 14] }; u.wide = X; read u.wide;`
+        //      Static pun must NOT assume `.pair` is still active; `SetField` must clear `.pair`.
+        //   2. `let mut u = U { pair: [13, 14] }; u.wide = X; read u.pair;`
+        //      Cleared `.pair` forces dynamic pun from `.wide` -> `[u32; 2]`.
+        //   3. Struct-embedded `s.u.wide = X; read s.u.pair;` and `read s.u.pair[0]` via
+        //      `BorrowView` + `StoreThrough`/`Deref` must clear siblings and dynamically pun.
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(730);
+        let u64_ty = TypeId(731);
+        let pair_ty = TypeId(732);
+        let union_ty = TypeId(733);
+        let wrap_ty = TypeId(734);
+        let mut_ref_u64_ty = TypeId(735);
+        let ref_pair_ty = TypeId(736);
+        let ref_u32_ty = TypeId(737);
+
+        interns.intern_type(int_desc(u32_ty, false, 32));
+        interns.intern_type(int_desc(u64_ty, false, 64));
+
+        let mut d_pair = base_desc(
+            pair_ty,
+            TypeKind::Array {
+                element: u32_ty,
+                length: 2,
+            },
+            8,
+        );
+        d_pair.js.is_indirect = true;
+        d_pair.js.needs_clone = true;
+        interns.intern_type(d_pair);
+
+        let s_u = interns.intern_str("CopyUnion");
+        let k_pair = FieldKey::Name(interns.intern_str("pair"));
+        let k_wide = FieldKey::Name(interns.intern_str("wide"));
+        let mut d_union = base_desc(
+            union_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 733,
+                },
+                args: vec![],
+                abi: mires_object::jir::types::NominalAbi::C,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Union {
+                    name: s_u,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: k_pair,
+                            ty: pair_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_wide,
+                            ty: u64_ty,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            8,
+        );
+        d_union.js.is_indirect = true;
+        interns.intern_type(d_union);
+
+        let s_wrap = interns.intern_str("Wrap");
+        let k_u = FieldKey::Name(interns.intern_str("u"));
+        let mut d_wrap = base_desc(
+            wrap_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 734,
+                },
+                args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: s_wrap,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: k_u,
+                        ty: union_ty,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            8,
+        );
+        d_wrap.js.is_indirect = true;
+        interns.intern_type(d_wrap);
+
+        let mut d_mut_u64 = base_desc(
+            mut_ref_u64_ty,
+            TypeKind::Reference {
+                pointee: u64_ty,
+                mutable: true,
+            },
+            8,
+        );
+        d_mut_u64.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.intern_type(d_mut_u64);
+
+        let mut d_ref_pair = base_desc(
+            ref_pair_ty,
+            TypeKind::Reference {
+                pointee: pair_ty,
+                mutable: false,
+            },
+            8,
+        );
+        d_ref_pair.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(d_ref_pair);
+
+        let mut d_ref_u32 = base_desc(
+            ref_u32_ty,
+            TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            8,
+        );
+        d_ref_u32.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+        interns.intern_type(d_ref_u32);
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 738,
+            },
+            instantiation: 1,
+        };
+        let e = FuncBuilder::ENTRY;
+
+        let lower_planned = |name: &str, func: Func, param_names: &[(u32, &str)]| -> String {
+            let opts = Opts::default();
+            let verified = func
+                .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+                .expect("verify pre-ABI");
+            let mut plan =
+                crate::lower::fuse::plan(&verified, None, &interns.types, &interns, &opts);
+            for &(id, pname) in param_names {
+                plan.names.insert(ValueId(id), pname.to_owned());
+            }
+            let body = Body::Function(FnBody {
+                item: verified.item,
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: verified.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(verified.item));
+            let js_name = JsName::new(name.to_owned());
+            let region = Region::Seq(vec![
+                Region::Block(BlockPayload::Block {
+                    id: RBlockId(0),
+                    op_count: verified.blocks[RBlockId(0)].op_count() as u32,
+                    trailing_edge: None,
+                }),
+                Region::Return,
+            ]);
+            let plans = crate::lower::WholeProgramPlans {
+                items: host::EMPTY_ITEMS,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &super::EMPTY_VTABLES,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let lowered = function::lower_raw(
+                &input,
+                verified.as_func(),
+                &plan,
+                region,
+                crate::lower::LoweringPhase::SizeProbe,
+            )
+            .expect("lowering failed");
+            assert!(
+                lowered.zombies.is_empty(),
+                "unexpected zombies: {:?}",
+                lowered.zombies
+            );
+            jsast::stmt_to_string_styled_for_target(
+                &lowered.decl,
+                Style::Readable,
+                EcmaTarget::Es2018,
+            )
+        };
+
+        // 1. Local `u = U { pair: p }; u.wide = w; return u.wide;`
+        let mut b = FuncBuilder::new(item, sig(vec![pair_ty, u64_ty], u64_ty));
+        let p = b.param(pair_ty, NO_ORIGIN);
+        let w = b.param(u64_ty, NO_ORIGIN);
+        let u = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: union_ty,
+                variant: 0,
+                active_field: Some(0),
+                fields: vec![p],
+            },
+            union_ty,
+            NO_ORIGIN,
+        );
+        b.effect(
+            e,
+            OpKind::SetField {
+                base: u,
+                variant: None,
+                field: 1,
+                v: w,
+            },
+            NO_ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Field {
+                base: u,
+                variant: None,
+                field: 1,
+            },
+            u64_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_wide = lower_planned("write_wide_read_wide", b.finish(), &[(0, "p"), (1, "w")]);
+        assert!(
+            js_wide.contains(".pair = undefined") && js_wide.contains(".wide !== undefined"),
+            "SetField on union must clear sibling `.pair` and read `.wide` dynamically:\n{js_wide}"
+        );
+
+        // 2. Local `u = U { pair: p }; u.wide = w; return u.pair;` (same field as initial active!)
+        let mut b = FuncBuilder::new(item, sig(vec![pair_ty, u64_ty], pair_ty));
+        let p = b.param(pair_ty, NO_ORIGIN);
+        let w = b.param(u64_ty, NO_ORIGIN);
+        let u = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: union_ty,
+                variant: 0,
+                active_field: Some(0),
+                fields: vec![p],
+            },
+            union_ty,
+            NO_ORIGIN,
+        );
+        b.effect(
+            e,
+            OpKind::SetField {
+                base: u,
+                variant: None,
+                field: 1,
+                v: w,
+            },
+            NO_ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Field {
+                base: u,
+                variant: None,
+                field: 0,
+            },
+            pair_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_pair = lower_planned("write_wide_read_pair", b.finish(), &[(0, "p"), (1, "w")]);
+        assert!(
+            js_pair.contains(".pair = undefined")
+                && js_pair.contains(".pair !== undefined")
+                && js_pair.contains(".wide !== undefined"),
+            "reading initial active field `.pair` after overwriting `.wide` must dynamically pun:\n{js_pair}"
+        );
+
+        // 3. Struct-embedded `s.u.wide = w; return s.u.pair[0];` via `BorrowView` + `StoreThrough`/`Deref`.
+        let mut b = FuncBuilder::new(item, sig(vec![wrap_ty, u64_ty], u32_ty));
+        let s = b.param(wrap_ty, NO_ORIGIN);
+        let w = b.param(u64_ty, NO_ORIGIN);
+        let wide_ptr = b.op(
+            e,
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(s),
+                path: vec![
+                    mires_jir_ssa::repr::Proj::Field {
+                        field: 0,
+                        ty: union_ty,
+                    },
+                    mires_jir_ssa::repr::Proj::Field {
+                        field: 1,
+                        ty: u64_ty,
+                    },
+                ],
+                mutable: true,
+            },
+            mut_ref_u64_ty,
+            NO_ORIGIN,
+        );
+        b.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: wide_ptr,
+                v: w,
+            },
+            NO_ORIGIN,
+        );
+        let elem0_ptr = b.op(
+            e,
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(s),
+                path: vec![
+                    mires_jir_ssa::repr::Proj::Field {
+                        field: 0,
+                        ty: union_ty,
+                    },
+                    mires_jir_ssa::repr::Proj::Field {
+                        field: 0,
+                        ty: pair_ty,
+                    },
+                    mires_jir_ssa::repr::Proj::ConstantIndex {
+                        offset: 0,
+                        from_end: false,
+                        min_length: 2,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_u32_ty,
+            NO_ORIGIN,
+        );
+        let out = b.op(e, OpKind::Deref(elem0_ptr), u32_ty, NO_ORIGIN);
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_struct = lower_planned(
+            "struct_union_write_and_read_elem0",
+            b.finish(),
+            &[(0, "s"), (1, "w")],
+        );
+        assert!(
+            js_struct.contains(".pair = undefined")
+                && !js_struct.contains("__rt.union_field")
+                && js_struct.contains(".pair !== undefined")
+                && js_struct.contains(".wide !== undefined"),
+            "struct-embedded union StoreThrough must clear `.pair` and Deref read of `.pair[0]` must dynamically pun without `__rt.union_field`:\n{js_struct}"
+        );
+
+        // 4. Execute all three generated functions in Node to verify exact runtime semantics.
+        let harness = format!(
+            "{js_wide}\n{js_pair}\n{js_struct}\n\
+             const w = (20n << 32n) | 99n;\n\
+             const r1 = write_wide_read_wide([13, 14], w);\n\
+             if (r1 !== w) throw new Error('r1=' + r1);\n\
+             const r2 = write_wide_read_pair([13, 14], w);\n\
+             if (r2[0] !== 99 || r2[1] !== 20) throw new Error('r2=' + JSON.stringify(Array.from(r2)));\n\
+             const holder = {{ u: {{ pair: [1, 2] }} }};\n\
+             const r3 = struct_union_write_and_read_elem0(holder, (0x12345678n << 32n) | 0x9abcdef0n);\n\
+             if (r3 !== 0x9abcdef0) throw new Error('r3=' + r3.toString(16));\n\
+             if (holder.u.pair !== undefined) throw new Error('stale holder.u.pair');\n\
+             console.log('ok');\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("spawn node");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok",
+            "node execution failed:\nstdout={}\nstderr={}\nharness=\n{harness}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
         );
     }
 
