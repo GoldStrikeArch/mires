@@ -239,7 +239,10 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     slice_facts: &loop_opt::ImmutableSliceFacts,
     readonly_callees: Option<&BTreeSet<JsName>>,
 ) -> bool {
-    let Stmt::FunctionDecl { params, body, .. } = decl else {
+    let Stmt::FunctionDecl {
+        name, params, body, ..
+    } = decl
+    else {
         return false;
     };
     let (mut local_names, uninit_locals) = collect_fn_locals(params, body);
@@ -296,6 +299,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         && features.has(PostOptFeatures::LOOP)
         && !crate::opt::pass_config::PassGroupMask::disabled_from_env()
             .contains(crate::opt::pass_config::PassGroup::LoopOpt)
+        && crate::opt::bisect::enabled("loop_opt", name.as_str())
     {
         hoisted = crate::profile::time("post_opt.hoist_props", || {
             loop_opt::hoist_loop_invariant_props_with_facts(
@@ -377,6 +381,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
             && features.has(PostOptFeatures::LOOP)
             && !crate::opt::pass_config::PassGroupMask::disabled_from_env()
                 .contains(crate::opt::pass_config::PassGroup::LoopOpt)
+            && crate::opt::bisect::enabled("loop_opt", name.as_str())
         {
             changed |= crate::profile::time("post_opt.hoist_props_post_slot", || {
                 loop_opt::hoist_loop_invariant_props_with_facts(

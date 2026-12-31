@@ -735,7 +735,9 @@ fn run_pre_prune_range(
         let work: Vec<(&JsName, &VerifiedFunc<PreAbi>, &Interns)> = funcs
             .iter()
             .filter_map(|(name, res)| {
-                if subset.is_some_and(|only| !only.contains(name)) {
+                if subset.is_some_and(|only| !only.contains(name))
+                    || !crate::opt::bisect::enabled("range", name.as_str())
+                {
                     return None;
                 }
                 let interns = interns_map.get(name).copied()?;
@@ -790,45 +792,53 @@ fn run_pre_prune_range(
                     return PassOutcome::WitnessFailed { witnesses_recorded };
                 }
             }
-            let dce_options = crate::opt::dce::Options {
-                no_constant_params,
-                no_deletions: false,
-                pure_call: None,
-            };
-            let mut cleanup_witnesses = Vec::new();
-            let verified = match verified.try_pass_tracked_with_interns(interns, |fm| {
-                crate::opt::dce::run_tracked_with_interns(
-                    fm,
-                    &interns.types,
-                    interns,
-                    &dce_options,
-                    &mut cleanup_witnesses,
-                )
-            }) {
-                Ok((verified, dce_changed, _)) => {
-                    if dce_changed {
-                        witnesses_recorded += cleanup_witnesses.len() as u32;
-                        if check_witnesses && !cleanup_witnesses.is_empty() {
-                            if let Some(target) = fault {
-                                crate::opt::witness::corrupt_closed(&mut cleanup_witnesses, target);
-                            }
-                            if let Err(err) = crate::opt::witness::check_closed(
-                                &cleanup_witnesses,
-                                &interns.types,
-                            ) {
-                                if crate::opt::witness::strict_zero_failures() {
-                                    eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+            let verified = if crate::opt::bisect::enabled("dce", name.as_str()) {
+                let dce_options = crate::opt::dce::Options {
+                    no_constant_params: no_constant_params
+                        || !crate::opt::bisect::enabled("constprop", name.as_str()),
+                    no_deletions: false,
+                    pure_call: None,
+                };
+                let mut cleanup_witnesses = Vec::new();
+                match verified.try_pass_tracked_with_interns(interns, |fm| {
+                    crate::opt::dce::run_tracked_with_interns(
+                        fm,
+                        &interns.types,
+                        interns,
+                        &dce_options,
+                        &mut cleanup_witnesses,
+                    )
+                }) {
+                    Ok((verified, dce_changed, _)) => {
+                        if dce_changed {
+                            witnesses_recorded += cleanup_witnesses.len() as u32;
+                            if check_witnesses && !cleanup_witnesses.is_empty() {
+                                if let Some(target) = fault {
+                                    crate::opt::witness::corrupt_closed(
+                                        &mut cleanup_witnesses,
+                                        target,
+                                    );
                                 }
-                                return PassOutcome::WitnessFailed { witnesses_recorded };
+                                if let Err(err) = crate::opt::witness::check_closed(
+                                    &cleanup_witnesses,
+                                    &interns.types,
+                                ) {
+                                    if crate::opt::witness::strict_zero_failures() {
+                                        eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                                    }
+                                    return PassOutcome::WitnessFailed { witnesses_recorded };
+                                }
                             }
                         }
+                        verified
                     }
-                    verified
+                    Err(_) => {
+                        witnesses_recorded += cleanup_witnesses.len() as u32;
+                        return PassOutcome::VerifyFailed { witnesses_recorded };
+                    }
                 }
-                Err(_) => {
-                    witnesses_recorded += cleanup_witnesses.len() as u32;
-                    return PassOutcome::VerifyFailed { witnesses_recorded };
-                }
+            } else {
+                verified
             };
             PassOutcome::Rewritten {
                 name: name.clone(),
@@ -1088,6 +1098,9 @@ fn run_summary_pure_call_dce(
         let work: Vec<(&JsName, &VerifiedFunc<PreAbi>, &Interns)> = funcs
             .iter()
             .filter_map(|(name, res)| {
+                if !crate::opt::bisect::enabled("dce", name.as_str()) {
+                    return None;
+                }
                 let interns = interns_map.get(name).copied()?;
                 let vf = res.as_ref().ok()?;
                 Some((name, vf, interns))
@@ -1113,7 +1126,8 @@ fn run_summary_pure_call_dce(
                 _ => false,
             };
             let options = crate::opt::dce::Options {
-                no_constant_params,
+                no_constant_params: no_constant_params
+                    || !crate::opt::bisect::enabled("constprop", name.as_str()),
                 no_deletions: false,
                 pure_call: Some(&oracle),
             };
@@ -1194,6 +1208,9 @@ fn run_pre_inline_atomic_switch_collapse(
         let work: Vec<(&JsName, &VerifiedFunc<PreAbi>, &Interns)> = funcs
             .iter()
             .filter_map(|(name, res)| {
+                if !crate::opt::bisect::enabled("dce", name.as_str()) {
+                    return None;
+                }
                 let interns = interns_map.get(name).copied()?;
                 let vf = res.as_ref().ok()?;
                 crate::opt::dce::func_has_switch_and_atomic_intrinsic(vf.as_func(), interns)

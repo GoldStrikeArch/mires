@@ -1645,6 +1645,7 @@ pub(crate) fn ram_ir_cache_enabled(opts: &Opts) -> bool {
         && crate::env::read_bool_knob(EnvKnob::CacheDisable) != Some(true)
         && !crate::opt::dynamic_witness::enabled()
         && crate::opt::witness::env_witness_fault().is_none()
+        && !crate::env::knob_enabled(EnvKnob::Bisect)
         && !crate::env::knob_enabled(EnvKnob::JirAbiFault)
         && !crate::env::knob_enabled(EnvKnob::JirSelfcheck)
         && !crate::env::knob_enabled(EnvKnob::OptDebugFunc)
@@ -6189,11 +6190,16 @@ mod tests {
             EnvKnob::World2Raw,
             EnvKnob::Utf16Str,
             EnvKnob::HostStr,
+            EnvKnob::FastDev,
+            EnvKnob::NativeVec,
+            EnvKnob::NativeString,
+            EnvKnob::UnboxedBox,
             EnvKnob::DiagFormat,
         ] {
             assert!(per_link.contains(&knob), "{knob} must be PerLink");
         }
         for knob in [
+            EnvKnob::Bisect,
             EnvKnob::DisableRcCell,
             EnvKnob::DynamicWitness,
             EnvKnob::FlatI64ArrayDebug,
@@ -6205,6 +6211,7 @@ mod tests {
 
         let processor = DaemonProcessor::new(Arc::new(LinkCaches::new()));
         for knob in [
+            EnvKnob::Bisect,
             EnvKnob::DisableRcCell,
             EnvKnob::DynamicWitness,
             EnvKnob::FlatI64ArrayDebug,

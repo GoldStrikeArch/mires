@@ -51,9 +51,9 @@ use crate::analysis::heap::native_rc::{
     NativeRcAuditAcc, NativeRcPlan, RcFamilyEntry,
 };
 use crate::analysis::heap::{
-    debug_enabled, AddrFreeRefParams, HeapAnalysis, HeapPlan, HeapPlanExt, HeapPlanFlags,
-    HeapReachFlags, NonAdtBoxKey, NonAdtElemKey, RawAllocReach, TrackedSet, TypedHeapMode,
-    World2Mode,
+    debug_enabled, native_string_env_enabled, native_vec_env_enabled, unboxed_box_env_enabled,
+    AddrFreeRefParams, HeapAnalysis, HeapPlan, HeapPlanExt, HeapPlanFlags, HeapReachFlags,
+    NonAdtBoxKey, NonAdtElemKey, RawAllocReach, TrackedSet, TypedHeapMode, World2Mode,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -811,7 +811,8 @@ fn finalize_boxes_task(cx: &FinalizeTaskCx<'_>) -> (FinalizedBoxes, BTreeSet<Typ
         byte_views: cx.byte_views,
         has_fallback_fn,
     });
-    let unboxed_box_types = if cx.typed_heap_mode.is_unregistered()
+    let unboxed_box_types = if unboxed_box_env_enabled()
+        && cx.typed_heap_mode.is_unregistered()
         && !cx.effective_raw_alloc.any()
         && !has_fallback_fn
         && !cx.reach.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS)
@@ -1391,8 +1392,9 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
     let default_opt = opts.is_optimized() && default_allocator;
     let mut typed_heap_enabled = default_opt;
     let mut skip_rc_alloc_slice = typed_heap_enabled;
-    let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
-    let mut skip_native_vec = typed_heap_enabled;
+    let mut skip_native_string =
+        default_opt && (!fat_str || !string_provenance_observed) && native_string_env_enabled();
+    let mut skip_native_vec = typed_heap_enabled && native_vec_env_enabled();
     let mut skip_native_rc = typed_heap_enabled && native_rc_env_enabled();
     let mut observed_tier_a_byte_retype = false;
     let mut needs_tier_a_isolation = false;

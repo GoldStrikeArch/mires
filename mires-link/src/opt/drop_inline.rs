@@ -235,12 +235,15 @@ fn run_one_round<S: FuncStage>(
     let caller_names: Vec<JsName> = match target_callers {
         Some(targets) => targets
             .iter()
-            .filter(|n| funcs.get(*n).is_some_and(Result::is_ok))
+            .filter(|n| {
+                funcs.get(*n).is_some_and(Result::is_ok)
+                    && super::bisect::enabled("drop_inline", n.as_str())
+            })
             .cloned()
             .collect(),
         None => funcs
             .iter()
-            .filter(|(_, r)| r.is_ok())
+            .filter(|(n, r)| r.is_ok() && super::bisect::enabled("drop_inline", n.as_str()))
             .map(|(n, _)| n.clone())
             .collect(),
     };
@@ -4460,12 +4463,15 @@ fn sink_speculative_rc_clones_all<S: FuncStage>(
     let names: Vec<JsName> = match target_callers {
         Some(targets) => targets
             .iter()
-            .filter(|n| funcs.get(*n).is_some_and(Result::is_ok))
+            .filter(|n| {
+                funcs.get(*n).is_some_and(Result::is_ok)
+                    && super::bisect::enabled("drop_inline", n.as_str())
+            })
             .cloned()
             .collect(),
         None => funcs
             .iter()
-            .filter(|(_, r)| r.is_ok())
+            .filter(|(n, r)| r.is_ok() && super::bisect::enabled("drop_inline", n.as_str()))
             .map(|(n, _)| n.clone())
             .collect(),
     };

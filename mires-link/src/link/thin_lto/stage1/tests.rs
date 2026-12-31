@@ -2185,6 +2185,11 @@ fn thin_lto_opts_hash_distinguishes_all_ecma_targets() {
         crate::env::EnvKnob::World2Raw,
         crate::env::EnvKnob::Utf16Str,
         crate::env::EnvKnob::HostStr,
+        crate::env::EnvKnob::NativeRc,
+        crate::env::EnvKnob::FastDev,
+        crate::env::EnvKnob::NativeVec,
+        crate::env::EnvKnob::NativeString,
+        crate::env::EnvKnob::UnboxedBox,
         crate::env::EnvKnob::DisableRcCell,
         crate::env::EnvKnob::WitnessCheck,
     ] {

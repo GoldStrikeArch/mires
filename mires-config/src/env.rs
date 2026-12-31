@@ -62,12 +62,22 @@ pub enum EnvKnob {
     HostStr,
     /// `MIRES_NATIVE_RC`: kill-switch for GC-native `Rc`/`Arc`/`Weak` lowering (`analysis/heap/native_rc.rs`).
     NativeRc,
+    /// `MIRES_FAST_DEV`: kill-switch for direct JIR-S fast-dev lowering (`lower/fast_dev/mod.rs`, `link/compile/baseline_adapter.rs`).
+    FastDev,
+    /// `MIRES_NATIVE_VEC`: kill-switch for `NativeVec` representation (`analysis/heap/mod.rs`, `analysis/heap/partition_facts/solve.rs`).
+    NativeVec,
+    /// `MIRES_NATIVE_STRING`: kill-switch for `NativeString` representation (`analysis/heap/mod.rs`, `analysis/heap/partition_facts/solve.rs`).
+    NativeString,
+    /// `MIRES_UNBOXED_BOX`: kill-switch for `UnboxedBox` representation (`analysis/heap/mod.rs`, `analysis/heap/partition_facts/solve.rs`).
+    UnboxedBox,
     /// `MIRES_DISABLE_RC_CELL`: disable `Rc`/`Cell` representation planning (`plan/rc_cell.rs`).
     DisableRcCell,
     /// `MIRES_WITNESS_CHECK`: force optimizer/ptr-world witness verification (`opt/witness.rs`, `analysis/ptr_world`).
     WitnessCheck,
 
     // --- Codegen / verification: disk-cache-bypassing ---
+    /// `MIRES_BISECT`: per-function pass bisection filter and trace (`opt/bisect.rs`).
+    Bisect,
     /// `MIRES_DYNAMIC_WITNESS`: emit dynamic runtime shadow witness checks (`opt/dynamic_witness.rs`).
     DynamicWitness,
     /// `MIRES_WITNESS_STRICT`: fail link on any witness failure (`opt/witness.rs`, overridable per link via `StrictZeroFailuresGuard`).
@@ -145,9 +155,14 @@ impl EnvKnob {
         Self::Utf16Str,
         Self::HostStr,
         Self::NativeRc,
+        Self::FastDev,
+        Self::NativeVec,
+        Self::NativeString,
+        Self::UnboxedBox,
         Self::DisableRcCell,
         Self::WitnessCheck,
         // Codegen / verification: disk-cache-bypassing
+        Self::Bisect,
         Self::DynamicWitness,
         Self::WitnessStrict,
         Self::AssertZeroWitnessFailures,
@@ -194,7 +209,12 @@ impl EnvKnob {
             Self::Utf16Str => "MIRES_UTF16_STR",
             Self::HostStr => "MIRES_HOST_STR",
             Self::NativeRc => "MIRES_NATIVE_RC",
+            Self::FastDev => "MIRES_FAST_DEV",
+            Self::NativeVec => "MIRES_NATIVE_VEC",
+            Self::NativeString => "MIRES_NATIVE_STRING",
+            Self::UnboxedBox => "MIRES_UNBOXED_BOX",
             Self::DisableRcCell => "MIRES_DISABLE_RC_CELL",
+            Self::Bisect => "MIRES_BISECT",
             Self::DynamicWitness => "MIRES_DYNAMIC_WITNESS",
             Self::WitnessCheck => "MIRES_WITNESS_CHECK",
             Self::WitnessStrict => "MIRES_WITNESS_STRICT",
@@ -249,6 +269,10 @@ impl EnvKnob {
             | Self::Utf16Str
             | Self::HostStr
             | Self::NativeRc
+            | Self::FastDev
+            | Self::NativeVec
+            | Self::NativeString
+            | Self::UnboxedBox
             | Self::WitnessStrict
             | Self::AssertZeroWitnessFailures
             | Self::JirAbiFault
@@ -271,6 +295,7 @@ impl EnvKnob {
             Self::JirPasses
             | Self::DisablePasses
             | Self::DisableRcCell
+            | Self::Bisect
             | Self::DynamicWitness
             | Self::WitnessCheck
             | Self::WitnessFault
@@ -299,10 +324,15 @@ impl EnvKnob {
             | Self::Utf16Str
             | Self::HostStr
             | Self::NativeRc
+            | Self::FastDev
+            | Self::NativeVec
+            | Self::NativeString
+            | Self::UnboxedBox
             | Self::DisableRcCell
             | Self::WitnessCheck => EnvEffect::Codegen(CacheRule::InKey),
 
-            Self::DynamicWitness
+            Self::Bisect
+            | Self::DynamicWitness
             | Self::WitnessStrict
             | Self::AssertZeroWitnessFailures
             | Self::WitnessFault
@@ -368,7 +398,8 @@ impl EnvKnob {
     #[must_use]
     pub const fn writes_unbuffered_stderr(self) -> bool {
         match self {
-            Self::SummaryReport
+            Self::Bisect
+            | Self::SummaryReport
             | Self::OptDebugFunc
             | Self::ODebugFunc
             | Self::ReprDebugSolve
@@ -397,6 +428,10 @@ impl EnvKnob {
             | Self::Utf16Str
             | Self::HostStr
             | Self::NativeRc
+            | Self::FastDev
+            | Self::NativeVec
+            | Self::NativeString
+            | Self::UnboxedBox
             | Self::DisableRcCell
             | Self::WitnessCheck
             | Self::DynamicWitness
@@ -498,7 +533,12 @@ mod tests {
             EnvKnob::Utf16Str,
             EnvKnob::HostStr,
             EnvKnob::NativeRc,
+            EnvKnob::FastDev,
+            EnvKnob::NativeVec,
+            EnvKnob::NativeString,
+            EnvKnob::UnboxedBox,
             EnvKnob::DisableRcCell,
+            EnvKnob::Bisect,
             EnvKnob::DynamicWitness,
             EnvKnob::WitnessCheck,
             EnvKnob::WitnessStrict,
@@ -558,6 +598,7 @@ mod tests {
         // hits under `MIRES_WITNESS_CHECK=1`. `WitnessStrict`, `WitnessFault`, and
         // `DynamicWitness` still force full bypass.
         for knob in [
+            EnvKnob::Bisect,
             EnvKnob::DynamicWitness,
             EnvKnob::WitnessStrict,
             EnvKnob::AssertZeroWitnessFailures,
@@ -569,6 +610,19 @@ mod tests {
             EnvKnob::ReactReport,
         ] {
             assert!(knob.bypasses_disk_cache(), "{knob} must bypass disk cache");
+        }
+        assert_eq!(EnvKnob::Bisect.scope(), EnvScope::ProcessSticky);
+        assert!(EnvKnob::Bisect.writes_unbuffered_stderr());
+        for knob in [
+            EnvKnob::FastDev,
+            EnvKnob::NativeVec,
+            EnvKnob::NativeString,
+            EnvKnob::UnboxedBox,
+        ] {
+            assert_eq!(knob.scope(), EnvScope::PerLink);
+            assert!(knob.in_cache_key());
+            assert!(!knob.bypasses_disk_cache());
+            assert!(!knob.writes_unbuffered_stderr());
         }
         assert!(EnvKnob::WitnessCheck.in_cache_key());
         assert!(!EnvKnob::WitnessCheck.bypasses_disk_cache());

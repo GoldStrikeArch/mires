@@ -2384,6 +2384,7 @@ fn run_field_effects_prepass(
                 None,
                 effects,
                 &field_effects,
+                Some(name.as_str()),
                 &mut stats,
             );
             let res = match outcome {

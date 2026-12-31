@@ -391,6 +391,10 @@ mod tests {
             EnvKnob::World2Raw,
             EnvKnob::Utf16Str,
             EnvKnob::HostStr,
+            EnvKnob::FastDev,
+            EnvKnob::NativeVec,
+            EnvKnob::NativeString,
+            EnvKnob::UnboxedBox,
             EnvKnob::DisableRcCell,
         ] {
             let mut map_a = BTreeMap::new();
@@ -432,6 +436,9 @@ mod tests {
 
         // Non-boolean selector / mode values on bypass knobs must still bypass disk cache.
         for (knob, selector) in [
+            (EnvKnob::Bisect, "v:inline:01"),
+            (EnvKnob::Bisect, "range:none"),
+            (EnvKnob::Bisect, "all:!=demo::foo"),
             (EnvKnob::WitnessFault, "slice-iterator"),
             (EnvKnob::JirAbiFault, "demo::foo"),
             (EnvKnob::OptDebugFunc, "demo::bar"),

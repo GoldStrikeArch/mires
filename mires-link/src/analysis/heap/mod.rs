@@ -137,6 +137,21 @@ use unboxed_box::{
     UnboxedBoxScanOut,
 };
 
+/// Per-link `MIRES_NATIVE_VEC` kill-switch (enabled by default; `MIRES_NATIVE_VEC=0` disables).
+pub(crate) fn native_vec_env_enabled() -> bool {
+    crate::env::read_bool_knob(crate::env::EnvKnob::NativeVec) != Some(false)
+}
+
+/// Per-link `MIRES_NATIVE_STRING` kill-switch (enabled by default; `MIRES_NATIVE_STRING=0` disables).
+pub(crate) fn native_string_env_enabled() -> bool {
+    crate::env::read_bool_knob(crate::env::EnvKnob::NativeString) != Some(false)
+}
+
+/// Per-link `MIRES_UNBOXED_BOX` kill-switch (enabled by default; `MIRES_UNBOXED_BOX=0` disables).
+pub(crate) fn unboxed_box_env_enabled() -> bool {
+    crate::env::read_bool_knob(crate::env::EnvKnob::UnboxedBox) != Some(false)
+}
+
 pub(super) fn debug_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::HeapDebug))
@@ -3160,8 +3175,9 @@ pub(crate) fn analyze_reachable_with_str_prov_and_pod_flat_cached<
     let default_opt = opts.is_optimized() && default_allocator;
     let mut typed_heap_enabled = default_opt;
     let mut skip_rc_alloc_slice = typed_heap_enabled;
-    let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
-    let mut skip_native_vec = typed_heap_enabled;
+    let mut skip_native_string =
+        default_opt && (!fat_str || !string_provenance_observed) && native_string_env_enabled();
+    let mut skip_native_vec = typed_heap_enabled && native_vec_env_enabled();
     let mut skip_native_rc = typed_heap_enabled && native_rc_env_enabled();
     let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
     let mut disqualified_rcs: BTreeSet<TypeId> = BTreeSet::new();
@@ -3333,7 +3349,8 @@ pub(crate) fn analyze_reachable_with_str_prov_and_pod_flat_cached<
                 digests,
             });
             let reachable_all = reach.reachable_all.clone();
-            let component_scoped_unboxed_inputs = if typed_heap_mode.is_unregistered()
+            let component_scoped_unboxed_inputs = if unboxed_box_env_enabled()
+                && typed_heap_mode.is_unregistered()
                 && reach.flags.raw_alloc_reach == RawAllocReach::RcSyncOnly
                 && !eff_non_rc_raw_alloc
                 && !reach.flags.has(HeapReachFlags::HAS_FALLBACK_FN)
@@ -3478,8 +3495,9 @@ pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
         pod_flat,
     } = input;
     let mut skip_rc_alloc_slice = true;
-    let mut skip_native_string = !fat_str || !string_provenance_observed;
-    let mut skip_native_vec = true;
+    let mut skip_native_string =
+        (!fat_str || !string_provenance_observed) && native_string_env_enabled();
+    let mut skip_native_vec = native_vec_env_enabled();
     let mut skip_native_rc = native_rc_env_enabled();
     let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
     let mut disqualified_rcs: BTreeSet<TypeId> = BTreeSet::new();
@@ -3814,7 +3832,8 @@ impl ReachOutcome {
             } else {
                 BTreeSet::new()
             };
-        let unboxed_box_types = if typed_heap_mode.is_unregistered()
+        let unboxed_box_types = if unboxed_box_env_enabled()
+            && typed_heap_mode.is_unregistered()
             && !effective_raw_alloc.any()
             && !has_fallback_fn
             && !self.flags.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS)

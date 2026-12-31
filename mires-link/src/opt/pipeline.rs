@@ -112,7 +112,16 @@ struct PipelineCx<'a> {
     facts: Option<&'a ProgramBoundsFacts>,
     effects: Option<&'a EffectsSummaries>,
     field_effects: Option<&'a FieldEffects>,
+    fn_name: Option<&'a str>,
     mode: PipelineMode,
+}
+
+impl PipelineCx<'_> {
+    #[inline]
+    fn bisect_enabled(&self, pass: &'static str) -> bool {
+        self.fn_name
+            .is_none_or(|name| super::bisect::enabled(pass, name))
+    }
 }
 
 /// Bitmask of fixpoint passes known to be clean (no-op on the current IR revision).
@@ -410,44 +419,54 @@ fn run_licm_and_gvn<T: PipelineTarget>(
     state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
     let emit_dw = cx.mode.dynamic_witness();
-    let (next, licm_changed, _) = target.run_step(cx, PipelineStep::Licm, state, |func| {
-        crate::profile::time("opt.licm", || {
-            super::licm::run_tracked_with_field_effects(
-                func,
-                cx.table,
-                Some(cx.interns),
-                cx.effects,
-                cx.field_effects,
-                emit_dw,
-            )
-        })
-    })?;
-    target = next;
-    let (next, gvn_changed, _) = run_witnessed_step(
-        target,
-        cx,
-        PipelineStep::Gvn,
-        state,
-        stats,
-        |func, witnesses| {
-            crate::profile::time("opt.gvn", || {
-                super::gvn::run_tracked_with_field_effects(
+    let licm_changed = if cx.bisect_enabled("licm") {
+        let (next, changed, _) = target.run_step(cx, PipelineStep::Licm, state, |func| {
+            crate::profile::time("opt.licm", || {
+                super::licm::run_tracked_with_field_effects(
                     func,
                     cx.table,
                     Some(cx.interns),
                     cx.effects,
                     cx.field_effects,
-                    &mut witnesses.closed,
                     emit_dw,
                 )
             })
-        },
-    )?;
-    target = next;
+        })?;
+        target = next;
+        changed
+    } else {
+        false
+    };
+    let gvn_changed = if cx.bisect_enabled("gvn") {
+        let (next, changed, _) = run_witnessed_step(
+            target,
+            cx,
+            PipelineStep::Gvn,
+            state,
+            stats,
+            |func, witnesses| {
+                crate::profile::time("opt.gvn", || {
+                    super::gvn::run_tracked_with_field_effects(
+                        func,
+                        cx.table,
+                        Some(cx.interns),
+                        cx.effects,
+                        cx.field_effects,
+                        &mut witnesses.closed,
+                        emit_dw,
+                    )
+                })
+            },
+        )?;
+        target = next;
+        changed
+    } else {
+        false
+    };
     if licm_changed || gvn_changed {
         stats.ast_dce_changed = true;
     }
-    if gvn_changed {
+    if gvn_changed && cx.bisect_enabled("dce") {
         let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
         target = next;
     }
@@ -506,6 +525,7 @@ pub fn optimize_with_facts_and_effects(
         facts,
         effects,
         field_effects: None,
+        fn_name: None,
         mode: PipelineMode::Full {
             inject_fault: true,
             dynamic_witness: super::dynamic_witness::enabled(),
@@ -519,6 +539,10 @@ pub fn optimize_with_facts_and_effects(
 /// Runs the lane's optimizer over a [`VerifiedFunc<S>`] with optional whole-program
 /// [`ProgramBoundsFacts`] and interprocedural [`EffectsSummaries`], preserving the verification
 /// capability token, stage `S`, and [`CarrierPolicy`] with zero extra runtime `verify()` calls.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "unnamed optimizer wrapper used by unit tests")
+)]
 pub fn optimize_verified_with_facts_and_effects<S: FuncStage>(
     func: VerifiedFunc<S>,
     table: &TypeTable,
@@ -528,23 +552,25 @@ pub fn optimize_verified_with_facts_and_effects<S: FuncStage>(
     effects: Option<&EffectsSummaries>,
     stats: &mut OptStats,
 ) -> Result<VerifiedFunc<S>, Decline> {
-    optimize_verified_with_all_facts(func, table, interns, opts, facts, effects, None, stats)
+    optimize_verified_with_facts_and_effects_named(
+        func, table, interns, opts, facts, effects, None, stats,
+    )
 }
 
-/// Runs the full per-function optimizer over a [`VerifiedFunc<S>`] with optional whole-program
-/// [`ProgramBoundsFacts`], [`EffectsSummaries`], and [`FieldEffects`].
+/// Like [`optimize_verified_with_facts_and_effects`], threading an optional function link name
+/// for per-function `MIRES_BISECT` filtering.
 #[expect(
     clippy::too_many_arguments,
-    reason = "verified pipeline entry point threading immutable whole-program fact tables"
+    reason = "verified pipeline entry point threading immutable whole-program fact tables and bisect name"
 )]
-pub fn optimize_verified_with_all_facts<S: FuncStage>(
+pub fn optimize_verified_with_facts_and_effects_named<S: FuncStage>(
     func: VerifiedFunc<S>,
     table: &TypeTable,
     interns: &crate::jir::interns::Interns,
     opts: &Opts,
     facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
-    field_effects: Option<&FieldEffects>,
+    fn_name: Option<&str>,
     stats: &mut OptStats,
 ) -> Result<VerifiedFunc<S>, Decline> {
     let cx = PipelineCx {
@@ -553,7 +579,8 @@ pub fn optimize_verified_with_all_facts<S: FuncStage>(
         opts,
         facts,
         effects,
-        field_effects,
+        field_effects: None,
+        fn_name,
         mode: PipelineMode::Full {
             inject_fault: true,
             dynamic_witness: super::dynamic_witness::enabled(),
@@ -569,7 +596,7 @@ pub fn optimize_verified_with_all_facts<S: FuncStage>(
 /// or injecting `MIRES_WITNESS_FAULT`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "prepass entry point threading immutable whole-program fact tables and stats"
+    reason = "prepass entry point threading immutable whole-program fact tables, bisect name, and stats"
 )]
 pub fn optimize_verified_field_effects_prepass<S: FuncStage>(
     func: VerifiedFunc<S>,
@@ -579,6 +606,7 @@ pub fn optimize_verified_field_effects_prepass<S: FuncStage>(
     facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
     field_effects: &FieldEffects,
+    fn_name: Option<&str>,
     stats: &mut OptStats,
 ) -> Result<VerifiedFunc<S>, Decline> {
     let passes = PassConfig::from_opts(opts);
@@ -592,23 +620,28 @@ pub fn optimize_verified_field_effects_prepass<S: FuncStage>(
         facts,
         effects,
         field_effects: Some(field_effects),
+        fn_name,
         mode: PipelineMode::Full {
             inject_fault: false,
             dynamic_witness: super::dynamic_witness::enabled(),
             max_pea_rounds: 0,
         },
     };
-    let dce_options =
-        dce::Options::with_policy(passes.ssa_constprop(), passes.jir_pass(JirPass::Dce), None);
-    let runs_dce = passes.ast_dce();
+    let runs_constprop = passes.ssa_constprop() && cx.bisect_enabled("constprop");
+    let runs_dce = passes.ast_dce() && cx.bisect_enabled("dce");
+    let dce_options = dce::Options::with_policy(
+        runs_constprop,
+        passes.jir_pass(JirPass::Dce) && cx.bisect_enabled("dce"),
+        None,
+    );
     let mut state = PipelineState::default();
     let mut target = VerifiedTarget(func);
 
-    if passes.ssa_gvn() {
+    if passes.ssa_gvn() && (cx.bisect_enabled("licm") || cx.bisect_enabled("gvn")) {
         let (next, _) = run_licm_and_gvn(target, &cx, &dce_options, stats, &mut state)?;
         target = next;
     }
-    if passes.ssa_range() {
+    if passes.ssa_range() && cx.bisect_enabled("range") {
         let mut bce_shadows = Vec::new();
         let emit_bce_shadows = cx.mode.dynamic_witness();
         let (next, range, _) = run_witnessed_step(
@@ -678,6 +711,7 @@ pub fn optimize_for_probe(
         facts: None,
         effects: None,
         field_effects: None,
+        fn_name: None,
         mode: PipelineMode::Full {
             inject_fault: false,
             dynamic_witness: false,
@@ -703,6 +737,7 @@ pub fn optimize_for_inline_probe(
         facts: None,
         effects: None,
         field_effects: None,
+        fn_name: None,
         mode: PipelineMode::LightProbe,
     };
     let target = RawTarget::new(func);
@@ -798,10 +833,14 @@ fn run<T: PipelineTarget>(
     let interns = cx.interns;
     let passes = PassConfig::from_opts(cx.opts);
     let mut state = PipelineState::default();
-    let dce_options =
-        dce::Options::with_policy(passes.ssa_constprop(), passes.jir_pass(JirPass::Dce), None);
-    let runs_dce = passes.ast_dce();
-    if passes.ssa_host_args() {
+    let runs_constprop = passes.ssa_constprop() && cx.bisect_enabled("constprop");
+    let runs_dce = passes.ast_dce() && cx.bisect_enabled("dce");
+    let dce_options = dce::Options::with_policy(
+        runs_constprop,
+        passes.jir_pass(JirPass::Dce) && cx.bisect_enabled("dce"),
+        None,
+    );
+    if passes.ssa_host_args() && cx.bisect_enabled("host_args") {
         let (next, host_args, _) =
             target.run_step(cx, PipelineStep::HostArgs, &mut state, |func| {
                 if !has_host_args_candidate(func.as_func(), interns) {
@@ -818,7 +857,7 @@ fn run<T: PipelineTarget>(
 
     // PEA keeps admitted native roots opaque and preserves their copies and borrows while
     // virtualizing unrelated baseline products. All active carriers are admitted.
-    let runs_pea = passes.ssa_pea();
+    let runs_pea = passes.ssa_pea() && cx.bisect_enabled("pea");
 
     // `dce` then the escape analysis, to a short fixpoint: the first `dce` threads the
     // variant-per-path merges the escape analysis then scalarizes, and a scalarized outer object
@@ -891,22 +930,25 @@ fn run<T: PipelineTarget>(
         stats.ast_dce_changed |= changed;
     }
 
-    if passes.ssa_slice_iter() {
+    if passes.ssa_slice_iter() && cx.bisect_enabled("slice_iter") {
         let (next, _) = run_slice_iter(target, cx, &dce_options, stats, &mut state)?;
         target = next;
     }
 
-    if runs_dce {
+    if passes.ast_dce() && cx.bisect_enabled("slice_forward") {
         let (next, _) = run_slice_forward(target, cx, &dce_options, stats, &mut state)?;
         target = next;
     }
 
-    if cx.mode.runs_gvn_and_range() && passes.ssa_gvn() {
+    if cx.mode.runs_gvn_and_range()
+        && passes.ssa_gvn()
+        && (cx.bisect_enabled("licm") || cx.bisect_enabled("gvn"))
+    {
         let (next, _) = run_licm_and_gvn(target, cx, &dce_options, stats, &mut state)?;
         target = next;
     }
 
-    if cx.mode.runs_gvn_and_range() && passes.ssa_bce_hoist() {
+    if cx.mode.runs_gvn_and_range() && passes.ssa_bce_hoist() && cx.bisect_enabled("bce_hoist") {
         // Verify `LoopVersioned` structural isomorphism immediately before `range` specializes
         // the fast clone by deleting bounds checks.
         let (next, versioned, _) = run_witnessed_step(
@@ -927,7 +969,7 @@ fn run<T: PipelineTarget>(
         }
     }
 
-    if cx.mode.runs_gvn_and_range() && passes.ssa_range() {
+    if cx.mode.runs_gvn_and_range() && passes.ssa_range() && cx.bisect_enabled("range") {
         let mut bce_shadows = Vec::new();
         let emit_bce_shadows = cx.mode.dynamic_witness();
         // `BoundsRemoved` witnesses name blocks and values of the function as `range` left it;
@@ -984,7 +1026,8 @@ fn run<T: PipelineTarget>(
             stats.ast_dce_changed = true;
         }
     }
-    if cx.mode.runs_gvn_and_range() && passes.ssa_loop_unroll() {
+    if cx.mode.runs_gvn_and_range() && passes.ssa_loop_unroll() && cx.bisect_enabled("loop_unroll")
+    {
         let (next, unrolled, _) =
             target.run_step(cx, PipelineStep::LoopUnroll, &mut state, |func| {
                 crate::profile::time("opt.loop_unroll", || loop_unroll::run_tracked(func, table))
@@ -996,7 +1039,7 @@ fn run<T: PipelineTarget>(
                 let (next, _) = run_dce_step(target, cx, &dce_options, stats, &mut state)?;
                 target = next;
             }
-            if passes.ssa_gvn() {
+            if passes.ssa_gvn() && (cx.bisect_enabled("licm") || cx.bisect_enabled("gvn")) {
                 let (next, _) = run_licm_and_gvn(target, cx, &dce_options, stats, &mut state)?;
                 target = next;
             }
@@ -1009,17 +1052,17 @@ fn run<T: PipelineTarget>(
         && target.has_cells()
     {
         target = run_post_cell_cleanup(target, cx, runs_dce, &dce_options, stats, &mut state)?;
-    } else if runs_pea && stats.range_changed() {
+    } else if runs_pea && stats.range_changed() && cx.bisect_enabled("slice_forward") {
         target =
             run_post_range_slice_forward(target, cx, runs_dce, &dce_options, stats, &mut state)?;
     }
-    if passes.ssa_memo_slots() {
+    if passes.ssa_memo_slots() && cx.bisect_enabled("memo_slots") {
         target = run_memo_slots(target, cx, &dce_options, stats, &mut state)?;
     }
     if cx.mode.dynamic_witness() {
         target = run_enum_repr_dynamic_witness(target, cx, &mut state)?;
     }
-    if runs_pea && cx.mode.sinks_pure_ops() {
+    if runs_pea && cx.mode.sinks_pure_ops() && cx.bisect_enabled("sink_pure") {
         let (next, sunk, _) = target.run_step(cx, PipelineStep::SinkPure, &mut state, |func| {
             crate::profile::time("opt.sink_pure", || {
                 super::partial_escape::sink_pure_ops_tracked_with_interns(
@@ -1093,9 +1136,11 @@ fn run_slice_forward<T: PipelineTarget>(
     })?;
     target = next;
     if forwarded > 0 {
-        let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, state)?;
-        target = next;
-        stats.ast_dce_changed |= dce_changed;
+        if cx.bisect_enabled("dce") {
+            let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, state)?;
+            target = next;
+            stats.ast_dce_changed |= dce_changed;
+        }
         Ok((target, true))
     } else {
         Ok((target, false))
@@ -1136,8 +1181,10 @@ fn run_memo_slots<T: PipelineTarget>(
     target = next;
     if memo_changed {
         stats.ast_dce_changed = true;
-        let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
-        target = next;
+        if cx.bisect_enabled("dce") {
+            let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
+            target = next;
+        }
     }
     Ok(target)
 }
@@ -2435,6 +2482,7 @@ mod tests {
             facts: None,
             effects: None,
             field_effects: None,
+            fn_name: None,
             mode: PipelineMode::Full {
                 inject_fault: false,
                 dynamic_witness: false,

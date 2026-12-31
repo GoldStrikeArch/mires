@@ -3456,6 +3456,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                     None,
                     None,
                     field_effects_ref,
+                    Some(name.as_str()),
                     &mut fn_stats,
                 );
                 let res = match outcome {

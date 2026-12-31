@@ -1336,7 +1336,7 @@ fn lower_body_regions(
 
 fn apply_local_post_passes(input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
     let passes = PassConfig::from_opts(input.opts);
-    if passes.fn_opt() {
+    if passes.fn_opt() && crate::opt::bisect::enabled("fn_opt", input.name.as_str()) {
         fn_opt::run_local_passes(
             &mut lowered_body.body,
             &mut lowered_body.declarations,
@@ -1640,7 +1640,12 @@ pub(super) fn finish(
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
     let passes = PassConfig::from_opts(input.opts);
-    let decl = if passes.sroa_ast() {
+    let fn_name = input.name.as_str();
+    let run_sroa_ast = passes.sroa_ast() && crate::opt::bisect::enabled("sroa_ast", fn_name);
+    let run_ast_opt = passes.ast_dce() && crate::opt::bisect::enabled("ast_opt", fn_name);
+    let run_fn_opt = passes.fn_opt() && crate::opt::bisect::enabled("fn_opt", fn_name);
+    let run_post_opt = passes.post_opt() && crate::opt::bisect::enabled("post_opt", fn_name);
+    let decl = if run_sroa_ast {
         let speed_priority =
             input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSpeed);
         crate::profile::time("finish.sroa", || {
@@ -1655,7 +1660,7 @@ pub(super) fn finish(
     } else {
         decl
     };
-    let mut decl = if passes.ast_dce() {
+    let mut decl = if run_ast_opt {
         crate::profile::time("finish.ast_opt", || {
             mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
         })
@@ -1663,7 +1668,7 @@ pub(super) fn finish(
         decl
     };
     if passes.ast_dce() {
-        if passes.fn_opt() {
+        if run_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_sroa_passes(params, body);
             }
@@ -1676,7 +1681,7 @@ pub(super) fn finish(
             super::post_opt::PostOptMode::SpeedFirst
         };
         let mut post_opt_changed = false;
-        if passes.post_opt() {
+        if run_post_opt {
             post_opt_changed = super::post_opt::run_speed_post_opts_with_slice_facts(
                 &mut decl,
                 post_opt_mode,
@@ -1684,7 +1689,7 @@ pub(super) fn finish(
                 readonly_callees.map(std::sync::Arc::as_ref),
             );
         }
-        if post_opt_changed && passes.sroa_ast() && passes.multi_round_post_opt() {
+        if post_opt_changed && run_sroa_ast && passes.multi_round_post_opt() {
             let speed_priority =
                 input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSpeed);
             let (resplit_decl, resplit_changed) = crate::profile::time("finish.sroa_post", || {
@@ -1697,10 +1702,13 @@ pub(super) fn finish(
             });
             decl = resplit_decl;
             if resplit_changed {
-                decl = crate::profile::time("finish.ast_opt_post", || {
-                    mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
-                });
-                if passes.post_opt() {
+                if run_ast_opt {
+                    decl = crate::profile::time("finish.ast_opt_post", || {
+                        mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode())
+                            .0
+                    });
+                }
+                if run_post_opt {
                     post_opt_changed |= super::post_opt::run_speed_post_opts_with_slice_facts(
                         &mut decl,
                         post_opt_mode,
@@ -1710,12 +1718,12 @@ pub(super) fn finish(
                 }
             }
         }
-        if phase.is_final() && passes.fn_opt() {
+        if phase.is_final() && run_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
             }
         }
-        if passes.post_opt() && phase.is_final() && input.opts.is_optimized() && !is_size_profile {
+        if run_post_opt && phase.is_final() && input.opts.is_optimized() && !is_size_profile {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms_with_spills(
                     &mut decl,

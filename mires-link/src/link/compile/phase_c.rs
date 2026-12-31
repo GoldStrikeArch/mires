@@ -858,13 +858,14 @@ pub(super) fn prepare_opt_func(
 ) -> Result<(VerifiedFunc<AbiRewritten>, OptStats, Option<String>), Decline> {
     let mut stats = OptStats::default();
     let saved = crate::opt::witness::enabled().then(|| func.clone());
-    let outcome = crate::opt::pipeline::optimize_verified_with_facts_and_effects(
+    let outcome = crate::opt::pipeline::optimize_verified_with_facts_and_effects_named(
         func,
         &interns.types,
         interns,
         opt_cx.opts,
         opt_cx.bounds_facts,
         opt_cx.effects,
+        Some(name.as_str()),
         &mut stats,
     );
     match outcome {

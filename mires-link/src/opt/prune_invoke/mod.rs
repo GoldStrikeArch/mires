@@ -1313,7 +1313,10 @@ impl<S: FuncStage> ThrowAnalysis<'_, VerifiedFunc<S>> {
         solved: &SolvedMayThrow,
     ) -> (Vec<(JsName, VerifiedFunc<S>)>, PruneInvokeStats) {
         let plan_one = |&fid: &FuncIdx| -> Option<(FuncIdx, Vec<InvokePrunedSite>)> {
-            let (_, pre_func, interns) = self.ok_entries[fid];
+            let (name, pre_func, interns) = self.ok_entries[fid];
+            if !crate::opt::bisect::enabled("prune_invoke", name.as_str()) {
+                return None;
+            }
             let interns = interns.expect("invoke_candidates all have interns");
             let sites = self.plan_prunable_invokes(pre_func, interns, solved);
             (!sites.is_empty()).then_some((fid, sites))

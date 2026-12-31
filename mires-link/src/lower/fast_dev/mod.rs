@@ -205,7 +205,11 @@ mod screened {
     impl<'a> ScreenedBody<'a> {
         /// Screens `input` and constructs a proof token iff `fast_dev` may emit it directly.
         pub(super) fn screen(input: &'a FastDevInput<'a>) -> Option<Self> {
-            if input.opts.is_optimized() || !input.opts.fast_dev() || input.str_repr.is_host_utf16()
+            if input.opts.is_optimized()
+                || !input.opts.fast_dev()
+                || crate::env::read_bool_knob(crate::env::EnvKnob::FastDev) == Some(false)
+                || !crate::opt::bisect::enabled("fast_dev", input.name.as_str())
+                || input.str_repr.is_host_utf16()
             {
                 return None;
             }

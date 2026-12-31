@@ -12,6 +12,7 @@
 //! * `link-dedup` ⇒ runs at link time on emitted JavaScript items (`link_dedup.rs`).
 
 pub mod bce_hoist;
+pub(crate) mod bisect;
 pub mod candidates;
 pub(crate) mod cfg;
 pub(crate) mod copy_elide;

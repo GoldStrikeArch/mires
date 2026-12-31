@@ -2738,13 +2738,21 @@ pub(crate) fn run_with_world_and_config<S: FuncStage>(
         Some(targets) => targets
             .iter()
             .filter_map(|name| {
+                if !super::bisect::enabled("devirt", name.as_str()) {
+                    return None;
+                }
                 let (key, res) = funcs.get_key_value(name)?;
                 Some((key, res.as_ref().ok()?.as_func()))
             })
             .collect(),
         None => funcs
             .iter()
-            .filter_map(|(name, res)| Some((name, res.as_ref().ok()?.as_func())))
+            .filter_map(|(name, res)| {
+                if !super::bisect::enabled("devirt", name.as_str()) {
+                    return None;
+                }
+                Some((name, res.as_ref().ok()?.as_func()))
+            })
             .collect(),
     };
     if ok_funcs.is_empty() {

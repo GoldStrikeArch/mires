@@ -55,6 +55,9 @@ pub fn run<S: FuncStage>(
     let mut stats = ProjectionStats::default();
     let names: Vec<JsName> = funcs.keys().cloned().collect();
     for name in names {
+        if !super::bisect::enabled("projection", name.as_str()) {
+            continue;
+        }
         let Some(table) = interns.get(&name).copied() else {
             continue;
         };

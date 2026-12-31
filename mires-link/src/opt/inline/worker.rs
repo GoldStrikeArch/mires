@@ -1094,6 +1094,17 @@ where
         sites: &[Site],
         lookup: SiteLookup<'_, 'm>,
     ) -> CallerWorkResult<'m> {
+        if !crate::opt::bisect::enabled("inline", caller.as_str()) {
+            return CallerWorkResult {
+                accepted: None,
+                entry_bytes: 0,
+                net_growth_charged: 0,
+                peak_budget_checked_delta: None,
+                max_rejected_budget_delta: 0,
+                stats: std::mem::take(&mut self.stats),
+                mutual_inlined: std::mem::take(&mut self.mutual_inlined),
+            };
+        }
         let start_growth = self.cost.growth;
         if sites.len() >= 2 {
             let mut seen_once: HashSet<&str> = HashSet::with_capacity(sites.len());

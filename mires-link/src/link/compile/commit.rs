@@ -764,8 +764,10 @@ pub(super) fn prepare_apply(
         }
     }
     let pass_cfg = PassConfig::from_opts(opts);
-    let run_bstr_opt = pass_cfg.bstr_opt();
-    let run_post_opt = pass_cfg.post_opt();
+    let run_bstr_opt =
+        pass_cfg.bstr_opt() && crate::opt::bisect::enabled("bstr_opt", item.name.as_str());
+    let run_post_opt =
+        pass_cfg.post_opt() && crate::opt::bisect::enabled("post_opt", item.name.as_str());
     let has_rt = lowered.refs.contains(crate::link::SHIM_NAMESPACE);
     let mut rewrote_decl = false;
     if !fat_str {
