@@ -4,7 +4,8 @@
 // normalisation, bytes and json forms), the timing protocol's gate and async path, and, in Chrome
 // and Firefox, that browser cells run the code under test in the page realm.
 //
-//   node tools/selftest.mjs [--receipts <dir>]   (<dir> inside the repository: the browser test
+//   node tools/selftest.mjs [--receipts <dir>] [--node-only]
+//                                                 (<dir> inside the repository: the browser test
 //                                                 serves its scratch modules from there)
 
 import { verifyToolchains } from './lib/toolchains.mjs'
@@ -24,10 +25,20 @@ import { currentBinding, directoryDigest, fileRecord, guardProblem, harnessIdent
 import { codeLines, embeddedJs, moduleState, SYNTAX } from './lib/source-stats.mjs'
 
 let passed = 0
+let skipped = 0
+const nodeOnly = process.argv.includes('--node-only')
 async function test(name, body) {
   await body()
   passed++
   process.stdout.write(`ok ${name}\n`)
+}
+async function browserTest(name, body) {
+  if (nodeOnly) {
+    skipped++
+    process.stdout.write(`skip ${name} (--node-only)\n`)
+    return
+  }
+  await test(name, body)
 }
 
 // Scratch modules go to <receipts>/selftest (default build/library-matrix/selftest) and are removed.
@@ -347,7 +358,7 @@ await test('browser server: requests are charged to their own page load, late on
 // The module under test reports its realm. In a module imported from a WebDriver script, Firefox
 // (Marionette's sandbox) gives globalThis !== window, its own Error, and host objects (a URL
 // error, a structuredClone result, TextEncoder output) from the window's realm instead.
-await test('browsers: check and bench cells run the code under test in the page realm', async () => {
+await browserTest('browsers: check and bench cells run the code under test in the page realm', async () => {
   assert.ok(!relative(repositoryRoot, dir).startsWith('..'), `the scratch directory ${dir} must be inside the repository, which the page server serves`)
   const source = `export function run(input) {
     let hostError = null
@@ -545,6 +556,7 @@ await test('transport: -0 arrives intact in Node, Chrome and Firefox for check a
   assert.equal(nodeBench.checksumMatchesExpected, true)
 
   // Chrome and Firefox check and bench cells (through tools/lib/browser.mjs + page.mjs).
+  if (nodeOnly) return
   const runner = resolve(harnessRoot, 'tools/lib/check-runner.mjs')
   const protocol = resolve(harnessRoot, 'tools/lib/protocol.mjs')
   const server = await startServer([runner, protocol, resolve(harnessRoot, 'tools/lib/canonical.mjs'), ...paths, corpus])
@@ -585,7 +597,7 @@ await test('transport: -0 arrives intact in Node, Chrome and Firefox for check a
   }
 })
 
-await test('browsers: patching reporting builtins at import time cannot suppress or forge results', async () => {
+await browserTest('browsers: patching reporting builtins at import time cannot suppress or forge results', async () => {
   const refPath = resolve(dir, 'harden-reference.mjs')
   const portPath = resolve(dir, 'harden-port.mjs')
   const corpus = resolve(dir, 'harden-corpus.json')
@@ -894,4 +906,4 @@ await test('matrix report: browser-only library omits node from timing JSON and 
 })
 
 rmSync(dir, { recursive: true, force: true })
-process.stdout.write(`${passed} self-tests passed\n`)
+process.stdout.write(`${passed} self-tests passed${skipped ? ` (${skipped} browser-only skipped via --node-only)` : ''}\n`)

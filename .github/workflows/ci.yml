@@ -51,6 +51,40 @@ jobs:
         with:
           command: check all
 
+  experiment-harness-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            experiments/library-matrix/package-lock.json
+      - name: Install root and library-matrix Node dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --prefix experiments/library-matrix --ignore-scripts
+          node experiments/library-matrix/tools/prepare-references.mjs
+      - name: Run runtime-perf and stress harness tests
+        run: npm run test:perf
+      - name: Run shared experiment tooling, FingerprintJS observation, and browser-workload tests
+        run: |
+          node --test \
+            experiments/tools/unification.test.mjs \
+            experiments/tools/rust-wrappers.test.mjs \
+            experiments/fingerprintjs-compare/tools/observations.test.mjs \
+            experiments/browser-workloads/tools/timing-protocol.test.mjs
+      - name: Run library-matrix Node harness self-tests and unit tests
+        run: |
+          (
+            cd experiments/library-matrix
+            node tools/selftest.mjs --node-only
+            node --test tools/*.test.mjs crates/run.test.mjs
+          )
+
   cross-platform-cli:
     strategy:
       fail-fast: false
@@ -218,7 +252,7 @@ jobs:
   compiler-metamorphic-fuzz:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     env:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
@@ -244,10 +278,17 @@ jobs:
         run: bash scripts/metamorphic-test.sh --fast --skip-build -j 4
       - name: Dynamic shadow witness verification (MIRES_DYNAMIC_WITNESS=1)
         run: bash scripts/dynamic-witness-test.sh --skip-build
-      - name: Pass-ablation, ThinLTO & shipped-config metamorphic oracle (fast)
-        run: bash scripts/metamorphic-test.sh --ablate --thin-lto --shipped --fast --skip-build -j 4
+      - name: Pass-ablation, EMI, ThinLTO & shipped-config metamorphic oracle (fast)
+        run: bash scripts/metamorphic-test.sh --ablate --emi --thin-lto --shipped --fast --skip-build -j 4
       - name: Differential fuzz smoke check (Node)
         run: bash scripts/fuzz/run.sh --ci-smoke --verify-passes --no-shrink -j 4
+      - name: Single-tier differential fuzz smoke (gen.mjs + gen-ast.mjs, Node)
+        run: |
+          bash scripts/fuzz/run.sh 16 --single-tier --all-profiles --no-shrink -j 4
+          bash scripts/fuzz/run.sh 8 --ast --single-tier --all-profiles --no-shrink -j 4
+          bash scripts/fuzz/run.sh 8 --std-ast --single-tier --all-profiles --no-shrink -j 4
+      - name: Standalone combinatorial differential fuzz smoke (30 deterministic seeds, tier-verified)
+        run: node scripts/fuzz/run-standalone.mjs 30 --seed 0 --verify-tiers --no-shrink -j 4
       - name: Grammar-directed no_std AST differential fuzz smoke (Node)
         run: bash scripts/fuzz/run.sh 12 --ast --all-profiles --no-shrink -j 4
       - name: Grammar-directed std AST differential fuzz smoke (Node)
@@ -263,6 +304,7 @@ jobs:
             build/metamorphic/
             build/metamorphic-emi/
             build/fuzz/
+            build/fuzz-standalone/
           if-no-files-found: ignore
           retention-days: 7
 
@@ -314,7 +356,7 @@ jobs:
   shipped-config-smoke:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -343,19 +385,19 @@ jobs:
             ./target/release/cargo-mires test \
             --manifest-path oracle/adversarial-safe/Cargo.toml \
             --diff --profile release-fast --mires-root "$PWD"
-      - name: Run standalone small-program differential regression suite (all 4 shipped profiles)
+      - name: Run standalone small-program differential regression suite (all 5 profiles + tier pins + unwind/abort)
         run: |
           env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
-            node oracle/run-standalone-diff.mjs --profiles dev,release-fast,release-speed,release-size
-      - name: Run native-diff regressions and map collection parity (dev + release-speed + release-size)
+            node oracle/run-standalone-diff.mjs --profiles dev,release-fast,release-speed,release-size,release-speed-mir-inline
+      - name: Run full native-diff suite (regressions, maps, unwinding, miniz_oxide/slab, no-memo)
         run: |
           env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
-            bash experiments/library-matrix/mires-bugs/native-diff/run.sh --regressions dev release-speed release-size
+            bash experiments/library-matrix/mires-bugs/native-diff/run.sh dev release-speed release-size
 
   compiler-e2e:
     needs: compiler-build
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
@@ -399,6 +441,8 @@ jobs:
         run: node oracle/run-bench.mjs --only toml,serde_json,dioxus --profiles release-fast --no-wasm --engines node --warmup 1 --samples 1 --witness 1 --assert-zero-witness-failures
       - name: Run incremental edit-then-rebuild & daemon parity E2E suite
         run: bash scripts/incremental-rebuild-e2e.sh
+      - name: Run ThinLTO warm-daemon vs clean-build parity oracle
+        run: node oracle/run-thinlto-warm-parity.mjs --profiles release-speed,release-fast
       - run: cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 
   compiler-e2e-dx:
@@ -455,6 +499,8 @@ jobs:
         run: bash scripts/react-dom-island-hardening.sh
       - name: Run React memo-shape regression oracle
         run: node oracle/react-memo/run.mjs --check
+      - name: Run React memo vs no_memo DOM differential oracle
+        run: node oracle/run-react-memo-diff.mjs --profiles release-speed,release-fast,release-size
       - name: Run full DX onboarding smoke suite
         run: bash scripts/onboarding-e2e.sh
 
