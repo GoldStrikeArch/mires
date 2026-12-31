@@ -42,13 +42,15 @@
 const argv = process.argv.slice(2)
 const seed = Number(argv[0])
 if (!Number.isInteger(seed) || seed < 0) {
-  console.error('usage: gen-ast.mjs <seed> [--mode no_std|std] [--max-depth <N>] [--funcs <N>]')
+  console.error('usage: gen-ast.mjs <seed> [--mode no_std|std] [--max-depth <N>] [--funcs <N>] [--single-tier] [--tier <name>]')
   process.exit(2)
 }
 
 let mode = 'no_std'
 let maxDepthOpt = null
 let funcsOpt = null
+let singleTier = false
+let tierOpt = null
 
 for (let i = 1; i < argv.length; i += 1) {
   if (argv[i] === '--mode') {
@@ -60,6 +62,12 @@ for (let i = 1; i < argv.length; i += 1) {
   } else if (argv[i] === '--funcs') {
     funcsOpt = Number(argv[i + 1])
     i += 1
+  } else if (argv[i] === '--single-tier') {
+    singleTier = true
+  } else if (argv[i] === '--tier') {
+    tierOpt = argv[i + 1] ?? ''
+    singleTier = true
+    i += 1
   } else {
     console.error(`gen-ast.mjs: unknown option: ${argv[i]}`)
     process.exit(2)
@@ -68,6 +76,15 @@ for (let i = 1; i < argv.length; i += 1) {
 
 if (mode !== 'no_std' && mode !== 'std') {
   console.error(`gen-ast.mjs: --mode must be no_std or std, got: ${mode}`)
+  process.exit(2)
+}
+
+const SINGLE_TIERS =
+  mode === 'std'
+    ? ['rcfree', 'rc_counted', 'nstr', 'soa', 'tier1_map', 'null_niche', 'cell_vec', 'union_prefix']
+    : ['rcfree', 'rc_counted', 'nstr', 'soa', 'btree_zst', 'null_niche', 'cell_vec', 'union_prefix']
+if (tierOpt !== null && !SINGLE_TIERS.includes(tierOpt)) {
+  console.error(`gen-ast.mjs: --tier must be one of ${SINGLE_TIERS.join(', ')} (got ${tierOpt})`)
   process.exit(2)
 }
 
@@ -2926,6 +2943,499 @@ fn std_section_drop_during_unwind(d: &mut Digest64) {
 }
 
 // ============================================================================
+// 7b. Post-Dec-16 Surfaces Section (both no_std and std)
+//   - Rc::make_mut / Weak / Rc::new_cyclic
+//   - Generic multi-impl traits (monomorphic + dyn Trait<T>)
+//   - Cell<Vec<T>> & Cell<String>
+//   - HashMap (std) / BTreeMap mem::take & ZST () keys
+//   - In-place union writes (Copy + ManuallyDrop<DropGuard>)
+//   - #[repr(C)] prefix casts (&Outer -> &Head / &mut Outer -> &mut Head)
+// ============================================================================
+
+const ALLOC_MOD = mode === 'std' ? 'std' : 'alloc'
+const postDec16SeedA = int(3, 45)
+const postDec16SeedB = int(-30, 30) || 11
+const postDec16Tag1 = allocDropTag()
+const postDec16Tag2 = allocDropTag()
+
+const postDec16StdHashBlock =
+  mode === 'std'
+    ? `
+    // HashMap mem::take & ZST () keys (std)
+    {
+        use std::collections::{HashMap, HashSet};
+        let mut hm_zst: HashMap<(), i64> = HashMap::new();
+        hm_zst.insert((), ${postDec16SeedA}i64);
+        let z_before = hm_zst.get(&()).copied().unwrap_or(-1);
+        *hm_zst.entry(()).or_insert(0) += ${postDec16SeedB}i64;
+        let z_mid = hm_zst.len() as i64;
+        let hm_taken = std::mem::take(&mut hm_zst);
+        let z_after = hm_zst.len() as i64;
+        let mut hs_zst: HashSet<()> = HashSet::new();
+        let ins1 = hs_zst.insert(());
+        let ins2 = hs_zst.insert(());
+        let hs_taken = std::mem::take(&mut hs_zst);
+        d.mix_i64(z_before.wrapping_mul(31).wrapping_add(z_mid).wrapping_add(z_after * 7));
+        d.mix_i64(hm_taken.get(&()).copied().unwrap_or(-9));
+        d.mix_i64((ins1 as i64) * 10 + (ins2 as i64) + (hs_taken.len() as i64) * 100 + (hs_zst.len() as i64));
+
+        let mut hm: HashMap<u32, String> = HashMap::new();
+        hm.insert(1, String::from("a:ö"));
+        hm.insert(2, String::from("b:🪐"));
+        let l0 = hm.len() as i64;
+        let prev = std::mem::take(&mut hm);
+        let l1 = hm.len() as i64;
+        hm.insert(3, String::from("c:п"));
+        let l2 = hm.len() as i64;
+        let plen = prev.get(&2).map_or(0usize, |s| s.len()) as i64;
+        d.mix_i64(l0 * 100 + l1 * 10 + l2 + plen * 1000);
+    }`
+    : ''
+
+const postDec16Items = `
+trait PostDec16Transform<T> {
+    fn apply(&self, x: T) -> i64;
+    fn tag(&self) -> u32;
+}
+
+struct PdAdd { k: i32 }
+struct PdMul { k: i32 }
+struct PdXor { k: i32 }
+
+impl PostDec16Transform<i32> for PdAdd {
+    fn apply(&self, x: i32) -> i64 { (x.wrapping_add(self.k)) as i64 }
+    fn tag(&self) -> u32 { 1 }
+}
+impl PostDec16Transform<u64> for PdAdd {
+    fn apply(&self, x: u64) -> i64 { x.wrapping_add(self.k as u64) as i64 }
+    fn tag(&self) -> u32 { 11 }
+}
+impl PostDec16Transform<i32> for PdMul {
+    fn apply(&self, x: i32) -> i64 { (x.wrapping_mul(self.k)) as i64 }
+    fn tag(&self) -> u32 { 2 }
+}
+impl PostDec16Transform<u64> for PdMul {
+    fn apply(&self, x: u64) -> i64 { x.wrapping_mul((self.k.unsigned_abs() as u64) | 1) as i64 }
+    fn tag(&self) -> u32 { 12 }
+}
+impl PostDec16Transform<i32> for PdXor {
+    fn apply(&self, x: i32) -> i64 { (x ^ self.k) as i64 }
+    fn tag(&self) -> u32 { 3 }
+}
+impl PostDec16Transform<u64> for PdXor {
+    fn apply(&self, x: u64) -> i64 { (x ^ (self.k as u64)) as i64 }
+    fn tag(&self) -> u32 { 13 }
+}
+
+#[derive(Clone)]
+struct PdRcNode {
+    val: i32,
+    me: ${ALLOC_MOD}::rc::Weak<PdRcNode>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdPrefixHead {
+    tag: u32,
+    val: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdPrefixOuter {
+    head: PdPrefixHead,
+    tail: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union PdCopyUnion {
+    pair: [u32; 2],
+    wide: u64,
+}
+
+union PdDropUnion {
+    raw: u32,
+    guard: ${CORE_MOD}::mem::ManuallyDrop<DropGuard>,
+}
+
+#[allow(unsafe_code)]
+#[inline(never)]
+fn ast_post_dec16_union_and_prefix(seed_a: i32, seed_b: i32) -> i64 {
+    // 1. #[repr(C)] prefix casts with write sandwiched between reads
+    let mut outer = PdPrefixOuter {
+        head: PdPrefixHead { tag: 7, val: seed_a },
+        tail: 0x1000_0000_0001u64,
+    };
+    let r1 = unsafe {
+        let hp = &*((&outer as *const PdPrefixOuter) as *const PdPrefixHead);
+        (hp.tag as i64) * 31 + (hp.val as i64)
+    };
+    unsafe {
+        let hp = &mut *((&mut outer as *mut PdPrefixOuter) as *mut PdPrefixHead);
+        hp.val = hp.val.wrapping_add(seed_b);
+        hp.tag = hp.tag.wrapping_add(5);
+    }
+    let r2 = (outer.head.tag as i64) * 31 + (outer.head.val as i64) + (outer.tail as i64);
+
+    // 2. In-place union writes (Copy union + ManuallyDrop<DropGuard> union)
+    let mut u = PdCopyUnion { pair: [outer.head.tag, outer.head.val as u32] };
+    let u1 = unsafe { (u.pair[0] as i64) * 17 + (u.pair[1] as i64) };
+    u.wide = (((seed_a.unsigned_abs() as u64) + 3) << 32) | (outer.head.tag as u64);
+    let u2 = unsafe { (u.wide as i64) ^ ((u.wide >> 32) as i64) };
+    u.pair = [outer.head.tag.wrapping_add(1), 42u32];
+    let u3 = unsafe { (u.pair[0] as i64) * 13 + (u.pair[1] as i64) };
+
+    let mut du = PdDropUnion { raw: 9 };
+    let du_raw = unsafe { du.raw as i64 };
+    du.guard = ${CORE_MOD}::mem::ManuallyDrop::new(DropGuard { tag: ${postDec16Tag1}i32 });
+    let du_g1 = unsafe { du.guard.tag as i64 };
+    unsafe { ${CORE_MOD}::mem::ManuallyDrop::drop(&mut du.guard); }
+    du.guard = ${CORE_MOD}::mem::ManuallyDrop::new(DropGuard { tag: ${postDec16Tag2}i32 });
+    let du_g2 = unsafe { du.guard.tag as i64 };
+    unsafe { ${CORE_MOD}::mem::ManuallyDrop::drop(&mut du.guard); }
+
+    r1.wrapping_mul(3)
+        .wrapping_add(r2)
+        .wrapping_add(u1)
+        .wrapping_add(u2)
+        .wrapping_add(u3)
+        .wrapping_add(du_raw + du_g1 + du_g2)
+}
+
+#[forbid(unsafe_code)]
+#[inline(never)]
+fn ast_section_post_dec16(d: &mut Digest64) {
+    use ${ALLOC_MOD}::collections::{BTreeMap, BTreeSet};
+    use ${ALLOC_MOD}::rc::{Rc, Weak};
+    use ${CORE_MOD}::cell::Cell;
+
+    // 1. Rc::new_cyclic + Rc::make_mut + Weak
+    {
+        let mut r1 = Rc::new_cyclic(|me| PdRcNode {
+            val: ${postDec16SeedA}i32,
+            me: Weak::clone(me),
+        });
+        let r2 = Rc::clone(&r1);
+        let w = Rc::downgrade(&r1);
+        let sc0 = Rc::strong_count(&r1) as i64;
+        let cyc_ok = r1.me.upgrade().map_or(-1i64, |u| u.val as i64);
+        {
+            let m = Rc::make_mut(&mut r1);
+            m.val = m.val.wrapping_add(${postDec16SeedB}i32);
+        }
+        let eq_after = Rc::ptr_eq(&r1, &r2) as i64;
+        let vals = (r1.val as i64) * 100 + (r2.val as i64);
+        Rc::make_mut(&mut r1).val = r1.val.wrapping_add(5);
+        drop(r2);
+        let weak_dead = w.upgrade().is_none() as i64;
+        d.mix_i64(sc0 * 17 + cyc_ok * 3 + eq_after * 11 + vals + (r1.val as i64) + weak_dead * 29);
+    }
+
+    // 2. Generic multi-impl traits (monomorphic + &dyn + Box<dyn> + Rc<dyn>)
+    {
+        let a = PdAdd { k: ${postDec16SeedA}i32 };
+        let m = PdMul { k: ${postDec16SeedB}i32 };
+        let x = PdXor { k: 13i32 };
+        let objs_i32: [&dyn PostDec16Transform<i32>; 3] = [&a, &m, &x];
+        let objs_u64: [&dyn PostDec16Transform<u64>; 3] = [&a, &m, &x];
+        let mut acc = 0i64;
+        for o in objs_i32 {
+            acc = acc.wrapping_mul(31).wrapping_add(o.apply(19i32)).wrapping_add(o.tag() as i64);
+        }
+        for o in objs_u64 {
+            acc = acc.wrapping_mul(17).wrapping_add(o.apply(0x1_0000_0007u64)).wrapping_add(o.tag() as i64);
+        }
+        let rc_dyn: Rc<dyn PostDec16Transform<i32>> = Rc::new(PdMul { k: 7 });
+        let box_dyn: Box<dyn PostDec16Transform<u64>> = Box::new(PdAdd { k: 9 });
+        acc = acc.wrapping_add(rc_dyn.apply(5)).wrapping_add(box_dyn.apply(100));
+        d.mix_i64(acc);
+    }
+
+    // 3. Cell<Vec<T>> & Cell<String>
+    {
+        let cv: Cell<Vec<u32>> = Cell::new(${ALLOC_MOD}::vec![3u32, 7, 11]);
+        let cs: Cell<${ALLOC_MOD}::string::String> = Cell::new(${ALLOC_MOD}::string::String::from("c:ö"));
+        let mut v = cv.take();
+        let l0 = v.len() as i64;
+        v.push(19);
+        v[0] = v[0].wrapping_add(4);
+        let prev = cv.replace(v);
+        let l1 = prev.len() as i64;
+        let v2 = cv.take();
+        let sum = v2.iter().copied().fold(0i64, |a, b| a.wrapping_mul(31).wrapping_add(b as i64));
+        cv.set(v2);
+        let mut s = cs.take();
+        s.push_str(":🪐");
+        let slen = s.len() as i64;
+        cs.set(s);
+        d.mix_i64(l0 * 100 + l1 * 10 + sum + slen * 7);
+    }
+
+    // 4. BTreeMap mem::take & ZST () keys
+    {
+        let mut bm_zst: BTreeMap<(), i64> = BTreeMap::new();
+        bm_zst.insert((), ${postDec16SeedA}i64);
+        let b0 = bm_zst.get(&()).copied().unwrap_or(-1);
+        *bm_zst.entry(()).or_insert(0) += ${postDec16SeedB}i64;
+        let bl0 = bm_zst.len() as i64;
+        let taken = ${CORE_MOD}::mem::take(&mut bm_zst);
+        let bl1 = bm_zst.len() as i64;
+        let mut bs_zst: BTreeSet<()> = BTreeSet::new();
+        let bi1 = bs_zst.insert(()) as i64;
+        let bi2 = bs_zst.insert(()) as i64;
+        let bs_taken = ${CORE_MOD}::mem::take(&mut bs_zst);
+        d.mix_i64(b0 * 17 + bl0 * 100 + bl1 * 10 + taken.get(&()).copied().unwrap_or(-5) + bi1 + bi2 * 2 + (bs_taken.len() as i64) * 5);
+
+        let mut bm: BTreeMap<i32, i32> = BTreeMap::new();
+        bm.insert(1, 10);
+        bm.insert(2, 20);
+        let m_len0 = bm.len() as i64;
+        let m_taken = ${CORE_MOD}::mem::take(&mut bm);
+        let m_len1 = bm.len() as i64;
+        bm.insert(3, 30);
+        d.mix_i64(m_len0 * 31 + m_len1 * 7 + (m_taken.len() as i64) * 13 + (bm.len() as i64));
+    }
+${postDec16StdHashBlock}
+
+    // 5 & 6. In-place union writes + #[repr(C)] prefix casts
+    let up = ast_post_dec16_union_and_prefix(${postDec16SeedA}i32, ${postDec16SeedB}i32);
+    d.mix_i64(up);
+    emit_i64(up);
+}
+`
+
+if (singleTier) {
+  const chosenTier = tierOpt ?? SINGLE_TIERS[seed % SINGLE_TIERS.length]
+  const stScope = new Scope(null, 0)
+  const stCtx = { allowedHelpers: [], loops: [], returnTy: null, inShortCircuit: false }
+  const exprA = genIntExpr(T_I32, stScope, Math.min(2, MAX_EXPR_DEPTH), stCtx)
+  const exprB = genIntExpr(T_I32, stScope, Math.min(2, MAX_EXPR_DEPTH), stCtx)
+  const tierCodeMap = {
+    rcfree: {
+      items: `
+struct StRcNode { a: i32, b: u32 }
+#[inline(never)]
+fn st_rc_sum(x: ${ALLOC_MOD}::rc::Rc<StRcNode>, y: ${ALLOC_MOD}::rc::Rc<StRcNode>) -> i64 {
+    (x.a as i64).wrapping_mul(31).wrapping_add(x.b as i64).wrapping_add((y.a as i64) * 7).wrapping_add(y.b as i64)
+}`,
+      body: `
+    use ${ALLOC_MOD}::rc::Rc;
+    let va = ${exprA};
+    let vb = ${exprB};
+    let n1 = Rc::new(StRcNode { a: va, b: (vb as u32) | 1 });
+    let n2 = Rc::clone(&n1);
+    let r1 = st_rc_sum(Rc::clone(&n1), n2);
+    let n3 = Rc::new(StRcNode { a: va.wrapping_add(vb), b: 9 });
+    let r2 = st_rc_sum(n1, n3);
+    digest.mix_i64(r1);
+    digest.mix_i64(r2);
+    emit_i64(r1.wrapping_add(r2));`,
+    },
+    rc_counted: {
+      items: `
+#[derive(Clone)]
+struct StCounted { a: i32, b: u32 }`,
+      body: `
+    use ${ALLOC_MOD}::rc::Rc;
+    let va = ${exprA};
+    let vb = ${exprB};
+    let mut r1 = Rc::new_cyclic(|w| StCounted { a: va.wrapping_add(w.strong_count() as i32), b: 5 });
+    let r2 = Rc::clone(&r1);
+    let w = Rc::downgrade(&r1);
+    let sc0 = Rc::strong_count(&r1) as i64;
+    Rc::make_mut(&mut r1).a = r1.a.wrapping_add(vb);
+    let eq = Rc::ptr_eq(&r1, &r2) as i64;
+    let up = w.upgrade().map_or(-1i64, |u| u.a as i64);
+    drop(r2);
+    let dead = w.upgrade().is_none() as i64;
+    let out = sc0 * 17 + eq * 7 + up + (r1.a as i64) * 13 + dead * 29;
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    nstr: {
+      items: `
+#[inline(never)]
+fn st_str_op(s: &str) -> i64 {
+    (s.len() as i64) * 100 + (s.chars().count() as i64) * 10 + (s.contains("ö") as i64)
+}`,
+      body: `
+    let mut s = ${ALLOC_MOD}::string::String::from("🪐ö:a");
+    let snap = s.clone();
+    let r1 = st_str_op(&s);
+    s.push_str(":п");
+    if (${exprA}) & 1 == 0 { s.push('!'); }
+    let r2 = st_str_op(&s);
+    let r3 = st_str_op(&snap);
+    let out = r1.wrapping_mul(31).wrapping_add(r2).wrapping_add(r3 * 7).wrapping_add(snap.cmp(&s) as i64);
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    soa: {
+      items: `
+#[derive(Clone, Copy)]
+struct StSoa { x: i32, y: u32, z: f64, ok: bool }
+#[inline(never)]
+fn st_soa_step(recs: &mut [StSoa], d: i32) -> i64 {
+    let mut acc = 0i64;
+    let mut i = 0usize;
+    while i < recs.len() {
+        recs[i].x = recs[i].x.wrapping_add(d).wrapping_add(i as i32);
+        recs[i].y = recs[i].y.wrapping_add(3);
+        recs[i].z += 0.5;
+        recs[i].ok = !recs[i].ok;
+        acc = acc.wrapping_mul(31).wrapping_add(recs[i].x as i64).wrapping_add(recs[i].y as i64).wrapping_add(recs[i].ok as i64);
+        i += 1;
+    }
+    acc
+}`,
+      body: `
+    let va = ${exprA};
+    let vb = ${exprB};
+    let mut v: Vec<StSoa> = Vec::with_capacity(8);
+    for i in 0..6i32 {
+        v.push(StSoa { x: va.wrapping_add(i * 3), y: (i as u32) + 1, z: (i as f64) * 0.25, ok: i % 2 == 0 });
+    }
+    let s1 = st_soa_step(&mut v, vb);
+    let s2 = st_soa_step(&mut v, vb.wrapping_neg());
+    let out = s1.wrapping_add(s2).wrapping_add(v.pop().map_or(0i64, |p| p.x as i64));
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    tier1_map: {
+      items: ``,
+      body: `
+    use std::collections::HashMap;
+    let va = ${exprA};
+    let vb = ${exprB};
+    let mut m: HashMap<u32, i32> = HashMap::new();
+    for i in 0..6u32 { m.insert(i, va.wrapping_add(i as i32)); }
+    let r1 = m.get(&2).copied().unwrap_or(-1) as i64;
+    *m.entry(2).or_insert(0) = m.get(&2).copied().unwrap_or(0).wrapping_add(vb);
+    let r2 = m.get(&2).copied().unwrap_or(-1) as i64;
+    let taken = std::mem::take(&mut m);
+    let r3 = m.len() as i64;
+    let r4 = taken.get(&2).copied().unwrap_or(-9) as i64;
+    let out = r1.wrapping_mul(31).wrapping_add(r2 * 13).wrapping_add(r3 * 7).wrapping_add(r4);
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    btree_zst: {
+      items: ``,
+      body: `
+    use ${ALLOC_MOD}::collections::BTreeMap;
+    let va = ${exprA};
+    let vb = ${exprB};
+    let mut m: BTreeMap<(), i64> = BTreeMap::new();
+    m.insert((), va as i64);
+    let r1 = m.get(&()).copied().unwrap_or(-1);
+    *m.entry(()).or_insert(0) += vb as i64;
+    let r2 = m.get(&()).copied().unwrap_or(-1);
+    let taken = ${CORE_MOD}::mem::take(&mut m);
+    let out = r1.wrapping_mul(31).wrapping_add(r2 * 13).wrapping_add(m.len() as i64).wrapping_add(taken.get(&()).copied().unwrap_or(-7));
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    null_niche: {
+      items: `
+struct StBoxed { id: u32, v: i32 }`,
+      body: `
+    let va = ${exprA};
+    let vb = ${exprB};
+    let mut opt: Option<Box<StBoxed>> = Some(Box::new(StBoxed { id: 3, v: va }));
+    let r1 = opt.as_slice().len() as i64;
+    if let Some(p) = opt.as_mut_slice().first_mut() {
+        p.v = p.v.wrapping_add(vb);
+    }
+    let r2 = opt.as_ref().map_or(-1i64, |p| p.v as i64);
+    let prev = opt.take();
+    let r3 = opt.as_slice().len() as i64;
+    let r4 = prev.map_or(-2i64, |p| (p.id as i64) * 17 + (p.v as i64));
+    let out = r1 * 100 + r2 + r3 * 7 + r4;
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    cell_vec: {
+      items: ``,
+      body: `
+    use ${CORE_MOD}::cell::Cell;
+    let va = ${exprA};
+    let vb = ${exprB};
+    let cv: Cell<Vec<i32>> = Cell::new(${ALLOC_MOD}::vec![va, vb, 7]);
+    let mut v = cv.take();
+    let r1 = v.iter().copied().fold(0i64, |a, b| a.wrapping_mul(31).wrapping_add(b as i64));
+    v.push(va.wrapping_add(vb));
+    let old = cv.replace(v);
+    let r2 = old.len() as i64;
+    let v2 = cv.take();
+    let r3 = v2.iter().copied().fold(0i64, |a, b| a.wrapping_mul(17).wrapping_add(b as i64));
+    cv.set(v2);
+    let out = r1.wrapping_add(r2 * 13).wrapping_add(r3);
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+    union_prefix: {
+      items: `
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StHead { tag: u32, val: i32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StOuter { head: StHead, extra: u64 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+union StUnion { pair: [u32; 2], wide: u64 }
+#[allow(unsafe_code)]
+#[inline(never)]
+fn st_union_prefix_run(a: i32, b: i32) -> i64 {
+    let mut o = StOuter { head: StHead { tag: 5, val: a }, extra: 0x10_0000_0001u64 };
+    let r1 = unsafe { (&*((&o as *const StOuter) as *const StHead)).val as i64 };
+    unsafe {
+        let hp = &mut *((&mut o as *mut StOuter) as *mut StHead);
+        hp.val = hp.val.wrapping_add(b);
+        hp.tag = hp.tag.wrapping_add(2);
+    }
+    let mut u = StUnion { pair: [o.head.tag, o.head.val as u32] };
+    let u1 = unsafe { (u.pair[0] as i64) * 31 + (u.pair[1] as i64) };
+    u.wide = ((b.unsigned_abs() as u64) << 32) | (o.head.tag as u64);
+    let u2 = unsafe { (u.wide as i64) ^ ((u.wide >> 32) as i64) };
+    r1.wrapping_mul(7).wrapping_add(o.head.val as i64).wrapping_add(u1).wrapping_add(u2)
+}`,
+      body: `
+    let out = st_union_prefix_run(${exprA}, ${exprB});
+    digest.mix_i64(out);
+    emit_i64(out);`,
+    },
+  }
+  const tc = tierCodeMap[chosenTier]
+  const emitSingleTier = () => {
+    const stPreamble = (mode === 'std' ? stdPreamble : noStdPreamble).replace(
+      `seed ${seed}, mode ${mode}`,
+      `seed ${seed}, mode ${mode}, single-tier=${chosenTier}`
+    )
+    const stProgram = `${stPreamble}
+${tc.items}
+
+#[forbid(unsafe_code)]
+fn safe_rust_entry() {
+    let mut digest = Digest64::new(${seed}u64 ^ 0x517c_c1b7_2722_0a95u64);
+${tc.body}
+    emit_u64(digest.finish());
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub fn rust_entry() {
+    safe_rust_entry();
+}
+${mode === 'std' ? stdTrailer : noStdAllocTrailer}`
+    process.stdout.write(stProgram)
+    process.exit(0)
+  }
+  globalThis.__emitSingleTier = emitSingleTier
+}
+
+// ============================================================================
 // 8. Assemble Complete Program
 // ============================================================================
 
@@ -3236,15 +3746,21 @@ fn main() {
 }
 `
 
+if (typeof globalThis.__emitSingleTier === 'function') {
+  globalThis.__emitSingleTier()
+}
+
 const program = `${mode === 'std' ? stdPreamble : noStdPreamble}
 ${typeDefLines.join('\n\n')}
 
 ${funcDefLines.join('\n\n')}
+${postDec16Items}
 ${modeSpecificItems}
 
 #[forbid(unsafe_code)]
 fn safe_rust_entry() {
 ${entryLines.join('\n')}
+    ast_section_post_dec16(&mut digest);
 ${modeSpecificEntry}
     let final_drops = DROP_COUNT.load(Ordering::Relaxed);
     let final_drop_hash = DROP_ORDER_HASH.load(Ordering::Relaxed);

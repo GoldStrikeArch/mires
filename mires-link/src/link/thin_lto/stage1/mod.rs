@@ -1880,7 +1880,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
 
     if crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr) {
         eprintln!(
-            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_targets={} typeof_union={} zero_niche_u32={} tagged_int={}",
+            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_targets={} null_niche={} sentinel_niche={} typeof_union={} zero_niche_u32={} tagged_int={}",
             globals.heap.typed_heap_mode(),
             globals.heap.native_vec_enabled(),
             globals.heap.native_string_enabled(),
@@ -1894,6 +1894,8 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
             b1_plan.may_run_native_types(),
             b1_plan.may_run_soa(),
             globals.cha_targets.len(),
+            enum_repr.null_niche_count(),
+            enum_repr.sentinel_niche_count(),
             enum_repr.typeof_union_count(),
             enum_repr.zero_niche_u32_count(),
             enum_repr.tagged_int_count(),

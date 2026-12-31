@@ -2161,6 +2161,8 @@ impl<'a> PhaseB1Opt<'a> {
 
 fn log_explain_repr(
     core: &LaneCore<'_>,
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
     abi_plan: &AbiPlan,
     repr: &ReprState,
     str_region: &InstalledStrRegion,
@@ -2171,6 +2173,28 @@ fn log_explain_repr(
     }
     let hp = &core.indexes.heap_state.heap;
     let abi_drops = abi_plan.drop_reason_counts();
+    let mut seen_tables: BTreeSet<crate::ptr_key::TypeTableKey<'_>> = BTreeSet::new();
+    let mut null_niche_ids: BTreeSet<mires_object::jir::TypeId> = BTreeSet::new();
+    let mut sentinel_niche_ids: BTreeSet<mires_object::jir::TypeId> = BTreeSet::new();
+    for name in live {
+        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+            continue;
+        };
+        if !seen_tables.insert(crate::ptr_key::TypeTableKey::of(&interns.types)) {
+            continue;
+        }
+        for desc in interns.types.iter() {
+            match interns.types.specialized_enum_repr(desc.id) {
+                Some(mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }) => {
+                    null_niche_ids.insert(desc.id);
+                }
+                Some(mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }) => {
+                    sentinel_niche_ids.insert(desc.id);
+                }
+                _ => {}
+            }
+        }
+    }
     eprintln!(
         "[repr] heap: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} host_str={:?}",
         hp.typed_heap_mode(),
@@ -2193,9 +2217,11 @@ fn log_explain_repr(
         },
     );
     eprintln!(
-        "[repr] plans: repr_touched={} soa_types={} pod_flat_active={} flat_i64_arr_active={} flat_fields_active={} abi_accepted={} abi_drops={:?}",
+        "[repr] plans: repr_touched={} soa_types={} null_niche={} sentinel_niche={} pod_flat_active={} flat_i64_arr_active={} flat_fields_active={} abi_accepted={} abi_drops={:?}",
         repr.outcome().touched.len(),
         result.final_soa_plan.layouts().len(),
+        null_niche_ids.len(),
+        sentinel_niche_ids.len(),
         !core.indexes.pod_flat().is_empty(),
         !core.indexes.flat_i64_array().is_empty(),
         !core.indexes.flat_fields().is_empty(),
@@ -2552,7 +2578,15 @@ fn run_speculative_attempt<'a>(
         plan_retries,
         recursive_fns,
     };
-    log_explain_repr(core, &spec.abi_plan, &spec.repr, &spec.str_region, &result);
+    log_explain_repr(
+        core,
+        spec.world.table(),
+        spec.world.live(),
+        &spec.abi_plan,
+        &spec.repr,
+        &spec.str_region,
+        &result,
+    );
     fe_summary.fold_into(
         &mut spec.o_stats,
         &mut spec.o_range_asserts,
@@ -2642,6 +2676,8 @@ fn run_baseline_attempt<'a>(
     };
     log_explain_repr(
         core,
+        baseline.world.table(),
+        baseline.world.live(),
         &baseline.abi_plan,
         &baseline.repr,
         &baseline.str_region,

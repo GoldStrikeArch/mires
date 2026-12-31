@@ -84,6 +84,14 @@ impl EnumReprPlan {
             && self.split_i64_fields.is_empty()
     }
 
+    /// Number of enums specialized to [`SpecializedEnumRepr::NullNiche`].
+    pub fn null_niche_count(&self) -> usize {
+        self.decisions
+            .values()
+            .filter(|r| matches!(r, SpecializedEnumRepr::NullNiche { .. }))
+            .count()
+    }
+
     /// Number of enums specialized to [`SpecializedEnumRepr::SentinelNiche`].
     pub fn sentinel_niche_count(&self) -> usize {
         self.decisions

@@ -104,11 +104,13 @@ function execAsync(cmd, args, cwd, extraEnv) {
 
 // Parse optional per-case header directives:
 //   // expect: <exact stdout>
+//   // expect-abort
 //   // js: <module evaluation expression>
 //   // panic: unwind[,full|short|message]
 //   // repr(<profile1,profile2|*>): [!]<literal | /regex/>
 function parseCaseDirectives(code) {
   const expectMatch = code.match(/^\/\/ expect:\s*(.+)$/m);
+  const expectAbort = /^\/\/ expect-abort\s*$/m.test(code);
   const jsExprMatch = code.match(/^\/\/ js:\s*(.+)$/m);
   const panicMatch = code.match(/^\/\/ panic:\s*([a-z0-9_-]+)(?:,([a-z0-9_-]+))?\s*$/m);
   const reprChecks = [];
@@ -135,6 +137,7 @@ function parseCaseDirectives(code) {
   }
   return {
     expect: expectMatch ? expectMatch[1].trim() : null,
+    expectAbort,
     jsExpr: jsExprMatch ? jsExprMatch[1].trim() : null,
     panicMode: panicMatch ? panicMatch[1].trim() : null,
     panicFmt: panicMatch && panicMatch[2] ? panicMatch[2].trim() : null,
@@ -149,7 +152,7 @@ async function buildNative(name) {
   const code = readFileSync(path.join(casesDir, `${name}.rs`), "utf8");
   const directives = parseCaseDirectives(code);
   if (directives.expect !== null) {
-    nativeExpected.set(name, directives.expect);
+    nativeExpected.set(name, { stdout: directives.expect, expectAbort: directives.expectAbort });
     return;
   }
   const dir = path.join(tmpRoot, "native", name);
@@ -171,18 +174,27 @@ async function buildNative(name) {
     execAsync(optBin, [], dir),
     execAsync(dbgBin, [], dir),
   ]);
-  if (!optRun.ok) {
-    throw new Error(`native -O binary failed for ${name}:\n${optRun.stderr}`);
-  }
-  if (!dbgRun.ok) {
-    throw new Error(`native debug binary failed for ${name}:\n${dbgRun.stderr}`);
+  if (directives.expectAbort) {
+    if (optRun.ok) {
+      throw new Error(`native -O binary unexpectedly succeeded for expect-abort case ${name}`);
+    }
+    if (dbgRun.ok) {
+      throw new Error(`native debug binary unexpectedly succeeded for expect-abort case ${name}`);
+    }
+  } else {
+    if (!optRun.ok) {
+      throw new Error(`native -O binary failed for ${name}:\n${optRun.stderr}`);
+    }
+    if (!dbgRun.ok) {
+      throw new Error(`native debug binary failed for ${name}:\n${dbgRun.stderr}`);
+    }
   }
   if (optRun.stdout !== dbgRun.stdout) {
     throw new Error(
       `invalid oracle for ${name}: native -O (${JSON.stringify(optRun.stdout)}) != native debug (${JSON.stringify(dbgRun.stdout)})`
     );
   }
-  nativeExpected.set(name, optRun.stdout);
+  nativeExpected.set(name, { stdout: optRun.stdout, expectAbort: directives.expectAbort });
 }
 
 async function checkCase(profile, name, slot) {
@@ -220,18 +232,20 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
       : `${code}\n#[mires::js_export(name = "run_case")]\npub fn run_case() { show(); }\n`
   );
 
+  const isMirInline = profile === "release-speed-mir-inline";
+  const cargoProfile = isMirInline ? "release-speed" : profile;
   const activeReprChecks = directives.reprChecks.filter(
     (c) => c.targetProfiles.includes("*") || c.targetProfiles.includes(profile)
   );
   const buildArgs = [
     "build",
     "--profile",
-    profile,
+    cargoProfile,
     "--no-dev-esm",
     "--out-dir",
     outDir,
     "--target-dir",
-    path.join(tmpRoot, `target-${slot}`),
+    path.join(tmpRoot, isMirInline ? `target-mir-inline-${slot}` : `target-${slot}`),
     "--mires-root",
     repoRoot,
   ];
@@ -243,8 +257,15 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
       buildArgs.push("--panic-fmt", "full");
     }
   }
-  const buildEnv = activeReprChecks.length > 0 ? { MIRES_EXPLAIN_REPR: "1" } : undefined;
-  const built = await execAsync(cargoMires, buildArgs, dir, buildEnv);
+  const buildEnv = {};
+  if (activeReprChecks.length > 0) buildEnv.MIRES_EXPLAIN_REPR = "1";
+  if (isMirInline) buildEnv.RUSTFLAGS = "-Zinline-mir=yes";
+  const built = await execAsync(
+    cargoMires,
+    buildArgs,
+    dir,
+    Object.keys(buildEnv).length > 0 ? buildEnv : undefined
+  );
   if (!built.ok) {
     return `mires build failed (${profile}): ${built.stderr.slice(-500)}`;
   }
@@ -268,13 +289,22 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
     : `(await import(${JSON.stringify(modUrl)})).run_case()`;
   const js = await execAsync(process.execPath, ["--input-type=module", "-e", nodeEval], dir);
   const want = nativeExpected.get(name);
+  if (want.expectAbort) {
+    if (js.ok) {
+      return `expected abort (${profile}) but exited ok with stdout=${JSON.stringify(js.stdout)} (native: ${JSON.stringify(want.stdout)})`;
+    }
+    if (js.stdout !== want.stdout) {
+      return `pre-abort stdout mismatch (${profile}): native=${JSON.stringify(want.stdout)} mires=${JSON.stringify(js.stdout)}`;
+    }
+    return "";
+  }
   if (!js.ok) {
     const errLine =
       (js.stderr.match(/^.*Error.*$/m) ?? [js.stderr.trim().split("\n").pop() ?? "crash"])[0];
-    return `crash (${profile}): ${errLine.slice(0, 180)} (native: ${JSON.stringify(want)})`;
+    return `crash (${profile}): ${errLine.slice(0, 180)} (native: ${JSON.stringify(want.stdout)})`;
   }
-  if (js.stdout !== want) {
-    return `mismatch (${profile}): native=${JSON.stringify(want)} mires=${JSON.stringify(js.stdout)}`;
+  if (js.stdout !== want.stdout) {
+    return `mismatch (${profile}): native=${JSON.stringify(want.stdout)} mires=${JSON.stringify(js.stdout)}`;
   }
   return "";
 }

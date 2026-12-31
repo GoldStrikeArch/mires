@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "react_memo_diff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+no-memo = []
+
+[dependencies]
+mires = { path = "../../mires" }
+mires-react = { path = "../../ecosystem/mires-react" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

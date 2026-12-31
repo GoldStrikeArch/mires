@@ -47,9 +47,10 @@ usage: run.sh [<count>] [options]
 
 Options:
   --seed <first>                     First seed index (default: 0)
-  --family <a|b|c|d|e|f|g|h|i|j>     Restrict template generation to one family (default: seed % 10)
+  --family <a|b|c|d|e|f|g|h|i|j|k>   Restrict template generation to one family (default: seed % 11)
   --ast                              Use grammar/type-directed no_std AST generator (gen-ast.mjs) vs LLVM wasm32
   --std-ast                          Use grammar/type-directed std AST generator (gen-ast.mjs --mode std) vs native rustc
+  --single-tier                      Isolate one fast tier per seed without mixing disqualifying observers
   --verify-passes                    Emit js-opt-report & assert targeted passes actually fire in the batch
   --flag-matrix                      Cycle orthogonal flag-fuzzing presets per seed (opt-level, fat_str, panic, ecma)
   --profile <name>                   Profile: dev | release-size | release-speed
@@ -507,7 +508,7 @@ try_claim_shrink_slot() {
 	return 1
 }
 
-# run_seed_worker <work_root> <channel> <gen_mode> <profiles_csv> <base_args> <family_opt> <large_enums> <keep> <shrink_cap> <verify_passes> <flag_matrix> <force_opt_diff> <seed>
+# run_seed_worker <work_root> <channel> <gen_mode> <profiles_csv> <base_args> <family_opt> <large_enums> <keep> <shrink_cap> <verify_passes> <flag_matrix> <force_opt_diff> <single_tier> <seed>
 run_seed_worker() {
 	local work_root=$1
 	local ch=$2
@@ -521,7 +522,8 @@ run_seed_worker() {
 	local verify_passes=${10}
 	local flag_matrix=${11}
 	local force_opt_diff=${12}
-	local seed=${13}
+	local single_tier=${13}
+	local seed=${14}
 
 	local dir="$work_root/$seed"
 	local res_file="$work_root/.results/$seed.tsv"
@@ -544,27 +546,40 @@ run_seed_worker() {
 		if [ "$large_enums" -eq 1 ]; then
 			gen_args+=(--include-large-enums)
 		fi
+		if [ "$single_tier" -eq 1 ]; then
+			gen_args+=(--single-tier)
+		fi
 		if ! node "$fuzz_dir/gen.mjs" "$seed" ${gen_args[@]+"${gen_args[@]}"} >"$dir/prog.rs" 2>"$dir/gen.err"; then
 			printf '%s\t?\tREJECTED\tgenerator-error\n' "$seed" >"$res_file"
 			printf '%6d  ?  GENERATOR ERROR (kept in %s)\n' "$seed" "$dir"
 			return 0
 		fi
-		family=$(sed -n '1s/.*family \([a-j]\).*/\1/p' "$dir/prog.rs")
+		family=$(sed -n '1s/.*family \([a-z0-9_]*\).*/\1/p' "$dir/prog.rs")
 		: "${family:=?}"
 		;;
 	ast)
 		family="ast"
-		if ! node "$fuzz_dir/gen-ast.mjs" "$seed" --mode no_std >"$dir/prog.rs" 2>"$dir/gen.err"; then
-			printf '%s\tast\tREJECTED\tgenerator-error\n' "$seed" >"$res_file"
-			printf '%6d  ast  GENERATOR ERROR (kept in %s)\n' "$seed" "$dir"
+		local ast_args=(--mode no_std)
+		if [ "$single_tier" -eq 1 ]; then
+			ast_args+=(--single-tier)
+			family="ast-st"
+		fi
+		if ! node "$fuzz_dir/gen-ast.mjs" "$seed" "${ast_args[@]}" >"$dir/prog.rs" 2>"$dir/gen.err"; then
+			printf '%s\t%s\tREJECTED\tgenerator-error\n' "$seed" "$family" >"$res_file"
+			printf '%6d  %s  GENERATOR ERROR (kept in %s)\n' "$seed" "$family" "$dir"
 			return 0
 		fi
 		;;
 	std-ast)
 		family="std-ast"
-		if ! node "$fuzz_dir/gen-ast.mjs" "$seed" --mode std >"$dir/prog.rs" 2>"$dir/gen.err"; then
-			printf '%s\tstd-ast\tREJECTED\tgenerator-error\n' "$seed" >"$res_file"
-			printf '%6d  std-ast  GENERATOR ERROR (kept in %s)\n' "$seed" "$dir"
+		local std_ast_args=(--mode std)
+		if [ "$single_tier" -eq 1 ]; then
+			std_ast_args+=(--single-tier)
+			family="std-st"
+		fi
+		if ! node "$fuzz_dir/gen-ast.mjs" "$seed" "${std_ast_args[@]}" >"$dir/prog.rs" 2>"$dir/gen.err"; then
+			printf '%s\t%s\tREJECTED\tgenerator-error\n' "$seed" "$family" >"$res_file"
+			printf '%6d  %s  GENERATOR ERROR (kept in %s)\n' "$seed" "$family" "$dir"
 			return 0
 		fi
 		;;
@@ -761,6 +776,7 @@ fast_smoke=0
 shrink_cap="unlimited"
 shrink_cap_explicit=0
 large_enums=0
+single_tier=0
 jobs=1
 
 if [ "$#" -gt 0 ] && [ "$1" -ge 1 ] 2>/dev/null; then
@@ -780,13 +796,13 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--family)
 		if [ "$#" -lt 2 ]; then
-			echo "run.sh: --family requires a family letter (a|b|c|d|e|f|g|h|i|j)" >&2
+			echo "run.sh: --family requires a family letter (a|b|c|d|e|f|g|h|i|j|k)" >&2
 			exit 2
 		fi
 		case "$2" in
-		a | b | c | d | e | f | g | h | i | j) family_opt=$2 ;;
+		a | b | c | d | e | f | g | h | i | j | k) family_opt=$2 ;;
 		*)
-			echo "run.sh: --family must be a..j, got: $2" >&2
+			echo "run.sh: --family must be a..k, got: $2" >&2
 			exit 2
 			;;
 		esac
@@ -798,6 +814,10 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--std-ast)
 		gen_mode="std-ast"
+		shift
+		;;
+	--single-tier)
+		single_tier=1
 		shift
 		;;
 	--verify-passes)
@@ -1152,7 +1172,7 @@ if [ "$jobs" -le 1 ]; then
 	seed=$first_seed
 	while [ "$seed" -le "$last" ]; do
 		run_seed_worker "$work_root" "$channel" "$gen_mode" "$profiles_csv" "$base_extra_args" \
-			"$family_opt" "$large_enums" "$keep" "$shrink_cap" "$verify_passes" "$flag_matrix" "$force_opt_diff" "$seed"
+			"$family_opt" "$large_enums" "$keep" "$shrink_cap" "$verify_passes" "$flag_matrix" "$force_opt_diff" "$single_tier" "$seed"
 		seed=$((seed + 1))
 	done
 else
@@ -1166,7 +1186,7 @@ else
 		xargs -0 -P "$jobs" -n 1 \
 			"$fuzz_dir/run.sh" --_worker \
 			"$work_root" "$channel" "$gen_mode" "$profiles_csv" "$base_extra_args" \
-			"$family_opt" "$large_enums" "$keep" "$shrink_cap" "$verify_passes" "$flag_matrix" "$force_opt_diff"
+			"$family_opt" "$large_enums" "$keep" "$shrink_cap" "$verify_passes" "$flag_matrix" "$force_opt_diff" "$single_tier"
 fi
 
 # ---------------------------------------------------------------------------

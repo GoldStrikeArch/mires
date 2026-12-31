@@ -73,23 +73,32 @@
 // ten. Output is a pure function of (seed, family, flags): the same seed always produces the same
 // file, which makes any reported mismatch reproducible from its seed alone.
 
-const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']
+const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k']
+const SINGLE_TIERS = ['rcfree', 'rc_counted', 'nstr', 'soa', 'null_niche', 'cell_vec', 'btree_zst', 'union_prefix']
 
 const argv = process.argv.slice(2)
 const seed = Number(argv[0])
 if (!Number.isInteger(seed) || seed < 0) {
-  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i|j] [--include-large-enums]')
+  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i|j|k] [--include-large-enums] [--single-tier] [--tier <name>]')
   process.exit(2)
 }
 
 let familyFlag = null
 let includeLargeEnums = false
+let singleTier = false
+let tierOpt = null
 for (let i = 1; i < argv.length; i += 1) {
   if (argv[i] === '--family') {
     familyFlag = argv[i + 1] ?? ''
     i += 1
   } else if (argv[i] === '--include-large-enums') {
     includeLargeEnums = true
+  } else if (argv[i] === '--single-tier') {
+    singleTier = true
+  } else if (argv[i] === '--tier') {
+    tierOpt = argv[i + 1] ?? ''
+    singleTier = true
+    i += 1
   } else {
     console.error(`gen.mjs: unknown option: ${argv[i]}`)
     process.exit(2)
@@ -98,6 +107,10 @@ for (let i = 1; i < argv.length; i += 1) {
 
 if (familyFlag !== null && !FAMILIES.includes(familyFlag)) {
   console.error(`gen.mjs: --family must be one of ${FAMILIES.join(', ')} (got ${familyFlag})`)
+  process.exit(2)
+}
+if (tierOpt !== null && !SINGLE_TIERS.includes(tierOpt)) {
+  console.error(`gen.mjs: --tier must be one of ${SINGLE_TIERS.join(', ')} (got ${tierOpt})`)
   process.exit(2)
 }
 const family = familyFlag ?? FAMILIES[seed % FAMILIES.length]
@@ -3947,6 +3960,374 @@ fn j_fat_str_section() {
   return { body: lines.join('\n'), items, abort: false, usesAlloc: true }
 }
 
+// ---------------------------------------------------------------------------- family k (post-Dec-16 surfaces)
+
+function familyK() {
+  const kA = int(2, 45)
+  const kB = int(-25, 25) || 9
+  const items = `
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::{Rc, Weak};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::hint::black_box;
+use core::mem::{self, ManuallyDrop};
+
+#[derive(Clone)]
+struct KCyclic {
+    val: i32,
+    me: Weak<KCyclic>,
+}
+
+trait KGenOp<T> {
+    fn apply(&self, x: T) -> i64;
+    fn id(&self) -> u32;
+}
+
+struct KAdd(i32);
+struct KMul(i32);
+struct KXor(i32);
+
+impl KGenOp<i32> for KAdd {
+    fn apply(&self, x: i32) -> i64 { x.wrapping_add(self.0) as i64 }
+    fn id(&self) -> u32 { 1 }
+}
+impl KGenOp<u32> for KAdd {
+    fn apply(&self, x: u32) -> i64 { x.wrapping_add(self.0 as u32) as i64 }
+    fn id(&self) -> u32 { 11 }
+}
+impl KGenOp<i32> for KMul {
+    fn apply(&self, x: i32) -> i64 { x.wrapping_mul(self.0) as i64 }
+    fn id(&self) -> u32 { 2 }
+}
+impl KGenOp<u32> for KMul {
+    fn apply(&self, x: u32) -> i64 { x.wrapping_mul((self.0.unsigned_abs()) | 1) as i64 }
+    fn id(&self) -> u32 { 12 }
+}
+impl KGenOp<i32> for KXor {
+    fn apply(&self, x: i32) -> i64 { (x ^ self.0) as i64 }
+    fn id(&self) -> u32 { 3 }
+}
+impl KGenOp<u32> for KXor {
+    fn apply(&self, x: u32) -> i64 { (x ^ (self.0 as u32)) as i64 }
+    fn id(&self) -> u32 { 13 }
+}
+
+struct KGuard(i32);
+impl Drop for KGuard {
+    fn drop(&mut self) {
+        print_i32(self.0);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KPrefixHead {
+    tag: u32,
+    val: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KPrefixOuter {
+    head: KPrefixHead,
+    extra: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union KCopyUnion {
+    pair: [u32; 2],
+    wide: u64,
+}
+
+union KDropUnion {
+    raw: u32,
+    guard: ManuallyDrop<KGuard>,
+}
+`
+
+  const body = `    // 1. Rc::new_cyclic + Rc::make_mut + Weak
+    let mut kr1 = Rc::new_cyclic(|me| KCyclic { val: black_box(${kA}i32), me: Weak::clone(me) });
+    let kr2 = Rc::clone(&kr1);
+    let kw = Rc::downgrade(&kr1);
+    print_usize(Rc::strong_count(&kr1));
+    print_i32(kr1.me.upgrade().map_or(-1, |u| u.val));
+    Rc::make_mut(&mut kr1).val = kr1.val.wrapping_add(black_box(${kB}i32));
+    print_bool(Rc::ptr_eq(&kr1, &kr2));
+    print_i32(kr1.val);
+    print_i32(kr2.val);
+    Rc::make_mut(&mut kr1).val = kr1.val.wrapping_add(5);
+    print_i32(kr1.val);
+    drop(kr2);
+    print_bool(kw.upgrade().is_none());
+
+    // 2. Generic multi-impl traits (&dyn, Box<dyn>, Rc<dyn>)
+    let ka = KAdd(${kA});
+    let km = KMul(${kB});
+    let kx = KXor(17);
+    let dyn_i32: [&dyn KGenOp<i32>; 3] = [&ka, &km, &kx];
+    let dyn_u32: [&dyn KGenOp<u32>; 3] = [&ka, &km, &kx];
+    for o in dyn_i32 {
+        print_i64(o.apply(black_box(13)));
+        print_u32(o.id());
+    }
+    for o in dyn_u32 {
+        print_i64(o.apply(black_box(29u32)));
+        print_u32(o.id());
+    }
+    let kbox: Box<dyn KGenOp<i32>> = Box::new(KMul(7));
+    let krc: Rc<dyn KGenOp<u32>> = Rc::new(KAdd(9));
+    print_i64(kbox.apply(6) + krc.apply(10));
+
+    // 3. Cell<Vec<T>> & Cell<String>
+    let kcv: Cell<Vec<u32>> = Cell::new(vec![3u32, 7, 11]);
+    let mut kv = kcv.take();
+    print_usize(kv.len());
+    kv.push(black_box(21u32));
+    kv[0] = kv[0].wrapping_add(5);
+    let kprev = kcv.replace(kv);
+    print_usize(kprev.len());
+    let kv2 = kcv.take();
+    print_u32(kv2.iter().copied().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b)));
+    kcv.set(kv2);
+    let kcs: Cell<String> = Cell::new(String::from("k:ö"));
+    let mut ks = kcs.take();
+    ks.push_str(":🪐");
+    print_str(&ks);
+    kcs.set(ks);
+
+    // 4. BTreeMap mem::take & ZST () keys
+    let mut kbm_z: BTreeMap<(), i64> = BTreeMap::new();
+    kbm_z.insert((), black_box(${kA}i64));
+    print_i64(kbm_z.get(&()).copied().unwrap_or(-1));
+    *kbm_z.entry(()).or_insert(0) += black_box(${kB}i64);
+    print_usize(kbm_z.len());
+    let kbm_z_taken = mem::take(&mut kbm_z);
+    print_usize(kbm_z.len());
+    print_i64(kbm_z_taken.get(&()).copied().unwrap_or(-9));
+    let mut kbs_z: BTreeSet<()> = BTreeSet::new();
+    print_bool(kbs_z.insert(()));
+    print_bool(kbs_z.insert(()));
+    let kbs_taken = mem::take(&mut kbs_z);
+    print_usize(kbs_z.len());
+    print_usize(kbs_taken.len());
+
+    // 5. #[repr(C)] prefix casts with write sandwiched between reads
+    let mut ko = black_box(KPrefixOuter {
+        head: KPrefixHead { tag: 9, val: ${kA} },
+        extra: 0x2000_0000_0003u64,
+    });
+    let kr_before = unsafe { (&*((&ko as *const KPrefixOuter) as *const KPrefixHead)).val };
+    print_i32(kr_before);
+    unsafe {
+        let hp = &mut *((&mut ko as *mut KPrefixOuter) as *mut KPrefixHead);
+        hp.val = hp.val.wrapping_add(black_box(${kB}));
+        hp.tag = hp.tag.wrapping_add(4);
+    }
+    print_u32(ko.head.tag);
+    print_i32(ko.head.val);
+    print_u64(ko.extra);
+
+    // 6. In-place union writes (Copy + ManuallyDrop<Drop>)
+    let mut ku = KCopyUnion { pair: [ko.head.tag, ko.head.val as u32] };
+    unsafe { print_u32(ku.pair[0]); print_u32(ku.pair[1]); }
+    ku.wide = (((${kA}u64) + 5) << 32) | (ko.head.tag as u64);
+    unsafe { print_u64(ku.wide); }
+    ku.pair = [11u32, 22u32];
+    unsafe { print_u32(ku.pair[0]); print_u32(ku.pair[1]); }
+    let mut kdu = KDropUnion { raw: 77 };
+    unsafe { print_u32(kdu.raw); }
+    kdu.guard = ManuallyDrop::new(KGuard(901));
+    unsafe { print_i32(kdu.guard.0); ManuallyDrop::drop(&mut kdu.guard); }
+    kdu.guard = ManuallyDrop::new(KGuard(902));
+    unsafe { print_i32(kdu.guard.0); ManuallyDrop::drop(&mut kdu.guard); }
+`
+
+  return { body, items, abort: false, usesAlloc: true }
+}
+
+// ---------------------------------------------------------------------------- single-tier mode
+
+function singleTierProgram(tier) {
+  const a = int(3, 40)
+  const b = int(-20, 20) || 7
+  switch (tier) {
+    case 'rcfree':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::rc::Rc;
+use core::hint::black_box;
+struct StNode { a: i32, b: u32 }
+#[inline(never)]
+fn st_sum(x: Rc<StNode>, y: Rc<StNode>) -> i32 {
+    x.a.wrapping_mul(31).wrapping_add(x.b as i32).wrapping_add(y.a * 7).wrapping_add(y.b as i32)
+}`,
+        body: `    let n1 = Rc::new(StNode { a: black_box(${a}), b: black_box(5u32) });
+    let n2 = Rc::clone(&n1);
+    print_i32(st_sum(Rc::clone(&n1), n2));
+    let n3 = Rc::new(StNode { a: black_box(${b}), b: 9 });
+    print_i32(st_sum(n1, n3));`,
+      }
+    case 'rc_counted':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::rc::Rc;
+use core::hint::black_box;
+#[derive(Clone)]
+struct StCnt { a: i32, b: u32 }`,
+        body: `    let mut r1 = Rc::new_cyclic(|w| StCnt { a: black_box(${a}) + (w.strong_count() as i32), b: 3 });
+    let r2 = Rc::clone(&r1);
+    let w = Rc::downgrade(&r1);
+    print_usize(Rc::strong_count(&r1));
+    Rc::make_mut(&mut r1).a = r1.a.wrapping_add(black_box(${b}));
+    print_bool(Rc::ptr_eq(&r1, &r2));
+    print_i32(r1.a);
+    print_i32(w.upgrade().map_or(-1, |u| u.a));
+    drop(r2);
+    print_bool(w.upgrade().is_none());`,
+      }
+    case 'nstr':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::string::String;
+use core::hint::black_box;
+#[inline(never)]
+fn st_str_len(s: &str) -> usize { s.len() + s.chars().count() * 10 }`,
+        body: `    let mut s = black_box(String::from("🪐ö:a"));
+    let snap = s.clone();
+    print_usize(st_str_len(&s));
+    s.push_str(":п!");
+    print_usize(st_str_len(&s));
+    print_usize(st_str_len(&snap));
+    print_str(&snap);
+    print_str(&s);`,
+      }
+    case 'soa':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::vec::Vec;
+use core::hint::black_box;
+#[derive(Clone, Copy)]
+struct StRec { x: i32, y: u32, w: f64, ok: bool }
+#[inline(never)]
+fn st_step(recs: &mut [StRec], d: i32) -> i32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < recs.len() {
+        recs[i].x = recs[i].x.wrapping_add(d).wrapping_add(i as i32);
+        recs[i].y = recs[i].y.wrapping_add(1);
+        recs[i].w += 0.25;
+        recs[i].ok = !recs[i].ok;
+        acc = acc.wrapping_mul(17).wrapping_add(recs[i].x).wrapping_add(recs[i].y as i32).wrapping_add(recs[i].ok as i32);
+        i += 1;
+    }
+    acc
+}`,
+        body: `    let mut v: Vec<StRec> = Vec::with_capacity(8);
+    for i in 0..black_box(6i32) {
+        v.push(StRec { x: i * 3 + ${a}, y: (i as u32) + 1, w: (i as f64) * 0.5, ok: i % 2 == 0 });
+    }
+    print_i32(st_step(&mut v, black_box(${b})));
+    print_i32(st_step(&mut v, black_box(-${b})));
+    if let Some(p) = v.pop() { print_i32(p.x); print_f64(p.w); }`,
+      }
+    case 'null_niche':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::boxed::Box;
+use core::hint::black_box;
+struct StBox { id: u32, v: i32 }`,
+        body: `    let mut opt: Option<Box<StBox>> = black_box(Some(Box::new(StBox { id: 3, v: ${a} })));
+    print_usize(opt.as_slice().len());
+    if let Some(p) = opt.as_mut_slice().first_mut() { p.v = p.v.wrapping_add(black_box(${b})); }
+    print_i32(opt.as_ref().map_or(-1, |p| p.v));
+    let old = opt.take();
+    print_usize(opt.as_slice().len());
+    print_i32(old.map_or(-2, |p| p.v));`,
+      }
+    case 'cell_vec':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::hint::black_box;`,
+        body: `    let c: Cell<Vec<i32>> = Cell::new(black_box(vec![${a}, ${b}, 7]));
+    let mut v = c.take();
+    print_usize(v.len());
+    v.push(black_box(19));
+    let prev = c.replace(v);
+    print_usize(prev.len());
+    let v2 = c.take();
+    print_i32(v2.iter().copied().fold(0i32, |x, y| x.wrapping_mul(31).wrapping_add(y)));
+    c.set(v2);`,
+      }
+    case 'btree_zst':
+      return {
+        usesAlloc: true,
+        abort: false,
+        items: `
+use alloc::collections::BTreeMap;
+use core::hint::black_box;
+use core::mem;`,
+        body: `    let mut m: BTreeMap<(), i64> = BTreeMap::new();
+    m.insert((), black_box(${a}i64));
+    print_i64(m.get(&()).copied().unwrap_or(-1));
+    *m.entry(()).or_insert(0) += black_box(${b}i64);
+    let taken = mem::take(&mut m);
+    print_usize(m.len());
+    print_i64(taken.get(&()).copied().unwrap_or(-9));`,
+      }
+    case 'union_prefix':
+    default:
+      return {
+        usesAlloc: false,
+        abort: false,
+        items: `
+use core::hint::black_box;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StH { tag: u32, val: i32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StO { head: StH, extra: u64 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+union StU { pair: [u32; 2], wide: u64 }`,
+        body: `    let mut o = black_box(StO { head: StH { tag: 5, val: ${a} }, extra: 0x10_0000_0001u64 });
+    let r1 = unsafe { (&*((&o as *const StO) as *const StH)).val };
+    print_i32(r1);
+    unsafe {
+        let hp = &mut *((&mut o as *mut StO) as *mut StH);
+        hp.val = hp.val.wrapping_add(black_box(${b}));
+        hp.tag = hp.tag.wrapping_add(3);
+    }
+    print_u32(o.head.tag);
+    print_i32(o.head.val);
+    let mut u = StU { pair: [o.head.tag, o.head.val as u32] };
+    unsafe { print_u32(u.pair[0]); print_u32(u.pair[1]); }
+    u.wide = (((${a}u64) + 1) << 32) | (o.head.tag as u64);
+    unsafe { print_u64(u.wide); }`,
+      }
+  }
+}
+
 // ---------------------------------------------------------------------------- assembly
 
 const generators = {
@@ -3960,9 +4341,11 @@ const generators = {
   h: familyH,
   i: familyI,
   j: familyJ,
+  k: familyK,
 }
 
-const generated = generators[family]()
+const activeTier = singleTier ? (tierOpt ?? SINGLE_TIERS[seed % SINGLE_TIERS.length]) : null
+const generated = singleTier ? singleTierProgram(activeTier) : generators[family]()
 
 const wasmBumpAllocator = generated.usesAlloc
   ? `
@@ -4019,9 +4402,9 @@ mod __fuzz_wasm_alloc {
 `
   : ''
 
-const program = `//! Generated by scripts/fuzz/gen.mjs — seed ${seed}, family ${family}. Do not edit by hand.
+const program = `//! Generated by scripts/fuzz/gen.mjs — seed ${seed}, family ${singleTier ? `st_${activeTier}` : family}. Do not edit by hand.
 //!
-//! Regenerate with: node scripts/fuzz/gen.mjs ${seed} --family ${family}${includeLargeEnums ? ' --include-large-enums' : ''}
+//! Regenerate with: node scripts/fuzz/gen.mjs ${seed}${singleTier ? ` --single-tier --tier ${activeTier}` : ` --family ${family}`}${includeLargeEnums ? ' --include-large-enums' : ''}
 ${generated.abort ? '//!\n//! This program is REQUIRED to abort: it ends in a `#[track_caller]` panic.\n' : ''}
 #![no_std]
 #![no_main]
