@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "gopherjs",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "67475d5d1795e3665b9dc74442f6f59898f6fbb56eeafda7134d29f829e816a5",
+    "minisearch": "adc31fe950b6b2627d05798c90e6f249f9e45006e2b504663731a147c28076b2",
+    "marked": "b0a6db6b3c707d3195fbaad9e65c7fb3822b48f705a86d92c7e128f6a95f13b5",
+    "fflate": "93e50e9beccaf02444c2a02340865e2e7e46c0459ff6a800b2a2de0dae972b14",
+    "uplot": "5e43f18dfdff1833fac9634bdaf27514595e7d7507df939505968d4fef11c203"
+  }
+}

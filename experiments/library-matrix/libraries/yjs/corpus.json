@@ -107,6 +107,32 @@
    }
   },
   {
+   "id": "negative-seed",
+   "note": "signed int32 seed wraps modulo 2^32",
+   "input": {
+    "seed": -1,
+    "salt": 0,
+    "peers": 1,
+    "edits": 1,
+    "syncEvery": 5,
+    "keys": 6,
+    "detail": false
+   }
+  },
+  {
+   "id": "negative-salt",
+   "note": "signed int32 salt wraps modulo 2^32",
+   "input": {
+    "seed": 1,
+    "salt": -1,
+    "peers": 1,
+    "edits": 1,
+    "syncEvery": 5,
+    "keys": 6,
+    "detail": false
+   }
+  },
+  {
    "id": "bench-small",
    "note": "2 authors, 500 edits",
    "input": {

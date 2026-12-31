@@ -48,6 +48,8 @@ let make_sources () : js =
   add1 "webGlExtensions" "getWebGlExtensions" Webgl.get_webgl_extensions;
   sources
 
+let exported_sources : js = make_sources ()
+
 let load_builtin_sources (options : js) : js =
   let exclude = array_ () in
-  Entropy.load_sources (make_sources ()) options exclude undefined
+  Entropy.load_sources exported_sources options exclude undefined

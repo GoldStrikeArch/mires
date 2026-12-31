@@ -8,7 +8,8 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { compareContracts } from '../../fingerprintjs-rust/tests/compare.mjs'
-import { browserIdentity, createDriver } from '../../fingerprintjs-rust/tests/webdriver.mjs'
+import { browserIdentity, createDriver } from '../../tools/webdriver.mjs'
+import { buildReceiptFor } from './build-receipt.mjs'
 import { compareRoot, loadRegistry, oracleRoot, rustRoot } from './ports.mjs'
 
 const registry = await loadRegistry()
@@ -24,11 +25,15 @@ const files = new Map([
 ])
 const tasks = []
 const hashes = {}
+const buildReceipts = {}
 for (const port of [registry.oracle, ...registry.ports]) {
   const data = await readFile(resolve(compareRoot, port.dist, filename))
   files.set(port.id + '.js', data)
-  hashes[port.id] = { sha256: createHash('sha256').update(data).digest('hex') }
+  const br = buildReceiptFor(port)
+  hashes[port.id] = { sha256: createHash('sha256').update(data).digest('hex'), buildReceiptDigest: br.digest, sourceDigest: br.sourceInventory.digest, complete: br.complete }
+  buildReceipts[port.id] = br
 }
+const harnessHash = createHash('sha256').update(await readFile(new URL(import.meta.url))).digest('hex')
 for (const id of ports.length ? ports : registry.ports.map(p => p.id)) {
   if (!registry.ports.some(p => p.id === id)) throw Error('Unknown port ' + id)
   for (const phase of ['differential', 'feature-parity-extended']) {
@@ -52,6 +57,38 @@ const server = createServer((req, res) => {
     fail(error)
   })
 })
+function findTimeoutLabels(value, out = []) {
+  if (!value || typeof value !== 'object') return out
+  if (value.$type === 'timeout') {
+    out.push(String(value.label ?? 'unknown'))
+    return out
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) findTimeoutLabels(item, out)
+  } else {
+    for (const child of Object.values(value)) findTimeoutLabels(child, out)
+  }
+  return out
+}
+
+function countAudioTimeouts(captures, phase) {
+  let count = 0
+  for (const capture of captures) {
+    if (phase === 'differential') {
+      if (capture?.builtins?.first?.components?.structure?.audio?.value === -3) count++
+      if (capture?.builtins?.second?.components?.structure?.audio?.value === -3) count++
+    } else {
+      if (capture?.unstable?.audioResult === -3) count++
+      for (const branch of ['disabled', 'loadOption', 'getOption']) {
+        for (const log of capture?.debug?.[branch]?.logs ?? []) {
+          if (log?.audioTimedOut === true) count++
+        }
+      }
+    }
+  }
+  return count
+}
+
 function resetTimeout() {
   clearTimeout(timeout)
   timeout = setTimeout(() => fail(Error(`No ${browser} capture for step ${index}`)), 90000)
@@ -86,22 +123,35 @@ async function handle(req, res) {
   for await (const chunk of req) body += chunk
   const { value, error, stack } = JSON.parse(body)
   if (error || !(phase === 'differential' ? value?.builtins?.first : value?.agent?.get)) throw Error(`${id} ${phase} ${side}: ${error} ${stack}`)
-  if (body.includes('"$type":"timeout"')) throw Error(`${id} ${phase} ${side} did not settle`)
+  if (body.includes('"$type":"timeout"')) {
+    const labels = findTimeoutLabels(value)
+    throw Error(`${id} ${phase} ${side} did not settle (timeouts: ${labels.join(', ') || 'unknown'})`)
+  }
   captures[side].push(value)
   if (last) {
     const comparison = compareContracts(captures.upstream, captures.candidate)
+    const audioTimeouts = {
+      upstream: countAudioTimeouts(captures.upstream, phase),
+      candidate: countAudioTimeouts(captures.candidate, phase),
+    }
     const script = phase === 'differential' ? 'contract.js' : 'extended.js'
     const result = {
       contractHash: createHash('sha256').update(files.get(script)).digest('hex'),
-      schema: 1, generatedAt: new Date().toISOString(), port: { id },
+      harnessSha256: harnessHash,
+      oracleCommit: buildReceipts[registry.oracle.id]?.oracle?.commit ?? null,
+      schema: 2, generatedAt: new Date().toISOString(), port: { id },
       browser: identity ?? { name: 'safari', version }, repetitions: captures.upstream.length,
       artifacts: { upstream: hashes[registry.oracle.id], candidate: hashes[id] },
+      audioTimeouts,
       comparison,
     }
     const dir = resolve(compareRoot, 'results', id, minified ? phase + '-minified' : phase)
     await mkdir(dir, { recursive: true })
     await writeFile(resolve(dir, browser + '.json'), JSON.stringify(result, null, 2) + '\n')
-    console.log(id, phase, comparison.differences.length, 'differences')
+    const audioNote = audioTimeouts.upstream || audioTimeouts.candidate
+      ? ` (audio -3 timeouts: upstream=${audioTimeouts.upstream} candidate=${audioTimeouts.candidate})`
+      : ''
+    console.log(id, phase, comparison.differences.length, 'differences' + audioNote)
     if (comparison.differences.length) process.exitCode = 1
   }
   ++index

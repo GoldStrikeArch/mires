@@ -153,6 +153,7 @@ export function receiptsRoot(options) {
 export const receiptPaths = (root) => ({
   root,
   builds: resolve(root, 'builds'),
+  locks: resolve(root, 'locks'),
   logs: resolve(root, 'logs'),
   attempts: resolve(root, 'attempts'),
   previousDist: resolve(root, 'previous-dist'),
@@ -169,7 +170,7 @@ export function sourceInventory(registry, port) {
   const add = (path) => {
     files[repoPath(path)] = sha256(readFileSync(path))
   }
-  const skipPort = (path, entry) => entry.name.startsWith('.') || (entry.isDirectory() && path === resolve(port.dir, 'dist'))
+  const skipPort = (path, entry) => entry.name.startsWith('.') || entry.name === 'components.frozen.lock.json' || (entry.isDirectory() && path === resolve(port.dir, 'dist'))
   for (const path of walkFiles(port.dir, { skip: skipPort })) add(path)
   for (const path of walkFiles(dirname(registry.languages[port.language].builderPath))) add(path)
   for (const name of ['common.mjs', 'opam.mjs']) add(resolve(harnessRoot, 'languages', name))

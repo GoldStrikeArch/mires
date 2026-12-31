@@ -15,7 +15,7 @@ A port writes these structures itself. It may not use its language's own persist
 
 ## Domain
 
-Keys are ASCII strings or int32 numbers, one kind per run. Values are int32. `keyStyle: "collide"` gives every key the same 32-bit hash.
+Keys are ASCII strings or int32 numbers, one kind per run. Values are int32. `keyStyle: "collide"` gives every key the same 32-bit hash. For `keyStyle: "text"`, key `n` is formatted as `'k' + (n + salt)` without 32-bit integer wrapping (matching JS double addition for int32 `salt` and `n`).
 
 ## Elm · persistent data
 

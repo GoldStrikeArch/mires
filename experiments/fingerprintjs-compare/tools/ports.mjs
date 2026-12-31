@@ -43,11 +43,17 @@ export async function resolvePort(options) {
   }
 }
 
+export const REQUIRED_ARTIFACTS = ['esm', 'esmMin', 'iife', 'iifeMin', 'cjs', 'umd', 'umdMin', 'types']
+
 export function artifactPaths(dist) {
   return {
     esm: resolve(dist, 'fp.esm.js'),
     esmMin: resolve(dist, 'fp.esm.min.js'),
+    iife: resolve(dist, 'fp.js'),
     iifeMin: resolve(dist, 'fp.min.js'),
+    cjs: resolve(dist, 'fp.cjs.js'),
+    umd: resolve(dist, 'fp.umd.js'),
+    umdMin: resolve(dist, 'fp.umd.min.js'),
     types: resolve(dist, 'fp.d.ts'),
     attribution: resolve(dist, 'attribution.json'),
     variant: resolve(dist, 'variant.json'),

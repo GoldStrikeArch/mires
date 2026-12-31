@@ -198,7 +198,7 @@ pub fn matrix_run(input: JsValue) -> JsValue {
             run_map(&settings, key, |key| text_hash(key), &mut random, &mut out);
         }
         _ => {
-            let key = |n: i32| format!("k{}", n + salt);
+            let key = |n: i32| format!("k{}", i64::from(n) + i64::from(salt));
             run_map(&settings, key, |key| text_hash(key), &mut random, &mut out);
         }
     }

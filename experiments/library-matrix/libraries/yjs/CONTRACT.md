@@ -16,7 +16,7 @@ Out of scope, because this program never reaches it: pending structs from out-of
 
 ## Representation
 
-- Struct clocks and lengths are integers below 2^31. Lengths count UTF-16 units; the program types ASCII only.
+- Struct clocks and lengths are integers below 2^31. Lengths count UTF-16 units; the program types ASCII only. `seed` and `salt` are 32-bit signed integers (`-2147483648..=2147483647`), wrapped modulo 2^32 into Mulberry32's 32-bit state.
 - Items form a doubly linked list of shared mutable objects, also referenced from the store arrays and the map entries. Use the language's normal shared mutable references.
 - `ContentAny` values are undefined, null, booleans, numbers, strings, arrays and string-keyed objects, in a variant type. Object keys keep insertion order.
 - Encoders write into a growing byte buffer as lib0 does; updates are byte arrays.

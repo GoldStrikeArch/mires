@@ -95,7 +95,7 @@ let make_lazy_get_result (components : js) : js =
         var cache;
         var result = {};
         var getter = function() {
-          if (cache === undefined) cache = hashFn(components);
+          if (cache === undefined) cache = hashFn(this.components);
           return cache;
         };
         var setter = function(visitorId) { cache = visitorId; };

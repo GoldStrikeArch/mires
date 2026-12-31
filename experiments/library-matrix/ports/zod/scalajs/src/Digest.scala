@@ -27,6 +27,7 @@ object Digest:
     case Fields(fields) =>
       val keys = fields.fieldNames
       keys.foldLeft(mix(mix(hash, 8), keys.length))((hash, key) => mixValue(mixText(hash, key), fields(key)))
+    case _ => mix(mix(hash, 8), 0)
 
   def mixIssues(hash: Int, issues: IndexedSeq[ZodIssue]): Int =
     issues.foldLeft(mix(hash, issues.length))(mixIssue)

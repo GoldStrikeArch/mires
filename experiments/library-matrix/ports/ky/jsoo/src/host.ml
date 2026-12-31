@@ -13,7 +13,29 @@ let global name : value = Js.Unsafe.get Js.Unsafe.global (Js.string name)
 let call target name args : value = Js.Unsafe.meth_call target name args
 let construct name args : value = Js.Unsafe.new_obj (global name) args
 let null = inject Js.null
-let of_string text = inject (Js.string text)
+
+(* js_of_ocaml's [Js.string] decodes UTF-8 with a default [TextDecoder], which strips a leading
+   U+FEFF BOM. Decode BOM-prefixed strings with [ignoreBOM: true] so leading code points survive. *)
+let utf8_ignore_bom =
+  let opts = Js.Unsafe.obj [| ("ignoreBOM", inject Js._true) |] in
+  Js.Unsafe.new_obj (global "TextDecoder") [| inject (Js.string "utf-8"); inject opts |]
+
+let js_string text =
+  if
+    String.length text >= 3
+    && Char.code (String.unsafe_get text 0) = 0xef
+    && Char.code (String.unsafe_get text 1) = 0xbb
+    && Char.code (String.unsafe_get text 2) = 0xbf
+  then (
+    let len = String.length text in
+    let bytes = new%js Typed_array.uint8Array len in
+    for i = 0 to len - 1 do
+      Typed_array.set bytes i (Char.code (String.unsafe_get text i))
+    done;
+    (Js.Unsafe.meth_call utf8_ignore_bom "decode" [| inject bytes |] : Js.js_string Js.t))
+  else Js.string text
+
+let of_string text = inject (js_string text)
 let of_int (number : int) = inject number
 let of_float number = inject (Js.number_of_float number)
 let array values = inject (Js.array (Array.of_list values))
@@ -40,7 +62,7 @@ let stringify value = Js.to_string (Js._JSON##stringify value)
 
 (* A JS exception, as the value thrown. *)
 let catching f = try Ok (f ()) with Js_error.Exn error -> Error (inject (Js_error.to_error error))
-let parse text = catching (fun () -> (Js._JSON##parse (Js.string text) : value))
+let parse text = catching (fun () -> (Js._JSON##parse (js_string text) : value))
 (* Ky's isError: an Error, or an Error of another realm by its internal brand. *)
 let is_error value =
   Js.instanceof value Js.error_constr
@@ -50,27 +72,27 @@ let error_name value = Option.value (to_string (get value "name")) ~default:"Err
 let error_message value = to_string (get value "message")
 let has_stack value = Option.is_some (field value "stack")
 let has_property value key = truthy (call (global "Reflect") "has" [| value; of_string key |])
-let new_error message = inject (new%js Js.error_constr (Js.string message))
+let new_error message = inject (new%js Js.error_constr (js_string message))
 let type_error message = construct "TypeError" [| of_string message |]
 let range_error message = construct "RangeError" [| of_string message |]
 let set_name error name = Js.Unsafe.set error (Js.string "name") (of_string name)
-let lowercase text = Js.to_string (Js.string text)##toLowerCase
-let uppercase text = Js.to_string (Js.string text)##toUpperCase
-let trim text = Js.to_string (Js.string text)##trim
+let lowercase text = Js.to_string (js_string text)##toLowerCase
+let uppercase text = Js.to_string (js_string text)##toUpperCase
+let trim text = Js.to_string (js_string text)##trim
 let number text = Js.float_of_number (Js.Unsafe.coerce (Js.Unsafe.fun_call (global "Number") [| of_string text |]))
 
 type regexp = Js.regExp Js.t
 
-let regexp pattern flags = new%js Js.regExp_withFlags (Js.string pattern) (Js.string flags)
+let regexp pattern flags = new%js Js.regExp_withFlags (js_string pattern) (js_string flags)
 
 let exec (pattern : regexp) text =
-  Js.Opt.to_option (pattern##exec (Js.string text))
+  Js.Opt.to_option (pattern##exec (js_string text))
   |> Option.map (fun handle ->
          let groups = Js.match_result handle in
          Array.init groups##.length (fun index ->
              Js.Optdef.to_option (Js.array_get groups index) |> Option.map Js.to_string))
 
-let test (pattern : regexp) text = Js.to_bool (pattern##test (Js.string text))
+let test (pattern : regexp) text = Js.to_bool (pattern##test (js_string text))
 let number_of_float = Js.number_of_float
 let math_min a b = Js.float_of_number (Js.math##min (number_of_float a) (number_of_float b))
 let math_max a b = Js.float_of_number (Js.math##max (number_of_float a) (number_of_float b))
@@ -128,17 +150,17 @@ let headers () = new%js Fetch.headers
 let set_header (headers : headers) name value =
   catching (fun () -> ignore (call headers "set" [| of_string name; value |]))
 
-let header (headers : headers) name = Js.Opt.to_option (headers##get (Js.string name)) |> Option.map Js.to_string
+let header (headers : headers) name = Js.Opt.to_option (headers##get (js_string name)) |> Option.map Js.to_string
 
 type request = Fetch.request Js.t
 
 let request input ~method_ ~headers ~body ~signal =
   let init = Fetch.empty_request_init () in
-  init##._method := Js.string method_;
+  init##._method := js_string method_;
   init##.headers := headers;
   Option.iter (fun body -> init##.body := of_string body) body;
   init##.signal := signal;
-  catching (fun () -> new%js Fetch.request_with_init (Js.string input) init)
+  catching (fun () -> new%js Fetch.request_with_init (js_string input) init)
 
 let with_signal (request : request) signal =
   let init = Fetch.empty_request_init () in

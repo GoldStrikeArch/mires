@@ -23,7 +23,7 @@ let rec mix_value hash value =
   | Boolean flag -> mix hash (if flag then 4 else 3)
   | Number number -> mix_number (mix hash 5) number
   | String text -> mix_text (mix hash 6) text
-  | Function -> failwith "a function has no digest"
+  | Function -> mix (mix hash 8) 0
   | Array items -> Array.fold_left mix_value (mix (mix hash 7) (Array.length items)) items
   | Object fields ->
       let keys = Js.Dict.keys fields in

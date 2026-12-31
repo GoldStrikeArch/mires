@@ -8,10 +8,17 @@ root=$PWD
 work="$root/build/runtime-perf"
 base="$work/$baseline"
 matrix=experiments/library-matrix
-mode=${1:---quick}
-if [[ $# -gt 1 || ( "$mode" != --quick && "$mode" != --full ) ]]; then
-	echo "usage: npm run perf [-- --quick|--full]" >&2
-	exit 2
+mode=--quick
+allow_port_diff=0
+for arg in "$@"; do
+	case "$arg" in
+		--quick|--full) mode=$arg ;;
+		--allow-port-diff) allow_port_diff=1 ;;
+		*) echo "usage: npm run perf [-- --quick|--full] [--allow-port-diff]" >&2; exit 2 ;;
+	esac
+done
+if [[ "$allow_port_diff" = 1 ]]; then
+	export MIRES_PERF_ALLOW_PORT_DIFF=1
 fi
 
 mkdir -p "$work"
@@ -35,6 +42,10 @@ verify_base
 libs=diff,minisearch,lz-string,jmespath
 if [[ "$mode" = --full ]]; then
 	libs+=,pilot,fflate,marked,earcut,noble-hashes,long,big-js,d3-hierarchy,ky
+fi
+# Fail fast before expensive compiler and port builds if benchmark sources changed.
+node "$matrix/perf/workloads.mjs" --preflight-sources "$base" "$mode" "$libs"
+if [[ "$mode" = --full ]]; then
 	revision=$(node --input-type=module -e "import {revision} from './$matrix/stress/data.mjs'; console.log(revision)")
 	if [[ -z ${ZED_REPO:-} && ! -d ../zed ]]; then
 		export ZED_REPO="$work/zed.git"
@@ -48,14 +59,18 @@ if [[ "$mode" = --full ]]; then
 	git -C "$ZED_REPO" cat-file -e "$revision~19999^{commit}"
 fi
 
+(
+	cd "$base"
+	npm ci --ignore-scripts --no-audit --no-fund
+	npm ci --prefix "$matrix" --ignore-scripts --no-audit --no-fund
+	node "$matrix/tools/prepare-references.mjs"
+)
+node "$matrix/tools/prepare-references.mjs"
+node "$matrix/perf/workloads.mjs" --preflight-bindings "$base" "$mode" "$libs"
+
 for tree in "$base" "$root"; do
 	(
 		cd "$tree"
-		if [[ "$tree" = "$base" ]]; then
-			npm ci --ignore-scripts --no-audit --no-fund
-			npm ci --prefix "$matrix" --ignore-scripts --no-audit --no-fund
-		fi
-		node "$matrix/tools/prepare-references.mjs"
 		bash scripts/build.sh --locked
 		(
 			cd "$matrix"

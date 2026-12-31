@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "rescript",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "0a284dc441d2c1fd1e43697eb2174cb9e21d7b5276291e854ea1197b8856194b",
+    "minisearch": "e125b0b8c1fcaf89a4fd2a8b2e277e9881d9754731923173cad4c3f37872db15",
+    "marked": "d678287e998a4ca05e7c6435e68f2c9fb082bcecd09360c6779fd0585cd08615",
+    "fflate": "1f228e5d8fbf5be2aa6e543e1b90560fbdee60a0ccea8c20d23029badff8dbeb",
+    "uplot": "e1ab4212c33368b5f3ee639cf901a29a2ddb0f17aa1aa456593a0c1923593ea5"
+  }
+}

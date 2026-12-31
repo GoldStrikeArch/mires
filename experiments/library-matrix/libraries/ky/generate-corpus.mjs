@@ -114,7 +114,7 @@ add('request-headers',
   {method:'POST',headers:{'Content-Type':'x','content-type':'y'},json:[]},{method:'POST',json:null},
   {headers:{'\u212aey':'kelvin'}},{headers:{'\u0130d':'dotted'}},{headers:{'X-A':'\u0100'}},{headers:{'X-A':'a\nb'}})
 add('methods-and-urls',
-  {method:'bad method'},{method:'CONNECT'},{method:'track'},{method:'Get'},{url:'not a url'},
+  {method:'bad method'},{method:'CONNECT'},{method:'track'},{method:'Get'},{url:'http://[::1'},
   {url:'https://matrix.invalid/a b/ü'},{method:'post',methods:['POST'],replies:retryOnce},
   {method:'options',replies:retryOnce},{method:'PoSt',methods:['pOsT'],replies:retryOnce},
   {method:'delete',json:{a:1},replies:retryOnce},{method:'head',read:'text',replies:[response(200,'')]})
@@ -147,6 +147,8 @@ add('ok-bodies',
   {replies:[response(200,'"x"',{'Content-Type':'application/json; charset=utf-16le'})]},
   {read:'text',replies:[response(200,'é',{'Content-Type':'text/plain; charset=latin1'})]},
   {read:'text',replies:[response(200,'\ufeffbom')]},{replies:[response(200,' {"a" : [1, 2.5e3] } ')]})
+add('leading-bom-header',{headers:{'\ufeffx':'yes'},read:'text',limit:0,replies:[response(200,'x')]})
+add('leading-bom-error',{read:'text',limit:0,replies:[response(400,'\ufeff\ufeffx')]})
 add('abort-more',{abort:'fetch',limit:0},{abort:'retry',limit:1,replies:retryOnce},{abort:'before',limit:0})
 add('bench-requests',...Array.from({length:24},(_,i)=>({url:'https://matrix.invalid/record/'+i,method:i%2?'POST':'GET',...(i%2?{json:{i,value:'sample'}}:{})})))
 writeFileSync(new URL('corpus.json',import.meta.url),JSON.stringify({schema:1,library:'ky',cases:corpus})+'\n')

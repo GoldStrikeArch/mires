@@ -108,6 +108,7 @@
       const componentsText = /(?:^|\n)components: ([\s\S]*)\n```$/.exec(text)?.[1]
       let componentKeys
       let componentKinds
+      let audioTimedOut
       let componentsParseError
       try {
         const components = JSON.parse(componentsText)
@@ -118,6 +119,7 @@
             component && Object.prototype.hasOwnProperty.call(component, 'error') ? 'error' : 'value',
           ]),
         )
+        audioTimedOut = components?.audio?.value === -3
       } catch (error) {
         componentsParseError = String(error)
       }
@@ -127,6 +129,7 @@
         userAgent,
         timingIsNumeric: timing !== undefined && Number.isFinite(Number(timing)),
         visitorId,
+        audioTimedOut,
         componentKeys,
         componentKinds,
         componentsParseError,
@@ -183,9 +186,9 @@
       requests.push(this.__request || ['<send-without-open>'])
     }
     globalThis.XMLHttpRequest = MockXMLHttpRequest
+    let loaded
     try {
-      const loaded = await bounded(module.load(options), `monitoring-${label}`)
-      return { requests, load: encode(loaded && loaded.$type === 'timeout' ? loaded : undefined) }
+      loaded = await bounded(module.load(options), `monitoring-${label}`)
     } finally {
       Math.random = originalRandom
       globalThis.XMLHttpRequest = originalXhr
@@ -196,6 +199,12 @@
         // Best effort restoration.
       }
     }
+    // Drain the loaded agent's background sources (OfflineAudioContext, fonts iframes)
+    // before the next load() starts so Firefox's audio thread pool is not saturated.
+    if (loaded && typeof loaded.get === 'function') {
+      await bounded(loaded.get(), `monitoring-drain-${label}`)
+    }
+    return { requests, load: encode(loaded && loaded.$type === 'timeout' ? loaded : undefined) }
   }
 
   async function monitoringAudit(module) {
@@ -232,7 +241,7 @@
     const agent = await bounded(module.load({ delayFallback: 0, monitoring: false }), 'agent-load')
     if (agent && agent.$type === 'timeout') return agent
     const descriptor = Object.getOwnPropertyDescriptor(agent, 'get')
-    return {
+    const result = {
       keys: Object.keys(agent),
       get: meta(agent.get),
       descriptor: descriptor && {
@@ -241,6 +250,24 @@
         writable: descriptor.writable,
         hasValue: typeof descriptor.value === 'function',
       },
+    }
+    if (typeof agent.get === 'function') {
+      await bounded(agent.get(), 'agent-drain')
+    }
+    return result
+  }
+
+  async function unstableAudit(module) {
+    const audio = module.getUnstableAudioFingerprint()
+    const screenFrameGetter = module.getUnstableScreenFrame()
+    return {
+      audio: encode(audio),
+      audioResult: await bounded(settleMaybeTwoStage(audio), 'audio'),
+      canvasFalse: encode(module.getUnstableCanvasFingerprint(false)),
+      canvasTrue: encode(module.getUnstableCanvasFingerprint(true)),
+      hardwareConcurrency: encode(module.getUnstableHardwareConcurrency()),
+      screenFrame: await bounded(settleMaybeTwoStage(screenFrameGetter), 'screen-frame'),
+      screenResolution: encode(module.getUnstableScreenResolution()),
     }
   }
 
@@ -254,8 +281,6 @@
     const prepareShape = { then: typeof prepare?.then, constructor: prepare?.constructor?.name }
     const prepareResult = await bounded(prepare, 'prepare')
 
-    const audio = module.getUnstableAudioFingerprint()
-    const screenFrameGetter = module.getUnstableScreenFrame()
     return {
       exportFunctions,
       agent: await agentAudit(module),
@@ -271,15 +296,7 @@
         isWebKit: module.isWebKit(),
       },
       fullscreen: encode(module.getFullscreenElement()),
-      unstable: {
-        audio: encode(audio),
-        audioResult: await bounded(settleMaybeTwoStage(audio), 'audio'),
-        canvasFalse: encode(module.getUnstableCanvasFingerprint(false)),
-        canvasTrue: encode(module.getUnstableCanvasFingerprint(true)),
-        hardwareConcurrency: encode(module.getUnstableHardwareConcurrency()),
-        screenFrame: await bounded(settleMaybeTwoStage(screenFrameGetter), 'screen-frame'),
-        screenResolution: encode(module.getUnstableScreenResolution()),
-      },
+      unstable: await unstableAudit(module),
       webgl: await webglAudit(module),
       iframe: await iframeAudit(module),
       prepare: { ...prepareShape, result: encode(prepareResult) },

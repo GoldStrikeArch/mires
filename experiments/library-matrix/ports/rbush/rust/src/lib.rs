@@ -116,7 +116,7 @@ pub fn matrix_run(input: JsValue) -> JsValue {
     let collides = count(input, "collides");
     let detail = property(input, JsValue::erase("detail")).read::<bool>();
     let mut generator = Generator {
-        random: Mulberry32::new(number(input, "seed") as u32),
+        random: Mulberry32::new(number(input, "seed") as i64 as u32),
         world: number(input, "world"),
         salt: number(input, "salt"),
         id: 0,

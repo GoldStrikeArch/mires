@@ -25,21 +25,16 @@
 // program. It is a JVM setting of the compiling process: no compiler flag and no emit patch.
 
 import {
-  existsSync, harnessRoot, linkReact, main, mkdirSync, openPort, packageVersion, readText, removeFile, repositoryRoot, resolve, run,
+  existsSync, harnessRoot, linkReact, main, mkdirSync, openPort, packageVersion, readText, removeFile, resolve, run,
   stageSources, stripSourceMapComment, terser, commonTerserOptions, versionOf, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
+import { GRADLE_VERSION, KOTLIN_PLUGIN, resolveGradleBin } from '../../../tools/gradle.mjs'
 
-const GRADLE_VERSION = '9.4.1'
-const KOTLIN_PLUGIN = '2.4.10'
 const TASK = 'compileProductionExecutableKotlinJs'
 
 await main(async () => {
   const port = openPort('kotlin')
-  const gradle = process.env.GRADLE_BIN
-    || resolve(repositoryRoot, `experiments/fingerprintjs-kotlin/build/toolchains/gradle-${GRADLE_VERSION}/bin/gradle`)
-  if (!existsSync(gradle)) {
-    throw new Error(`Gradle ${GRADLE_VERSION} not found at ${gradle}; run experiments/fingerprintjs-kotlin/tools/build.mjs once (it downloads and verifies it) or set GRADLE_BIN`)
-  }
+  const gradle = resolveGradleBin()
   const stage = stageSources(port)
   const project = resolve(port.workDir, 'gradle')
   mkdirSync(project, { recursive: true })

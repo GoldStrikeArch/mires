@@ -16,7 +16,15 @@ import {
   writeDist
 } from '../common.mjs'
 
-import { componentsOf, componentSources, lockPath, verifyComponentLock } from '../../tools/lib/composite.mjs'
+import {
+  buildLockPath,
+  componentsOf,
+  componentSources,
+  frozenLockPath,
+  manifestPath,
+  verifyBuildLock,
+  verifyComponentManifest
+} from '../../tools/lib/composite.mjs'
 import {
   artifactOf,
   freshness,
@@ -39,6 +47,14 @@ await main(async () => {
   const components = componentsOf(registry, port)
   const builder = registry.languages[language].builderPath
   const sources = componentSources(registry, port, components)
+  if (args['lock-only'] && !args.frozen) {
+    writeJson(manifestPath(port), sources)
+    console.log(`Updated manifest for ${port.key} (${components.length} components)`)
+    return
+  }
+  if (!args['lock-only']) {
+    verifyComponentManifest(port, sources)
+  }
   const stage = resolve(app.workDir, 'source')
   compile(app.portDir, stage, resolve(app.workDir, 'compile'))
   const driverMeta = readJson(resolve(stage, 'dist/meta.json'))
@@ -82,11 +98,15 @@ await main(async () => {
     throw new Error(`${port.key}: component inputs changed during the build`)
   }
   if (args['lock-only']) {
-    writeJson(lockPath(port), current)
-    console.log(`Locked ${port.key} to ${components.length} component builds`)
+    writeJson(manifestPath(port), sources)
+    if (args.frozen) writeJson(frozenLockPath(port), current)
+    writeJson(buildLockPath(paths, port), current)
+    console.log(`Locked ${port.key} to ${components.length} component builds${args.frozen ? ' (frozen)' : ''}`)
     return
   }
-  verifyComponentLock(port, current)
+  verifyComponentManifest(port, sources)
+  writeJson(buildLockPath(paths, port), current)
+  verifyBuildLock(paths, port, current, { frozen: args.frozen === true || process.env.MIRES_FROZEN_COMPONENT_LOCK === '1' })
   const bundles = {}
   const records = {}
   for (const name of ['index.js', 'index.min.js']) {
@@ -124,11 +144,15 @@ export async function run(input) {
       Object.entries(paths).map(([id, path]) => [id, sha256(readFileSync(path))])
     )
   }
-  verifyComponentLock(port, {
-    ...componentSources(registry, port, components),
+  const finalSources = componentSources(registry, port, components)
+  verifyComponentManifest(port, finalSources)
+  const finalLock = {
+    ...finalSources,
     toolchain: driverMeta.toolchain,
     artifacts
-  })
+  }
+  writeJson(buildLockPath(paths, port), finalLock)
+  verifyBuildLock(paths, port, finalLock, { frozen: args.frozen === true || process.env.MIRES_FROZEN_COMPONENT_LOCK === '1' })
   await writeDist(app, {
     readable: bundles['index.js'],
     min: await terser(bundles['index.min.js'], commonTerserOptions()),

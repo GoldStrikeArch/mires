@@ -129,10 +129,27 @@ for (const [id, context] of Object.entries(libraries)) {
     if (cell.status === 'guard-only') continue
     for (const item of cell.cases || []) {
       referenceDigests[item.id] ||= {}
-      referenceDigests[item.id][cell.environment] = item.referenceDigest
+      referenceDigests[item.id][cell.environment] ||= new Set()
+      referenceDigests[item.id][cell.environment].add(item.referenceDigest)
     }
   }
-  const referenceStable = Object.values(referenceDigests).every((byEnvironment) => new Set(Object.values(byEnvironment)).size <= 1)
+  const unstableReferenceCases = []
+  for (const [caseId, byEnvironment] of Object.entries(referenceDigests)) {
+    const unstableEnvs = Object.entries(byEnvironment)
+      .filter(([, digests]) => digests.size > 1)
+      .map(([env, digests]) => ({ environment: env, distinctDigests: digests.size }))
+    if (unstableEnvs.length) unstableReferenceCases.push({ id: caseId, environments: unstableEnvs })
+  }
+  const referenceStableWithinEnvironments = unstableReferenceCases.length === 0
+  const referenceStable = referenceStableWithinEnvironments && Object.values(referenceDigests).every((byEnvironment) => {
+    const all = new Set()
+    for (const digests of Object.values(byEnvironment)) for (const digest of digests) all.add(digest)
+    return all.size <= 1
+  })
+  if (!referenceStableWithinEnvironments) {
+    process.stderr.write(`check.mjs: ${id}: unstable reference digests within an environment: ${JSON.stringify(unstableReferenceCases)}\n`)
+    process.exitCode = 1
+  }
   summaries[id] = {
     schema: 1,
     tool: 'experiments/library-matrix/tools/check.mjs',
@@ -149,7 +166,9 @@ for (const [id, context] of Object.entries(libraries)) {
     reference: context.identity,
     corpus: { ...context.corpus.record, cases: context.corpus.cases.length },
     normalisation: context.normalisation,
+    referenceStableWithinEnvironments,
     referenceStableAcrossEnvironments: referenceStable,
+    unstableReferenceCases,
     cells: libraryCells.map((cell) => ({
       port: cell.port, language: cell.language, environment: cell.environment, artifact: cell.artifactName,
       status: cell.status, summary: cell.summary ?? null, reason: cell.reason ?? null, receipt: cell.receiptPath,

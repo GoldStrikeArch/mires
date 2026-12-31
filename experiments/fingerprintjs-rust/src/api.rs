@@ -111,6 +111,12 @@ fn monitor() {
 /// Loads built-in sources after the upstream idle preparation delay.
 #[must_use]
 pub fn load(options: JsValue) -> JsValue {
+    load_with_sources(options, JsValue::undefined())
+}
+
+/// Loads the provided (or default built-in) sources after the upstream idle preparation delay.
+#[must_use]
+pub fn load_with_sources(options: JsValue, exported_sources: JsValue) -> JsValue {
     let options = if options.is_undefined() {
         object()
     } else {
@@ -132,8 +138,13 @@ pub fn load(options: JsValue) -> JsValue {
         let source_options = JsObject::new()
             .with_prop("cache", object())
             .with_prop("debug", debug);
+        let sources = if exported_sources.is_undefined() {
+            make_sources()
+        } else {
+            exported_sources
+        };
         let get_components = load_sources(
-            make_sources(),
+            sources,
             source_options.as_value(),
             JsArray::<JsValue>::new().as_value(),
             JsValue::undefined(),
@@ -171,7 +182,7 @@ fn make_lazy_get_result(components: JsValue) -> JsValue {
     let getter = callback(move || {
         let mut value = getter_cache.get();
         if value.is_undefined() {
-            value = hash_components_host(components);
+            value = hash_components_host(get(result, "components"));
             getter_cache.set(value);
         }
         value

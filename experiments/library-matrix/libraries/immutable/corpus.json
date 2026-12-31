@@ -168,6 +168,21 @@
    }
   },
   {
+   "id": "text-int32-boundary",
+   "note": "text key formatting formats exact n + salt past int32 max",
+   "input": {
+    "seed": 8,
+    "salt": 2147483647,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 2,
+    "mapOps": 1,
+    "listOps": 0,
+    "keep": 0,
+    "detail": false
+   }
+  },
+  {
    "id": "bench-small",
    "note": "5,000 map and list operations",
    "input": {

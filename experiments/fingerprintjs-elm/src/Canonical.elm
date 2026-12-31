@@ -28,13 +28,7 @@ hashComponents components =
 
 escapeKey : String -> String
 escapeKey key =
-    String.foldl
-        (\char acc ->
-            if char == ':' || char == '|' || char == '\\' then
-                acc ++ "\\" ++ String.fromChar char
-
-            else
-                acc ++ String.fromChar char
-        )
-        ""
-        key
+    key
+        |> String.replace "\\" "\\\\"
+        |> String.replace ":" "\\:"
+        |> String.replace "|" "\\|"

@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { performance } from 'node:perf_hooks'
 
 import { args, fileRecord, stableJson } from '../../fingerprintjs-rust-compact/tools/common.mjs'
-import { browserIdentity, createDriver } from '../../fingerprintjs-rust-compact/tests/webdriver.mjs'
+import { browserIdentity, createDriver } from '../../tools/webdriver.mjs'
 import { PROTOCOL_VERSION, TIMED_WORKLOADS, canonicalJson, cellSeed, digest } from './timing-protocol.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -145,10 +145,14 @@ receipt.status = {
   buildReceiptMatched: receipt.buildReceipt.artifactsMatch,
   browserPassed: pureOnly || browsers.every((browser) => receipt.browsers[browser]?.passed),
   purePassed: Object.values(receipt.pure).every((result) => result.passed),
+  minisearchStressPassed: receipt.pure.minisearch?.stress?.passed === true,
+  idbLinesPassed: pureOnly || browsers.every((browser) => receipt.browsers[browser]?.controls?.idbLines?.passed === true),
   // The service-worker lifecycle is deliberately Chrome-scoped. A Firefox- or Safari-only
   // receipt records that scope as skipped without turning otherwise successful browser execution
-  // into a process failure; production qualification below still requires the async control.
-  workboxPassed: pureOnly || !browsers.includes('chrome') || receipt.workbox.hostPromise?.passed,
+  // into a process failure; when Chrome is requested, both worker paths must pass.
+  workboxPassed: pureOnly || !browsers.includes('chrome') || (
+    receipt.workbox.hostPromise?.passed === true && receipt.workbox.asyncContinuation?.passed === true
+  ),
   // Every requested timing environment ran every cell through the checksum gate. An unavailable
   // browser is recorded with its reason and fails this check; it never contributes a number.
   timingPassed: Object.values(receipt.timing.environments).every((environment) => environment.status === 'ok'),
@@ -232,7 +236,7 @@ async function runPure() {
     const miniValue = mini.run({ documents, query: 'browser comp*' })
     const stress = progressiveStress((count) => mini.run({ documents: makeDocuments(count), query: 'browser comp*' }))
     return {
-      passed: miniValue.startsWith('d0:') && miniValue.includes('d11:'),
+      passed: miniValue === expectedMiniSearch(12) && stress.passed,
       value: miniValue,
       stress,
     }
@@ -480,7 +484,13 @@ async function runWorkboxLifecycle(driver, server, script, cycles) {
           (await (await caches.open(name)).keys()).map((request) => request.url),
         ])))
         const online = await (await fetch('/asset-a.txt')).text()
-        finish({ online, scriptURL: (registration.active || worker).scriptURL, cacheNames, cacheEntries })
+        finish({
+          online,
+          scriptURL: (registration.active || worker).scriptURL,
+          controllerURL: navigator.serviceWorker.controller?.scriptURL || null,
+          cacheNames,
+          cacheEntries,
+        })
       })().catch((error) => finish({ error: String(error), stack: error && error.stack, stage }))
     `)
     if (installed.error) {
@@ -490,8 +500,12 @@ async function runWorkboxLifecycle(driver, server, script, cycles) {
     server.setOffline(true)
     const offline = await driver.executeAsyncScript(`
       const done = arguments[arguments.length - 1]
-      fetch('/asset-a.txt').then((response) => response.text()).then(
-        (text) => caches.keys().then((caches) => done({ text, caches })),
+      Promise.all([
+        fetch('/asset-a.txt').then((response) => response.text()),
+        fetch('/asset-b.txt').then((response) => response.text()),
+        caches.keys(),
+      ]).then(
+        ([text, textB, caches]) => done({ text, textB, caches }),
         (error) => done({ error: String(error) }),
       )
     `)
@@ -508,11 +522,26 @@ async function runWorkboxLifecycle(driver, server, script, cycles) {
       done({ registrationsBefore: registrations.length, cachesAfter: await caches.keys() })
     })().catch((error) => done({ error: String(error) }))
   `)
-  const passed = records.every((record) =>
-    !record.installed.error && record.installed.online === 'asset-a-v1' &&
-    record.offline.text === 'asset-a-v1' &&
-    record.offline.caches.filter((name) => name.startsWith('browser-workloads')).length === 1,
-  ) && cleanup.registrationsBefore === 1 && cleanup.cachesAfter.filter((name) => name.startsWith('browser-workloads')).length === 0
+  const expectedUrl = (cycle) => `${server.origin}/${script}?v=${cycle}`
+  const expectedCache = (cycle) => (script === 'workbox_direct.js' ? 'browser-workloads-current' : `browser-workloads?v=${cycle}`)
+  const passed = records.length === cycles && records.every((record) => {
+    const cache = expectedCache(record.cycle)
+    const url = expectedUrl(record.cycle)
+    const installedManaged = (record.installed.cacheNames || []).filter((name) => name.startsWith('browser-workloads'))
+    const offlineManaged = (record.offline.caches || []).filter((name) => name.startsWith('browser-workloads'))
+    const entries = record.installed.cacheEntries?.[cache] || []
+    return !record.installed.error
+      && !record.offline.error
+      && record.installed.scriptURL === url
+      && record.installed.controllerURL === url
+      && installedManaged.length === 1 && installedManaged[0] === cache
+      && entries.includes(`${server.origin}/asset-a.txt`)
+      && entries.includes(`${server.origin}/asset-b.txt`)
+      && record.installed.online === 'asset-a-v1'
+      && record.offline.text === 'asset-a-v1'
+      && record.offline.textB === 'asset-b-v1'
+      && offlineManaged.length === 1 && offlineManaged[0] === cache
+  }) && cleanup.registrationsBefore === 1 && cleanup.cachesAfter.filter((name) => name.startsWith('browser-workloads')).length === 0
   return { cycles, cleanup, passed, records, serverRequests: server.snapshot() }
 }
 
@@ -968,12 +997,23 @@ function capture(run) {
   }
 }
 
+function expectedMiniSearch(count) {
+  return Array.from({ length: count }, (_, index) => `d${index}`)
+    .sort()
+    .map((id) => `${id}:8`)
+    .join(',')
+}
+
 function progressiveStress(run) {
   const attempts = []
   for (const count of [2, 4, 8, 12, 16, 24, 32, 64, 120, 240]) {
     try {
       const value = run(count)
-      attempts.push({ count, passed: value.startsWith('d0:') && value.includes(`d${count - 1}:`), bytes: value.length })
+      const expected = Array.from({ length: count }, (_, index) => `d${index}`)
+        .sort()
+        .map((id) => `${id}:8`)
+        .join(',')
+      attempts.push({ count, passed: value === expected, bytes: value.length })
     } catch (error) {
       attempts.push({ count, passed: false, error: errorRecord(error) })
       break

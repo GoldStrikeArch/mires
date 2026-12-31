@@ -45,7 +45,7 @@ type keySource[K hashKey] interface {
 
 type textKeys struct{ salt int32 }
 
-func (s textKeys) key(n int32) textKey       { return textKey("k" + strconv.Itoa(int(n+s.salt))) }
+func (s textKeys) key(n int32) textKey       { return textKey("k" + strconv.FormatInt(int64(n)+int64(s.salt), 10)) }
 func (s textKeys) keyHash(key textKey) int32 { return textHash(string(key)) }
 
 // collidingKeys all have the same length and the same hash: "Aa" and "BB" hash alike.

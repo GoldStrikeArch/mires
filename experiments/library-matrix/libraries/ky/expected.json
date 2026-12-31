@@ -16594,6 +16594,59 @@
       ]
     ]
   ],
+  "leading-bom-header": [
+    [
+      [
+        [
+          "init"
+        ]
+      ],
+      [
+        "error",
+        "TypeError",
+        null,
+        null
+      ]
+    ]
+  ],
+  "leading-bom-error": [
+    [
+      [
+        [
+          "init"
+        ],
+        [
+          "beforeRequest",
+          0
+        ],
+        [
+          "fetch",
+          "GET",
+          "https://matrix.invalid/items?a=hello%20world",
+          "text/*",
+          null,
+          "initial",
+          ""
+        ],
+        [
+          "afterResponse",
+          0,
+          400
+        ],
+        [
+          "beforeError",
+          0,
+          "HTTPError"
+        ]
+      ],
+      [
+        "error",
+        "HTTPError",
+        400,
+        "﻿x"
+      ]
+    ]
+  ],
   "abort-more": [
     [
       [
@@ -16692,37 +16745,6 @@
         "AbortError",
         null,
         null
-      ]
-    ]
-  ],
-  "url-surrogate-followed-by-ascii": [
-    [
-      [
-        [
-          "init"
-        ],
-        [
-          "beforeRequest",
-          0
-        ],
-        [
-          "fetch",
-          "GET",
-          "https://matrix.invalid/%EF%BF%BDx",
-          "text/*",
-          null,
-          "initial",
-          ""
-        ],
-        [
-          "afterResponse",
-          0,
-          200
-        ]
-      ],
-      [
-        "ok",
-        "雪"
       ]
     ]
   ],

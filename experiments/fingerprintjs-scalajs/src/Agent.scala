@@ -41,8 +41,9 @@ object Agent {
   def makeLazyGetResult(components: js.Dynamic): js.Dynamic = {
     var visitorIdCache: js.UndefOr[String] = js.undefined
     val confidence = Confidence.getConfidence(components)
+    val result = js.Dynamic.literal()
     val getVisitorId: js.Function0[js.Any] = () => {
-      if (visitorIdCache.isEmpty) visitorIdCache = hashComponents(components)
+      if (visitorIdCache.isEmpty) visitorIdCache = hashComponents(result.components)
       visitorIdCache.get
     }
     val setVisitorId: js.Function1[js.Any, Unit] = (visitorId: js.Any) => {
@@ -51,7 +52,6 @@ object Agent {
     }
     Host.nameFunction(getVisitorId, "get visitorId")
     Host.nameFunction(setVisitorId, "set visitorId")
-    val result = js.Dynamic.literal()
     Host.defineEnumerableAccessor(result, "visitorId", getVisitorId, setVisitorId)
     result.confidence = confidence
     result.components = components

@@ -51,10 +51,7 @@ npm run sizes
 npm run matrix
 ```
 
-Explorer pins its five component ports. If their inputs have changed, inspect the differences
-and verify the standalone builds before refreshing the affected lock with
-`node tools/lock-components.mjs --library explorer --language rust` and rebuilding
-`node tools/build.mjs --library explorer --language rust`. Substitute the affected language.
+Explorer pins its five component source inventories in `components.manifest.json` and records exact local compiler/artifact hashes in a generated build lock under `build/library-matrix/locks/`. Rebuilding with a new compiler requires only rebuilding Explorer; if component sources or the composite linker have changed, inspect the differences and refresh the manifest with `node tools/lock-components.mjs --library explorer --language rust` (pass `--frozen` to freeze exact toolchain/artifact digests in `components.frozen.lock.json`) and rebuild `node tools/build.mjs --library explorer --language rust`. Substitute the affected language.
 
 The audit checks build and parity receipts, artifact hashes and 28 supplemental suites
 per language. Use `npm run audit -- --jobs 3` to run independent verifiers concurrently.

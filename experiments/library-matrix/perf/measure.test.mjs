@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync, fork } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +10,7 @@ import { kernelInputs } from '../../fingerprintjs-compare/tools/kernel-inputs.mj
 import { digestText } from '../tools/lib/canonical.mjs'
 import { standard } from './measure.mjs'
 import { copies, samples, warmups } from './policy.mjs'
+import { verifyPortSources } from './workloads.mjs'
 
 test('measure real modules, enforce reference parity and separate both copies', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mires-perf-'))
@@ -65,4 +67,48 @@ test('FingerprintJS prepares independent plans for both kernels without a matrix
     assert.equal(cell.inputVerified, true)
     assert.equal(new Set(cell.arms.map(a => a.challengeVariant)).size, 3)
   }
+})
+
+test('port source parity gate blocks compiler-only attribution when Rust port sources differ', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mires-port-parity-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const base = join(dir, 'base')
+  const head = join(dir, 'head')
+  for (const root of [base, head]) {
+    mkdirSync(join(root, 'experiments/library-matrix/ports/diff/rust/src'), { recursive: true })
+    writeFileSync(join(root, 'experiments/library-matrix/ports/diff/rust/src/lib.rs'), 'pub fn f() -> i32 { 1 }\n')
+  }
+  const clean = verifyPortSources(base, head, ['diff'])
+  assert.equal(clean.ok, true)
+  assert.equal(clean.comparisonKind, 'compiler-only')
+  writeFileSync(join(head, 'experiments/library-matrix/ports/diff/rust/src/lib.rs'), 'pub fn f() -> i32 { 2 }\n')
+  assert.throws(() => verifyPortSources(base, head, ['diff']), /Rust benchmark sources changed/)
+  const allowed = verifyPortSources(base, head, ['diff'], { allowPortDiff: true })
+  assert.equal(allowed.ok, false)
+  assert.equal(allowed.comparisonKind, 'end-to-end-port-diff')
+  assert.deepEqual(allowed.diffs[0].changed, ['experiments/library-matrix/ports/diff/rust/src/lib.rs'])
+})
+
+test('stress worker validates every iteration on retries, never accepting a bad intermediate call', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mires-stress-worker-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const workerPath = fileURLToPath(new URL('../stress/worker.mjs', import.meta.url))
+  const runWorker = async (name, code, iterations) => {
+    const entry = join(dir, `${name}.mjs`)
+    writeFileSync(entry, code)
+    const child = fork(workerPath, ['diff-block', entry, 'json', String(iterations)], { execArgv: [] })
+    try {
+      const msg = once(child, 'message')
+      const exit = once(child, 'exit').then(([code]) => { throw Error(`worker exited ${code}`) })
+      child.send(0)
+      const [record] = await Promise.race([msg, exit])
+      return record.outputHash
+    } finally {
+      child.kill()
+    }
+  }
+  const good = 'export const run = () => [1]'
+  const alternating = 'let n = 0; export const run = () => [++n % 2 ? 0 : 1]'
+  assert.notEqual(await runWorker('good-1', good, 1), await runWorker('bad-1', alternating, 1))
+  assert.notEqual(await runWorker('good-2', good, 2), await runWorker('bad-2', alternating, 2))
 })

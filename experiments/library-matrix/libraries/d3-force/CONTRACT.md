@@ -14,7 +14,7 @@ The workload is the seeded program in `reference.mjs`: random nodes and links, a
 
 ## Domain
 
-Initial positions come from the generator, so the phyllotaxis placement (and its engine-specific `cos` and `sin`) is not reached. `alphaDecay` is a parameter, so `Math.pow` is not reached either. Only `+ - * /`, `Math.sqrt` and `Math.floor` on finite doubles remain, and results are bit-exact in every engine. Node counts are non-negative.
+Initial positions come from the generator, so the phyllotaxis placement (and its engine-specific `cos` and `sin`) is not reached. `alphaDecay` is a parameter, so `Math.pow` is not reached either. Only `+ - * /`, `Math.sqrt` and `Math.floor` on finite doubles remain, and results are bit-exact in every engine. Node counts are non-negative. `seed` is any 32-bit signed integer (`-2147483648..=2147483647`), converted to Mulberry32's 32-bit unsigned state with two's-complement wrapping (`seed | 0` / `seed >>> 0`).
 
 ## Elm · persistent data
 

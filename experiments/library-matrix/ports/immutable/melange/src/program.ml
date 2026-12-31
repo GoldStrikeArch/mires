@@ -128,6 +128,9 @@ let run input =
         !text
       in
       Text_phase.run input key text_hash next int out
-  | _ -> Text_phase.run input (fun n -> "k" ^ string_of_int (n + salt)) text_hash next int out);
+  | _ ->
+      Text_phase.run input
+        (fun n -> "k" ^ Js.Float.toString (float_of_int n +. float_of_int salt))
+        text_hash next int out);
   run_list input next int out;
   Host.result (List.rev !out)

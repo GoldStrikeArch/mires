@@ -24,7 +24,7 @@ let rec mixValue = (hash, value) =>
   | Boolean(flag) => hash->mix(flag ? 4 : 3)
   | Number(number) => hash->mix(5)->mixNumber(number)
   | String(text) => hash->mix(6)->mixText(text)
-  | Function(_) => JsError.throwWithMessage("a function has no digest")
+  | Function(_) => hash->mix(8)->mix(0)
   | Array(items) => items->Array.reduce(hash->mix(7)->mix(Array.length(items)), mixValue)
   | Object(object) =>
     let keys = object->Dict.keysToArray

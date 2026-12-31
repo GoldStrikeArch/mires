@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "rust",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "3c0638d6e31defafb86dda4725b459a706c00023c14dcadab8760803ca16b3f4",
+    "minisearch": "332f018c7e9ac78697339244eb0e40ca65fe752c5b78cdd94e8d19831012650a",
+    "marked": "8b49623489778aa20dd18b1d85a7b8d9329d26371194b9400a777349afb26f5d",
+    "fflate": "fb33fa7e4e09ccdd818d9cbec8754b7c79482e182baacfeda29798f823d8e693",
+    "uplot": "ad539ba870bc82722f078789bce685a4d411d658269f3d5d9b847a7b1e1c9eb7"
+  }
+}

@@ -172,6 +172,9 @@ for (const flags of ['s', 'u', 'y']) {
 }
 add('regex-line-terminator', str({ check: 'regex', pattern: '\n' }), ['a', '\n'])
 add('regex-sticky', str({ check: 'regex', pattern: 'a', flags: 'y' }), ['ba', 'ab', 'a', 'a'])
+cases.push({ id: 'inherited-function-digest', input: { schema: object({ toString: type('any') }), values: [{}], detail: false } })
+add('multiple-overflow', num(check('multipleOf', 0.1)), [1e308])
+add('multiple-zero', num(check('multipleOf', 0)), [10])
 
 const bench = (id, input) => cases.push({ id, input })
 bench('bench-small', { schema: recordSchema, values: records(21, 100), repeat: 6 })

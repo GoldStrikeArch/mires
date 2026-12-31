@@ -173,3 +173,34 @@ fn first_field_address() {
     assert!(!std::ptr::addr_eq(&pair, &pair.b));
     assert!(!std::ptr::addr_eq(parent, &pair));
 }
+
+#[test]
+fn btreemap_unit_key_ops() {
+    let mut m: HashMap<(), i64> = HashMap::new();
+    let mut b: BTreeMap<(), i64> = BTreeMap::new();
+    for i in 0..200i64 {
+        match i % 6 {
+            0 | 1 => assert_eq!(m.insert(bb(()), i), b.insert(bb(()), i)),
+            2 => assert_eq!(m.remove(&()), b.remove(&())),
+            3 => {
+                *m.entry(bb(())).or_insert(7) += 3;
+                *b.entry(bb(())).or_insert(7) += 3;
+            }
+            4 => {
+                m.entry(bb(()))
+                    .and_modify(|v| *v ^= 0x5_0000_0001)
+                    .or_insert_with(|| -5);
+                b.entry(bb(()))
+                    .and_modify(|v| *v ^= 0x5_0000_0001)
+                    .or_insert_with(|| -5);
+            }
+            _ => {
+                m.retain(|_, v| *v % 3 != 0);
+                b.retain(|_, v| *v % 3 != 0);
+            }
+        }
+        assert_eq!(m.len(), b.len());
+        assert_eq!(m.get(&()), b.get(&()));
+    }
+    println!("{:?}", b.into_iter().collect::<Vec<_>>());
+}

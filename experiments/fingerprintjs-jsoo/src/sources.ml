@@ -1377,3 +1377,5 @@ let make_sources () : js =
     set sources source_names.(i) table.(i)
   done;
   sources
+
+let exported_sources : js = make_sources ()

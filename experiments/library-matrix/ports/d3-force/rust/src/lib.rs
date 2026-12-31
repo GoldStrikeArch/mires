@@ -34,7 +34,7 @@ fn count(input: JsValue, key: &str) -> usize {
 
 #[js_export]
 pub fn matrix_run(input: JsValue) -> JsValue {
-    let mut next = Mulberry32::new(number(input, "seed") as u32);
+    let mut next = Mulberry32::new(number(input, "seed") as i64 as u32);
     let node_count = count(input, "nodes");
     let coincident = count(input, "coincident");
     let world = number(input, "world");

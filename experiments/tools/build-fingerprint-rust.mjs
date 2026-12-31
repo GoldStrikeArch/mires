@@ -99,7 +99,7 @@ function makeFacade(source) {
   const { code, names } = rustWrappers(source, ['fp_sources'])
   const exports = [...names, 'sources'].sort()
   return [
-    code,
+    code.replace('return fp_load(a)', 'return fp_load(a, sources)'),
     'const sources = fp_sources()',
     'const defaultExport = { load, hashComponents, componentsToDebugString }',
     '',

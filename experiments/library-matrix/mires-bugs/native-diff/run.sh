@@ -23,7 +23,7 @@ for profile in "$@"; do
 	args=(test --manifest-path "$here/Cargo.toml" --mires-root "$repo" --profile "$profile"
 		--target-dir "$out" --compare-stdout)
 	if [ "$regressions" = 1 ]; then
-		args+=(--test regressions)
+		args+=(--test regressions --test maps)
 	fi
 	"$compiler" "${args[@]}"
 	"$compiler" build --manifest-path "$here/no-memo/Cargo.toml" --mires-root "$repo" \

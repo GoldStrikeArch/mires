@@ -347,6 +347,10 @@ jobs:
         run: |
           env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
             node oracle/run-standalone-diff.mjs --profiles dev,release-fast,release-speed,release-size
+      - name: Run native-diff regressions and map collection parity (dev + release-speed + release-size)
+        run: |
+          env -u MIRES_WITNESS_CHECK -u MIRES_WITNESS_STRICT \
+            bash experiments/library-matrix/mires-bugs/native-diff/run.sh --regressions dev release-speed release-size
 
   compiler-e2e:
     needs: compiler-build

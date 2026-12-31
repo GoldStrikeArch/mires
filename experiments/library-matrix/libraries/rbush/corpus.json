@@ -358,6 +358,27 @@
    }
   },
   {
+   "id": "negative-seed",
+   "note": "signed int32 seed wraps modulo 2^32",
+   "input": {
+    "seed": -1,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     1
+    ],
+    "rounds": 0,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 3,
+    "collides": 3,
+    "query": 100,
+    "detail": false
+   }
+  },
+  {
    "id": "bench-small",
    "note": "2,000 boxes",
    "input": {

@@ -119,7 +119,7 @@ apply context check payload =
                 )
 
         MultipleOf divisor params ->
-            onNumber (\number -> expect params (NotMultipleOf divisor) (floatSafeRemainder number divisor == 0))
+            onNumber (\number -> expect params (NotMultipleOf divisor) (isMultipleOf number divisor))
 
         SafeInteger params ->
             onNumber (safeInteger params payload)
@@ -196,23 +196,28 @@ sizeBound origin size limit =
     { origin = origin, limit = limit, inclusive = True, exact = size == ExactLength, note = Nothing }
 
 
-floatSafeRemainder : Float -> Float -> Float
-floatSafeRemainder value step =
-    let
-        ratio =
-            value / step
-
-        rounded =
-            toFloat (round ratio)
-
-        tolerance =
-            4 * 2.220446049250313e-16 * max (abs ratio) 1
-    in
-    if abs (ratio - rounded) < tolerance then
-        0
+isMultipleOf : Float -> Float -> Bool
+isMultipleOf value step =
+    if step == 0 || isNaN value || isNaN step || isInfinite value || isInfinite step then
+        False
 
     else
-        ratio - rounded
+        let
+            ratio =
+                value / step
+        in
+        if isNaN ratio || isInfinite ratio then
+            False
+
+        else
+            let
+                rounded =
+                    toFloat (round ratio)
+
+                tolerance =
+                    4 * 2.220446049250313e-16 * max (abs ratio) 1
+            in
+            abs (ratio - rounded) < tolerance
 
 
 safeInteger : Params -> Payload -> Float -> Payload

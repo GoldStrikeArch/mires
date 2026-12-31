@@ -13,12 +13,12 @@ import {
 } from './lib/registry.mjs'
 
 const usage =
-  'usage: node tools/lock-components.mjs --library <app> [--language <id,...|all>] [--matrix <path>] [--receipts <dir>]'
+  'usage: node tools/lock-components.mjs --library <app> [--language <id,...|all>] [--frozen] [--matrix <path>] [--receipts <dir>]'
 const fail = (message) => usageError('lock-components.mjs', usage, message)
 const options = parseOptions(process.argv.slice(2), {
   tool: 'lock-components.mjs',
   usage,
-  known: ['library', 'language', 'matrix', 'receipts']
+  known: ['library', 'language', 'frozen', 'matrix', 'receipts']
 })
 if (typeof options.library !== 'string') fail('--library is required')
 const registry = loadRegistry(options.matrix)
@@ -26,7 +26,7 @@ const paths = receiptPaths(receiptsRoot(options))
 const ports = selectPorts(registry, { library: options.library, language: options.language ?? 'all' }, fail)
 for (const port of ports) {
   if (!hasComponents(port)) fail(`${port.key} has no declared components`)
-  run(process.execPath, [
+  const cmdArgs = [
     compositeBuilder,
     '--port',
     port.dir,
@@ -37,5 +37,7 @@ for (const port of ports) {
     '--receipts',
     paths.root,
     '--lock-only'
-  ])
+  ]
+  if (options.frozen === true) cmdArgs.push('--frozen')
+  run(process.execPath, cmdArgs)
 }

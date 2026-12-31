@@ -120,7 +120,7 @@ fun run(input: Input): Array<Array<Int>> {
             }
             runMap(input, TextKey, key, ::textHash, random, out)
         }
-        else -> runMap(input, TextKey, { n -> "k" + (n + salt) }, ::textHash, random, out)
+        else -> runMap(input, TextKey, { n -> "k" + (n.toLong() + salt.toLong()) }, ::textHash, random, out)
     }
     runList(input, random, out)
     return out.toTypedArray()

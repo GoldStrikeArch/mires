@@ -114,7 +114,7 @@ value undefined current hash =
             List.foldl (\( key, item ) -> text key >> value undefined item) (mix 8 hash |> mix (List.length fields)) fields
 
         Value.Function ->
-            hash
+            mix 8 hash |> mix 0
 
 
 issues : List ZodIssue -> Int -> Int

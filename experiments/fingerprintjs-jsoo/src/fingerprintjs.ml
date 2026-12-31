@@ -3,7 +3,7 @@
 open Js_host
 open Browser
 
-let sources = Sources.make_sources ()
+let sources = Sources.exported_sources
 
 let exports =
   let named =

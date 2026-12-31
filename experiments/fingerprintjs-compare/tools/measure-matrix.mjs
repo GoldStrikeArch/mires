@@ -5,7 +5,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 import { fileRecord, stableJson } from '../../fingerprintjs-rust/tools/common.mjs'
-import { artifactPaths, compareRoot, loadRegistry, parseArgs } from './ports.mjs'
+import { writeBuildReceipt } from './build-receipt.mjs'
+import { REQUIRED_ARTIFACTS, artifactPaths, compareRoot, loadRegistry, parseArgs } from './ports.mjs'
 
 const options = parseArgs()
 const registry = await loadRegistry()
@@ -45,6 +46,8 @@ for (const port of selected) {
   } else {
     attribution = inferAttribution(port, artifacts)
   }
+  const { receipt: buildReceipt } = writeBuildReceipt(port)
+  const complete = REQUIRED_ARTIFACTS.every((name) => present[name])
   matrix.implementations.push({
     id: port.id,
     label: port.label,
@@ -57,7 +60,10 @@ for (const port of selected) {
     dir: resolve(compareRoot, port.dir),
     dist,
     present,
-    complete: present.esm && present.esmMin && present.iifeMin && present.types,
+    complete,
+    requiredArtifacts: REQUIRED_ARTIFACTS,
+    missingArtifacts: REQUIRED_ARTIFACTS.filter((name) => !present[name]),
+    buildReceipt: { digest: buildReceipt.digest, sourceDigest: buildReceipt.sourceInventory.digest },
     artifacts,
     attribution,
     variant,

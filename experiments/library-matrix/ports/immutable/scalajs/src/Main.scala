@@ -115,6 +115,6 @@ object Main:
           for bit <- 0 until 8 do text += (if ((n >> bit) & 1) != 0 then "BB" else "Aa")
           text
         runMap[String](input, key, textHash, random, out)
-      case _ => runMap[String](input, n => "k" + (n + salt), textHash, random, out)
+      case _ => runMap[String](input, n => "k" + (n.toLong + salt.toLong), textHash, random, out)
     runList(input, random, out)
     out

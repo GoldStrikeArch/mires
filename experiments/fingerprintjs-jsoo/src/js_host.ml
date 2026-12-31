@@ -181,6 +181,22 @@ let then2 (p : js) (on_ok : js) (on_err : js) : js = meth p "then" [| on_ok; on_
 let is_promise (v : js) : bool =
   (not (is_nullish v)) && typeof (get v "then") = "function"
 
+let try_call_raw : js -> js =
+  Js.Unsafe.pure_js_expr
+    {|
+    (function(fn) {
+      try {
+        return [true, fn()];
+      } catch (e) {
+        return [false, e];
+      }
+    })
+  |}
+
+let try_js (action : unit -> js) : (js, js) result =
+  let res = Js.Unsafe.fun_call try_call_raw [| js_fun0 action |] in
+  if to_bool (array_get res 0) then Ok (array_get res 1) else Error (array_get res 1)
+
 let js_error_value (exn : exn) : js =
   match exn with
   | Js_value v -> v

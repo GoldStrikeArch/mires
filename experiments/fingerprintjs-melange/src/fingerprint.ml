@@ -52,7 +52,7 @@ let murmurX64Hash128 = fn_x64hash128 Hashing.murmur
 
 let prepareForSources = fn_prepare Fp_async.prepare_for_sources
 
-let sources = Sources.make_sources ()
+let sources = Sources.exported_sources
 
 let transformSource =
   fn2 "transformSource" (fun source transform ->

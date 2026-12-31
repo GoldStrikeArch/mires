@@ -204,8 +204,8 @@ pub fn fp_is_webkit() -> JsValue {
 }
 
 #[js_export]
-pub fn fp_load(options: JsValue) -> JsValue {
-    fingerprintjs::load(options)
+pub fn fp_load(options: JsValue, sources: JsValue) -> JsValue {
+    fingerprintjs::load_with_sources(options, sources)
 }
 
 #[js_export]

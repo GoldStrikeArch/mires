@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { relative, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { repositoryRoot, sha256 } from '../tools/lib/registry.mjs'
 import { tasks } from '../stress/data.mjs'
 import { bundle } from '../stress/build.mjs'
@@ -9,6 +9,95 @@ import { standard, large } from './measure.mjs'
 
 export const hash = file => sha256(readFileSync(file))
 const load = file => import(pathToFileURL(file))
+const SKIP_DIRS = new Set(['dist', 'target', 'node_modules', '_build', 'build', 'elm-stuff', 'kotlin-emit'])
+
+function walkAuthored(rootDir, baseDir = rootDir, out = {}) {
+  if (!existsSync(baseDir)) return out
+  for (const entry of readdirSync(baseDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name.startsWith('.')) continue
+    const full = resolve(baseDir, entry.name)
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue
+      walkAuthored(rootDir, full, out)
+    } else if (entry.isFile()) {
+      out[relative(rootDir, full).replaceAll('\\', '/')] = hash(full)
+    }
+  }
+  return out
+}
+
+function scopeInventory(repoDir, spec) {
+  const full = resolve(repoDir, spec.path)
+  if (spec.file) {
+    return existsSync(full) ? { [spec.path]: hash(full) } : {}
+  }
+  return walkAuthored(repoDir, full)
+}
+
+export function verifyPortSources(baseRoot, candidateRoot, ids, { full = false, allowPortDiff = false } = {}) {
+  const scopes = ids.map(id => ({ name: `ports/${id}/rust`, path: `experiments/library-matrix/ports/${id}/rust` }))
+  if (full) {
+    scopes.push(
+      { name: 'fingerprintjs-rust/src', path: 'experiments/fingerprintjs-rust/src' },
+      { name: 'fingerprintjs-rust/Cargo.toml', path: 'experiments/fingerprintjs-rust/Cargo.toml', file: true },
+      { name: 'fingerprintjs-rust/Cargo.lock', path: 'experiments/fingerprintjs-rust/Cargo.lock', file: true },
+      { name: 'oracle/bench/src', path: 'oracle/bench/src' },
+      { name: 'oracle/bench/Cargo.toml', path: 'oracle/bench/Cargo.toml', file: true },
+      { name: 'oracle/bench/Cargo.lock', path: 'oracle/bench/Cargo.lock', file: true },
+    )
+  }
+  const diffs = []
+  for (const scope of scopes) {
+    const before = scopeInventory(baseRoot, scope)
+    const after = scopeInventory(candidateRoot, scope)
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
+    const changed = []
+    const added = []
+    const removed = []
+    for (const key of keys) {
+      if (!(key in before)) added.push(key)
+      else if (!(key in after)) removed.push(key)
+      else if (before[key] !== after[key]) changed.push(key)
+    }
+    if (changed.length || added.length || removed.length) {
+      diffs.push({ scope: scope.name, changed, added, removed })
+    }
+  }
+  if (diffs.length && !allowPortDiff) {
+    const summary = diffs
+      .map(d => `${d.scope}: ${[...d.changed, ...d.added.map(f => '+' + f), ...d.removed.map(f => '-' + f)].join(', ')}`)
+      .join('; ')
+    throw Error(
+      `Rust benchmark sources changed relative to pinned baseline (${summary}). ` +
+      'Compiler-only attribution requires identical benchmark sources; review and bump the pinned baseline, ' +
+      'or pass --allow-port-diff (MIRES_PERF_ALLOW_PORT_DIFF=1) for an end-to-end comparison.',
+    )
+  }
+  return {
+    ok: diffs.length === 0,
+    comparisonKind: diffs.length === 0 ? 'compiler-only' : 'end-to-end-port-diff',
+    diffs,
+  }
+}
+
+export async function preflightBindings(baseRoot, candidateRoot, ids) {
+  const apiCurrent = await load(resolve(candidateRoot, 'experiments/library-matrix/tools/lib/registry.mjs'))
+  const apiBase = await load(resolve(baseRoot, 'experiments/library-matrix/tools/lib/registry.mjs'))
+  const regCurrent = apiCurrent.loadRegistry()
+  const regBase = apiBase.loadRegistry()
+  for (const id of ids) {
+    const curLib = regCurrent.libraries[id]
+    const baseLib = regBase.libraries[id]
+    if (!curLib || !baseLib) throw Error(`${id}: missing library in registry`)
+    const a = await apiCurrent.currentBinding(curLib)
+    const b = await apiBase.currentBinding(baseLib)
+    if (a.identity.errors.length) throw Error(`${id} (candidate): ${a.identity.errors.join(', ')}`)
+    if (b.identity.errors.length) throw Error(`${id} (baseline): ${b.identity.errors.join(', ')}`)
+    if (a.binding.digest !== b.binding.digest || baseLib.bench.cases.some(c => !curLib.bench.cases.includes(c))) {
+      throw Error(`${id}: library binding changed. Review the performance baseline.`)
+    }
+  }
+}
 
 function arms(current, baseline, npm, bundled) {
   return { current, repeat: current, baseline, control: baseline, ...(npm && { npm, bundled }) }
@@ -52,7 +141,9 @@ async function checkout(root) {
   return { compiler, library, registry }
 }
 
-export async function prepare(base, ids, full) {
+export async function prepare(base, ids, full, options = {}) {
+  const allowPortDiff = options.allowPortDiff ?? process.env.MIRES_PERF_ALLOW_PORT_DIFF === '1'
+  const sourceParity = verifyPortSources(base, repositoryRoot, ids, { full, allowPortDiff })
   const current = await checkout(repositoryRoot)
   const baseline = await checkout(base)
   if (full) {
@@ -103,5 +194,21 @@ export async function prepare(base, ids, full) {
         files: arms(file(repositoryRoot), file(base)) })
     }
   }
-  return { cases, compiler: { current: current.compiler, baseline: baseline.compiler } }
+  return { cases, compiler: { current: current.compiler, baseline: baseline.compiler }, sourceParity }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [flag, base, mode, list, extra] = process.argv.slice(2)
+  const ids = (list || '').split(',').filter(Boolean)
+  const full = mode === '--full'
+  const allowPortDiff = extra === '--allow-port-diff' || process.env.MIRES_PERF_ALLOW_PORT_DIFF === '1'
+  if (flag === '--preflight-sources') {
+    const result = verifyPortSources(resolve(base), repositoryRoot, ids, { full, allowPortDiff })
+    console.log(`Perf source preflight: ${result.comparisonKind}${result.diffs.length ? ` (${result.diffs.length} changed scope(s))` : ''}`)
+  } else if (flag === '--preflight-bindings') {
+    await preflightBindings(resolve(base), repositoryRoot, ids)
+    console.log(`Perf binding preflight: ${ids.length} library bindings matched`)
+  } else {
+    throw Error('usage: workloads.mjs --preflight-sources|--preflight-bindings <base> <--quick|--full> <libs> [--allow-port-diff]')
+  }
 }

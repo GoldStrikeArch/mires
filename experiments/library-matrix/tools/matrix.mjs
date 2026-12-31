@@ -58,43 +58,56 @@ function checkCell(port, environment, artifact) {
   })
   if (problem) return { status: problem.status, reason: problem.reason, receipt: repoPath(path) }
   return {
-    major: majorVersion(cell.environmentIdentity), status: cell.status, equal: cell.summary?.equal ?? null, cases: cell.summary?.cases ?? null, environment: cell.environmentIdentity?.label ?? environment, receipt: repoPath(path), checkedAt: cell.checkedAt }
+    major: majorVersion(cell.environmentIdentity), version: cell.environmentIdentity?.version ?? null, status: cell.status, equal: cell.summary?.equal ?? null, cases: cell.summary?.cases ?? null, environment: cell.environmentIdentity?.label ?? environment, receipt: repoPath(path), checkedAt: cell.checkedAt }
 }
 
-function benchCells(port, environment, artifact) {
+function benchCells(port, environment, artifact, parity) {
   const dir = resolve(paths.bench, port.library)
   if (!existsSync(dir)) return []
   const prefix = `${port.key}--${environment}--`
   const cells = readdirSync(dir).filter((name) => name.startsWith(prefix) && name.endsWith('.json')).map((name) => ({ name, cell: readJson(resolve(dir, name)) }))
   const binding = bindings[port.library]
-  return cells.map(({ name, cell }) => ({
-    ...cell,
-    receipt: repoPath(resolve(dir, name)),
-    current: cell.status === 'unavailable'
-      || (Boolean(artifact) && cell.artifact?.sha256 === artifact.sha256 && cell.binding?.digest === binding.digest && cell.harness?.sha256 === benchHarness.sha256),
-    staleReason: cell.harness?.sha256 !== benchHarness.sha256 ? `measured by other bench code (${cell.benchProtocol ?? 'protocol 1'})`
-      : cell.binding?.digest !== binding.digest ? `measured under another ${bindingDifference(cell.binding, binding)}`
-        : 'measured on another artifact than the current build',
-  }))
+  const expectedMajor = environment === 'node' ? nodeMajor : parity?.major ?? null
+  return cells.map(({ name, cell }) => {
+    const cellMajor = majorVersion(cell.environmentIdentity)
+    const identityMatches = cell.library === port.library && cell.port === port.id && cell.language === port.language && cell.environment === environment
+    const versionMatches = cell.status === 'unavailable'
+      || (cellMajor !== null
+        && (expectedMajor === null || cellMajor === expectedMajor)
+        && (parity?.major == null || cellMajor === parity.major)
+        && (parity?.version == null || cell.environmentIdentity?.version == null || cell.environmentIdentity.version === parity.version))
+    const current = cell.status === 'unavailable'
+      || (Boolean(artifact) && identityMatches && versionMatches && cell.artifact?.sha256 === artifact.sha256 && cell.binding?.digest === binding.digest && cell.harness?.sha256 === benchHarness.sha256)
+    const staleReason = !identityMatches ? 'receipt does not match port or environment identity'
+      : cell.harness?.sha256 !== benchHarness.sha256 ? `measured by other bench code (${cell.benchProtocol ?? 'protocol 1'})`
+        : cell.binding?.digest !== binding.digest ? `measured under another ${bindingDifference(cell.binding, binding)}`
+          : cell.artifact?.sha256 !== artifact?.sha256 ? 'measured on another artifact than the current build'
+            : cellMajor === null ? 'missing environment version identity'
+              : parity?.major != null && cellMajor !== parity.major ? `parity was checked in major version ${parity.major}, timing measured in ${cellMajor}`
+                : expectedMajor !== null && cellMajor !== expectedMajor ? `measured in major version ${cellMajor}, current is ${expectedMajor}`
+                  : `parity was checked in ${parity?.version}, timing measured in ${cell.environmentIdentity?.version}`
+    return {
+      ...cell,
+      receipt: repoPath(resolve(dir, name)),
+      current,
+      staleReason,
+    }
+  })
 }
 
 // Timing for one port and environment. A ratio is reported only when parity in that environment
 // is a current pass: a port that fails (or has no current) parity has no timing in the report,
 // whatever its bench receipts say.
 function timing(port, environment, artifact, cases, parity) {
-  const cells = benchCells(port, environment, artifact)
+  const cells = benchCells(port, environment, artifact, parity)
   if (!cells.length) return { status: 'not-run' }
   if (cells.every((cell) => cell.status === 'unavailable')) return { status: 'unavailable', reason: cells[0].reason }
-  const current = cells.filter((cell) => cell.current)
-  if (!current.length) return { status: 'stale', reason: cells[0].staleReason }
   if (parity?.status !== 'pass') return { status: 'parity-not-passed', reason: `parity in ${environment} is ${parity?.status ?? 'not checked'}` }
   const nodePath = resolve(paths.checks, `${port.key}--node.json`)
   const guard = guardProblem(existsSync(nodePath) ? readJson(nodePath) : null, { artifact, binding: bindings[port.library], harness: checkHarness })
   if (guard) return { status: 'runtime-guard', reason: guard.reason }
-  const timedMajor = majorVersion(current.find((cell) => cell.environmentIdentity)?.environmentIdentity)
-  if (timedMajor !== null && parity.major !== null && timedMajor !== parity.major) {
-    return { status: 'stale', reason: `parity was checked in major version ${parity.major}, timing measured in ${timedMajor}` }
-  }
+  const current = cells.filter((cell) => cell.current)
+  if (!current.length) return { status: 'stale', reason: cells[0].staleReason }
   const perCase = {}
   for (const item of cases) {
     // One design per case: the triplet cell, or the pairs design's two cells, whichever was

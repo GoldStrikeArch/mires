@@ -4,7 +4,7 @@
 
 extern crate fingerprintjs_rust_hybrid_experiment as fingerprintjs;
 
-use mires::{JsValue, js_export};
+use mires::{js_export, JsValue};
 
 // Read by tools/build.mjs. The const is deliberately unreachable in the product bundle.
 #[allow(dead_code)]
@@ -204,8 +204,8 @@ pub fn fp_is_webkit() -> JsValue {
 }
 
 #[js_export]
-pub fn fp_load(options: JsValue) -> JsValue {
-    fingerprintjs::load(options)
+pub fn fp_load(options: JsValue, sources: JsValue) -> JsValue {
+    fingerprintjs::load_with_sources(options, sources)
 }
 
 #[js_export]
@@ -249,10 +249,6 @@ pub fn fp_transform_source(source: JsValue, transform_value: JsValue) -> JsValue
 }
 
 #[js_export]
-pub fn fp_with_iframe(
-    action: JsValue,
-    initial_html: JsValue,
-    poll_interval: JsValue,
-) -> JsValue {
+pub fn fp_with_iframe(action: JsValue, initial_html: JsValue, poll_interval: JsValue) -> JsValue {
     fingerprintjs::with_iframe(action, initial_html, poll_interval)
 }

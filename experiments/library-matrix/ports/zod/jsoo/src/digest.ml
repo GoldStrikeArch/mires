@@ -25,7 +25,7 @@ let rec mix_value hash value =
   | Boolean flag -> mix hash (if flag then 4 else 3)
   | Number number -> mix_number (mix hash 5) number
   | String text -> mix_text (mix hash 6) text
-  | Function -> failwith "a function has no digest"
+  | Function -> mix (mix hash 8) 0
   | Array items ->
       let hash = ref (mix (mix hash 7) items##.length) in
       for index = 0 to items##.length - 1 do

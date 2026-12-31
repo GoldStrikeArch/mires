@@ -43,7 +43,7 @@ let make_lazy_get_result (components : js) : js =
   let cache = ref undefined in
   let getter =
     js_fun0 ~name:"get visitorId" (fun () ->
-        if is_undefined !cache then cache := hash_components components;
+        if is_undefined !cache then cache := hash_components (get result "components");
         !cache)
   in
   let setter =
@@ -141,7 +141,7 @@ let load (options : js) : js =
      waiter >>= fun () ->
      let source_options = obj_fields [| "cache", obj (); "debug", debug |] in
      let get_components =
-       Entropy.load_sources (Sources.make_sources ()) source_options (array ()) undefined
+       Entropy.load_sources Sources.exported_sources source_options (array ()) undefined
      in
      Lwt.return (make_agent get_components debug))
 

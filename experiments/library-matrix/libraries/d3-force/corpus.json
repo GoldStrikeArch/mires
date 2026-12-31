@@ -267,6 +267,30 @@
    }
   },
   {
+   "id": "negative-seed",
+   "note": "signed int32 seed wraps modulo 2^32",
+   "input": {
+    "seed": -1,
+    "salt": 0,
+    "nodes": 1,
+    "links": 0,
+    "world": 1000,
+    "coincident": 0,
+    "ticks": 0,
+    "alphaDecay": 0.0228,
+    "velocityDecay": 0.4,
+    "charge": -30,
+    "theta": 0.9,
+    "distanceMax": 0,
+    "distance": 30,
+    "linkIterations": 1,
+    "radius": 0,
+    "collideIterations": 1,
+    "gravity": 0,
+    "center": false
+   }
+  },
+  {
    "id": "bench-small",
    "note": "300 nodes, 100 ticks",
    "input": {

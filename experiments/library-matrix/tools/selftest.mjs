@@ -19,7 +19,7 @@ import { runCheck } from './lib/check-runner.mjs'
 import { balancedOrders, runCell, williamsRows } from './lib/protocol.mjs'
 import { attributeRequest, openBrowser, runWatched, startServer } from './lib/browser.mjs'
 import { runNodeCell } from './lib/cells.mjs'
-import { componentsOf, componentSources, compositeFreshness, lockPath } from './lib/composite.mjs'
+import { buildLockPath, componentsOf, componentSources, compositeFreshness, frozenLockPath, manifestPath } from './lib/composite.mjs'
 import { currentBinding, directoryDigest, fileRecord, guardProblem, harnessIdentity, harnessRoot, loadRegistry, moduleGraph, readJson, receiptPaths, repositoryRoot, sourceInventory, writeJson } from './lib/registry.mjs'
 import { codeLines, embeddedJs, moduleState, SYNTAX } from './lib/source-stats.mjs'
 
@@ -69,8 +69,10 @@ await test('bytes form requires a Uint8Array', () => {
   assert.throws(() => canonicalText(new Uint16Array([1]), 'bytes'), CanonicalError)
 })
 
-await test('json form keeps key order, -0, NaN and undefined apart, refuses non-plain objects', () => {
+await test('json form keeps key order, sparse holes, -0, NaN and undefined apart, refuses non-plain objects', () => {
   assert.notEqual(canonicalText({ a: 1, b: 2 }, 'json'), canonicalText({ b: 2, a: 1 }, 'json'))
+  assert.notEqual(canonicalText(Array(1), 'json'), canonicalText([undefined], 'json'))
+  assert.equal(canonicalText(Array(1), 'json'), '[<hole>]')
   assert.notEqual(canonicalText(-0, 'json'), canonicalText(0, 'json'))
   assert.equal(canonicalText([NaN, undefined, null, 1n, Infinity], 'json'), '[NaN,undefined,null,1n,Infinity]')
   assert.throws(() => canonicalText(new Map(), 'json'), CanonicalError)
@@ -117,13 +119,24 @@ await test('checker: equal, different, both-threw, port-error', async () => {
   assert.equal(error.cases[0].status, 'error')
 })
 
-await test('checker: a Promise from a synchronous library fails; an async library is awaited', async () => {
+await test('checker: a Promise from a synchronous library fails; an async library is awaited; sync throw vs async rejection differs', async () => {
   const asyncPort = module('async-port', 'export async function run(input) { return input.text.toUpperCase() }')
   const asyncReference = module('async-reference', 'export async function run(input) { return input.text.toUpperCase() }')
   const sync = await runCheck({ referenceUrl: reference, portUrl: asyncPort, output: { form: 'string', async: false }, cases: cases.slice(0, 2) })
   assert.deepEqual(sync.cases.map((item) => item.status), ['different', 'different'])
   const awaited = await runCheck({ referenceUrl: asyncReference, portUrl: asyncPort, output: { form: 'string', async: true }, cases: cases.slice(0, 2) })
   assert.deepEqual(awaited.cases.map((item) => item.status), ['equal', 'equal'])
+  const syncThrower = module('sync-thrower', 'export function run() { throw new TypeError("sync") }')
+  const asyncRejecter = module('async-rejecter', 'export async function run() { throw new RangeError("async") }')
+  const rejectVsThrow = await runCheck({ referenceUrl: asyncRejecter, portUrl: syncThrower, output: { form: 'json', async: true }, cases: cases.slice(0, 1) })
+  assert.equal(rejectVsThrow.cases[0].status, 'different')
+  assert.match(rejectVsThrow.cases[0].reason, /error channel differs/)
+  const throwVsReject = await runCheck({ referenceUrl: syncThrower, portUrl: asyncRejecter, output: { form: 'json', async: true }, cases: cases.slice(0, 1) })
+  assert.equal(throwVsReject.cases[0].status, 'different')
+  assert.match(throwVsReject.cases[0].reason, /error channel differs/)
+  const bothReject = await runCheck({ referenceUrl: asyncRejecter, portUrl: asyncRejecter, output: { form: 'json', async: true }, cases: cases.slice(0, 1) })
+  assert.equal(bothReject.cases[0].status, 'equal')
+  assert.equal(bothReject.cases[0].note, 'both-threw')
 })
 
 await test('checker: bytes and json forms, and a named normalisation', async () => {
@@ -184,6 +197,11 @@ await test('checker: identity memoisation and argument mutation fail the call se
   const mutated = await runCheck({ referenceUrl: reference, portUrl: mutating, output, cases: objects })
   assert.ok(mutated.cases.every((item) => item.status === 'different' && item.failedStep === 'first'), JSON.stringify(mutated.cases))
   assert.match(mutated.cases[0].reason, /mutation/)
+  const reorderRef = module('reorder-ref', 'export function run() { return 1 }')
+  const reorderPort = module('reorder-port', 'export function run(v) { const a = v.a; delete v.a; v.a = a; return 1 }')
+  const reordered = await runCheck({ referenceUrl: reorderRef, portUrl: reorderPort, output: { form: 'json', async: false }, cases: [{ id: 'k', input: { a: 1, b: 2 } }] })
+  assert.equal(reordered.cases[0].status, 'different')
+  assert.match(reordered.cases[0].reason, /mutation/)
 })
 
 await test('protocol: fresh input per call; hot-path divergence and argument mutation are handled', async () => {
@@ -402,7 +420,7 @@ await test('registry: the package-directory digest follows symbolic links', () =
   assert.equal(embeddedJs('let f: string => unit = %raw(`(b) => WebAssembly.instantiate(b)`)\nlet u = "data:text/javascript,1"\n', 'rescript').evalReferences.length, 2)
 })
 
-await test('composite freshness binds the selected language source and the linked artifact', () => {
+await test('composite freshness separates reviewed source manifest from generated build lock and supports frozen mode', () => {
   const app = { library: 'app', id: 'test', language: 'test', key: 'app--test', dir: resolve(dir, 'app') }
   const dep = { library: 'dep', id: 'test', language: 'test', key: 'dep--test', dir: resolve(dir, 'dep') }
   const other = { ...dep, id: 'other', language: 'other', dir: resolve(dir, 'other') }
@@ -420,7 +438,8 @@ await test('composite freshness binds the selected language source and the linke
   const inputs = componentSources(registry, app, [dep])
   const artifacts = { dep: { production: 'production digest', readable: 'readable digest' } }
   const toolchain = { version: '1' }
-  writeJson(lockPath(app), { ...inputs, toolchain, artifacts })
+  writeJson(manifestPath(app), inputs)
+  writeJson(buildLockPath(paths, app), { ...inputs, toolchain, artifacts })
   const meta = resolve(app.dir, 'dist/meta.json')
   writeJson(meta, { toolchain, componentArtifacts: artifacts })
   writeJson(resolve(paths.builds, app.key + '.json'), {
@@ -429,12 +448,31 @@ await test('composite freshness binds the selected language source and the linke
     sourceAfter: sourceInventory(registry, app)
   })
   assert.equal(compositeFreshness(registry, paths, app).fresh, true)
+  // A new local compiler toolchain + rebuilt artifacts can update only the generated build lock,
+  // leaving the tracked manifest untouched.
+  const nextToolchain = { version: '2' }
+  const nextArtifacts = { dep: { production: 'production digest 2', readable: 'readable digest 2' } }
+  writeJson(buildLockPath(paths, app), { ...inputs, toolchain: nextToolchain, artifacts: nextArtifacts })
+  writeJson(meta, { toolchain: nextToolchain, componentArtifacts: nextArtifacts })
+  writeJson(resolve(paths.builds, app.key + '.json'), {
+    built: true,
+    artifacts: [fileRecord(meta)],
+    sourceAfter: sourceInventory(registry, app)
+  })
+  assert.equal(compositeFreshness(registry, paths, app).fresh, true)
+  // Frozen mode enforces the pinned frozen snapshot.
+  writeJson(frozenLockPath(app), { ...inputs, toolchain, artifacts })
+  const frozenState = compositeFreshness(registry, paths, app, { frozen: true })
+  assert.equal(frozenState.status, 'stale')
+  assert.match(frozenState.reasons[0], /components\.frozen\.lock\.json mismatch/)
+  rmSync(frozenLockPath(app))
+  // Unrelated language edits do not affect this port; component source edits invalidate the manifest.
   writeFileSync(resolve(other.dir, 'algorithm'), 'unrelated change')
   assert.equal(compositeFreshness(registry, paths, app).fresh, true)
   writeFileSync(resolve(dep.dir, 'algorithm'), 'version 2')
   const state = compositeFreshness(registry, paths, app)
   assert.equal(state.status, 'stale')
-  assert.match(state.reasons[0], /components.lock.json mismatch \(dep\)/)
+  assert.match(state.reasons[0], /components\.manifest\.json mismatch \(dep\)/)
 })
 
 await test('cells: indirect-eval import is caught at any directory depth', async () => {
@@ -800,6 +838,16 @@ await test('matrix report: missing or stale bench-case receipt marks timing inco
   fixture.writeBench('node', nodeEnv, 'case-b')
   const complete = fixture.runMatrix()
   assert.equal(complete.results.rows[0].timing.node.status, 'ok')
+
+  // Case B measured on another Node major version: case-b is stale and aggregate is 'incomplete'.
+  const prevMajor = Number(process.versions.node.split('.')[0]) - 1
+  const oldNodeEnv = { name: 'node', version: `v${prevMajor}.0.0`, label: `node v${prevMajor}.0.0` }
+  fixture.writeBench('node', oldNodeEnv, 'case-b')
+  const mixed = fixture.runMatrix()
+  assert.equal(mixed.results.rows[0].timing.node.status, 'incomplete')
+  assert.equal(mixed.results.rows[0].timing.node.cases['case-a'].status, 'ok')
+  assert.equal(mixed.results.rows[0].timing.node.cases['case-b'].status, 'stale')
+  assert.match(mixed.results.rows[0].timing.node.cases['case-b'].reason, /major version/)
 })
 
 await test('matrix report: separate A/A and port timings must come from the same invocation', async () => {

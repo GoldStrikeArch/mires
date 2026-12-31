@@ -41,22 +41,40 @@ import {
 // 5: globalThis diff, reference-phase guard, per-load request attribution, CSP.
 // 6: browser cells run in the page realm (tools/lib/page.mjs), not in Firefox's WebDriver sandbox.
 // 7: -0-preserving cell transport and pre-import builtin capture in page.mjs / browser.mjs.
+// 8: preserve sync-vs-async error channel, sparse array holes, and input key insertion order.
 // The version string is for people: receipts are bound to this code's digest (registry.mjs).
-export const CHECK_PROTOCOL = 'library-matrix-check/7'
+export const CHECK_PROTOCOL = 'library-matrix-check/8'
 
 async function evaluate(run, object, output, normalise) {
   let result
   let value
   let thenable = false
+  let syncThrew = false
   try {
     value = run(object)
-    thenable = isThenable(value)
-    if (thenable) value = await value
   } catch (error) {
-    result = { ok: false, threw: true, error: errorRecord(error) }
+    syncThrew = true
+    result = { ok: false, threw: true, errorChannel: 'sync', error: errorRecord(error) }
   }
-  if (!result && thenable !== Boolean(output.async)) {
-    result = { ok: false, contract: true, error: { name: 'ContractError', message: output.async ? 'returned a plain value for an async library' : 'returned a Promise for a synchronous library' } }
+  if (!syncThrew) {
+    thenable = isThenable(value)
+    if (thenable !== Boolean(output.async)) {
+      if (thenable) Promise.resolve(value).catch(() => {})
+      result = {
+        ok: false,
+        contract: true,
+        error: {
+          name: 'ContractError',
+          message: output.async ? 'returned a plain value for an async library' : 'returned a Promise for a synchronous library',
+        },
+      }
+    } else if (thenable) {
+      try {
+        value = await value
+      } catch (error) {
+        result = { ok: false, threw: true, errorChannel: 'async', error: errorRecord(error) }
+      }
+    }
   }
   if (!result) {
     try {
@@ -89,10 +107,17 @@ function compareStep(want, got) {
   const record = { step: want.step, referenceDigest: want.digest ?? null, portDigest: got.digest ?? null }
   if (want.threw) {
     record.referenceError = want.error
+    record.referenceErrorChannel = want.errorChannel
     if (got.threw) {
-      record.status = 'equal'
-      record.note = 'both-threw'
       record.portError = got.error
+      record.portErrorChannel = got.errorChannel
+      if (want.errorChannel !== got.errorChannel) {
+        record.status = 'different'
+        record.reason = `error channel differs (reference ${want.errorChannel === 'async' ? 'rejected asynchronously' : 'threw synchronously'}, port ${got.errorChannel === 'async' ? 'rejected asynchronously' : 'threw synchronously'})`
+      } else {
+        record.status = 'equal'
+        record.note = 'both-threw'
+      }
     } else {
       record.status = 'different'
       record.reason = got.ok ? 'the reference threw and the port returned'

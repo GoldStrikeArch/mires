@@ -19,7 +19,7 @@ One row per round when `detail` is set (`hits`, `hash`, `collisions`), then the 
 
 ## Domain
 
-Coordinates are finite doubles. Sizes and counts are non-negative int32. `maxEntries` is at least 4.
+Coordinates are finite doubles. Sizes and counts are non-negative int32. `maxEntries` is at least 4. `seed` is any 32-bit signed integer (`-2147483648..=2147483647`), converted to Mulberry32's 32-bit unsigned state with two's-complement wrapping.
 
 ## Elm · persistent data
 

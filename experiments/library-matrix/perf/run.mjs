@@ -8,13 +8,15 @@ import { revision } from '../stress/data.mjs'
 import { confirm } from './policy.mjs'
 import { hash, prepare } from './workloads.mjs'
 
-const [baseline, mode, list] = process.argv.slice(2)
+const [baseline, mode, list, ...rest] = process.argv.slice(2)
+const allowPortDiff = rest.includes('--allow-port-diff') || process.env.MIRES_PERF_ALLOW_PORT_DIFF === '1'
 const work = resolve(repositoryRoot, 'build/runtime-perf')
 const root = resolve(work, 'runs', new Date().toISOString().replaceAll(':', '-'))
 mkdirSync(root, { recursive: true })
 const revisionOf = (...args) => execFileSync('git', args, { encoding: 'utf8', cwd: repositoryRoot }).trim()
 const report = {
-  baseline, mode, head: revisionOf('rev-parse', 'HEAD'), dirty: Boolean(revisionOf('status', '--porcelain')),
+  baseline, mode, comparisonKind: allowPortDiff ? 'end-to-end-port-diff' : 'compiler-only',
+  head: revisionOf('rev-parse', 'HEAD'), dirty: Boolean(revisionOf('status', '--porcelain')),
   zed: mode === '--full' ? revision : null, node: process.version, v8: process.versions.v8,
   cpu: cpus()[0].model, started: new Date().toISOString(), status: 'incomplete', cases: [],
 }
@@ -23,7 +25,7 @@ function publish() {
   writeJson(resolve(root, 'summary.json'), report)
   const lines = [
     '## Mires runtime performance', '',
-    '**' + report.status + '** · ' + mode.slice(2) + ' · Node ' + report.node + ' · ' + report.cpu,
+    '**' + report.status + '** · ' + mode.slice(2) + ' · ' + report.comparisonKind + ' · Node ' + report.node + ' · ' + report.cpu,
     '', 'Baseline `' + baseline + '` · candidate `' + report.head + '`' + (report.dirty ? ' with local changes' : ''),
     '', 'Confirmed slowdowns require two qualifying attempts above 15%. Inconclusive means the duplicate controls could not establish a result.',
     '', 'Lower is faster. Each row shows the last attempt. The artifact contains all attempts and raw timings.',
@@ -41,8 +43,10 @@ function publish() {
 
 console.log('Performance receipts', root)
 publish()
-const { cases, compiler } = await prepare(resolve(work, baseline), list.split(','), mode === '--full')
+const { cases, compiler, sourceParity } = await prepare(resolve(work, baseline), list.split(','), mode === '--full', { allowPortDiff })
 report.compiler = compiler
+report.sourceParity = sourceParity
+report.comparisonKind = sourceParity.comparisonKind
 report.planned = cases.length
 const names = new Set()
 const fingerprints = new Map()

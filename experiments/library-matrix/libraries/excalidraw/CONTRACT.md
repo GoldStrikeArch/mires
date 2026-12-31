@@ -15,7 +15,7 @@ and `upstream-restricted.mjs`. Rebuild them with
 
 | Field | Meaning |
 | --- | --- |
-| `seed` | int32; seeds the program's generator (mulberry32) and the package's own for seeds and nonces |
+| `seed` | int32 excluding `0` and `-2147483648` (upstream `@excalidraw/element` treats `0` as falsy and falls back to `Math.random()`); seeds the program's generator (mulberry32) and the package's own for seeds and nonces |
 | `shapes` | elements in the scene before the first action |
 | `steps` | number of actions |
 | `spread` | side of the square that elements are placed in |

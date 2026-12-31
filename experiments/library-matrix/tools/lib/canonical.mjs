@@ -45,7 +45,13 @@ function strictJson(value, path, seen) {
       try {
         if (Array.isArray(value)) {
           const parts = []
-          for (let index = 0; index < value.length; index++) parts.push(strictJson(value[index], `${path}[${index}]`, seen))
+          for (let index = 0; index < value.length; index++) {
+            parts.push(
+              Object.prototype.hasOwnProperty.call(value, index)
+                ? strictJson(value[index], `${path}[${index}]`, seen)
+                : '<hole>',
+            )
+          }
           return `[${parts.join(',')}]`
         }
         const prototype = Object.getPrototypeOf(value)
@@ -158,10 +164,52 @@ export function rewriteInPlace(target, source) {
   return Object.assign(target, source)
 }
 
-// The canonical JSON of an input after a call, so a call that mutates its input is visible.
+// Exact observable JSON-like state of an input after a call: preserves own key insertion order,
+// distinguishes own undefined properties from absent ones and array holes from undefined entries.
+function orderedInputText(value, seen = new Set()) {
+  if (value === null) return 'null'
+  switch (typeof value) {
+    case 'string':
+      return JSON.stringify(value)
+    case 'boolean':
+      return value ? 'true' : 'false'
+    case 'undefined':
+      return 'undefined'
+    case 'bigint':
+      return `${value}n`
+    case 'number':
+      if (Object.is(value, -0)) return '-0'
+      return Number.isFinite(value) ? JSON.stringify(value) : String(value)
+    case 'object': {
+      if (seen.has(value)) return '"<cycle>"'
+      seen.add(value)
+      try {
+        if (Array.isArray(value)) {
+          const parts = []
+          for (let index = 0; index < value.length; index++) {
+            parts.push(
+              Object.prototype.hasOwnProperty.call(value, index)
+                ? orderedInputText(value[index], seen)
+                : '<hole>',
+            )
+          }
+          return `[${parts.join(',')}]`
+        }
+        return `{${Object.keys(value).map((key) => `${JSON.stringify(key)}:${orderedInputText(value[key], seen)}`).join(',')}}`
+      } finally {
+        seen.delete(value)
+      }
+    }
+    default:
+      return JSON.stringify(`<${typeof value}>`)
+  }
+}
+
+// The observable canonical state of an input after a call, so a call that mutates its input
+// (including key insertion order, own undefined properties, or sparse array holes) is visible.
 export function inputState(value) {
   try {
-    return inputText(value)
+    return orderedInputText(value)
   } catch (error) {
     return `unserialisable: ${error?.message ?? error}`
   }

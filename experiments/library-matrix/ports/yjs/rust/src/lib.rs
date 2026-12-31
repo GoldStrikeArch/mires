@@ -359,10 +359,11 @@ fn detail(contents: &Contents) -> JsValue {
 pub fn matrix_run(input: JsValue) -> JsValue {
     let number = |key: &str| property(input, JsValue::erase(key)).read::<f64>();
     let count = |key: &str| number(key) as u32;
+    let bits32 = |key: &str| number(key) as i64 as u32;
     let with_detail = property(input, JsValue::erase("detail")).read::<bool>();
     let mut program = Program {
-        random: Mulberry32(count("seed")),
-        content: Mulberry32(count("seed").wrapping_add(count("salt"))),
+        random: Mulberry32(bits32("seed")),
+        content: Mulberry32(bits32("seed").wrapping_add(bits32("salt"))),
         keys: count("keys"),
         log: Rc::new(RefCell::new(Vec::new())),
     };

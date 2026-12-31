@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "jsoo",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "b641ce405346f219b7744008470d338f25ff2b115e45651dc25c11932d9b7514",
+    "minisearch": "8762413a48c315b614a94b75014f5747f3c715751068aad070695fa51ce71af9",
+    "marked": "ec1033182df88aa6ea62a7158dbb0a8412d21109add36b6a33e6c04a44e35b9f",
+    "fflate": "bb1c2402ca6460e25e1cd7ee584c4ba29dec7080c7d0b1eb53846b3fefb4fce1",
+    "uplot": "6b32711462f9ff804f9e26fed24076efb496a8aacee4618891e990c4becbea4f"
+  }
+}

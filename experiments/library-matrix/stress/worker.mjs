@@ -21,33 +21,56 @@ const initial = sha256(prepared)
 
 process.on('message', round => {
   const original = synthetic && round ? JSON.stringify(load(round).input) : prepared
-  const input = retained ? { queries: JSON.parse(queries) } : JSON.parse(original)
-  let result
+  const inputs = retained
+    ? Array.from({ length: iterations }, () => ({ queries: JSON.parse(queries) }))
+    : Array.from({ length: iterations }, () => JSON.parse(original))
+  const results = new Array(iterations)
   const start = performance.now()
   if (retained) {
-    result = Array.from({ length: iterations }, () => input.queries.map(([q, options]) => index.search(q, options)))
+    for (let k = 0; k < iterations; k++) {
+      results[k] = inputs[k].queries.map(([q, options]) => index.search(q, options))
+    }
   } else if (search) {
-    for (let k = 0; k < iterations; k++) result = mod.createSession(input.options, input.documents)
+    for (let k = 0; k < iterations; k++) results[k] = mod.createSession(inputs[k].options, inputs[k].documents)
   } else {
-    for (let k = 0; k < iterations; k++) result = mod.run(input)
+    for (let k = 0; k < iterations; k++) results[k] = mod.run(inputs[k])
   }
   const elapsed = (performance.now() - start) / iterations
-  if (search && !retained) {
-    // Validate the index with actual lookups after stopping the construction timer.
-    const { documentCount, termCount } = result
-    if (documentCount !== input.documents.length || !termCount) throw Error('Incomplete index')
-    result = { documentCount, termCount, hits: result.search('editor', {}), prefixes: result.search('worksp', { prefix: true }) }
+  let output
+  let termCount
+  if (retained) {
+    if (results.some(batch => batch.some(hits => !hits.length))) throw Error('Empty search')
+    if (inputs.some(item => JSON.stringify(item.queries) !== queries)) throw Error('Input changed')
+    output = canonicalText(results, form)
+    termCount = index.termCount
+  } else if (search) {
+    // Validate every constructed index with actual lookups after stopping the construction timer.
+    const summaries = results.map((session, k) => {
+      const { documentCount, termCount: terms } = session
+      if (documentCount !== inputs[k].documents.length || !terms) throw Error('Incomplete index')
+      return {
+        documentCount,
+        termCount: terms,
+        hits: session.search('editor', {}),
+        prefixes: session.search('worksp', { prefix: true }),
+      }
+    })
+    if (inputs.some(item => JSON.stringify(item) !== original)) throw Error('Input changed')
+    output = summaries.map(item => canonicalText(item, form)).join('\n')
+    termCount = results[0].termCount
+  } else {
+    if (library === 'jmespath' && results.some(batch => batch.some(item => !Object.hasOwn(item, 'value') || item.value == null))) {
+      throw Error('Query failed')
+    }
+    if (inputs.some(item => JSON.stringify(item) !== original)) throw Error('Input changed')
+    output = results.map(item => canonicalText(item, form)).join('\n')
   }
-  if (retained && result.some(batch => batch.some(hits => !hits.length))) throw Error('Empty search')
-  if (library === 'jmespath' && result.some(item => !Object.hasOwn(item, 'value') || item.value == null)) throw Error('Query failed')
-  if (retained ? JSON.stringify(input.queries) !== queries : JSON.stringify(input) !== original) throw Error('Input changed')
-  const output = canonicalText(result, form)
   process.send({
     elapsed, iterations, inputHash: synthetic ? sha256(original) : initial, outputHash: sha256(output),
     size: Buffer.byteLength(original),
-    outputBytes: retained ? Buffer.byteLength(output) / iterations : Buffer.byteLength(output),
-    hits: retained ? result[0].map(a => a.length) : undefined,
-    terms: search ? (index ?? result).termCount : undefined,
+    outputBytes: Buffer.byteLength(output) / iterations,
+    hits: retained ? results[0].map(a => a.length) : undefined,
+    terms: search ? termCount : undefined,
     scope: first.scope, rss: process.memoryUsage.rss(),
   })
 })

@@ -166,7 +166,7 @@ let run = (input): array<array<int>> => {
       text.contents
     }
     TextPhase.run(input, key, textHash, next, int, out)
-  | _ => TextPhase.run(input, n => "k" ++ Int.toString(n + input.salt), textHash, next, int, out)
+  | _ => TextPhase.run(input, n => "k" ++ Float.toString(Int.toFloat(n) +. Int.toFloat(input.salt)), textHash, next, int, out)
   }
   runList(input, next, int, out)
   out

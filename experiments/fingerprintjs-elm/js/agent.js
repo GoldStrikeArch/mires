@@ -14,14 +14,16 @@ import { sources } from './sources/index.js'
 const version = '5.2.0'
 
 function componentItems(components) {
-  return Object.keys(components).map((key) => {
-    const component = components[key]
-    if ('error' in component) {
-      return { key, value: 'error' }
-    }
-    const json = JSON.stringify(component.value)
-    return { key, value: json === undefined ? 'undefined' : json }
-  })
+  return Object.keys(components)
+    .sort()
+    .map((key) => {
+      const component = components[key]
+      if ('error' in component) {
+        return { key, value: 'error' }
+      }
+      const json = JSON.stringify(component.value)
+      return { key, value: json === undefined ? 'undefined' : json }
+    })
 }
 
 export function componentsToDebugString(components) {

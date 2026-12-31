@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "kotlin",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "d6cd1d511bcb9342caaad945faab0675741b4da172e74708fb4f713b7fc45753",
+    "minisearch": "1ecceb6857152547ba1a9e86bbd27ee05d40188e706ab334add71bc6728e7fcc",
+    "marked": "4601e345416f8c43378a87507bb7462c75b86c73931a44a77c194ea42e3f591d",
+    "fflate": "86cb01ab52df1fa2bcf419eb22570e7c2fdf83cf04e1e1d97fb196552163eb10",
+    "uplot": "7be907ba6222a32d3272cbd588e445d44ea8b4d6db8a5f2c86e758ab63f623e1"
+  }
+}

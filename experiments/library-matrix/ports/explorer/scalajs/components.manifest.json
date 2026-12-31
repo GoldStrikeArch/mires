@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "scalajs",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "536460438b93aefb631b7a01cfef73059aff2029c718f6c717ec3f9ce31e1ff1",
+    "minisearch": "5024a82c23454e209f0f5e4d30c912c0bd3a709a036696e2838d9cad18d3806f",
+    "marked": "f8b704482eaa68e1baec75dea1eac5e5079a78ac222f58fffe651070af85ffea",
+    "fflate": "1969254503d0bb7835ac05c79069f13df4c1081321cb28ebb5994058a45b269c",
+    "uplot": "d07c40a07bd53366f0c48f1ef544ff9cd24c9de867fdefd3bafd58150deacfb6"
+  }
+}

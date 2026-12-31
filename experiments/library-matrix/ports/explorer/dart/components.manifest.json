@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "language": "dart",
+  "linker": {
+    "experiments/library-matrix/languages/composite/build.mjs": "eddeb6e1f98223746983901a2f9d175fb159e153b47fe7a2240979d7886612be",
+    "experiments/library-matrix/tools/lib/composite.mjs": "c4f8642d1656bbf6a1bce3b49d0fa7fe426868d02c21839bcb2af36055ab9393"
+  },
+  "sources": {
+    "idb": "dd60082856077816f77e60e95b2fb4db9f042a9e787d529342f7a18118d44948",
+    "minisearch": "473bbbd744ea80f3b7fc34c25879c9d96d12cd9357910bfc7ee5451649167017",
+    "marked": "e33695cf9a2017b34f08857ffb1c2f7fea55e7710a9a08ecaedd9fb4182a16cb",
+    "fflate": "cad52e14ac715b6d92e2521cb51efe7c34d21ae06cbee18699fba9ad88a17aa9",
+    "uplot": "98fadbb18d4d3f503d2b4e98d44a083b0f9e8bda524c42502a34a8e8acfa93a0"
+  }
+}

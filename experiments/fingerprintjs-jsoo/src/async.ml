@@ -44,19 +44,19 @@ let request_idle_callback_if_available (fallback_timeout : float)
   else wait (js_min fallback_timeout deadline_timeout) ()
 
 let await_if_async (action : unit -> js) (callback : bool -> js -> unit) : unit =
-  try
-    let returned = action () in
-    if is_promise returned then
-      ignore
-        (then2 returned
-           (js_fun1 (fun result ->
-                callback true result;
-                undefined))
-           (js_fun1 (fun error ->
-                callback false error;
-                undefined)))
-    else callback true returned
-  with exn -> callback false (js_error_value exn)
+  match try_js action with
+  | Error err -> callback false err
+  | Ok returned ->
+      if is_promise returned then
+        ignore
+          (then2 returned
+             (js_fun1 (fun result ->
+                  callback true result;
+                  undefined))
+             (js_fun1 (fun error ->
+                  callback false error;
+                  undefined)))
+      else callback true returned
 
 let loop_release_interval = 16.
 
