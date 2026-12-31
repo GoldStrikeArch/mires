@@ -42,6 +42,7 @@ export const KNOWN_PASSES = [
   'loop_opt',
   'bstr_opt',
   'fast_dev',
+  'emi',
 ];
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));

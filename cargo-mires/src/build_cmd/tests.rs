@@ -766,6 +766,7 @@ fn link_fp_invalidates_on_link_env_overrides_without_changing_build_fp() {
         "MIRES_NATIVE_STRING",
         "MIRES_UNBOXED_BOX",
         "MIRES_BISECT",
+        "MIRES_EMI_SEED",
         "MIRES_DISABLE_RC_CELL",
         "MIRES_DYNAMIC_WITNESS",
         "MIRES_FAT_STR_REGION",

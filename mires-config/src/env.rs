@@ -78,6 +78,8 @@ pub enum EnvKnob {
     // --- Codegen / verification: disk-cache-bypassing ---
     /// `MIRES_BISECT`: per-function pass bisection filter and trace (`opt/bisect.rs`).
     Bisect,
+    /// `MIRES_EMI_SEED`: deterministic IR-level EMI mutation seed and options (`opt/emi.rs`).
+    EmiSeed,
     /// `MIRES_DYNAMIC_WITNESS`: emit dynamic runtime shadow witness checks (`opt/dynamic_witness.rs`).
     DynamicWitness,
     /// `MIRES_WITNESS_STRICT`: fail link on any witness failure (`opt/witness.rs`, overridable per link via `StrictZeroFailuresGuard`).
@@ -163,6 +165,7 @@ impl EnvKnob {
         Self::WitnessCheck,
         // Codegen / verification: disk-cache-bypassing
         Self::Bisect,
+        Self::EmiSeed,
         Self::DynamicWitness,
         Self::WitnessStrict,
         Self::AssertZeroWitnessFailures,
@@ -215,6 +218,7 @@ impl EnvKnob {
             Self::UnboxedBox => "MIRES_UNBOXED_BOX",
             Self::DisableRcCell => "MIRES_DISABLE_RC_CELL",
             Self::Bisect => "MIRES_BISECT",
+            Self::EmiSeed => "MIRES_EMI_SEED",
             Self::DynamicWitness => "MIRES_DYNAMIC_WITNESS",
             Self::WitnessCheck => "MIRES_WITNESS_CHECK",
             Self::WitnessStrict => "MIRES_WITNESS_STRICT",
@@ -296,6 +300,7 @@ impl EnvKnob {
             | Self::DisablePasses
             | Self::DisableRcCell
             | Self::Bisect
+            | Self::EmiSeed
             | Self::DynamicWitness
             | Self::WitnessCheck
             | Self::WitnessFault
@@ -332,6 +337,7 @@ impl EnvKnob {
             | Self::WitnessCheck => EnvEffect::Codegen(CacheRule::InKey),
 
             Self::Bisect
+            | Self::EmiSeed
             | Self::DynamicWitness
             | Self::WitnessStrict
             | Self::AssertZeroWitnessFailures
@@ -399,6 +405,7 @@ impl EnvKnob {
     pub const fn writes_unbuffered_stderr(self) -> bool {
         match self {
             Self::Bisect
+            | Self::EmiSeed
             | Self::SummaryReport
             | Self::OptDebugFunc
             | Self::ODebugFunc
@@ -539,6 +546,7 @@ mod tests {
             EnvKnob::UnboxedBox,
             EnvKnob::DisableRcCell,
             EnvKnob::Bisect,
+            EnvKnob::EmiSeed,
             EnvKnob::DynamicWitness,
             EnvKnob::WitnessCheck,
             EnvKnob::WitnessStrict,
@@ -599,6 +607,7 @@ mod tests {
         // `DynamicWitness` still force full bypass.
         for knob in [
             EnvKnob::Bisect,
+            EnvKnob::EmiSeed,
             EnvKnob::DynamicWitness,
             EnvKnob::WitnessStrict,
             EnvKnob::AssertZeroWitnessFailures,
@@ -613,6 +622,8 @@ mod tests {
         }
         assert_eq!(EnvKnob::Bisect.scope(), EnvScope::ProcessSticky);
         assert!(EnvKnob::Bisect.writes_unbuffered_stderr());
+        assert_eq!(EnvKnob::EmiSeed.scope(), EnvScope::ProcessSticky);
+        assert!(EnvKnob::EmiSeed.writes_unbuffered_stderr());
         for knob in [
             EnvKnob::FastDev,
             EnvKnob::NativeVec,

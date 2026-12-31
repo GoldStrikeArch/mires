@@ -325,7 +325,8 @@ fn try_fast_dev_miss_batch(
     let allow_fast_dev = opts.use_fast_dev()
         && crate::env::read_bool_knob(crate::env::EnvKnob::FastDev) != Some(false)
         && !opts.needs_lane_telemetry()
-        && !crate::opt::witness::enabled();
+        && !crate::opt::witness::enabled()
+        && !crate::opt::emi::enabled();
     if !allow_fast_dev || miss_offered.is_empty() {
         return (Vec::new(), miss_offered.to_vec());
     }

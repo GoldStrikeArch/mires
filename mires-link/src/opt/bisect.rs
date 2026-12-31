@@ -205,7 +205,7 @@ impl BisectSpec {
         parsed_any.then_some(spec)
     }
 
-    fn rule_for(&self, pass: &str) -> Option<&BisectPattern> {
+    fn explicit_rule_for(&self, pass: &str) -> Option<&BisectPattern> {
         if let Some(rule) = self.per_pass.get(pass) {
             return Some(rule);
         }
@@ -215,14 +215,29 @@ impl BisectSpec {
                 return Some(rule);
             }
         }
-        self.default_rule.as_ref()
+        None
     }
 
-    /// Evaluates `(enabled, matched_rule)` for `(pass, fn_name)` without side effects.
+    fn rule_for(&self, pass: &str) -> Option<&BisectPattern> {
+        self.explicit_rule_for(pass).or(self.default_rule.as_ref())
+    }
+
+    /// Evaluates `(enabled, matched_rule, hash)` for `(pass, fn_name)` without side effects.
     #[must_use]
     pub(crate) fn evaluate(&self, pass: &str, fn_name: &str) -> (bool, bool, u64) {
         let hash = fn_hash(fn_name);
         match self.rule_for(pass) {
+            Some(rule) => (rule.evaluate(hash, fn_name), true, hash),
+            None => (true, false, hash),
+        }
+    }
+
+    /// Evaluates `(enabled, matched_explicit_rule, hash)` checking ONLY explicit pass rules
+    /// (`per_pass`), ignoring `default_rule` (`all:` / bare patterns).
+    #[must_use]
+    pub(crate) fn evaluate_explicit(&self, pass: &str, fn_name: &str) -> (bool, bool, u64) {
+        let hash = fn_hash(fn_name);
+        match self.explicit_rule_for(pass) {
             Some(rule) => (rule.evaluate(hash, fn_name), true, hash),
             None => (true, false, hash),
         }
@@ -233,6 +248,13 @@ impl BisectSpec {
     #[must_use]
     pub(crate) fn is_enabled(&self, pass: &str, fn_name: &str) -> bool {
         self.evaluate(pass, fn_name).0
+    }
+
+    /// Returns whether this spec explicitly enables `pass` for `fn_name`, ignoring `all:`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_enabled_explicit(&self, pass: &str, fn_name: &str) -> bool {
+        self.evaluate_explicit(pass, fn_name).0
     }
 }
 
@@ -285,6 +307,25 @@ pub(crate) fn enabled(pass: &'static str, fn_name: &str) -> bool {
     };
     let (allow, matched_rule, hash) = spec.evaluate(pass, fn_name);
     if spec.verbose && (matched_rule || (spec.per_pass.is_empty() && spec.default_rule.is_none())) {
+        log_decision_once(pass, fn_name, allow, hash);
+    }
+    allow
+}
+
+/// Returns whether opt-in pass `pass` (such as `"emi"`) should run on `fn_name`, consulting ONLY
+/// explicit `pass:<rule>` directives in `MIRES_BISECT` and ignoring `all:` / bare fallback rules.
+///
+/// Keeping `all:none` orthogonal lets `MIRES_EMI_SEED=<seed> MIRES_BISECT=all:none` keep EMI
+/// mutations enabled while disabling all optimizers, while `MIRES_BISECT=emi:<bits>` (or
+/// `v:emi:<bits>`) bisects the exact mutated function directly.
+#[inline]
+#[must_use]
+pub(crate) fn enabled_explicit(pass: &'static str, fn_name: &str) -> bool {
+    let Some(spec) = spec_from_env() else {
+        return true;
+    };
+    let (allow, matched_rule, hash) = spec.evaluate_explicit(pass, fn_name);
+    if spec.verbose && matched_rule {
         log_decision_once(pass, fn_name, allow, hash);
     }
     allow
@@ -415,5 +456,31 @@ mod tests {
         let exact64 = BitPattern::parse(&"1".repeat(64)).expect("64 bits ok");
         assert!(exact64.matches(u64::MAX));
         assert!(!exact64.matches(u64::MAX - 1));
+    }
+
+    #[test]
+    fn explicit_evaluation_ignores_all_default_rule_and_honors_explicit_emi_rules() {
+        let all_none = BisectSpec::parse("all:none").expect("parse all:none");
+        assert!(!all_none.is_enabled("gvn", "crate$foo"));
+        assert!(all_none.is_enabled_explicit("emi", "crate$foo"));
+        assert!(!all_none.evaluate_explicit("emi", "crate$foo").1);
+
+        let emi_none = BisectSpec::parse("all:none,emi:none").expect("parse emi:none");
+        assert!(!emi_none.is_enabled_explicit("emi", "crate$foo"));
+        assert!(emi_none.evaluate_explicit("emi", "crate$foo").1);
+
+        let emi_sub = BisectSpec::parse("all:none,v:emi:=target").expect("parse emi:=target");
+        assert!(emi_sub.is_enabled_explicit("emi", "pkg$target$h1"));
+        assert!(!emi_sub.is_enabled_explicit("emi", "pkg$other$h2"));
+
+        let emi0 = BisectSpec::parse("emi:0").expect("parse emi:0");
+        let emi1 = BisectSpec::parse("emi:1").expect("parse emi:1");
+        for i in 0..64 {
+            let name = format!("fn_{i}");
+            assert_ne!(
+                emi0.is_enabled_explicit("emi", &name),
+                emi1.is_enabled_explicit("emi", &name)
+            );
+        }
     }
 }

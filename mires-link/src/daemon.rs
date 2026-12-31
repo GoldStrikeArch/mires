@@ -1646,6 +1646,7 @@ pub(crate) fn ram_ir_cache_enabled(opts: &Opts) -> bool {
         && !crate::opt::dynamic_witness::enabled()
         && crate::opt::witness::env_witness_fault().is_none()
         && !crate::env::knob_enabled(EnvKnob::Bisect)
+        && !crate::env::knob_enabled(EnvKnob::EmiSeed)
         && !crate::env::knob_enabled(EnvKnob::JirAbiFault)
         && !crate::env::knob_enabled(EnvKnob::JirSelfcheck)
         && !crate::env::knob_enabled(EnvKnob::OptDebugFunc)
@@ -6200,6 +6201,7 @@ mod tests {
         }
         for knob in [
             EnvKnob::Bisect,
+            EnvKnob::EmiSeed,
             EnvKnob::DisableRcCell,
             EnvKnob::DynamicWitness,
             EnvKnob::FlatI64ArrayDebug,
@@ -6212,6 +6214,7 @@ mod tests {
         let processor = DaemonProcessor::new(Arc::new(LinkCaches::new()));
         for knob in [
             EnvKnob::Bisect,
+            EnvKnob::EmiSeed,
             EnvKnob::DisableRcCell,
             EnvKnob::DynamicWitness,
             EnvKnob::FlatI64ArrayDebug,

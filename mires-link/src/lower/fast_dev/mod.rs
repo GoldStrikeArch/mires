@@ -208,6 +208,7 @@ mod screened {
             if input.opts.is_optimized()
                 || !input.opts.fast_dev()
                 || crate::env::read_bool_knob(crate::env::EnvKnob::FastDev) == Some(false)
+                || crate::opt::emi::enabled()
                 || !crate::opt::bisect::enabled("fast_dev", input.name.as_str())
                 || input.str_repr.is_host_utf16()
             {

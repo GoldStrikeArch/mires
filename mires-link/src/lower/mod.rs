@@ -557,13 +557,19 @@ pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Declin
     };
     let fold_runtime_checks =
         crate::opt::pass_config::PassConfig::from_opts(input.opts).fold_runtime_checks();
-    ssa::build_with(
+    let func = ssa::build_with(
         body,
         input.origins,
         input.table,
         input.interns,
         fold_runtime_checks,
-    )
+    )?;
+    Ok(crate::opt::emi::maybe_mutate(
+        func,
+        input.name.as_str(),
+        input.table,
+        input.interns,
+    ))
 }
 
 /// Lowers a verified post-ABI function ([`VerifiedFunc<AbiRewritten>`]) for final module emission.
