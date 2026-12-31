@@ -207,6 +207,11 @@ impl<'a> JsCx<'a> {
             if fields.is_empty() || fields.len() > 12 {
                 return Err(Box::new((base, key, value)));
             }
+            if fields.iter().any(|f| {
+                table.is_indirect(f.ty) && self.heap().ty_needs_field_box_tracking(table, f.ty)
+            }) {
+                return Err(Box::new((base, key, value)));
+            }
             let Some(keys) = self.collect_struct_prop_keys(peeled, fields.as_slice()) else {
                 return Err(Box::new((base, key, value)));
             };
@@ -357,6 +362,12 @@ impl<'a> JsCx<'a> {
                 self.try_inline_overwrite_enum(peeled, desc, variants.as_slice(), target, value)
             }
             TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 8 => {
+                if elems.iter().any(|&elem| {
+                    self.table.is_indirect(elem)
+                        && self.heap().ty_needs_field_box_tracking(self.table, elem)
+                }) {
+                    return Err((target, value));
+                }
                 let mut stmts = Vec::new();
                 let len = elems.len();
                 if let Expr::Array(ref items) = value {
@@ -460,6 +471,12 @@ impl<'a> JsCx<'a> {
         if !candidate_safe || fields.is_empty() || fields.len() > 12 {
             return Err((target, value));
         }
+        if fields.iter().any(|f| {
+            self.table.is_indirect(f.ty)
+                && self.heap().ty_needs_field_box_tracking(self.table, f.ty)
+        }) {
+            return Err((target, value));
+        }
         let Some(keys) = self.collect_struct_prop_keys(peeled, fields) else {
             return Err((target, value));
         };
@@ -476,6 +493,13 @@ impl<'a> JsCx<'a> {
         value: Expr,
     ) -> Result<Vec<Stmt>, (Expr, Expr)> {
         let table = self.table;
+        if variants.iter().any(|v| {
+            v.fields.iter().any(|f| {
+                table.is_indirect(f.ty) && self.heap().ty_needs_field_box_tracking(table, f.ty)
+            })
+        }) {
+            return Err((target, value));
+        }
         let mut stmts = Vec::new();
         let (keys, is_uniform_int_tag) = match value::int_tag_shape(table, self.interns, peeled) {
             Some(value::IntTagShape::Uniform(payload_keys)) => {
@@ -1445,7 +1469,11 @@ mod tests {
             js: mut_js,
         });
 
-        let lower_fn = |name: &str, hash: u64, func: mires_jir_ssa::repr::Func| -> String {
+        let lower_fn_with_heap = |name: &str,
+                                  hash: u64,
+                                  func: mires_jir_ssa::repr::Func,
+                                  heap: &crate::analysis::heap::HeapPlan|
+         -> String {
             let item_id = func.item;
             let sig = func.sig.clone();
             let js_name = JsName::new(name.to_owned());
@@ -1459,7 +1487,6 @@ mod tests {
             });
             let origins = OriginTable::empty(StrId(0));
             let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
-            let heap = crate::analysis::heap::HeapPlan::default();
             let items = crate::lower::js::host::ItemIndex::default();
             let vtables = crate::lower::js::unsize::VtableIndex::default();
             let plans = crate::lower::WholeProgramPlans {
@@ -1467,7 +1494,7 @@ mod tests {
                 drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
                 byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
-                heap: &heap,
+                heap,
                 track_panic_unwind: false,
                 ..crate::lower::WholeProgramPlans::default()
             };
@@ -1492,6 +1519,10 @@ mod tests {
             let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
             let _ = hash;
             jsast::stmt_to_string(&lowered.decl)
+        };
+        let untracked_heap = crate::analysis::heap::HeapPlan::default().with_no_boxes();
+        let lower_fn = |name: &str, hash: u64, func: mires_jir_ssa::repr::Func| -> String {
+            lower_fn_with_heap(name, hash, func, &untracked_heap)
         };
 
         // 1. Dynamic overwrite: `fn set_dyn(dst: &mut MapNode, val: MapNode)`
@@ -1521,7 +1552,18 @@ mod tests {
             O,
         );
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-        let dyn_js = lower_fn("set_dyn", 851, b.finish());
+        let dyn_func = b.finish();
+        let dyn_js = lower_fn("set_dyn", 851, dyn_func.clone());
+        let tracked_dyn_js = lower_fn_with_heap(
+            "set_dyn_tracked",
+            851,
+            dyn_func,
+            &crate::analysis::heap::HeapPlan::default(),
+        );
+        assert!(
+            tracked_dyn_js.contains("__rt.overwrite"),
+            "box-tracked compact enum overwrite must fail closed to __rt.overwrite:\n{tracked_dyn_js}"
+        );
 
         // 2. Literal Value overwrite: `fn set_val(dst: &mut MapNode, h: u32, e: [u32; 2])`
         let lit_val_item = ItemId {

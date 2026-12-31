@@ -3,7 +3,6 @@ import { relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { repositoryRoot, sha256 } from '../tools/lib/registry.mjs'
 import { tasks } from '../stress/data.mjs'
-import { bundle } from '../stress/build.mjs'
 import { kernelInputs, kernelSource } from '../../fingerprintjs-compare/tools/kernel-inputs.mjs'
 import { standard, large } from './measure.mjs'
 
@@ -144,6 +143,8 @@ async function checkout(root) {
 export async function prepare(base, ids, full, options = {}) {
   const allowPortDiff = options.allowPortDiff ?? process.env.MIRES_PERF_ALLOW_PORT_DIFF === '1'
   const sourceParity = verifyPortSources(base, repositoryRoot, ids, { full, allowPortDiff })
+  // Load bundler dependencies lazily so preflight checks and unit tests work before `npm ci`.
+  const { bundle } = await import('../stress/build.mjs')
   const current = await checkout(repositoryRoot)
   const baseline = await checkout(base)
   if (full) {

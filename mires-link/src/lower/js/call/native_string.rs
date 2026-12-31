@@ -507,8 +507,13 @@ impl JsCx<'_> {
                 let [s_v, rhs_v] = args else {
                     return Ok(None);
                 };
-                let s = self.expr_of(*s_v)?;
-                let rhs = self.expr_of(*rhs_v)?;
+                let mut setup = Vec::new();
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(&mut setup, s_expr).into_expr();
+                let rhs_expr = self.expr_of(*rhs_v)?;
+                // Evaluate `rhs` before `s.s += rhs` so JS does not snapshot `s.s` prior to an
+                // effectful RHS mutating `s` (ECMA-262 §13.15.2).
+                let rhs = self.bind_atom(&mut setup, rhs_expr).into_expr();
                 let stmt = if self.heap().string_capacity_observed() {
                     jsast::expr_stmt(shim_call(ShimHelper::NstrPush, vec![s, rhs]))
                 } else {
@@ -518,7 +523,8 @@ impl JsCx<'_> {
                         rhs,
                     ))
                 };
-                Ok(Some(Lowered::Done(vec![stmt])))
+                setup.push(stmt);
+                Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::NativeStrPush => {
                 let [s_v, ch_v] = args else {

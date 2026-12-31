@@ -5151,9 +5151,10 @@ where
     /// (`SharedSafe` for `BoxRef`, `MutSafe` for `BoxMut`).
     ///
     /// Running inside Phase O2 (`allow_std_post_repr == true`) preserves original `HostBox`
-    /// boundaries for all pre-repr analyses (`react_memo`, `unbox_scalar`, `rc_cell`, `heap`)
-    /// while eliminating nested closure trampolines and temporary array allocations (such as
-    /// multi-hop `useSyncExternalStore` snapshot checks).
+    /// boundaries for pre-repr analyses (`rc_cell`, `heap`), while post-Phase-O `unbox_scalar`
+    /// disqualifies any `HostBox<T>` reaching the emitted `__rt.box_val` / `__rt.box_mut`
+    /// borrow-error sites. This eliminates nested closure trampolines and temporary array
+    /// allocations (such as multi-hop `useSyncExternalStore` snapshot checks).
     fn try_inline_host_box_borrow_closures(
         &mut self,
         state: &mut CallerState<'_, 'm>,

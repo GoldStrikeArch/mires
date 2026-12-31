@@ -462,6 +462,7 @@ fn post_dce_strips_dead_panic_info_location_and_loc_params_and_preserves_when_re
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &|_| false,
+                pinned_loc_items: None,
             },
         );
         (out, funcs, panic_fmt_item, n_pf, n_pf_h2b, n_c)
@@ -791,6 +792,7 @@ fn post_dce_simplifies_two_way_searcher_new_only_when_algo_fields_unread() {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &|_| false,
+                pinned_loc_items: None,
             },
         );
         funcs
@@ -1053,6 +1055,7 @@ fn post_dce_propagates_uniform_const_scalar_params_only_when_all_callers_agree()
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &|_| false,
+                pinned_loc_items: None,
             },
         );
         funcs
@@ -1458,6 +1461,7 @@ fn run_transparent_scalar_param_case(
             str_region: &str_region,
             opts: &opts,
             can_use_native_string: &|_| false,
+            pinned_loc_items: None,
         },
     );
     funcs
@@ -2038,5 +2042,245 @@ fn const_params_ignores_host_marker_dummy_stub_caller() {
         cb_after.blocks[mires_jir_ssa::repr::RBlockId(0)].term,
         RTerm::Return(Some(p0)),
         "host marker dummy stub passing constant `true` must never constant-fold callback param `ok`"
+    );
+}
+
+#[test]
+fn pinned_loc_items_prevent_stripping_caller_location_in_post_dce() {
+    use crate::item::{ItemKind, LinkJir};
+    use crate::lower::js::host::{ItemEntry, ItemIndex};
+    use crate::opts::Opts;
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RCallee, RTerm};
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody, ItemId,
+        Signature,
+    };
+    use mires_object::jir::types::{
+        IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+    };
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    const O: OriginId = OriginId(0);
+    let mut interns = Interns::new();
+    let unit = TypeId(1);
+    let loc_ty = TypeId(77);
+    let nz1 = NonZeroU64::new(1).unwrap();
+    let nz4 = NonZeroU64::new(4).unwrap();
+    interns.types.insert(TypeDescriptor {
+        id: unit,
+        name: None,
+        kind: TypeKind::Tuple(vec![]),
+        layout: LayoutFacts::sized(0, nz1),
+        js: JsFacts::plain(unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: loc_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(loc_ty),
+    });
+    let callee_sym = interns.intern_str("pinned_callee");
+    let caller_sym = interns.intern_str("pinned_caller");
+    let shared_interns = Arc::new(interns);
+    let mk_id = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 7,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+    let callee_id = mk_id(710);
+    let caller_id = mk_id(711);
+
+    // Callee has an unused trailing `$loc` param that `post_dce` would strip if unpinned.
+    let callee_vf = {
+        let mut b = FuncBuilder::new(
+            callee_id,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    caller_location: true,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![loc_ty],
+                result: unit,
+            },
+        );
+        let _loc = b.param(loc_ty, O);
+        let u = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), unit, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(u)));
+        b.finish()
+            .into_verified::<PreAbi>(&shared_interns.types)
+            .unwrap()
+            .into_abi_rewritten_unchanged()
+    };
+    let caller_vf = {
+        let mut b = FuncBuilder::new(
+            caller_id,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 0,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![],
+                result: unit,
+            },
+        );
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_id,
+                    link_name: callee_sym,
+                },
+                args: vec![],
+                track_caller: CallerLocation::Site(mires_object::jir::origin::SourceFactId(0)),
+                semantic: CallSemantic::Ordinary,
+            },
+            unit,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+            .into_verified::<PreAbi>(&shared_interns.types)
+            .unwrap()
+            .into_abi_rewritten_unchanged()
+    };
+
+    let n_callee = JsName::new("pinned_callee".to_owned());
+    let n_caller = JsName::new("pinned_caller".to_owned());
+    let mk_item = |name: &str, id: ItemId, sym, exported: bool| {
+        let mut it = make_generated_link_item(
+            JsName::new(name.to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            name,
+        );
+        it.crate_name = "app".to_owned();
+        if exported {
+            it.linkage = crate::item::Linkage::rooted(JsName::new(name.to_owned()));
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: unit,
+            },
+            locals: Default::default(),
+            blocks: Default::default(),
+        });
+        it.jir = LinkJir::from_decoded(
+            ItemSummary::synthetic_available(JsName::from(name), Some(id)),
+            body,
+            OriginTable::empty(sym),
+            Arc::clone(&shared_interns),
+        );
+        it
+    };
+    let table = BTreeMap::from([
+        (
+            n_callee.clone(),
+            mk_item("pinned_callee", callee_id, callee_sym, false),
+        ),
+        (
+            n_caller.clone(),
+            mk_item("pinned_caller", caller_id, caller_sym, true),
+        ),
+    ]);
+    let live = BTreeSet::from([n_callee.clone(), n_caller.clone()]);
+    let items: ItemIndex = BTreeMap::from([
+        (
+            callee_id,
+            ItemEntry {
+                name: "pinned_callee".to_owned(),
+                params: Some(1),
+                result: Some(unit),
+                arguments: vec![loc_ty],
+                caller_location: true,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        ),
+        (
+            caller_id,
+            ItemEntry {
+                name: "pinned_caller".to_owned(),
+                params: Some(0),
+                result: Some(unit),
+                arguments: vec![],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        ),
+    ]);
+    let repr = ReprOutcome::default();
+    let str_region = InstalledStrRegion::UniformBytes;
+    let opts = Opts::default().with_optimized();
+    let pinned = BTreeSet::from([callee_id]);
+
+    let mut funcs_pinned = BTreeMap::from([
+        (n_callee.clone(), Ok(callee_vf.clone())),
+        (n_caller.clone(), Ok(caller_vf.clone())),
+    ]);
+    let out_pinned = optimize_whole_program_post_dce(
+        &mut funcs_pinned,
+        PostDceInput {
+            table: &table,
+            live: &live,
+            items: &items,
+            repr: &repr,
+            str_region: &str_region,
+            opts: &opts,
+            can_use_native_string: &|_| false,
+            pinned_loc_items: Some(&pinned),
+        },
+    );
+    assert!(
+        !out_pinned.stripped_loc_items.contains(&callee_id),
+        "pinned_loc_items must keep callee_id caller_location intact"
+    );
+    assert!(
+        funcs_pinned[&n_callee]
+            .as_ref()
+            .unwrap()
+            .sig
+            .abi
+            .caller_location,
+        "pinned callee must retain caller_location param"
+    );
+
+    let mut funcs_unpinned = BTreeMap::from([(n_callee, Ok(callee_vf)), (n_caller, Ok(caller_vf))]);
+    let out_unpinned = optimize_whole_program_post_dce(
+        &mut funcs_unpinned,
+        PostDceInput {
+            table: &table,
+            live: &live,
+            items: &items,
+            repr: &repr,
+            str_region: &str_region,
+            opts: &opts,
+            can_use_native_string: &|_| false,
+            pinned_loc_items: None,
+        },
+    );
+    assert!(
+        out_unpinned.stripped_loc_items.contains(&callee_id),
+        "unpinned unused caller_location callee should still be stripped"
     );
 }

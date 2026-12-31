@@ -5,7 +5,7 @@
 //! borrow through it directly. The original view remains whenever any other use needs it, so this
 //! pass changes no storage or aliasing behavior.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
@@ -60,6 +60,96 @@ pub(crate) struct SliceViewPropagation<'a> {
     pub interns: Option<&'a Interns>,
 }
 
+/// Computes the set of `OpKind::Aggregate`-defined values in `func` that are provably never
+/// mutated in place. A value is excluded if it (or any `Copy`/`Move` alias of it) is touched by
+/// `SetField`, mutable `BorrowView`, `RawView`, `StoreThrough`, `CellStore`, an immutable
+/// `BorrowView` of a non-`Freeze` type, a call/intrinsic/host/cast/aggregate/terminator use, etc.
+fn compute_immutable_aggregates(func: &Func, table: &TypeTable, du: &DefUse) -> BTreeSet<ValueId> {
+    let n = func.values.len();
+    // Map each value -> list of values it is copied/moved into, plus a `mutated_or_escaped` flag.
+    let mut mutated_or_escaped = vec![false; n];
+    let mut copy_edges: Vec<(ValueId, ValueId)> = Vec::new();
+    let mark_bad = |v: ValueId, bad: &mut [bool]| {
+        if let Some(slot) = bad.get_mut(v.0 as usize) {
+            *slot = true;
+        }
+    };
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field { .. } => {
+                    // Pure read of a field does not mutate `base`.
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    if let Some(res) = op.result {
+                        copy_edges.push((*src, res));
+                    } else {
+                        mark_bad(*src, &mut mutated_or_escaped);
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(base),
+                    path,
+                    mutable: false,
+                } => {
+                    if !table.is_freeze(func.values[*base].ty) {
+                        mark_bad(*base, &mut mutated_or_escaped);
+                    }
+                    for proj in path {
+                        if let Proj::Index(idx) = *proj {
+                            mark_bad(idx, &mut mutated_or_escaped);
+                        }
+                    }
+                }
+                OpKind::Drop { .. } => {
+                    // Dropping a value happens after its last read; wait: only non-unsafe-cell
+                    // drops or non-mutating drops — conservative: drop cannot affect earlier reads
+                    // unless a custom Drop mutates through an alias (impossible without escape).
+                }
+                _ => {
+                    op.kind
+                        .for_each_use(|u| mark_bad(u, &mut mutated_or_escaped));
+                }
+            }
+        }
+        block
+            .term
+            .for_each_use(|u| mark_bad(u, &mut mutated_or_escaped));
+    }
+    // Propagate `mutated_or_escaped` backward across `Copy`/`Move` edges: if a copy/move alias
+    // is mutated or escapes, its source aggregate can also be mutated in place in JS.
+    loop {
+        let mut changed = false;
+        for &(src, dst) in &copy_edges {
+            if mutated_or_escaped
+                .get(dst.0 as usize)
+                .copied()
+                .unwrap_or(true)
+                && !mutated_or_escaped
+                    .get(src.0 as usize)
+                    .copied()
+                    .unwrap_or(true)
+            {
+                mutated_or_escaped[src.0 as usize] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (idx, &bad) in mutated_or_escaped.iter().enumerate() {
+        if !bad {
+            let v = ValueId(idx as u32);
+            if matches!(du.def_kind(func, v), Some(OpKind::Aggregate { .. })) {
+                out.insert(v);
+            }
+        }
+    }
+    out
+}
+
 /// Runs a 4-round RPO monotone fixpoint propagating slice-view metadata across `SliceView`
 /// constructors, `Copy`/`Move` aliases, immutable `[Proj::Deref]` slice reborrows, optional
 /// `Field(Aggregate)` projections, and agreeing block parameters.
@@ -71,6 +161,9 @@ pub(crate) fn propagate_slice_views<T: Copy + Eq>(
     mut on_slice_view: impl FnMut(ValueId, ValueId, ValueId, &BTreeMap<ValueId, T>) -> Option<T>,
 ) -> BTreeMap<ValueId, T> {
     let incoming: IndexVec<RBlockId, _> = cfg.reachable_incoming_args(func).into();
+    let immutable_aggs = opts
+        .def_use
+        .map(|du| compute_immutable_aggregates(func, table, du));
     let mut views: BTreeMap<ValueId, T> = BTreeMap::new();
     for _ in 0..4 {
         let before = views.len();
@@ -155,15 +248,23 @@ pub(crate) fn propagate_slice_views<T: Copy + Eq>(
                             base,
                             variant,
                             field,
-                        } => opts.def_use.and_then(|du| match du.def_kind(func, *base) {
-                            Some(OpKind::Aggregate {
-                                variant: agg_v,
-                                fields,
-                                ..
-                            }) if variant.unwrap_or(0) == *agg_v => fields
-                                .get(*field as usize)
-                                .and_then(|fv| views.get(fv).copied()),
-                            _ => None,
+                        } => opts.def_use.and_then(|du| {
+                            if !immutable_aggs
+                                .as_ref()
+                                .is_some_and(|set| set.contains(base))
+                            {
+                                return None;
+                            }
+                            match du.def_kind(func, *base) {
+                                Some(OpKind::Aggregate {
+                                    variant: agg_v,
+                                    fields,
+                                    ..
+                                }) if variant.unwrap_or(0) == *agg_v => fields
+                                    .get(*field as usize)
+                                    .and_then(|fv| views.get(fv).copied()),
+                                _ => None,
+                            }
                         }),
                         _ => None,
                     }

@@ -98,7 +98,7 @@ fn esm_module_mode_applies_lexical_transform_and_elisions() {
     );
     assert!(
         out.contains(
-            "function $rt_tail_slice(record, key, len, bo) { if (record === null || typeof record !== \"object\") return $rt_slice_from_parts(record, len); const tail = record[key]; if (tail === undefined && len === 0) return { $b: $rt__field_view(record, key, bo, true), $o: 0, $l: 0 }; return { $b: tail, $o: 0, $l: len }; }"
+            "function $rt_tail_slice(record, key, len, bo) { if (record === null || typeof record !== \"object\") return $rt_slice_from_parts(record, len); if (record.$b !== undefined && record.$o !== undefined && record.$s !== undefined) return $rt_slice_from_parts(bo !== undefined && bo > 0 ? { $b: record.$b, $o: record.$o + bo, $s: record.$s } : record, len); const tail = record[key]; if (tail === undefined && len === 0) return { $b: $rt__field_view(record, key, bo, true), $o: 0, $l: 0 }; return { $b: tail, $o: 0, $l: len }; }"
         ),
         "{out}"
     );

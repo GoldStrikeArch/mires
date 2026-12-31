@@ -638,6 +638,9 @@ impl HeapPlanFlags {
     /// Universal GC-native `Rc<T, Global>` / `Arc<T, Global>` / `Weak<T, Global>` lowering active
     /// (subject to per-type disqualification).
     pub(in crate::analysis::heap) const NATIVE_RC: u8 = 1 << 6;
+    /// Whether any reachable function constructs an escaping raw pointer to a struct/tuple field
+    /// slot (so raw-pointer entry parameters may carry string `$o` or `$f`/`$bo` metadata).
+    pub(in crate::analysis::heap) const ESCAPING_FIELD_SLOT_PTRS: u8 = 1 << 7;
     /// Bitmask of every defined flag bit (used to fail closed on corrupt cache payloads).
     pub(crate) const KNOWN_MASK: u8 = Self::NATIVE_STRING
         | Self::STRING_CAPACITY_OBSERVED
@@ -645,7 +648,8 @@ impl HeapPlanFlags {
         | Self::UTF16_STR
         | Self::RC_RETYPE_REACHABLE
         | Self::FAT_STR
-        | Self::NATIVE_RC;
+        | Self::NATIVE_RC
+        | Self::ESCAPING_FIELD_SLOT_PTRS;
 
     #[inline]
     pub(in crate::analysis::heap) const fn empty() -> Self {
@@ -663,6 +667,10 @@ impl HeapPlanFlags {
     }
 
     #[inline]
+    #[expect(
+        clippy::bad_bit_mask,
+        reason = "all 8 HeapPlanFlags bits are currently assigned; retains checked validation if widened"
+    )]
     pub(crate) const fn from_checked_bits(bits: u8) -> Option<Self> {
         if (bits & !Self::KNOWN_MASK) == 0 {
             Some(Self(bits))
@@ -988,6 +996,7 @@ impl HeapFacadeKey<'_> {
             u8::from(boxed_non_adt_keys.is_all()),
             u8::from(observed_zst_fields.is_all()),
             u8::from(flags.has(HeapPlanFlags::FAT_STR)),
+            u8::from(flags.has(HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS)),
         ]);
     }
 }
@@ -1758,10 +1767,20 @@ impl HeapPlan {
         self.flags.has(HeapPlanFlags::FAT_STR)
     }
 
+    /// Whether any reachable function forms an escaping raw pointer to a struct/tuple field slot.
+    #[inline]
+    pub const fn has_escaping_field_slot_ptrs(&self) -> bool {
+        self.flags.has(HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS)
+    }
+
     /// Whether ANY indirect ADT or non-ADT aggregate type in the program can be looked up in `_boxes`.
     #[inline]
     pub fn any_boxed(&self) -> bool {
-        !self.boxed_defs.is_empty() || !self.boxed_non_adt_keys.is_empty()
+        !self.boxed_defs.is_empty()
+            || !self.boxed_non_adt_keys.is_empty()
+            || self
+                .ext()
+                .is_some_and(|ext| !ext.boxed_array_elems.is_empty())
     }
 
     /// Tracked set of ADT `DefinitionId`s whose bare JS objects can be looked up in `_boxes`.
@@ -3916,7 +3935,11 @@ impl ReachOutcome {
             .with(HeapPlanFlags::NATIVE_VEC, native_vec_enabled)
             .with(HeapPlanFlags::NATIVE_RC, native_rc_enabled)
             .with(HeapPlanFlags::RC_RETYPE_REACHABLE, rc_retype_reachable)
-            .with(HeapPlanFlags::FAT_STR, self.fat_str);
+            .with(HeapPlanFlags::FAT_STR, self.fat_str)
+            .with(
+                HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS,
+                boxes.has_escaping_field_slot_ptrs || has_fallback_fn,
+            );
         let mut plan = HeapPlan {
             typed_heap_mode,
             world2_mode,

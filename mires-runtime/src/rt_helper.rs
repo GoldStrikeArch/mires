@@ -515,7 +515,7 @@ define_runtime_registry! {
         PtrIsNull => ("ptr_is_null", READ, true, arity!(1..=2)),
         SliceFromParts => ("slice_from_parts", READ_WRITE_ALLOC_DIVERGE, true, arity!(2..=3)),
         Sfp => ("sfp", READ_ALLOC_DIVERGE, true, arity!(2)),
-        ChunkSlice => ("chunk_slice", READ_ALLOC_DIVERGE, true, arity!(2..=3)),
+        ChunkSlice => ("chunk_slice", READ_ALLOC_DIVERGE, true, arity!(2..=4)),
         Thin => ("thin", READ_ALLOC_DIVERGE, true, arity!(2..=3)),
         TailRaw => ("tail_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
         TailRef => ("tail_ref", READ_ALLOC_DIVERGE, true, arity!(1)),

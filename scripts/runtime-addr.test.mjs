@@ -997,23 +997,27 @@ test('empty and ZST array unsizing preserves ptr_eq, addr, ptr_align_mask, and p
     assert.throws(() => rt.addr({ $b: undefined, $o: NaN }, 1), /no provenance/)
     assert.throws(() => rt.ptr_eq({ $b: undefined, $o: NaN }, 0), /no provenance/)
 
-    // 6. Scaled non-scalar pointer: ZST/empty slice (`byte = 0` or `len === 0`) wraps non-zero
-    //    byte offset into a `$s`-free `_field_view` so `split_at(0)` / plain `{ $b, $o, $l }` copies
-    //    keep the exact byte offset, while ordinary byte/untyped slice_from_parts(scaled, len > 0) still rejects!
+    // 6. Scaled non-scalar pointer: ZST/empty slice (`byte = 0` or `len === 0`) preserves `$s`
+    //    (so unscale/thin/offset_from and subsequent non-empty byte-slice aborts stay sound),
+    //    while ordinary byte/untyped slice_from_parts(scaled, len > 0) still rejects!
     const rec = { head: 9 }
     const scaled = { $b: [rec], $o: 4, $s: 4 }
     rt._boxed.add(scaled.$b)
     const zstScaled = rt.slice_from_parts(scaled, 11, 0)
     assert.equal(zstScaled.$l, 11)
-    assert.equal(zstScaled.$o, 0)
-    assert.equal(zstScaled.$s, undefined)
+    assert.equal(zstScaled.$o, 4)
+    assert.equal(zstScaled.$s, 4)
     assert.equal(rt.ptr_eq(scaled, zstScaled), true, `enableBv=${enableBv}: scaled ZST slice ptr_eq`)
     assert.equal(rt.addr(zstScaled, 0), rt.addr(scaled, 0), `enableBv=${enableBv}: scaled ZST slice addr`)
-    const splitCopy = { $b: zstScaled.$b, $o: zstScaled.$o, $l: 0 }
-    assert.equal(rt.ptr_eq(scaled, splitCopy), true, `enableBv=${enableBv}: split_at(0) copy keeps scaled byte offset`)
-    assert.equal(rt.addr(splitCopy, 4), rt.addr(scaled, 4), `enableBv=${enableBv}: split_at(0) copy keeps addr`)
+    assert.throws(() => rt.slice_from_parts(zstScaled, 1, 1), /cannot view 4-byte non-scalar/)
     assert.throws(() => rt.slice_from_parts(scaled, 1), /cannot view 4-byte non-scalar/)
     assert.throws(() => rt.slice_from_parts(scaled, 1, 1), /cannot view 4-byte non-scalar/)
+    // Erased pointer preserves `$es` through slice_from_parts(..., 0) and sfp(..., 0).
+    const u64s = [10, 20]
+    const erased = { $b: u64s, $o: 1, $es: 8 }
+    const zErased = rt.slice_from_parts(erased, 5, 0)
+    assert.equal(rt.addr(zErased, 0), rt.addr(erased, 0), `enableBv=${enableBv}: erased ZST slice preserves $es`)
+    assert.equal(rt.addr(rt.sfp(erased, 0), 4), rt.addr(erased, 4), `enableBv=${enableBv}: sfp preserves $es`)
 
     // 7. unwindow_slice on string/numeric field slots produces numeric $o: 0 so offset(0) keeps identity.
     const emptyField = { $b: obj, $o: 'empty', $f: 1, $bo: 4 }
@@ -1053,5 +1057,96 @@ test('empty and ZST array unsizing preserves ptr_eq, addr, ptr_align_mask, and p
     assert.equal(typeof unrefd.$o, 'number')
     const recovered = rt.dyn_from_raw({ $b: unrefd.$b, $o: unrefd.$o - 8 }, [null, 4, 4])
     assert.equal(recovered.$p, parentSlot)
+
+    // 11. Non-ZST empty slice over a scaled non-zero byte offset (`unwindow_slice({ $b: [9], $o: 4, $s: 4 }, 0)`)
+    //     materializes a `$o: 0` field view so compiler-inlined `{ $b: e.$b, $o: e.$o, $l: 0 }` + `erase`
+    //     (e.g. `f_empty.split_at(0)` in `release-fast`) preserves the +4 byte offset, AND unscaling a
+    //     scaled byte offset directly preserves `$es` across `addr(..., 16)`, `ptr_eq`, and `offset`.
+    const headBox = [9]
+    const headBase = rt.addr({ $b: headBox, $o: 0 }, 4)
+    const emptyTailScaled = { $b: headBox, $o: 4, $s: 4 }
+    const emptyNonZst = rt.unwindow_slice(emptyTailScaled, 0)
+    assert.equal(emptyNonZst.$o, 0, `enableBv=${enableBv}: empty non-ZST scaled slice uses $o: 0 field view`)
+    assert.equal(emptyNonZst.$s, undefined, `enableBv=${enableBv}: empty non-ZST scaled slice drops $s`)
+    const splitTail = rt.erase({ $b: emptyNonZst.$b, $o: emptyNonZst.$o, $l: 0 }, 4, 'u32')
+    assert.equal(rt.ptr_eq(emptyTailScaled, splitTail), true, `enableBv=${enableBv}: split_at(0) tail ptr_eq`)
+    assert.equal(rt.addr(splitTail, 16), headBase + 4, `enableBv=${enableBv}: split_at(0) tail addr +4`)
+    const unscaled = rt.unscale_scalar(emptyTailScaled, 4, undefined, 'u32')
+    assert.equal(unscaled.$es, 4, `enableBv=${enableBv}: non-zero unscale must preserve $es`)
+    assert.equal(rt.addr(unscaled, 16), headBase + 4, `enableBv=${enableBv}: unscaled addr matches +4`)
+    assert.equal(rt.ptr_eq(emptyTailScaled, unscaled), true, `enableBv=${enableBv}: unscaled ptr_eq`)
+    const unscaledOff0 = rt.offset(unscaled, 0, 4)
+    assert.equal(unscaledOff0.$es, 4, `enableBv=${enableBv}: offset(0) preserves $es`)
+    assert.equal(rt.addr(unscaledOff0, 16), headBase + 4, `enableBv=${enableBv}: offset(0) addr matches +4`)
   }
+})
+
+test('runtime regressions: unref heap TypedArray, cb_disposable reentrant dispose, alloc/reserve ceiling, chunk_slice elemSize, pod_window_slot realloc', () => {
+  const rt = runtime()
+  void rt._bv_enable
+
+  // b1: unref on a live heap-block TypedArray returned directly by array_ref/_element_view
+  const p = rt.t_alloc_ta_blk(2, 5, 'i32')
+  const blk = p.$b
+  assert.equal(ArrayBuffer.isView(blk), true)
+  assert.equal(blk.constructor.name, 'Int32Array')
+  blk[0] = 11
+  blk[1] = 22
+  const view = rt.array_ref(p, 2, 4)
+  assert.equal(view, blk, 'full-block element view returns heap TypedArray directly')
+  const unrefd = rt.unref(view)
+  assert.equal(unrefd.$b, blk)
+  assert.equal(unrefd.$o, 0)
+  assert.equal(unrefd.$w, 2)
+  rt.dealloc(unrefd, 8, 4)
+
+  // i1: cb_disposable defers drop when dispose() is invoked re-entrantly while busy
+  let dropped = 0
+  let seenInside = 0
+  const disp = rt.cb_disposable(
+    () => {
+      seenInside += 1
+      disp.dispose()
+      assert.equal(dropped, 0, 'drop must be deferred until active invocation finishes')
+    },
+    () => { dropped += 1 },
+  )
+  disp()
+  assert.equal(seenInside, 1)
+  assert.equal(dropped, 1, 'deferred drop must run immediately on callback unwind')
+
+  // t1: oversized allocations fail gracefully with 0 / false instead of throwing raw RangeError
+  assert.equal(rt.alloc(0x2000001, 1), 0)
+  assert.equal(rt.alloc_zeroed(Number.MAX_SAFE_INTEGER, 1), 0)
+  assert.equal(rt.t_alloc_arr_blk(0x2000001, 8, 8, undefined, false, undefined), 0)
+  assert.equal(rt.nv_try_reserve_arr({ buf: [], len: 0 }, 0, 0x2000001, 4, true, 0x7fffffff), false)
+  const small = rt.alloc(4, 1)
+  small.$b[0] = 42
+  assert.equal(rt.realloc(small, 4, 1, 0x2000001), 0)
+  assert.equal(small.$b[0], 42, 'failed realloc must leave existing allocation intact')
+  rt.dealloc(small, 4, 1)
+
+  // a1: chunk_slice unwraps byte-scaled pointers using explicit elemSize
+  const arr = [10, 20, 30, 40]
+  const scaled = { $b: arr, $o: 4, $s: 4 }
+  const chunk = rt.chunk_slice(scaled, 1, 2, 4)
+  assert.equal(chunk.$l, 1)
+  assert.equal(chunk.$b[chunk.$o][0], 20)
+  assert.equal(chunk.$b[chunk.$o][1], 30)
+
+  // n1: pod_window_slot + pod_byte_view + pod_unbyte_view roundtrip preserves $w and elements
+  const dag = [0, ['a', 0, 4, 2]]
+  const flat = rt.t_alloc_ta_blk(4, 4, 'u32')
+  flat.$b[0] = 101
+  flat.$b[1] = 202
+  flat.$b[2] = 303
+  flat.$b[3] = 404
+  const win = rt.pod_window_slot(flat, 2)
+  assert.equal(win.$w, 2)
+  const bv = rt.pod_byte_view(win, 8, dag, false)
+  const back = rt.pod_unbyte_view(bv, 8, dag)
+  assert.equal(back.$w, 2, 'pod_byte_view -> pod_unbyte_view roundtrip must preserve $w')
+  assert.equal(back.$b[back.$o], 101)
+  assert.equal(back.$b[back.$o + 1], 202)
+  rt.dealloc(flat, 16, 4)
 })

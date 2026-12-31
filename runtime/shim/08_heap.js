@@ -705,6 +705,27 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   if (p !== null && typeof p === "object" && p.$b !== null && typeof p.$b === "object" && "$b" in p.$b) {
     p = p.$b;
   }
+  const fb = globalThis.__rt._extract_field_back(p);
+  if (fb !== undefined && fb.$fp !== undefined && globalThis.__rt._boxes !== null && typeof fb.$fp === "object") {
+    const fval = fb.$fp[fb.$fk];
+    const fslot =
+      fval !== null && fval !== undefined && typeof fval === "object"
+        ? globalThis.__rt._boxes.get(fval)
+        : undefined;
+    if (fslot !== undefined && fslot.$f === 1 && fslot.$bo !== undefined && fslot.$bo === -fb.$bo) {
+      const parentSlot = globalThis.__rt._boxes.get(fb.$fp) || { $b: [fb.$fp], $o: 0 };
+      p = parentSlot;
+    }
+  }
+  const unscaleP = (slot) =>
+    slot !== null &&
+    typeof slot === "object" &&
+    slot.$s !== undefined &&
+    typeof slot.$o === "number" &&
+    slot.$s > 0 &&
+    slot.$o % slot.$s === 0
+      ? { $b: slot.$b, $o: slot.$o / slot.$s }
+      : slot;
   let buf = p === null || typeof p !== "object" ? null : p.$b;
   while (buf !== null && buf !== undefined && typeof buf === "object") {
     if (globalThis.__rt._bv !== null) {
@@ -721,6 +742,17 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
         continue;
       }
     }
+    if (globalThis.__rt._unscale_refuse_of !== null) {
+      const ur = globalThis.__rt._unscale_refuse_of.get(buf);
+      if (ur !== undefined) {
+        const rawOff = typeof p.$o === "number" ? ur.off + p.$o * ur.size : ur.off;
+        p = ur.origScale !== undefined
+          ? { $b: ur.buf, $o: rawOff, $s: ur.origScale }
+          : { $b: ur.buf, $o: rawOff };
+        buf = ur.buf;
+        continue;
+      }
+    }
     break;
   }
   if (buf === null || buf === undefined) {
@@ -732,7 +764,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
   if (globalThis.__rt._blocks !== null) {
     const block = globalThis.__rt._heap_block(buf);
     if (block === undefined) {
-      return { $p: p, $m: len };
+      return { $p: unscaleP(p), $m: len };
     }
     const active = block.typed !== undefined ? block.typed : buf;
     // Already reshaped. `RcInner` is cast back out of its `*mut u8` more than
@@ -747,6 +779,16 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
         ));
       }
       return { $p: { $b: active, $o: 0 }, $m: len };
+    }
+    // Sized `RcInner`/`ArcInner` already initialized in place (e.g. `Rc::from_raw(Rc::into_raw(rc))`
+    // after unsizing `Rc<ZstWrap<[u32; 0]>> -> Rc<ZstWrap<[u32]>>`): keep the live record intact.
+    if (!block.fresh && !block.zfill && !ArrayBuffer.isView(active)) {
+      const up = unscaleP(p);
+      const idx = typeof up.$o === "number" ? up.$o : 0;
+      const existing = active[idx];
+      if (existing !== null && existing !== undefined && typeof existing === "object") {
+        return { $p: { $b: active, $o: idx }, $m: len };
+      }
     }
     if (header_mk === null || header_mk === undefined) {
       throw __rt.abort_error(new Error(
@@ -810,7 +852,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
     }
     return { $p: slot, $m: len };
   }
-  return { $p: p, $m: len };
+  return { $p: unscaleP(p), $m: len };
 };
 
 // Unsized structs retain their metadata while crossing the raw/reference ABI.
@@ -833,7 +875,7 @@ globalThis.__rt.union_field = (u, key, isArr) => {
 
 globalThis.__rt.tail_ref = (p) => {
   const slot = p.$p;
-  if (slot === null || typeof slot !== "object") {
+  if (slot === null || typeof slot !== "object" || slot.$s !== undefined) {
     return { $p: slot, $m: p.$m };
   }
   let record = slot.$b[slot.$o];
@@ -847,7 +889,12 @@ globalThis.__rt.tail_ref = (p) => {
   return { $p: record, $m: p.$m };
 };
 globalThis.__rt.tail_raw = (p) => ({
-  $p: p.$p !== null && typeof p.$p === "object" ? globalThis.__rt.box(p.$p) : p.$p,
+  $p:
+    p.$p !== null &&
+    typeof p.$p === "object" &&
+    !(p.$p.$b !== undefined && p.$p.$o !== undefined)
+      ? globalThis.__rt.box(p.$p)
+      : p.$p,
   $m: p.$m,
 });
 
@@ -856,6 +903,13 @@ globalThis.__rt.tail_raw = (p) => ({
 globalThis.__rt.tail_slice = (record, key, len, bo) => {
   if (record === null || typeof record !== "object") {
     return globalThis.__rt.slice_from_parts(record, len);
+  }
+  if (record.$b !== undefined && record.$o !== undefined && record.$s !== undefined) {
+    const shifted =
+      bo !== undefined && bo > 0
+        ? { $b: record.$b, $o: record.$o + bo, $s: record.$s }
+        : record;
+    return globalThis.__rt.slice_from_parts(shifted, len);
   }
   const slot = globalThis.__rt._boxes.get(record);
   let sbuf = slot === undefined ? undefined : slot.$b;
@@ -885,12 +939,28 @@ globalThis.__rt.tail_slice = (record, key, len, bo) => {
   if (tail === undefined && len === 0) {
     return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 };
   }
+  if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
+    globalThis.__rt._track_field(
+      record,
+      key,
+      bo !== undefined ? bo : 0,
+      block !== undefined ? block.es : undefined,
+      slot,
+    );
+  }
   return { $b: tail, $o: 0, $l: len };
 };
 globalThis.__rt.tail_slice_raw = (p, key, bo) => {
   const slot = p.$p;
   if (slot === null || typeof slot !== "object") {
     return globalThis.__rt.slice_from_parts(slot, p.$m);
+  }
+  if (slot.$s !== undefined) {
+    const shifted =
+      bo !== undefined && bo > 0
+        ? { $b: slot.$b, $o: slot.$o + bo, $s: slot.$s }
+        : slot;
+    return globalThis.__rt.slice_from_parts(shifted, p.$m);
   }
   let sbuf = slot.$b;
   while (sbuf !== null && sbuf !== undefined && typeof sbuf === "object") {
@@ -919,15 +989,19 @@ globalThis.__rt.tail_slice_raw = (p, key, bo) => {
   const tail = rec !== null && typeof rec === "object" ? rec[key] : rec;
   if (tail === undefined && p.$m === 0) {
     if (block !== undefined) {
+      const off = bo !== undefined ? bo : block.es;
       const sc = globalThis.__rt.scale(slot, block.es);
       return typeof sc === "number"
-        ? { $b: (sc + block.es) >>> 0, $o: 0, $l: 0 }
-        : { $b: sc.$b, $o: sc.$o + block.es, $s: sc.$s, $l: 0 };
+        ? { $b: (sc + off) >>> 0, $o: 0, $l: 0 }
+        : { $b: sc.$b, $o: sc.$o + off, $s: sc.$s, $l: 0 };
     }
     if (rec !== null && typeof rec === "object") {
       return { $b: globalThis.__rt._field_view(rec, key, bo, true), $o: 0, $l: 0 };
     }
     return globalThis.__rt.slice_from_parts(slot, 0);
+  }
+  if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
+    globalThis.__rt._track_field(rec, key, bo, block !== undefined ? block.es : undefined, slot);
   }
   return { $b: tail, $o: 0, $l: p.$m };
 };
@@ -972,7 +1046,15 @@ globalThis.__rt.alloc = (size, align) => {
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
     return globalThis.__rt._w2.alloc(size, align);
   }
-  return globalThis.__rt._register(globalThis.__rt._mk_arr(size), size, false, undefined, undefined, undefined, undefined, align);
+  if (size > 0x2000000 || !Number.isFinite(size)) return 0;
+  let buf;
+  try {
+    buf = globalThis.__rt._mk_arr(size);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
+  return globalThis.__rt._register(buf, size, false, undefined, undefined, undefined, undefined, align);
 };
 
 // alloc_zeroed(size, align): `__rust_alloc_zeroed`. Allocates an OS-zeroed
@@ -984,7 +1066,14 @@ globalThis.__rt.alloc_zeroed = (size, align) => {
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
     return globalThis.__rt._w2.alloc_zeroed(size, align);
   }
-  return globalThis.__rt._register(new Uint8Array(size), size, true, undefined, undefined, undefined, undefined, align);
+  let buf;
+  try {
+    buf = new Uint8Array(size);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
+  return globalThis.__rt._register(buf, size, true, undefined, undefined, undefined, undefined, align);
 };
 
 // alloc_raw_u8(size, align) / alloc_raw_u8_zeroed(size, align): `__rust_alloc`
@@ -997,14 +1086,28 @@ globalThis.__rt.alloc_raw_u8 = (size, align) => {
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
     return globalThis.__rt._w2.alloc(size, align);
   }
-  return globalThis.__rt._register(new Uint8Array(size), size, false, 1, "u8", undefined, undefined, align);
+  let buf;
+  try {
+    buf = new Uint8Array(size);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
+  return globalThis.__rt._register(buf, size, false, 1, "u8", undefined, undefined, align);
 };
 
 globalThis.__rt.alloc_raw_u8_zeroed = (size, align) => {
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
     return globalThis.__rt._w2.alloc_zeroed(size, align);
   }
-  return globalThis.__rt._register(new Uint8Array(size), size, false, 1, "u8", undefined, undefined, align);
+  let buf;
+  try {
+    buf = new Uint8Array(size);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
+  return globalThis.__rt._register(buf, size, false, 1, "u8", undefined, undefined, align);
 };
 
 // dealloc(ptr, size, align): `__rust_dealloc`. The block is unregistered and
@@ -1181,6 +1284,10 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
       const fv = globalThis.__rt._flatten_view_of.get(buf);
       if (fv !== undefined) { wasScaled = true; buf = fv.buf; continue; }
     }
+    if (globalThis.__rt._element_view_of !== null) {
+      const ev = globalThis.__rt._element_view_of.get(buf);
+      if (ev !== undefined) { buf = ev.buf; continue; }
+    }
     if (globalThis.__rt._pod_view_of !== null) {
       const pv = globalThis.__rt._pod_view_of.get(buf);
       if (pv !== undefined) { buf = pv.buf; continue; }
@@ -1210,11 +1317,16 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     const oldRaw = block.raw;
     let nextRaw = oldRaw;
     let nextActive;
-    if (oldRaw !== undefined && oldRaw instanceof Uint8Array && block.typed === active && active.buffer === oldRaw.buffer) {
-      nextRaw = new Uint8Array(new_size);
-      nextActive = new active.constructor(nextRaw.buffer, 0, newLen);
-    } else {
-      nextActive = new active.constructor(newLen);
+    try {
+      if (oldRaw !== undefined && oldRaw instanceof Uint8Array && block.typed === active && active.buffer === oldRaw.buffer) {
+        nextRaw = new Uint8Array(new_size);
+        nextActive = new active.constructor(nextRaw.buffer, 0, newLen);
+      } else {
+        nextActive = new active.constructor(newLen);
+      }
+    } catch (e) {
+      if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+      throw globalThis.__rt.abort_error(e);
     }
     nextActive.set(active.length <= newLen ? active : active.subarray(0, newLen));
     active[_blk] = undefined;
@@ -1250,18 +1362,21 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     if (oldRaw !== undefined && p.$b === oldRaw) return { $b: nextRaw, $o: p.$o };
     return { $b: nextActive, $o: p.$o };
   }
-  block.bytes = new_size;
   if (isTail) {
     const sp = block.split;
     const newCount = Math.floor((new_size - sp.pad) / sp.es);
+    const nextActiveLen = Math.max(1, Math.floor(new_size / block.es));
+    if (newCount > 0x2000000 || nextActiveLen > 0x2000000) return 0;
+    block.bytes = new_size;
     if (newCount <= sp.buf.length) sp.buf.length = newCount;
     else for (let i = sp.buf.length; i < newCount; i++) sp.buf.push(undefined);
     sp.end = sp.pad + newCount * sp.es;
-    const nextActiveLen = Math.max(1, Math.floor(new_size / block.es));
     if (nextActiveLen <= active.length) active.length = nextActiveLen;
     else for (let i = active.length; i < nextActiveLen; i++) active.push(undefined);
   } else {
     const nextLen = new_size / block.es;
+    if (nextLen > 0x2000000) return 0;
+    block.bytes = new_size;
     if (nextLen <= active.length) active.length = nextLen;
     else for (let i = active.length; i < nextLen; i++) active.push(undefined);
   }
@@ -1434,16 +1549,38 @@ globalThis.__rt.t_alloc_ta_blk = (cap, k, sk) => {
   const Ctor = globalThis.__rt._tv_ctors[k];
   const es = Ctor.BYTES_PER_ELEMENT;
   if (cap === 0) return globalThis.__rt._dangling(es);
-  return globalThis.__rt._register(new Ctor(cap), cap * es, false, es, sk);
+  let buf;
+  try {
+    buf = new Ctor(cap);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
+  return globalThis.__rt._register(buf, cap * es, false, es, sk);
 };
 
 globalThis.__rt.t_alloc_arr_blk = (cap, es, align, sk, ind1, cl) => {
   if (cap === 0) return globalThis.__rt._dangling(align);
-  return globalThis.__rt._register(globalThis.__rt._mk_arr(cap), cap * es, false, es, sk, ind1, cl);
+  if (cap > 0x2000000 || !Number.isFinite(cap)) return 0;
+  let buf;
+  try {
+    buf = globalThis.__rt._mk_arr(cap);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
+  return globalThis.__rt._register(buf, cap * es, false, es, sk, ind1, cl);
 };
 
 globalThis.__rt.t_alloc_arr = (cap, mk, tracked) => {
-  const buf = globalThis.__rt._mk_arr(cap);
+  if (cap > 0x2000000 || !Number.isFinite(cap)) return 0;
+  let buf;
+  try {
+    buf = globalThis.__rt._mk_arr(cap);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
   if (cap === 1 && typeof mk === "function") {
     const shell = mk();
     if (shell !== null && typeof shell === "object") {
@@ -1463,6 +1600,7 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
         "mires: a zeroed heap block cannot be initialized for this element type",
       ));
     }
+    if (cap > 0x2000000 || !Number.isFinite(cap)) return 0;
     const buf = [];
     for (let i = 0; i < cap; i++) {
       const v = mk();
@@ -1473,7 +1611,14 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
     }
     return { $b: buf, $o: 0 };
   }
-  const buf = globalThis.__rt._mk_arr(cap);
+  if (cap > 0x2000000 || !Number.isFinite(cap)) return 0;
+  let buf;
+  try {
+    buf = globalThis.__rt._mk_arr(cap);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
   if (cap === 1 && mk != null) {
     const shell = typeof mk === "function" ? mk() : (typeof mk.$u === "function" ? mk.$u() : undefined);
     if (shell !== null && typeof shell === "object") {
@@ -1488,7 +1633,13 @@ globalThis.__rt.t_alloc_z = (cap, zeroed, mk, tracked) => {
 
 globalThis.__rt.t_realloc_ta = (p, old_cap, new_cap, k) => {
   const b = p.$b;
-  const next = new globalThis.__rt._tv_ctors[k](new_cap);
+  let next;
+  try {
+    next = new globalThis.__rt._tv_ctors[k](new_cap);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
   if (ArrayBuffer.isView(b)) {
     next.set(old_cap <= new_cap ? b : b.subarray(0, new_cap));
   } else {
@@ -1507,18 +1658,24 @@ globalThis.__rt.t_realloc_ta_checked = (p, old_cap, new_cap, k) => {
       return globalThis.__rt.realloc(p, old_cap * es, es, new_cap * es);
     }
   }
+  let next;
+  try {
+    next = new globalThis.__rt._tv_ctors[k](new_cap);
+  } catch (e) {
+    if (e instanceof RangeError && !globalThis.__rt.is_abort(e)) return 0;
+    throw globalThis.__rt.abort_error(e);
+  }
   if (ArrayBuffer.isView(b)) {
-    const next = new globalThis.__rt._tv_ctors[k](new_cap);
     next.set(old_cap <= new_cap ? b : b.subarray(0, new_cap));
     return { $b: next, $o: 0 };
   }
-  const next = new globalThis.__rt._tv_ctors[k](new_cap);
   const n = old_cap < new_cap ? old_cap : new_cap;
   for (let i = 0; i < n; i++) next[i] = b[p.$o + i];
   return { $b: next, $o: 0 };
 };
 
 globalThis.__rt.t_realloc_arr = (p, new_cap) => {
+  if (new_cap > 0x2000000) return 0;
   const b = p.$b;
   const old_len = b.length;
   if (new_cap <= old_len) {
@@ -1535,6 +1692,7 @@ globalThis.__rt.t_realloc_arr_checked = (p, old_cap, new_cap, es) => {
   if (globalThis.__rt._blocks !== null && globalThis.__rt._blk_get(b) !== undefined) {
     return globalThis.__rt.realloc(p, old_cap * es, 1, new_cap * es);
   }
+  if (new_cap > 0x2000000) return 0;
   const old_len = b.length;
   if (new_cap <= old_len) {
     b.length = new_cap;

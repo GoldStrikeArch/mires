@@ -1868,6 +1868,17 @@ impl<'a> JsCx<'a> {
         pointee: TypeId,
     ) -> Res<Expr> {
         let Some(TypeKind::Slice(element)) = value::kind(self.table, pointee) else {
+            if self.table.unsized_tail(pointee).is_some_and(|t| {
+                matches!(
+                    value::kind(self.table, self.table.peeled(t.ty)),
+                    Some(TypeKind::Slice(_) | TypeKind::Str)
+                )
+            }) {
+                return Ok(ptr::fat_dyn(
+                    jsast::num(address as f64),
+                    jsast::num(length as f64),
+                ));
+            }
             return Err(decline(
                 OpClass::Constant,
                 "a provenance-free slice constant whose pointee is not a slice",

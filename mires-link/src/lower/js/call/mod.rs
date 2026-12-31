@@ -1065,6 +1065,13 @@ impl JsCx<'_> {
         else {
             return Ok(None);
         };
+        let v_ty = self.ty_of(*v_arg)?;
+        if !self.heap().is_native_vec_ty(self.table, v_ty) {
+            return Err(decline(
+                OpClass::Call,
+                "Rc::from(Vec) inline lowering requires NativeVec backing for source Vec",
+            ));
+        }
         let v = self.expr_of(*v_arg)?;
         if *elem_utf16_str {
             return Ok(Some(Lowered::value(wrap_rc_target(
@@ -1072,10 +1079,7 @@ impl JsCx<'_> {
                 jsast::member(v, "buf"),
             ))));
         }
-        let is_bare = self
-            .ty_of(*v_arg)
-            .ok()
-            .is_some_and(|v_ty| self.is_bare_arr_vec(v_ty));
+        let is_bare = self.is_bare_arr_vec(v_ty);
         let mut prelude = Vec::new();
         let v_ref = self.bind_ident_or_temp(v, &mut prelude);
         let buf = if *elem_zst {

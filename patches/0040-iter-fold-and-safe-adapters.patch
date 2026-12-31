@@ -122,7 +122,7 @@ iterator state machine for adapters that override internal iteration (`Filter`, 
      }
  
      /// Reduces the elements to a single one by repeatedly applying a reducing operation. If the
-@@ -4144,28 +4156,24 @@ pub const trait Iterator {
+@@ -4144,28 +4156,25 @@ pub const trait Iterator {
      {
          #[inline]
          #[rustc_const_unstable(feature = "const_iter", issue = "92476")]
@@ -139,16 +139,17 @@ iterator state machine for adapters that override internal iteration (`Filter`, 
 -            const move |curr| {
 -                if !compare(last, &curr) {
 -                    return false;
-+            const move |prev, curr| match prev {
-+                Some(last) => {
-+                    if !compare(&last, &curr) {
++            const move |prev, curr| {
++                let prev = prev;
++                let curr = curr;
++                if let Some(ref last) = prev {
++                    if !compare(last, &curr) {
 +                        return ControlFlow::Break(());
 +                    }
-+                    ControlFlow::Continue(Some(curr))
                  }
 -                *last = curr;
 -                true
-+                None => ControlFlow::Continue(Some(curr)),
++                ControlFlow::Continue(Some(curr))
              }
          }
  

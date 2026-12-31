@@ -1971,7 +1971,7 @@ pub(super) fn slice_param_with_u32(
     } else {
         table.get(pointee_desc.js.peeled)?
     };
-    if !matches!(pointee_peeled.kind, TypeKind::Slice(_)) {
+    if !matches!(pointee_peeled.kind, TypeKind::Slice(elem) if !table.is_zst(elem)) {
         return None;
     }
     let usize_ty = func
@@ -2490,7 +2490,7 @@ pub(super) fn slice_result_shape_with_opaque(
     };
     if !matches!(
         table.get(table.peeled(pointee)).map(|d| &d.kind),
-        Some(TypeKind::Slice(_))
+        Some(TypeKind::Slice(elem)) if !table.is_zst(*elem)
     ) {
         return None;
     }
@@ -2742,8 +2742,17 @@ fn niche_product_node(
                 }
             }
             PointerForm::FatSlice => {
-                if opaque_types
-                    .is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
+                let is_zst_slice = matches!(
+                    table.get(table.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                        if matches!(
+                            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                            Some(TypeKind::Slice(elem)) if table.is_zst(*elem)
+                        )
+                );
+                if is_zst_slice
+                    || opaque_types
+                        .is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
                 {
                     vec![LaneComponent::Value]
                 } else if descriptor.js.transparent.is_none()
@@ -2960,8 +2969,17 @@ fn product_node_with_opaque(
                 }
             }
             PointerForm::FatSlice => {
-                if opaque_types
-                    .is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
+                let is_zst_slice = matches!(
+                    table.get(table.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                        if matches!(
+                            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                            Some(TypeKind::Slice(elem)) if table.is_zst(*elem)
+                        )
+                );
+                if is_zst_slice
+                    || opaque_types
+                        .is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
                 {
                     vec![LaneComponent::Value]
                 } else {

@@ -2030,6 +2030,9 @@ impl<'a> Inliner<'a> {
                 return true;
             }
         }
+        if purity == Purity::Effect && self.effect_operand_must_precede_container(value, op) {
+            return true;
+        }
         if self.cast_reads_reference_spelling(value, op) {
             return true;
         }
@@ -2196,6 +2199,59 @@ impl<'a> Inliner<'a> {
         let multi = mentions > 1;
         self.copy_multi_mention.insert(ty, multi);
         multi
+    }
+
+    /// True iff an effectful operand (`Purity::Effect`) used as a mutable/cell/raw/drop place
+    /// index (`arr[effect()] = ...`), stored RHS (`obj.cells[i] = effect()`), or non-receiver
+    /// argument to a mutating standard container operation (`v.push(effect())`,
+    /// `s.push_str(effect())`, `map.insert(k, effect())`) must execute before the container base,
+    /// length, or buffer is evaluated in JS.
+    fn effect_operand_must_precede_container(&self, value: ValueId, op: &Op) -> bool {
+        let func = self.scan.func;
+        match &op.kind {
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                path.iter()
+                    .any(|proj| matches!(proj, Proj::Index(v) if *v == value))
+                    && !matches!(
+                        (root, path.as_slice()),
+                        (Root::Value(rv), [Proj::Deref, Proj::Index(v)])
+                            if *v == value
+                                && matches!(
+                                    super::js::value::kind(self.table, func.values[*rv].ty),
+                                    Some(TypeKind::Reference { pointee, .. })
+                                        if matches!(
+                                            super::js::value::kind(
+                                                self.table,
+                                                self.table.peeled(*pointee)
+                                            ),
+                                            Some(TypeKind::Slice(_) | TypeKind::Array { .. })
+                                        )
+                                )
+                    )
+            }
+            OpKind::Drop { path, .. } => path
+                .iter()
+                .any(|proj| matches!(proj, Proj::Index(v) if *v == value)),
+            OpKind::SetField { v, .. } | OpKind::StoreThrough { v, .. } => *v == value,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(_),
+                args,
+                ..
+            } => {
+                args.len() >= 2
+                    && args[1..].contains(&value)
+                    && args.first().is_some_and(|&recv| {
+                        matches!(
+                            super::js::value::kind(self.table, func.values[recv].ty),
+                            Some(
+                                TypeKind::Reference { mutable: true, .. }
+                                    | TypeKind::RawPointer { .. }
+                            )
+                        )
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Whether `op` is a reference-to-raw cast of `value` to a pointer to an aggregate, which

@@ -2143,6 +2143,15 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   if (typeof p.$o !== "number" || p.$f === 1) {
     return { $b: globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed, p.$o), $o: 0 };
   }
+  if (p.$w !== undefined && p.$w > 0) {
+    const rn = dag[dag.length - 1];
+    if (Array.isArray(rn) && rn[0] === "a" && rn[3] === p.$w && rn[2] > 0 && rn[2] * rn[3] === size) {
+      return {
+        $b: globalThis.__rt._pod_byte_view(p.$b, rn[2], dag.slice(0, rn[1] + 1), !!signed),
+        $o: p.$o * rn[2],
+      };
+    }
+  }
   return { $b: globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed), $o: p.$o * size };
 };
 
@@ -2196,6 +2205,22 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag, noRetype) => {
     }
     if (bv.key === undefined && p.$o % size === 0) {
       return { $b: bv.buf, $o: p.$o / size };
+    }
+  }
+  if (bv !== undefined && bv.dag !== undefined && bv.key === undefined) {
+    const rn = dag[root];
+    if (
+      Array.isArray(rn) &&
+      rn[0] === "a" &&
+      rn[3] > 0 &&
+      rn[2] > 0 &&
+      rn[2] * rn[3] === size &&
+      bv.size === rn[2] &&
+      p.$o % rn[2] === 0 &&
+      (bv.dagSig !== undefined ? bv.dagSig : (bv.dagSig = globalThis.__rt._dag_sig(bv.dag))) ===
+        globalThis.__rt._dag_sig(dag.slice(0, rn[1] + 1))
+    ) {
+      return globalThis.__rt.pod_window_slot({ $b: bv.buf, $o: p.$o / rn[2] }, rn[3]);
     }
   }
   const dagSig = globalThis.__rt._dag_sig(dag);
@@ -3741,7 +3766,14 @@ function _unscale_slow(p, size, mk, cl, tfp) {
       return p.$pv;
     }
     const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
-    return { $b: buf, $o: p.$o / size };
+    const off = p.$o / size;
+    if (off !== 0) {
+      const blk = globalThis.__rt._blk_get(buf);
+      if (blk === undefined || blk.es !== size) {
+        return { $b: buf, $o: off, $es: size };
+      }
+    }
+    return { $b: buf, $o: off };
   }
   if (globalThis.__rt._blocks !== null) {
     if (globalThis.__rt._bv === null) {

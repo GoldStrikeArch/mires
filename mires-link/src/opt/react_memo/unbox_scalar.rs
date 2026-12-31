@@ -2330,6 +2330,51 @@ enum Phase1FnAudit {
     },
 }
 
+fn is_inlined_host_box_err_call(op: &Op, interns: &Interns) -> bool {
+    matches!(
+        &op.kind,
+        OpKind::Call {
+            callee: RCallee::Runtime {
+                member,
+                sysroot: false,
+            },
+            ..
+        } if matches!(interns.str(*member), Some("box_val" | "box_mut"))
+    )
+}
+
+fn audit_box_take_op(
+    op: &Op,
+    args: &[ValueId],
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    facts: &UnboxEligibilityFacts,
+    disq: &mut Vec<UnboxableTarget>,
+) -> bool {
+    if args.len() != 1 {
+        return false;
+    }
+    let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
+        .map(|u| classify_resolved_inner(types, u, facts));
+    let from_opt = op
+        .result
+        .and_then(|res| option_some_payload_ty(types, interns, func.values[res].ty))
+        .map(|u| classify_resolved_inner(types, u, facts));
+    let mut resolved_any = false;
+    for r in [from_adt, from_opt].into_iter().flatten() {
+        match r {
+            ResolvedInner::Unknown => return false,
+            ResolvedInner::NonEligible => resolved_any = true,
+            ResolvedInner::Target(k) => {
+                resolved_any = true;
+                disq.push(k);
+            }
+        }
+    }
+    resolved_any
+}
+
 fn audit_phase1_one_fn(fname: &JsName, prog: UnboxProgramCtx<'_>) -> Phase1FnAudit {
     let UnboxProgramCtx {
         table,
@@ -2364,18 +2409,19 @@ fn audit_phase1_one_fn(fname: &JsName, prog: UnboxProgramCtx<'_>) -> Phase1FnAud
     };
     let has_box_intr = func.blocks.iter().any(|blk| {
         blk.all_ops().any(|op| {
-            matches!(
-                call_host_intrinsic(op, interns),
-                Some(
-                    HostIntrinsic::BoxNew
-                        | HostIntrinsic::BoxVal
-                        | HostIntrinsic::BoxRef
-                        | HostIntrinsic::BoxMut
-                        | HostIntrinsic::BoxTake
-                        | HostIntrinsic::BoxDrop
-                        | HostIntrinsic::BoxAlive
+            is_inlined_host_box_err_call(op, interns)
+                || matches!(
+                    call_host_intrinsic(op, interns),
+                    Some(
+                        HostIntrinsic::BoxNew
+                            | HostIntrinsic::BoxVal
+                            | HostIntrinsic::BoxRef
+                            | HostIntrinsic::BoxMut
+                            | HostIntrinsic::BoxTake
+                            | HostIntrinsic::BoxDrop
+                            | HostIntrinsic::BoxAlive
+                    )
                 )
-            )
         })
     });
     if !has_box_intr {
@@ -2394,6 +2440,27 @@ fn audit_phase1_one_fn(fname: &JsName, prog: UnboxProgramCtx<'_>) -> Phase1FnAud
             continue;
         }
         for op in blk.all_ops() {
+            // Post-repr `try_inline_host_box_borrow_closures` rewrites `BoxRef`/`BoxMut` into
+            // direct `cell.$b`/`cell.$v` `PropGet` accesses with a cold `__rt.box_val(cell)` /
+            // `__rt.box_mut(cell, undefined)` throw path. Any `HostBox<T>` reaching such a site
+            // still expects the `{ $v, $b }` wrapper and must not be unboxed to a raw value.
+            if is_inlined_host_box_err_call(op, interns) {
+                let OpKind::Call { args, .. } = &op.kind else {
+                    return Phase1FnAudit::FailClosed;
+                };
+                let Some(&cell_arg) = args.first() else {
+                    return Phase1FnAudit::FailClosed;
+                };
+                let Some(inner) = host_box_adt_inner_ty(types, func.values[cell_arg].ty) else {
+                    return Phase1FnAudit::FailClosed;
+                };
+                match classify_resolved_inner(types, inner, facts) {
+                    ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
+                    ResolvedInner::NonEligible => {}
+                    ResolvedInner::Target(k) => disq.push(k),
+                }
+                continue;
+            }
             let Some(intr) = call_host_intrinsic(op, interns) else {
                 continue;
             };
@@ -2525,27 +2592,7 @@ fn audit_phase1_one_fn(fname: &JsName, prog: UnboxProgramCtx<'_>) -> Phase1FnAud
                     ResolvedInner::Target(k) => disq.push(k),
                 },
                 HostIntrinsic::BoxTake => {
-                    if args.len() != 1 {
-                        return Phase1FnAudit::FailClosed;
-                    }
-                    let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
-                        .map(|u| classify_resolved_inner(types, u, facts));
-                    let from_opt = op
-                        .result
-                        .and_then(|res| option_some_payload_ty(types, interns, func.values[res].ty))
-                        .map(|u| classify_resolved_inner(types, u, facts));
-                    let mut resolved_any = false;
-                    for r in [from_adt, from_opt].into_iter().flatten() {
-                        match r {
-                            ResolvedInner::Unknown => return Phase1FnAudit::FailClosed,
-                            ResolvedInner::NonEligible => resolved_any = true,
-                            ResolvedInner::Target(k) => {
-                                resolved_any = true;
-                                disq.push(k);
-                            }
-                        }
-                    }
-                    if !resolved_any {
+                    if !audit_box_take_op(op, args, func, types, interns, facts, &mut disq) {
                         return Phase1FnAudit::FailClosed;
                     }
                 }

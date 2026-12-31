@@ -365,6 +365,7 @@ pub(super) fn strip_dead_caller_location_params<'a>(
     repr: &ReprOutcome,
     str_region: &InstalledStrRegion,
     opts: &Opts,
+    pinned_loc_items: Option<&BTreeSet<mires_object::jir::semantic::ItemId>>,
     interns_meta: &super::scan::InternsMetaMap<'a>,
     scans: &mut BTreeMap<JsName, std::sync::Arc<super::scan::CachedPostDceFnScan>>,
     check_tw_dce: bool,
@@ -413,6 +414,9 @@ pub(super) fn strip_dead_caller_location_params<'a>(
     }
 
     let mut needs_loc: BTreeSet<ItemId> = BTreeSet::new();
+    if let Some(pinned) = pinned_loc_items {
+        needs_loc.extend(pinned.iter().copied());
+    }
     let mut forward_edges: Vec<(ItemId, ItemId)> = Vec::new();
 
     let is_unused_loc = |name: &JsName, vf: &VerifiedFunc<AbiRewritten>| {

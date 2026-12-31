@@ -847,7 +847,13 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                             ty::Str if length == 0 && address != 0 => {
                                 return Ok(ConstTree::Str(self.types.str("")));
                             }
-                            _ => {}
+                            _ => {
+                                let tail =
+                                    tcx.struct_tail_for_codegen(peeled, crate::value::typing_env());
+                                if tail != peeled && matches!(tail.kind(), ty::Slice(_) | ty::Str) {
+                                    return Ok(ConstTree::SliceAddress { address, length });
+                                }
+                            }
                         }
                     }
                     return Err(EncodeDecline::ConstantAddressNoProvenance { ty: type_name(ty) });

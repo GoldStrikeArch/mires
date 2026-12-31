@@ -4762,7 +4762,12 @@ impl<'a> JsCx<'a> {
             || !ptr_to_int.addr_diffs.is_empty()
             || !ptr_to_int.addr_zero_eqs.is_empty();
         let utf16_chains = if effective_heap.utf16_str_enabled() {
-            crate::analysis::utf16_str::analyze_func_utf16_chains(func, table, interns)
+            crate::analysis::utf16_str::analyze_func_utf16_chains_with_native_string(
+                func,
+                table,
+                interns,
+                effective_heap.native_string_enabled() && !str_repr.is_fat(),
+            )
         } else {
             crate::analysis::utf16_str::Utf16FuncChains::default()
         };

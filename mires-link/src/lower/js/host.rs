@@ -4076,6 +4076,15 @@ fn val_needs_observable_drop(
         ..
     }) = cx.def_of(v).map(|d| &d.kind)
     {
+        if let Some(unpeeled_desc) = cx.table.get(*agg_ty) {
+            if unpeeled_desc.layout.has_own_drop()
+                || cx.table.get(ty).is_none_or(|d| d.layout.has_own_drop())
+            {
+                return true;
+            }
+        } else {
+            return true;
+        }
         let peeled = cx.table.peeled(*agg_ty);
         if let Some(desc) = cx.table.get(peeled) {
             let supported_kind = matches!(
@@ -4284,6 +4293,14 @@ fn val_needs_observable_drop(
             fields,
             ..
         } => {
+            if cx
+                .table
+                .get(*agg_ty)
+                .is_none_or(|d| d.layout.has_own_drop())
+                || cx.table.get(ty).is_none_or(|d| d.layout.has_own_drop())
+            {
+                return true;
+            }
             let peeled = cx.table.peeled(*agg_ty);
             let Some(desc) = cx.table.get(peeled) else {
                 return true;
@@ -4340,6 +4357,9 @@ fn val_needs_observable_drop(
             })
         }
         OpKind::Const(ConstTree::Variant { fields, .. }) if fields.is_empty() => {
+            if cx.table.get(ty).is_none_or(|d| d.layout.has_own_drop()) {
+                return true;
+            }
             let peeled = cx.table.peeled(ty);
             cx.table.get(peeled).is_none_or(|d| d.layout.has_own_drop())
         }
@@ -4354,12 +4374,14 @@ fn glue_of_val(cx: &JsCx<'_>, ty: TypeId, val: Option<ValueId>) -> Res<Option<St
         return Ok(None);
     }
     let peeled = cx.table.peeled(ty);
-    let Some(glue) = cx
-        .plans
-        .drop_glue
-        .get(&ty)
-        .or_else(|| cx.plans.drop_glue.get(&peeled))
-    else {
+    let wrapper_has_own_drop = cx.table.get(ty).is_some_and(|d| d.layout.has_own_drop());
+    let Some(glue) = cx.plans.drop_glue.get(&ty).or_else(|| {
+        if wrapper_has_own_drop && peeled != ty {
+            None
+        } else {
+            cx.plans.drop_glue.get(&peeled)
+        }
+    }) else {
         return Err(decline(
             OpClass::Host,
             "a value a host marker takes ownership of needs dropping, and this program has no \

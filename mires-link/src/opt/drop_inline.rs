@@ -4255,9 +4255,17 @@ fn find_rc_clone_sink_plan(
                 continue;
             }
 
-            // Every `drop_only` block must be entered exclusively from `safe_set` (no shared pad
-            // with `b_sink` or outside blocks), and no block reachable from any `drop_only` block
-            // may ever use `handle` or re-enter `safe_set` / `sink_frontier`.
+            // Every `drop_only` block and intermediate `safe_set \ {def_bb}` block must be entered
+            // exclusively from `safe_set` (no external entry, loop back-edge into a `safe_set`
+            // loop header, or shared pad with `b_sink`), and no block reachable from any
+            // `drop_only` block may ever use `handle` or re-enter `safe_set` / `sink_frontier`.
+            let safe_preds_ok = safe_set
+                .iter()
+                .filter(|&&sbb| sbb != def_bb)
+                .all(|&sbb| cfg.reachable_preds(sbb).all(|p| safe_set.contains(&p)));
+            if !safe_preds_ok {
+                continue;
+            }
             let drop_preds_ok = drop_only
                 .keys()
                 .all(|&dbb| cfg.reachable_preds(dbb).all(|p| safe_set.contains(&p)));

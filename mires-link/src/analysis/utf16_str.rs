@@ -1856,6 +1856,9 @@ fn scc_is_utf16_text_transform_loop(
 enum Utf16StdOpClass {
     /// Unconditionally intercepted at the call site under `Utf16StrPlan`.
     InterceptAlways,
+    /// Intercepted at the call site only when `native_string` is enabled (not `fat_str` / raw
+    /// `String`), matching `lower_str_from_utf16` / `lower_str_from_utf16_lossy`.
+    InterceptNativeString,
     /// Intercepted when arg 0 is `&mut [u16]`.
     InterceptArg0MutSlice,
     /// Intercepted when arg 0 is `&[u16]`.
@@ -1900,10 +1903,9 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         | S::SliceEndsWithU16
         | S::SliceEqU16
         | S::SliceCmpU16
-        | S::StrFromUtf16
-        | S::StrFromUtf16Lossy
         | S::VecFromEncodeUtf16
         | S::VecExtendEncodeUtf16 => C::InterceptAlways,
+        S::StrFromUtf16 | S::StrFromUtf16Lossy => C::InterceptNativeString,
         S::SliceReverse => C::InterceptArg0MutSlice,
         S::SliceToVec => C::InterceptArg0SharedSlice,
         S::VecTruncate
@@ -2080,12 +2082,14 @@ pub fn is_utf16_str_intercepted_call(
     result: Option<ValueId>,
     func: &Func,
     table: &TypeTable,
+    native_string_enabled: bool,
 ) -> bool {
     use Utf16StdOpClass as C;
     let first_arg_ty = args.first().map(|&a| func.values[a].ty);
     let res_ty = result.map(|r| func.values[r].ty);
     match classify_utf16_std_op(op) {
         C::InterceptAlways => true,
+        C::InterceptNativeString => native_string_enabled,
         C::InterceptArg0MutSlice => first_arg_ty.is_some_and(|ty| is_u16_mut_slice_ref(table, ty)),
         C::InterceptArg0SharedSlice => {
             first_arg_ty.is_some_and(|ty| is_u16_shared_slice_ref(table, ty))
@@ -2150,6 +2154,7 @@ fn is_utf16_str_encode_utf16_intercepted(
             args.len() == 1 && is_encode_utf16_struct_ty(table, interns, func.values[args[0]].ty)
         }
         C::InterceptAlways
+        | C::InterceptNativeString
         | C::InterceptArg0MutSlice
         | C::InterceptArg0SharedSlice
         | C::InterceptArg0VecRef
@@ -2184,6 +2189,7 @@ fn is_forbidden_u16_std_op(
         C::ForbidArg0MutSlice => first_arg_ty.is_some_and(|ty| is_u16_mut_slice_ref(table, ty)),
         C::ForbidResContainer => res_ty.is_some_and(|ty| ty_contains_u16_container(table, ty)),
         C::InterceptAlways
+        | C::InterceptNativeString
         | C::InterceptArg0MutSlice
         | C::InterceptArg0SharedSlice
         | C::InterceptArg0VecRef
@@ -2205,6 +2211,7 @@ struct Utf16FuncChainAnalyzer<'a> {
     func: &'a Func,
     table: &'a TypeTable,
     interns: &'a Interns,
+    native_string_enabled: bool,
     def_site: Vec<Option<(RBlockId, usize)>>,
     uses: Vec<Vec<(RBlockId, usize)>>,
     cell_uses: Vec<Vec<(RBlockId, usize)>>,
@@ -2218,7 +2225,12 @@ struct Utf16FuncChainAnalyzer<'a> {
 }
 
 impl<'a> Utf16FuncChainAnalyzer<'a> {
-    fn new(func: &'a Func, table: &'a TypeTable, interns: &'a Interns) -> Self {
+    fn new(
+        func: &'a Func,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        native_string_enabled: bool,
+    ) -> Self {
         let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
         let mut uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.values.len()];
         let mut cell_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.cells.len()];
@@ -2242,6 +2254,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             func,
             table,
             interns,
+            native_string_enabled,
             def_site,
             uses,
             cell_uses,
@@ -7102,6 +7115,9 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         blk: RBlockId,
         def_oi: usize,
     ) -> Option<ValueId> {
+        if !self.native_string_enabled {
+            return None;
+        }
         let mut cur = raw_slice_v;
         let mut last_oi = def_oi;
         for _ in 0..8 {
@@ -7509,12 +7525,24 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
 }
 
 /// Analyzes one SSA [`Func`] for `Utf16StrPlan` chains and fail-closed legality violations.
+#[cfg(test)]
 pub fn analyze_func_utf16_chains(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
 ) -> Utf16FuncChains {
-    Utf16FuncChainAnalyzer::new(func, table, interns).analyze()
+    analyze_func_utf16_chains_with_native_string(func, table, interns, true)
+}
+
+/// Analyzes one SSA [`Func`] for `Utf16StrPlan` chains with explicit `native_string` gating for
+/// `StrFromUtf16` / `StrFromUtf16Lossy` elisions.
+pub fn analyze_func_utf16_chains_with_native_string(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    native_string_enabled: bool,
+) -> Utf16FuncChains {
+    Utf16FuncChainAnalyzer::new(func, table, interns, native_string_enabled).analyze()
 }
 
 fn is_supported_const_u16_slice(tree: &ConstTree) -> bool {
@@ -8011,15 +8039,20 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
             let Some(item) = self.table.get(name) else {
                 continue;
             };
+            let str_from_utf16_intercepted = self.heap.native_string_enabled() && !self.fat_str;
             if matches!(
                 item.jir.semantic(),
                 Some(BodySemantic::Standard(
-                    StandardOperation::StrFromUtf16
-                        | StandardOperation::StrFromUtf16Lossy
-                        | StandardOperation::VecFromEncodeUtf16
-                        | StandardOperation::VecExtendEncodeUtf16
+                    StandardOperation::VecFromEncodeUtf16 | StandardOperation::VecExtendEncodeUtf16
                 ))
-            ) {
+            ) || (str_from_utf16_intercepted
+                && matches!(
+                    item.jir.semantic(),
+                    Some(BodySemantic::Standard(
+                        StandardOperation::StrFromUtf16 | StandardOperation::StrFromUtf16Lossy
+                    ))
+                ))
+            {
                 any_u16_container_or_bridge = true;
             }
             if let Some(interns) = item.jir.interns() {
@@ -8332,18 +8365,21 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         args: &[ValueId],
         func: &Func,
         types: &TypeTable,
+        native_string_enabled: bool,
     ) -> bool {
-        matches!(
-            std_op,
-            StandardOperation::StrFromUtf16 | StandardOperation::StrFromUtf16Lossy
-        ) || (matches!(
-            std_op,
-            StandardOperation::VecClone
-                | StandardOperation::VecExtendFromSlice
-                | StandardOperation::VecExtendFromVec
-        ) && args
-            .first()
-            .is_some_and(|&a| is_u16_vec_ref_ty(types, func.values[a].ty)))
+        (native_string_enabled
+            && matches!(
+                std_op,
+                StandardOperation::StrFromUtf16 | StandardOperation::StrFromUtf16Lossy
+            ))
+            || (matches!(
+                std_op,
+                StandardOperation::VecClone
+                    | StandardOperation::VecExtendFromSlice
+                    | StandardOperation::VecExtendFromVec
+            ) && args
+                .first()
+                .is_some_and(|&a| is_u16_vec_ref_ty(types, func.values[a].ty)))
             || (std_op == StandardOperation::SliceToVec
                 && args
                     .first()
@@ -8390,8 +8426,14 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                             self.enqueue_call_arg_callables(func, types, interns, args, false);
                         }
                         if let CallSemantic::Standard(std_op) = semantic {
+                            let str_from_utf16_enabled =
+                                self.heap.native_string_enabled() && !self.fat_str;
                             if Self::is_strong_utf16_str_profitability_op(
-                                *std_op, args, func, types,
+                                *std_op,
+                                args,
+                                func,
+                                types,
+                                str_from_utf16_enabled,
                             ) {
                                 self.win_signal.upgrade(Utf16WinSignal::Strong);
                             } else if Self::is_encode_utf16_profitability_op(*std_op) {
@@ -8419,11 +8461,16 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                                 && args
                                     .first()
                                     .is_some_and(|&a| is_u16_vec_ref_ty(types, func.values[a].ty));
-                            if is_utf16_str_intercepted_call(*std_op, args, op.result, func, types)
-                                || is_utf16_str_encode_utf16_intercepted(
-                                    *std_op, args, op.result, func, types, interns,
-                                )
-                                || u16_vec_cap_intercepted
+                            if is_utf16_str_intercepted_call(
+                                *std_op,
+                                args,
+                                op.result,
+                                func,
+                                types,
+                                str_from_utf16_enabled,
+                            ) || is_utf16_str_encode_utf16_intercepted(
+                                *std_op, args, op.result, func, types, interns,
+                            ) || u16_vec_cap_intercepted
                                 || vec_call_native
                                 || (self.heap.native_string_enabled() && std_op.is_native_string())
                                 || (self.heap.has_typed_heap() && std_op.is_typed_heap())
@@ -8624,7 +8671,12 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         }
 
         // Run per-function chain and legality check.
-        let chains = analyze_func_utf16_chains(func, types, interns);
+        let chains = analyze_func_utf16_chains_with_native_string(
+            func,
+            types,
+            interns,
+            self.heap.native_string_enabled() && !self.fat_str,
+        );
         if let Some(reason) = chains.illegal_reason {
             if debug_enabled() {
                 if let Some(detail) = &chains.illegal_detail {

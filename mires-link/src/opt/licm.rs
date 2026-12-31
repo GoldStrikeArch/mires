@@ -1602,6 +1602,15 @@ fn resolve_field_deref_origin(
                 hops.push((*variant, *field, func.values[cur].ty));
                 cur = *next;
             }
+            Some(OpKind::Move(next)) => {
+                cur = *next;
+            }
+            Some(OpKind::Copy(next)) => {
+                if table.is_indirect(func.values[cur].ty) {
+                    return FieldDerefOrigin::Opaque;
+                }
+                cur = *next;
+            }
             Some(OpKind::Deref(ptr)) => {
                 let Some((rr, mut rp)) = resolve_safe_deref_place(func, table, defs, *ptr) else {
                     return FieldDerefOrigin::Opaque;
@@ -1802,14 +1811,22 @@ fn can_hoist_field(
             }
         }
         FieldDerefOrigin::ValueRoot(root_v) => {
-            if is_indirect_proj {
-                if base_in_loop
-                    || (val_flags[base] & FLAG_WRITTEN) != 0
-                    || (val_flags[root_v] & FLAG_WRITTEN) != 0
-                    || loop_fx.mutated_values.contains(&root_v)
-                {
+            if base_in_loop
+                || (val_flags[base] & FLAG_WRITTEN) != 0
+                || (val_flags[root_v] & FLAG_WRITTEN) != 0
+                || loop_fx.mutated_values.contains(&root_v)
+            {
+                return false;
+            }
+            if !loop_fx.is_memory_clean() && table.is_indirect(base_ty) {
+                let imm = variant.is_none()
+                    && !is_indirect_proj
+                    && field_effects.is_some_and(|fe| fe.is_value_immutable(table, base_ty, field));
+                if !imm {
                     return false;
                 }
+            }
+            if is_indirect_proj {
                 return loop_fx.is_memory_clean()
                     || entry_params.contains(&root_v)
                     || matches!(def_kind(func, defs, root_v), Some(OpKind::Aggregate { .. }));
@@ -1928,7 +1945,16 @@ fn can_hoist_discriminant(
                 );
             }
         }
-        FieldDerefOrigin::ValueRoot(_) => {}
+        FieldDerefOrigin::ValueRoot(root_v) => {
+            if base_in_loop
+                || (val_flags[base] & FLAG_WRITTEN) != 0
+                || (val_flags[root_v] & FLAG_WRITTEN) != 0
+                || loop_fx.mutated_values.contains(&root_v)
+                || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty))
+            {
+                return false;
+            }
+        }
     }
     (val_flags[base] & FLAG_WRITTEN) == 0 || loop_fx.is_memory_clean()
 }

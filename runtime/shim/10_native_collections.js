@@ -318,18 +318,23 @@ globalThis.__rt._nv_ea = (align) => {
   return buf;
 };
 globalThis.__rt.arr_repeat = (n, v) => {
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   if (n > 4096) return new Array(n).fill(v);
   const a = [];
   for (let i = 0; i < n; i++) a.push(v);
   return a;
 };
 globalThis.__rt.arr_repeat_fn = (n, f) => {
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   const a = [];
   for (let i = 0; i < n; i++) a.push(f());
   return a;
 };
 globalThis.__rt._mk_arr = (n) => {
   if (n <= 0) return [];
+  if (n > 0x2000000 || !Number.isFinite(n)) {
+    throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
+  }
   switch (n) {
     case 1: return [undefined];
     case 2: return [undefined, undefined];
@@ -355,6 +360,9 @@ globalThis.__rt._mk_arr = (n) => {
 };
 let _mk_arr_tpl = null;
 globalThis.__rt._grow_arr = (a, next) => {
+  if (next > 0x2000000 || !Number.isFinite(next)) {
+    throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
+  }
   for (let i = a.length; i < next; i++) a.push(undefined);
   if (globalThis.__rt._addr_on_grow !== null) globalThis.__rt._addr_on_grow(a, -1);
 };
@@ -372,6 +380,7 @@ globalThis.__rt.nv_with_cap_arr = (cap, align, maxElems) => {
 globalThis.__rt.nv_zeroed_arr = (n, align, maxElems, val) => {
   if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   if (n > 4096) return { buf: new Array(n).fill(val), len: n };
   const b = [];
   for (let i = 0; i < n; i++) b.push(val);
@@ -380,6 +389,7 @@ globalThis.__rt.nv_zeroed_arr = (n, align, maxElems, val) => {
 globalThis.__rt.nv_zeroed_arr_fn = (n, align, maxElems, mk) => {
   if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   const b = [];
   for (let i = 0; i < n; i++) b.push(mk());
   return { buf: b, len: n };
@@ -387,6 +397,7 @@ globalThis.__rt.nv_zeroed_arr_fn = (n, align, maxElems, mk) => {
 globalThis.__rt.nv_zeroed_arr_fn_tracked = (n, align, maxElems, mk) => {
   if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   const b = [];
   for (let i = 0; i < n; i++) {
     const e = mk();
@@ -397,6 +408,7 @@ globalThis.__rt.nv_zeroed_arr_fn_tracked = (n, align, maxElems, mk) => {
 };
 globalThis.__rt.nv_zeroed_arr_p = (n, maxElems, val) => {
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   if (n > 4096) return { buf: new Array(n).fill(val), len: n };
   const b = [];
   for (let i = 0; i < n; i++) b.push(val);
@@ -404,12 +416,14 @@ globalThis.__rt.nv_zeroed_arr_p = (n, maxElems, val) => {
 };
 globalThis.__rt.nv_zeroed_arr_fn_p = (n, maxElems, mk) => {
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   const b = [];
   for (let i = 0; i < n; i++) b.push(mk());
   return { buf: b, len: n };
 };
 globalThis.__rt.nv_zeroed_arr_fn_tracked_p = (n, maxElems, mk) => {
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 0x2000000) throw __rt.abort_error(new RangeError("mires: allocation exceeds JS array limit"));
   const b = [];
   for (let i = 0; i < n; i++) {
     const e = mk();
@@ -550,6 +564,7 @@ globalThis.__rt.nv_try_reserve_arr = (v, used, add, minCap, exact, maxElems) => 
   if (req <= old) return true;
   if (req > maxElems) return false;
   const next = globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems);
+  if (next > 0x2000000 || !Number.isFinite(next)) return false;
   try {
     if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
     else globalThis.__rt._grow_arr(v.buf, next);

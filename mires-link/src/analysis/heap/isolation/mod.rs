@@ -313,7 +313,8 @@ fn propagate_caller_sink_demands<F: std::borrow::Borrow<Func>>(
         let mut changed = false;
         let snapshot_dealloc = demands.param_reaches_dealloc.clone();
         let snapshot_retype = demands.param_reaches_retype.clone();
-        for name in &reach.reachable_non_rc_jir {
+        for name in &reach.reachable_jir {
+            let is_non_rc = reach.reachable_non_rc_jir.contains(name);
             let (Some(prov_info), Some(val_prov)) = (
                 refine_cx.prov_info_map.get(name),
                 refine_cx.val_prov_map.get(name),
@@ -352,7 +353,7 @@ fn propagate_caller_sink_demands<F: std::borrow::Borrow<Func>>(
                     let Some(cname) = interns.str(*link_name) else {
                         continue;
                     };
-                    if !demands.eff_non_rc_raw_alloc {
+                    if is_non_rc && !demands.eff_non_rc_raw_alloc {
                         if let Some(&dmask) = snapshot_dealloc.get(cname) {
                             let live = live_blocks.get_or_insert_with(|| {
                                 const_folded_live_blocks(refine_cx, func, interns, prov_info)

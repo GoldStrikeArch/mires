@@ -5,9 +5,10 @@ default `Iterator::fold` / `Iterator::try_fold` (`while let Some(x) = self.next(
 which re-slices and writes back `self.v` on every iteration (and calls `v.iter().position(...)`
 per segment in `Split` / `SplitInclusive`).
 
-Override `fold` and `try_fold` using local `usize` index cursors over `self.v`, updating
-`self.v` (and `self.finished` for `Split` / `SplitInclusive`) cleanly before returning on
-early `ControlFlow::Break` or exhaustion.
+Override `fold` and `try_fold` using local `usize` index cursors over `self.v`, committing
+`self.v` (and `self.finished` for `Split` / `SplitInclusive`) via a `Drop` guard so early
+`ControlFlow::Break`, exhaustion, and panics inside `f` or `pred` all leave the iterator in
+the exact same state as upstream `next()`.
 
 --- a/library/core/src/slice/iter.rs
 +++ b/library/core/src/slice/iter.rs
@@ -19,7 +20,7 @@ early `ControlFlow::Break` or exhaustion.
  use crate::ptr::NonNull;
  use crate::{cmp, fmt};
  
-@@ -457,6 +458,69 @@ where
+@@ -457,6 +458,85 @@ where
              (1, Some(self.v.len() + 1))
          }
      }
@@ -55,41 +56,57 @@ early `ControlFlow::Break` or exhaustion.
 +        F: FnMut(B, Self::Item) -> R,
 +        R: Try<Output = B>,
 +    {
++        struct CommitOnDrop<'a, 'b, T> {
++            slot_v: &'b mut &'a [T],
++            slot_finished: &'b mut bool,
++            v: &'a [T],
++            start: usize,
++            finished: bool,
++        }
++        impl<T> Drop for CommitOnDrop<'_, '_, T> {
++            #[inline]
++            fn drop(&mut self) {
++                // SAFETY: `self.start <= self.v.len()`.
++                *self.slot_v = unsafe { self.v.get_unchecked(self.start..) };
++                *self.slot_finished = self.finished;
++            }
++        }
++
 +        if self.finished {
 +            return Try::from_output(acc);
 +        }
++        let pred = &mut self.pred;
 +        let v = self.v;
 +        let len = v.len();
-+        let mut start = 0;
++        let mut g = CommitOnDrop {
++            slot_v: &mut self.v,
++            slot_finished: &mut self.finished,
++            v,
++            start: 0,
++            finished: false,
++        };
 +        let mut i = 0;
 +        while i < len {
 +            // SAFETY: `i < len == v.len()`.
-+            if (self.pred)(unsafe { v.get_unchecked(i) }) {
-+                // SAFETY: `start <= i < len == v.len()`.
-+                match f(acc, unsafe { v.get_unchecked(start..i) }).branch() {
-+                    ControlFlow::Continue(next) => {
-+                        acc = next;
-+                        start = i + 1;
-+                    }
-+                    ControlFlow::Break(residual) => {
-+                        // SAFETY: `i + 1 <= len == v.len()`.
-+                        self.v = unsafe { v.get_unchecked(i + 1..) };
-+                        return FromResidual::from_residual(residual);
-+                    }
++            if (pred)(unsafe { v.get_unchecked(i) }) {
++                let seg_start = g.start;
++                g.start = i + 1;
++                // SAFETY: `seg_start <= i < len == v.len()`.
++                match f(acc, unsafe { v.get_unchecked(seg_start..i) }).branch() {
++                    ControlFlow::Continue(next) => acc = next,
++                    ControlFlow::Break(residual) => return FromResidual::from_residual(residual),
 +                }
 +            }
 +            i += 1;
 +        }
-+        // SAFETY: `start <= len == v.len()`.
-+        let tail = unsafe { v.get_unchecked(start..len) };
-+        self.v = tail;
-+        self.finished = true;
-+        f(acc, tail)
++        g.finished = true;
++        // SAFETY: `g.start <= len == v.len()`.
++        f(acc, unsafe { v.get_unchecked(g.start..len) })
 +    }
  }
  
  #[stable(feature = "rust1", since = "1.0.0")]
-@@ -598,6 +662,80 @@ where
+@@ -598,6 +676,99 @@ where
              (1, Some(cmp::max(1, self.v.len())))
          }
      }
@@ -129,40 +146,59 @@ early `ControlFlow::Break` or exhaustion.
 +        F: FnMut(B, Self::Item) -> R,
 +        R: Try<Output = B>,
 +    {
++        struct CommitOnDrop<'a, 'b, T> {
++            slot_v: &'b mut &'a [T],
++            slot_finished: &'b mut bool,
++            v: &'a [T],
++            start: usize,
++            finished: bool,
++        }
++        impl<T> Drop for CommitOnDrop<'_, '_, T> {
++            #[inline]
++            fn drop(&mut self) {
++                // SAFETY: `self.start <= self.v.len()`.
++                *self.slot_v = unsafe { self.v.get_unchecked(self.start..) };
++                *self.slot_finished = self.finished;
++            }
++        }
++
 +        if self.finished {
 +            return Try::from_output(acc);
 +        }
++        let pred = &mut self.pred;
 +        let v = self.v;
 +        let len = v.len();
-+        let mut start = 0;
++        let mut g = CommitOnDrop {
++            slot_v: &mut self.v,
++            slot_finished: &mut self.finished,
++            v,
++            start: 0,
++            finished: false,
++        };
 +        let mut i = 0;
 +        while i < len {
 +            // SAFETY: `i < len == v.len()`.
-+            if (self.pred)(unsafe { v.get_unchecked(i) }) {
++            if (pred)(unsafe { v.get_unchecked(i) }) {
++                let seg_start = g.start;
 +                let end = i + 1;
-+                // SAFETY: `start < end <= len == v.len()`.
-+                match f(acc, unsafe { v.get_unchecked(start..end) }).branch() {
-+                    ControlFlow::Continue(next) => {
-+                        acc = next;
-+                        start = end;
-+                    }
-+                    ControlFlow::Break(residual) => {
-+                        // SAFETY: `end <= len == v.len()`.
-+                        self.v = unsafe { v.get_unchecked(end..) };
-+                        if end == len {
-+                            self.finished = true;
-+                        }
-+                        return FromResidual::from_residual(residual);
-+                    }
++                g.start = end;
++                if end == len {
++                    g.finished = true;
++                }
++                // SAFETY: `seg_start < end <= len == v.len()`.
++                match f(acc, unsafe { v.get_unchecked(seg_start..end) }).branch() {
++                    ControlFlow::Continue(next) => acc = next,
++                    ControlFlow::Break(residual) => return FromResidual::from_residual(residual),
 +                }
 +            }
 +            i += 1;
 +        }
-+        self.v = &v[len..];
-+        self.finished = true;
-+        if start < len || len == 0 {
-+            // SAFETY: `start <= len == v.len()`.
-+            f(acc, unsafe { v.get_unchecked(start..len) })
++        if g.start < len || len == 0 {
++            let seg_start = g.start;
++            g.start = len;
++            g.finished = true;
++            // SAFETY: `seg_start <= len == v.len()`.
++            f(acc, unsafe { v.get_unchecked(seg_start..len) })
 +        } else {
 +            Try::from_output(acc)
 +        }
@@ -170,7 +206,7 @@ early `ControlFlow::Break` or exhaustion.
  }
  
  #[stable(feature = "split_inclusive", since = "1.51.0")]
-@@ -1372,6 +1510,58 @@ impl<'a, T> Iterator for Windows<'a, T> {
+@@ -1372,6 +1538,67 @@ impl<'a, T> Iterator for Windows<'a, T> {
          }
      }
  
@@ -200,28 +236,37 @@ early `ControlFlow::Break` or exhaustion.
 +        F: FnMut(B, Self::Item) -> R,
 +        R: Try<Output = B>,
 +    {
++        struct CommitOnDrop<'a, 'b, T> {
++            slot_v: &'b mut &'a [T],
++            v: &'a [T],
++            pos: usize,
++        }
++        impl<T> Drop for CommitOnDrop<'_, '_, T> {
++            #[inline]
++            fn drop(&mut self) {
++                // SAFETY: `self.pos <= self.v.len()`.
++                *self.slot_v = unsafe { self.v.get_unchecked(self.pos..) };
++            }
++        }
++
 +        let v = self.v;
 +        let len = v.len();
 +        let size = self.size.get();
 +        if size <= len {
 +            let count = len - size + 1;
++            let mut g = CommitOnDrop { slot_v: &mut self.v, v, pos: 0 };
 +            let mut i = 0;
 +            while i < count {
++                g.pos = i + 1;
 +                // SAFETY: `i + size <= len == v.len()`.
 +                match f(acc, unsafe { v.get_unchecked(i..i + size) }).branch() {
 +                    ControlFlow::Continue(next) => {
 +                        acc = next;
 +                        i += 1;
 +                    }
-+                    ControlFlow::Break(residual) => {
-+                        // SAFETY: `i + 1 <= count <= len == v.len()`.
-+                        self.v = unsafe { v.get_unchecked(i + 1..) };
-+                        return FromResidual::from_residual(residual);
-+                    }
++                    ControlFlow::Break(residual) => return FromResidual::from_residual(residual),
 +                }
 +            }
-+            // SAFETY: `count <= len == v.len()`.
-+            self.v = unsafe { v.get_unchecked(count..) };
 +        }
 +        Try::from_output(acc)
 +    }
@@ -229,7 +274,7 @@ early `ControlFlow::Break` or exhaustion.
      unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> Self::Item {
          // SAFETY: since the caller guarantees that `i` is in bounds,
          // which means that `i` cannot overflow an `isize`, and the
-@@ -1522,6 +1712,53 @@ impl<'a, T> Iterator for Chunks<'a, T> {
+@@ -1522,6 +1749,63 @@ impl<'a, T> Iterator for Chunks<'a, T> {
          }
      }
  
@@ -257,33 +302,43 @@ early `ControlFlow::Break` or exhaustion.
 +        F: FnMut(B, Self::Item) -> R,
 +        R: Try<Output = B>,
 +    {
++        struct CommitOnDrop<'a, 'b, T> {
++            slot_v: &'b mut &'a [T],
++            v: &'a [T],
++            pos: usize,
++        }
++        impl<T> Drop for CommitOnDrop<'_, '_, T> {
++            #[inline]
++            fn drop(&mut self) {
++                // SAFETY: `self.pos <= self.v.len()`.
++                *self.slot_v = unsafe { self.v.get_unchecked(self.pos..) };
++            }
++        }
++
 +        let v = self.v;
 +        let len = v.len();
 +        let chunk_size = self.chunk_size;
++        let mut g = CommitOnDrop { slot_v: &mut self.v, v, pos: 0 };
 +        let mut i = 0;
 +        while i < len {
 +            let end = cmp::min(i.saturating_add(chunk_size), len);
++            g.pos = end;
 +            // SAFETY: `i < end <= len == v.len()`.
 +            match f(acc, unsafe { v.get_unchecked(i..end) }).branch() {
 +                ControlFlow::Continue(next) => {
 +                    acc = next;
 +                    i = end;
 +                }
-+                ControlFlow::Break(residual) => {
-+                    // SAFETY: `end <= len == v.len()`.
-+                    self.v = unsafe { v.get_unchecked(end..) };
-+                    return FromResidual::from_residual(residual);
-+                }
++                ControlFlow::Break(residual) => return FromResidual::from_residual(residual),
 +            }
 +        }
-+        self.v = &v[..0];
 +        Try::from_output(acc)
 +    }
 +
      unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> Self::Item {
          let start = idx * self.chunk_size;
          // SAFETY: the caller guarantees that `i` is in bounds,
-@@ -1898,6 +2135,54 @@ impl<'a, T> Iterator for ChunksExact<'a, T> {
+@@ -1898,6 +2183,63 @@ impl<'a, T> Iterator for ChunksExact<'a, T> {
          self.next_back()
      }
  
@@ -311,27 +366,36 @@ early `ControlFlow::Break` or exhaustion.
 +        F: FnMut(B, Self::Item) -> R,
 +        R: Try<Output = B>,
 +    {
++        struct CommitOnDrop<'a, 'b, T> {
++            slot_v: &'b mut &'a [T],
++            v: &'a [T],
++            pos: usize,
++        }
++        impl<T> Drop for CommitOnDrop<'_, '_, T> {
++            #[inline]
++            fn drop(&mut self) {
++                // SAFETY: `self.pos <= self.v.len()`.
++                *self.slot_v = unsafe { self.v.get_unchecked(self.pos..) };
++            }
++        }
++
 +        let v = self.v;
 +        let len = v.len();
 +        let chunk_size = self.chunk_size;
++        let mut g = CommitOnDrop { slot_v: &mut self.v, v, pos: 0 };
 +        let mut i = 0;
 +        while len - i >= chunk_size {
 +            let end = i + chunk_size;
++            g.pos = end;
 +            // SAFETY: `i < end <= len == v.len()`.
 +            match f(acc, unsafe { v.get_unchecked(i..end) }).branch() {
 +                ControlFlow::Continue(next) => {
 +                    acc = next;
 +                    i = end;
 +                }
-+                ControlFlow::Break(residual) => {
-+                    // SAFETY: `end <= len == v.len()`.
-+                    self.v = unsafe { v.get_unchecked(end..) };
-+                    return FromResidual::from_residual(residual);
-+                }
++                ControlFlow::Break(residual) => return FromResidual::from_residual(residual),
 +            }
 +        }
-+        // SAFETY: `i <= len == v.len()`.
-+        self.v = unsafe { v.get_unchecked(i..) };
 +        Try::from_output(acc)
 +    }
 +

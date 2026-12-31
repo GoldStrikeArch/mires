@@ -295,12 +295,14 @@ pub(in crate::analysis::heap) fn solve_addr_free_ref_params_from_summaries_with_
             } else {
                 UNSIZE_VTABLE_DIRECT_BIT
             };
-            if let Some(&mask) = vt_map.get(&(dep.concrete, Some(dep.principal))) {
-                return (mask & bit) != 0;
+            let concrete_key = (dep.concrete, Some(dep.principal));
+            if seen_vtable_keys.contains(&concrete_key) {
+                return vt_map.get(&concrete_key).is_some_and(|&m| (m & bit) != 0);
             }
             if dep.peeled != dep.concrete {
-                if let Some(&mask) = vt_map.get(&(dep.peeled, Some(dep.principal))) {
-                    return (mask & bit) != 0;
+                let peeled_key = (dep.peeled, Some(dep.principal));
+                if seen_vtable_keys.contains(&peeled_key) {
+                    return vt_map.get(&peeled_key).is_some_and(|&m| (m & bit) != 0);
                 }
             }
             false

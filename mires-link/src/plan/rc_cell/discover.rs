@@ -8733,26 +8733,38 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                             }
                                         }
                                     }
+                                    let from_rc_ty =
+                                        crate::analysis::heap::native_rc::peel_transparent_to_rc_or_weak(
+                                            types,
+                                            *from,
+                                            std_crate_ids,
+                                        );
+                                    let to_rc_ty =
+                                        crate::analysis::heap::native_rc::peel_transparent_to_rc_or_weak(
+                                            types,
+                                            *to,
+                                            std_crate_ids,
+                                        );
                                     let from_rc =
                                         crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
                                             types,
-                                            *from,
+                                            from_rc_ty,
                                             std_crate_ids,
                                         )
                                         .is_some();
                                     let to_rc =
                                         crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
                                             types,
-                                            *to,
+                                            to_rc_ty,
                                             std_crate_ids,
                                         )
                                         .is_some();
                                     if from_rc && to_rc {
-                                        equiv_edges.insert((*from, *to));
+                                        equiv_edges.insert((from_rc_ty, to_rc_ty));
                                     } else if from_rc {
-                                        obs_handles.insert(*from);
+                                        obs_handles.insert(from_rc_ty);
                                     } else if to_rc {
-                                        obs_handles.insert(*to);
+                                        obs_handles.insert(to_rc_ty);
                                     } else if let (Some(fp), Some(tp)) =
                                         (extract_raw_pt(types, *from), extract_raw_pt(types, *to))
                                     {

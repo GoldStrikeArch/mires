@@ -2624,6 +2624,19 @@ impl<'a> JsCx<'a> {
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
                 let val_expr = self.expr_of(*val_v)?;
+                // Evaluate and bind value leaf expressions strictly BEFORE reading `v.len`/`v.buf`
+                // so a value expression reading or mutating `v` observes pre-push state and never
+                // leaves stale `l`/`b` across a push/reallocation.
+                let mut leaves = Vec::with_capacity(layout.fields.len());
+                self.collect_agg_leaf_exprs(
+                    layout,
+                    &layout.root,
+                    val_expr,
+                    true,
+                    &mut setup,
+                    &mut leaves,
+                );
+                leaves.sort_by_key(|(col_idx, _)| *col_idx);
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
                 setup.push(bl);
                 let (bb, b_name) = self.temp_var(jsast::member(v.clone(), "buf"));
@@ -2642,16 +2655,6 @@ impl<'a> JsCx<'a> {
                     )],
                 ));
                 if layout.has_js_ref_cols() {
-                    let mut leaves = Vec::with_capacity(layout.fields.len());
-                    self.collect_agg_leaf_exprs(
-                        layout,
-                        &layout.root,
-                        val_expr,
-                        false,
-                        &mut setup,
-                        &mut leaves,
-                    );
-                    leaves.sort_by_key(|(col_idx, _)| *col_idx);
                     for (col_idx, rhs) in leaves {
                         let f = &layout.fields[col_idx];
                         let col = jsast::member(b.clone(), f.col_name.clone());
@@ -2680,7 +2683,16 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 } else {
-                    setup.extend(self.soa_write_elem(layout, b.clone(), l.clone(), val_expr)?);
+                    for (col_idx, rhs) in leaves {
+                        let col_name = layout.fields[col_idx].col_name.clone();
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(
+                                jsast::member(b.clone(), col_name),
+                                l.clone(),
+                            ),
+                            rhs,
+                        ));
+                    }
                 }
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(v, "len"),

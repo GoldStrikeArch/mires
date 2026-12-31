@@ -89,7 +89,7 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
         guard: SpecializationGuard::TailRefBoxes,
         replacement: ElidedMember::BlockFn {
             params: "(p)",
-            body: "const slot = p.$p; if (slot === null || typeof slot !== \"object\") return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m };",
+            body: "const slot = p.$p; if (slot === null || typeof slot !== \"object\" || slot.$s !== undefined) return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m };",
         },
     },
     ElidedSpecialization {
@@ -97,7 +97,7 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
         guard: SpecializationGuard::Rc,
         replacement: ElidedMember::BlockFn {
             params: "(record, key, len, bo)",
-            body: "if (record === null || typeof record !== \"object\") return globalThis.__rt.slice_from_parts(record, len); const tail = record[key]; if (tail === undefined && len === 0) return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 }; return { $b: tail, $o: 0, $l: len };",
+            body: "if (record === null || typeof record !== \"object\") return globalThis.__rt.slice_from_parts(record, len); if (record.$b !== undefined && record.$o !== undefined && record.$s !== undefined) return globalThis.__rt.slice_from_parts(bo !== undefined && bo > 0 ? { $b: record.$b, $o: record.$o + bo, $s: record.$s } : record, len); const tail = record[key]; if (tail === undefined && len === 0) return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 }; return { $b: tail, $o: 0, $l: len };",
         },
     },
     ElidedSpecialization {
@@ -335,7 +335,7 @@ impl ElisionPlan {
             && !has(ShimHelper::BstrUtf8Bytes);
 
         let mut guards = ElisionGuards::default();
-        guards.set(SpecializationGuard::Rc, elide_rc);
+        guards.set(SpecializationGuard::Rc, elide_rc && elide_boxes);
         guards.set(SpecializationGuard::TailRefBoxes, elide_tail_ref_boxes);
         guards.set(SpecializationGuard::Boxes, elide_boxes);
         guards.set(SpecializationGuard::Blocks, elide_blocks);

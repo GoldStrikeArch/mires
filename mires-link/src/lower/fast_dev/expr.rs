@@ -575,7 +575,12 @@ fn walk_place_meta(
                 } else {
                     to.checked_sub(from)?.to_string()
                 };
-                let sub_expr = format_fat_slice(PtrMember(&s, PtrProp::Buf), new_off, new_len);
+                let sub_expr = if table.is_zst(elem_ty) {
+                    let sfp = em.rt(ShimHelper::SliceFromParts);
+                    format!("{sfp}({s}, {new_len}, 0)")
+                } else {
+                    format_fat_slice(PtrMember(&s, PtrProp::Buf), new_off, new_len)
+                };
                 cur = JsPlace::FatSlice {
                     ptr: sub_expr,
                     elem_ty,
@@ -2032,7 +2037,7 @@ fn emit_ptr_to_ptr(
     if table.is_zst(to) {
         if let Some(TypeKind::Slice(elem)) = value::kind(table, from) {
             if table.is_zst(*elem) {
-                return Some(format!("({v}).{}", PtrProp::Buf));
+                return Some(v);
             }
             return None;
         }
@@ -2606,20 +2611,24 @@ pub(super) fn emit_binary(
             let rv = materialize_if_needed(em, indent, r);
             let buf = PtrMember(&lv, PtrProp::Buf);
             let off = PtrMember(&lv, PtrProp::Off);
-            if size == 1 {
+            let offset_fn = em.rt(ShimHelper::Offset);
+            let fast = if size == 1 {
                 let scale = PtrMember(&lv, PtrProp::Scale);
-                Some(format!(
-                    "({rv} === 0 ? {lv} : {{ {}: {buf}, {}: {off} + {rv}, {}: {scale} }})",
+                format!(
+                    "{{ {}: {buf}, {}: {off} + {rv}, {}: {scale} }}",
                     PtrProp::Buf,
                     PtrProp::Off,
                     PtrProp::Scale
-                ))
+                )
             } else {
-                Some(format!(
-                    "({rv} === 0 ? {lv} : {})",
-                    format_slot(buf, format_args!("{off} + {rv}"))
-                ))
-            }
+                format_slot(buf, format_args!("{off} + {rv}"))
+            };
+            let pr = PtrMember(&lv, PtrProp::Provenance);
+            let f = PtrMember(&lv, PtrProp::FieldOwned);
+            let bo = PtrMember(&lv, PtrProp::ByteOff);
+            Some(format!(
+                "({rv} === 0 ? {lv} : typeof {off} === \"number\" && {pr} === undefined && {f} === undefined && {bo} === undefined ? {fast} : {offset_fn}({lv}, {rv}, {size}))"
+            ))
         }
     }
 }

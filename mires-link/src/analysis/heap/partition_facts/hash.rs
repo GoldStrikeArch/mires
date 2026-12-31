@@ -629,6 +629,7 @@ pub(crate) fn hash_partition_heap_slice_filtered(
         u8::from(boxed_non_adt_keys.is_all()),
         u8::from(boxed_defs.is_all()),
         u8::from(flags.has(HeapPlanFlags::FAT_STR)),
+        u8::from(flags.has(HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS)),
         u8::from(observed_zst_fields.is_all()),
     ]);
 

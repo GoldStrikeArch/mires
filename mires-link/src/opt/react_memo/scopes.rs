@@ -3075,6 +3075,12 @@ impl<'a> ScopePlanner<'a> {
                     .is_some_and(|cf| ctx.facts.produces_jsx.contains(&cf));
                     (!ctx.an.mutable_box.vals[res]
                         && !is_component_cb
+                        && !is_unsafe_mutable_callback(
+                            op,
+                            &ctx.an.mutable_box,
+                            &self.box_read_check_ctx(),
+                            &ctx.facts.element_ctors,
+                        )
                         && callback_identity_is_observed(ctx.func, ctx.interns, &ctx.an.du, res))
                     .then_some(ScopeKind::BoxAlloc)
                 }
@@ -4822,6 +4828,201 @@ fn callback_identity_is_observed(
     false
 }
 
+/// Returns `true` iff every non-drop use of a `Callback0..4` result `start` places it strictly
+/// under a React DOM `on*` event prop key on an intrinsic HTML/SVG DOM tag element.
+///
+/// React never invokes DOM event handlers during render, so memoizing an intrinsic DOM event
+/// handler whose closure reads a mutable `HostBox` is sound. Conversely, passing a closure that
+/// reads mutable or non-`Freeze` state as a render-invoked prop (such as a getter `JsFn` on a
+/// component like `<Readout get_text={text} />`) must NOT be memoized by captured handle identity,
+/// or React will bail out and display stale reads.
+pub(super) fn callback_used_only_as_dom_event_prop(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    element_ctors: &BTreeMap<JsName, super::analysis::ElementCtorHelper>,
+    start: ValueId,
+) -> bool {
+    use super::callbacks::{
+        is_intrinsic_react_element_objlit, objlit_stores_val_only_in_dom_event_props,
+        static_tag_str_of,
+    };
+
+    let types = &interns.types;
+    let mut visited: BTreeSet<(ValueId, bool)> = BTreeSet::from([(start, false)]);
+    let mut work: Vec<(ValueId, bool)> = vec![(start, false)];
+    let mut saw_dom_sink = false;
+
+    while let Some((v, in_event_props)) = work.pop() {
+        if du.term_uses[v] {
+            return false;
+        }
+        for &(bi, oi) in &du.uses[v] {
+            let Some(op) = func.blocks[bi].op(oi) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } if *s == v => {
+                    let Some(r) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((r, in_event_props)) {
+                        work.push((r, in_event_props));
+                    }
+                }
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Aggregate { fields, .. } if !in_event_props => {
+                    let Some(r) = op.result else {
+                        return false;
+                    };
+                    if single_non_zst_field(types, func.values[r].ty)
+                        .and_then(|(fi, _)| fields.get(fi as usize))
+                        == Some(&v)
+                    {
+                        if visited.insert((r, false)) {
+                            work.push((r, false));
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if !in_event_props && *base == v => {
+                    let Some(r) = op.result else {
+                        return false;
+                    };
+                    if single_non_zst_field(types, func.values[v].ty).map(|(fi, _)| fi)
+                        == Some(*field)
+                    {
+                        if visited.insert((r, false)) {
+                            work.push((r, false));
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if let Some(intr) = call_host_intrinsic(op, interns) {
+                        if matches!(
+                            intr,
+                            HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::RawFromJs
+                                | HostIntrinsic::OpaqueToJs
+                                | HostIntrinsic::OpaqueFromJs
+                        ) && args == &[v]
+                        {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            if visited.insert((r, in_event_props)) {
+                                work.push((r, in_event_props));
+                            }
+                            continue;
+                        }
+                        if !in_event_props
+                            && intr == HostIntrinsic::ObjLit
+                            && objlit_stores_val_only_in_dom_event_props(
+                                func, interns, &du.defs, args, v,
+                            )
+                        {
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            if visited.insert((r, true)) {
+                                work.push((r, true));
+                            }
+                            continue;
+                        }
+                        if in_event_props
+                            && is_intrinsic_react_element_objlit(op, func, interns, &du.defs, v)
+                        {
+                            saw_dom_sink = true;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if in_event_props {
+                        if is_jsx_element_creation_call(op, interns)
+                            && args.len() >= 2
+                            && args[0] != v
+                            && args[1] == v
+                            && !args[2..].contains(&v)
+                            && static_tag_str_of(func, interns, &du.defs, args[0]).is_some()
+                        {
+                            saw_dom_sink = true;
+                            continue;
+                        }
+                        if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
+                            (semantic, callee)
+                        {
+                            if let Some(ctor) =
+                                interns.str(*link_name).and_then(|s| element_ctors.get(s))
+                            {
+                                if ctor.props_param.is_some_and(|pi| args.get(pi) == Some(&v))
+                                    && args
+                                        .iter()
+                                        .enumerate()
+                                        .all(|(i, &a)| Some(i) == ctor.props_param || a != v)
+                                    && args.get(ctor.type_param).is_some_and(|&tv| {
+                                        static_tag_str_of(func, interns, &du.defs, tv).is_some()
+                                    })
+                                {
+                                    saw_dom_sink = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+    }
+    saw_dom_sink
+}
+
+/// Returns `true` iff `op` is a `Callback0..4` creation whose closure captures or reads mutable /
+/// non-`Freeze` `HostBox` state and is NOT strictly consumed as an intrinsic DOM `on*` event prop.
+pub(super) fn is_unsafe_mutable_callback(
+    op: &Op,
+    mutable_box: &super::mutable_box::MutableBoxAnalysis,
+    ctx: &BoxReadCheckCtx<'_>,
+    element_ctors: &BTreeMap<JsName, super::analysis::ElementCtorHelper>,
+) -> bool {
+    if !matches!(
+        call_host_intrinsic(op, ctx.interns),
+        Some(
+            HostIntrinsic::Callback0
+                | HostIntrinsic::Callback1
+                | HostIntrinsic::Callback2
+                | HostIntrinsic::Callback3
+                | HostIntrinsic::Callback4
+        )
+    ) {
+        return false;
+    }
+    if !mutable_box.callback_reads_mutable_host_box(op, ctx) {
+        return false;
+    }
+    !op.result.is_some_and(|res| {
+        callback_used_only_as_dom_event_prop(ctx.func, ctx.interns, ctx.du, element_ctors, res)
+    })
+}
+
 /// Checks if a `plain_op` is safe to pull into a scope's `miss_bb` when all its outputs are
 /// exclusively consumed within the scope.
 fn op_is_absorbable_pure(
@@ -5213,6 +5414,12 @@ impl<'a> ScopeSliceBuilder<'a> {
                         .an
                         .mutable_box
                         .op_reads_mutable_host_box(op, &box_read_ctx)
+                        && !is_unsafe_mutable_callback(
+                            op,
+                            &ctx.an.mutable_box,
+                            &box_read_ctx,
+                            &ctx.facts.element_ctors,
+                        )
                         && op_is_absorbable_pure(op, ctx.func, ctx.interns, ctx.facts))
                         || matches!(op.kind, OpKind::CellAlloc(_))
                         || is_noop_drop
@@ -5350,6 +5557,26 @@ impl<'a> ScopeSliceBuilder<'a> {
     fn is_sound_val_dep(&self, v: ValueId) -> bool {
         if self.cell_facts.val_mut_fields.contains_key(&v) {
             return false;
+        }
+        if let Some((def_bi, def_oi)) = self.ctx.an.du.defs[v] {
+            if let Some(def_op) = self.ctx.func.blocks[def_bi].op(def_oi) {
+                let box_read_ctx = BoxReadCheckCtx {
+                    func: self.ctx.func,
+                    interns: self.ctx.interns,
+                    items: self.ctx.items,
+                    mb_facts: &self.ctx.facts.mutable_box,
+                    du: &self.ctx.an.du,
+                    stable_values: Some(&self.ctx.an.stable_values),
+                };
+                if is_unsafe_mutable_callback(
+                    def_op,
+                    &self.ctx.an.mutable_box,
+                    &box_read_ctx,
+                    &self.ctx.facts.element_ctors,
+                ) {
+                    return false;
+                }
+            }
         }
         let eq = eq_class_of_with_rcfree(
             self.ctx.interns,
@@ -5905,7 +6132,13 @@ impl<'a> ScopeSliceBuilder<'a> {
         )) || ctx
             .an
             .mutable_box
-            .op_reads_mutable_host_box(def_op, &box_read_ctx);
+            .op_reads_mutable_host_box(def_op, &box_read_ctx)
+            || is_unsafe_mutable_callback(
+                def_op,
+                &ctx.an.mutable_box,
+                &box_read_ctx,
+                &ctx.facts.element_ctors,
+            );
 
         !is_reactive_nontrivial_call
             && !keep_as_comparable_dep

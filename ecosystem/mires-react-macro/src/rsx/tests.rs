@@ -313,18 +313,16 @@ fn svg_and_keyword_tags_and_block_expr_children() {
 fn fragments_support_zero_one_and_many_children_including_compact_tokens() {
     let empty = expand_ok("<> </>");
     assert!(
-        empty.contains("Element :: from_value_unchecked (:: mires_react :: __private :: mires :: JsValue :: null ())"),
+        empty.contains("jsx_fragment_unkeyed (:: mires_react :: __private :: obj0 ())"),
         "{empty}"
     );
-    assert!(!empty.contains("jsx_fragment"), "{empty}");
     assert!(!empty.contains("jsxs_fragment"), "{empty}");
 
     let compact_empty = expand_ok("<></>");
     assert!(
-        compact_empty.contains("Element :: from_value_unchecked (:: mires_react :: __private :: mires :: JsValue :: null ())"),
+        compact_empty.contains("jsx_fragment_unkeyed (:: mires_react :: __private :: obj0 ())"),
         "{compact_empty}"
     );
-    assert!(!compact_empty.contains("jsx_fragment"), "{compact_empty}");
     assert!(!compact_empty.contains("jsxs_fragment"), "{compact_empty}");
 
     let one = expand_ok(r#"<>{"only"}</>"#);

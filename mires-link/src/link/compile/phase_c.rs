@@ -104,6 +104,7 @@ pub(super) fn offered(
     names
 }
 
+#[derive(Clone)]
 pub(crate) struct DeclPayload {
     stmt: Arc<jsast::Stmt>,
     /// Immutable cached AST digest and hoist pre-scan valid ONLY while `stmt` is untouched.
@@ -115,6 +116,7 @@ pub(crate) struct DeclPayload {
 ///
 /// The wrapped `jsast::Stmt` cannot be mutably borrowed without demoting back to
 /// [`Decl::Unverified`] through [`Decl::edit_mut`] or [`Decl::edit_if_changed`].
+#[derive(Clone)]
 pub(crate) struct VerifiedDecl {
     payload: DeclPayload,
 }
@@ -124,6 +126,7 @@ pub(crate) struct VerifiedDecl {
 ///
 /// Replaces the parallel `ast_verified_flags: Vec<bool>` and manual `rewrote_decl` /
 /// `coalesced` / `hoist_touched` verification checks.
+#[derive(Clone)]
 pub(crate) enum Decl {
     Unverified(DeclPayload),
     Verified(VerifiedDecl),
@@ -334,6 +337,7 @@ impl Decl {
 }
 
 /// Owned lowered item payload paired with a self-invalidating [`Decl`].
+#[derive(Clone)]
 pub(crate) struct LoweredBody {
     pub(crate) decl: Decl,
     pub(crate) refs: BTreeSet<JsName>,
@@ -379,6 +383,7 @@ impl LoweredBody {
 /// One item's lowered declaration (with inline verification state), or the decline that stopped
 /// it, what the passes did to it, and its alloc-site accounting as the sidecar's `alloc` block
 /// (`None` for an item with no `Func`).
+#[derive(Clone)]
 pub(crate) struct LoweredRow {
     pub(crate) name: JsName,
     pub(crate) result: Result<LoweredBody, Decline>,
@@ -905,12 +910,12 @@ pub(super) fn prepare_opt_func(
     }
 }
 
-pub(super) fn prepare_bstr_ascii(
+pub(super) fn prepare_opt_funcs(
     lcx: &LowerAllCx<'_>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     opt_cx: &OptFuncCx<'_>,
     prepared_meta: &mut BTreeMap<JsName, (OptStats, Option<String>)>,
-) -> crate::analysis::ascii::AsciiFacts {
+) {
     let mut work: Vec<(JsName, VerifiedFunc<AbiRewritten>, &crate::jir::Interns)> = Vec::new();
     for name in lcx.names {
         if lcx.repr.bodies.contains_key(name) || lcx.str_region.is_fat(name, Some(lcx.plan)) {
@@ -952,10 +957,21 @@ pub(super) fn prepare_bstr_ascii(
             }
         }
     }
+}
+
+pub(super) fn compute_bstr_ascii(
+    lcx: &LowerAllCx<'_>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+) -> crate::analysis::ascii::AsciiFacts {
     let live_funcs: BTreeMap<JsName, &Func> = funcs
         .iter()
         .filter_map(|(name, res)| {
-            if lcx.repr.bodies.contains_key(name) || lcx.str_region.is_fat(name, Some(lcx.plan)) {
+            if lcx.repr.bodies.contains_key(name)
+                || lcx
+                    .repr_body_overrides
+                    .is_some_and(|overrides| overrides.contains_key(name))
+                || lcx.str_region.is_fat(name, Some(lcx.plan))
+            {
                 return None;
             }
             res.as_ref().ok().map(|f| (name.clone(), f.as_func()))
@@ -1397,9 +1413,11 @@ pub(super) fn lower_all(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (PassConfig::from_opts(lcx.ctx.opts).ascii_analysis()
-        && lcx.str_region.has_non_fat_items())
-    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let run_ascii =
+        PassConfig::from_opts(lcx.ctx.opts).ascii_analysis() && lcx.str_region.has_non_fat_items();
+    if run_ascii {
+        prepare_opt_funcs(lcx, &mut funcs, &opt_cx, &mut prepared_meta);
+    }
     let post_dce_out = lcx.ctx.opts.is_optimized().then(|| {
         crate::profile::time("lane.C.post_dce", || {
             let can_use_native_string = |name: &JsName| {
@@ -1415,6 +1433,7 @@ pub(super) fn lower_all(
                     str_region: lcx.str_region,
                     opts: lcx.ctx.opts,
                     can_use_native_string: &can_use_native_string,
+                    pinned_loc_items: None,
                 },
             )
         })
@@ -1432,6 +1451,8 @@ pub(super) fn lower_all(
         ..*lcx
     });
     let lcx = effective_lcx.as_ref().unwrap_or(lcx);
+
+    let ascii = run_ascii.then(|| compute_bstr_ascii(lcx, &funcs));
 
     let erased_cast_facts = crate::profile::time("lane.C.erased_cast_facts", || {
         compute_program_erased_cast_facts(lcx, &funcs)
@@ -1544,9 +1565,11 @@ pub(super) fn lower_all_streaming(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (PassConfig::from_opts(opts).ascii_analysis()
-        && lcx.str_region.has_non_fat_items())
-    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let run_ascii =
+        PassConfig::from_opts(opts).ascii_analysis() && lcx.str_region.has_non_fat_items();
+    if run_ascii {
+        prepare_opt_funcs(lcx, &mut funcs, &opt_cx, &mut prepared_meta);
+    }
     let post_dce_out = opts.is_optimized().then(|| {
         crate::profile::time("lane.C.post_dce", || {
             let can_use_native_string = |name: &JsName| {
@@ -1562,6 +1585,7 @@ pub(super) fn lower_all_streaming(
                     str_region: lcx.str_region,
                     opts,
                     can_use_native_string: &can_use_native_string,
+                    pinned_loc_items: None,
                 },
             )
         })
@@ -1579,6 +1603,8 @@ pub(super) fn lower_all_streaming(
         ..*lcx
     });
     let lcx = effective_lcx.as_ref().unwrap_or(lcx);
+
+    let ascii = run_ascii.then(|| compute_bstr_ascii(lcx, &funcs));
 
     let erased_cast_facts = crate::profile::time("lane.C.erased_cast_facts", || {
         compute_program_erased_cast_facts(lcx, &funcs)

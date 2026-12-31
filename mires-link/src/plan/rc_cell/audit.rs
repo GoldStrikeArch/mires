@@ -14726,6 +14726,10 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                         if view.active_rc.contains(&p) {
                             self.disq.rc.insert(p);
                         }
+                        // Also walk transparent/nested wrappers such as `Pin<Rc<dyn Sub>>` so
+                        // non-coupled upcasts fail closed instead of leaving `rcfree` active.
+                        self.type_memo
+                            .collect_mentioned_targets(types, ty, view, self.disq);
                     }
                 }
             }

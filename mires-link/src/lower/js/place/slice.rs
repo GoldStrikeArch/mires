@@ -817,12 +817,12 @@ impl<'a> JsCx<'a> {
                 } else {
                     jsast::num(to.saturating_sub(from) as f64)
                 };
-                let off = if self.table.is_zst(*element) {
-                    ptr::slot_off(base.clone())
+                let value = if self.table.is_zst(*element) {
+                    shim_call(ShimHelper::SliceFromParts, vec![base, len, jsast::num(0)])
                 } else {
-                    offset(ptr::slot_off(base.clone()), jsast::num(from as f64))
+                    let off = offset(ptr::slot_off(base.clone()), jsast::num(from as f64));
+                    ptr::fat_slice(ptr::slot_buf(base), off, len)
                 };
-                let value = ptr::fat_slice(ptr::slot_buf(base), off, len);
                 Ok((value, base_ty))
             }
             Some(TypeKind::Array { length, .. }) => {

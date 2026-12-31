@@ -3419,12 +3419,15 @@ fn reconstruct_prepared_commit_from_cache(
 /// ThinLTO bounded B1 counterpart to [`prepare_bstr_ascii`], handling per-partition `AbiPlan`s
 /// soundly (exact when <= 1 partition has private clones; fail-closed on clone/source interactions
 /// when >= 2 partitions have private clones while preserving full `core::slice::*` & `slice_error_fail`).
+/// Optimizes eligible non-fat functions ahead of `post_dce` and [`compute_bstr_ascii_thin_lto`],
+/// populating `prepared_meta` and `post_opt_meta` via zero-contention `OptFuncMemCache` + canon
+/// remap lookups.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "internal ThinLTO B1 ASCII preparation coordinating zero-contention OptFuncMemCache, canon opt outcomes, and zero-clone AsciiSnapshot"
+    reason = "internal ThinLTO B1 per-function opt preparation coordinating zero-contention OptFuncMemCache and canon opt outcomes"
 )]
-fn prepare_bstr_ascii_thin_lto<'a>(
+fn prepare_opt_funcs_thin_lto<'a>(
     lcx: &LowerAllCx<'a>,
     miss_groups: &IndexVec<GroupIdx, crate::link::thin_lto::stage2::ThinLtoMissGroup>,
     item_to_group: &BTreeMap<JsName, GroupIdx>,
@@ -3433,7 +3436,7 @@ fn prepare_bstr_ascii_thin_lto<'a>(
     prepared_meta: &mut LookupMap<JsName, (OptStats, Option<String>)>,
     post_opt_meta: &mut LookupMap<JsName, Arc<CachedOptPostMeta>>,
     opt_cache: Option<&OptCacheCx<'_>>,
-) -> (Arc<crate::analysis::ascii::AsciiFacts>, Hash128) {
+) {
     let is_partitioned_fat = matches!(lcx.str_region, InstalledStrRegion::PartitionedFat(_));
     let partitioned_has_clones = is_partitioned_fat
         && miss_groups
@@ -3983,6 +3986,40 @@ fn prepare_bstr_ascii_thin_lto<'a>(
             }
         }
     }
+}
+
+/// Computes whole-program B1 ASCII provenance facts on the final post-`post_dce` SSA functions
+/// (after `post_dce` has finished renumbering `ValueId`s and updating `post_opt_meta` /
+/// `repr_body_overrides`), so `AsciiFacts::funcs` `ValueId` sets always match lowered functions.
+fn compute_bstr_ascii_thin_lto(
+    lcx: &LowerAllCx<'_>,
+    miss_groups: &IndexVec<GroupIdx, crate::link::thin_lto::stage2::ThinLtoMissGroup>,
+    item_to_group: &BTreeMap<JsName, GroupIdx>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    post_opt_meta: &LookupMap<JsName, Arc<CachedOptPostMeta>>,
+    phase_c_analyses: Option<&crate::link::compile::phase_c_cache::PhaseCAnalysesMemCache>,
+) -> (Arc<crate::analysis::ascii::AsciiFacts>, Hash128) {
+    let is_partitioned_fat = matches!(lcx.str_region, InstalledStrRegion::PartitionedFat(_));
+    let partitioned_has_clones = is_partitioned_fat
+        && miss_groups
+            .iter()
+            .any(|g| g.abi.plan().is_some_and(|p| !p.clones().is_empty()));
+    let item_is_fat = |name: &JsName| {
+        if partitioned_has_clones {
+            let abi_plan = item_to_group
+                .get(name)
+                .and_then(|&g| miss_groups[g].abi.plan());
+            lcx.str_region.is_fat(name, abi_plan)
+        } else {
+            lcx.str_region.is_fat(name, None)
+        }
+    };
+    let is_repr_body = |name: &JsName| {
+        lcx.repr.bodies.contains_key(name)
+            || lcx
+                .repr_body_overrides
+                .is_some_and(|overrides| overrides.contains_key(name))
+    };
 
     let clones_plans: Vec<&AbiPlan> = miss_groups
         .iter()
@@ -4029,11 +4066,11 @@ fn prepare_bstr_ascii_thin_lto<'a>(
 
     let (mut ascii, mut ascii_digest) =
         crate::profile::time("thin_lto.phase_c.ascii.compute", || {
-            if let Some(oc) = opt_cache {
+            if let Some(analyses) = phase_c_analyses {
                 let sorted_funcs: Vec<(&JsName, &Func)> = funcs
                     .iter()
                     .filter_map(|(name, res)| {
-                        if lcx.repr.bodies.contains_key(name)
+                        if is_repr_body(name)
                             || item_is_fat(name)
                             || excluded_for_ascii.contains(name)
                         {
@@ -4055,13 +4092,13 @@ fn prepare_bstr_ascii_thin_lto<'a>(
                             .get(name)
                             .map(|m| m.post_opt_with_types_digest)
                     },
-                    oc.phase_c_analyses,
+                    analyses,
                 )
             } else {
                 let live_funcs: BTreeMap<JsName, &Func> = funcs
                     .iter()
                     .filter_map(|(name, res)| {
-                        if lcx.repr.bodies.contains_key(name)
+                        if is_repr_body(name)
                             || item_is_fat(name)
                             || excluded_for_ascii.contains(name)
                         {
@@ -5660,6 +5697,12 @@ enum AfterLower {
     Retry(LoweringRetry),
 }
 
+struct PreStage6HoistSnapshot {
+    retained_rows: Vec<LoweredRow>,
+    skipped_summary: crate::link::hoist_consts::HoistSkippedSummary,
+    hoist_synthesized_names: BTreeSet<JsName>,
+}
+
 struct SynthesizedBatch {
     lowered: Vec<ThinLtoRow>,
     max_spills: u32,
@@ -5672,6 +5715,7 @@ struct SynthesizedBatch {
     fat_str_opt: FatStrOptCtx,
     bigints_by_item: BTreeMap<JsName, Vec<String>>,
     recursive_fns: Option<HashSet<String>>,
+    pre_hoist_snapshot: Option<PreStage6HoistSnapshot>,
 }
 
 struct InstallableBatch {
@@ -5695,6 +5739,7 @@ struct PreparationRetry {
     fat_str_opt: FatStrOptCtx,
     bigints_by_item: BTreeMap<JsName, Vec<String>>,
     recursive_fns: Option<HashSet<String>>,
+    pre_hoist_snapshot: Option<PreStage6HoistSnapshot>,
 }
 
 enum AfterPrepare {
@@ -6189,30 +6234,54 @@ impl<'a> ThinLtoBatchCx<'a> {
         crate::profile::time("thin_lto.phase_c.lower", || {
             let opts = self.env.opts;
             let whole_program_b1 = self.miss_mode.is_whole_program();
-            let abi_stripped_loc_items: Option<ItemIndex> = {
-                let mut stripped_ids: BTreeSet<crate::jir::semantic::ItemId> = BTreeSet::new();
-                for group in &self.miss_groups {
-                    if let Some(plan) = group.abi.plan() {
-                        stripped_ids.extend(plan.stripped_caller_loc_items().iter().copied());
-                    }
+            let mut abi_stripped_loc_ids: BTreeSet<crate::jir::semantic::ItemId> = BTreeSet::new();
+            for group in &self.miss_groups {
+                if let Some(plan) = group.abi.plan() {
+                    abi_stripped_loc_ids.extend(plan.stripped_caller_loc_items().iter().copied());
                 }
-                if stripped_ids.is_empty() {
-                    None
-                } else {
-                    let mut updated = self.env.items.clone();
-                    for id in stripped_ids {
-                        if let Some(entry) = updated.get_mut(&id) {
-                            if entry.caller_location {
-                                entry.caller_location = false;
-                                entry.caller_location_def = None;
-                                if let Some(p) = &mut entry.params {
-                                    *p = p.saturating_sub(1);
-                                }
+            }
+            let pinned_loc_items: BTreeSet<crate::jir::semantic::ItemId> = if abi_stripped_loc_ids
+                .is_empty()
+            {
+                BTreeSet::new()
+            } else {
+                // Pin every speculatively stripped callee and every speculative `pre_abi_touched`
+                // `#[track_caller]` function during `post_dce` so `post_dce` never strips `$loc`
+                // from a caller whose forwarding edge only disappeared under a speculative ABI
+                // plan that may later roll back.
+                let mut pinned = abi_stripped_loc_ids.clone();
+                for group in &self.miss_groups {
+                    if let crate::link::thin_lto::stage2::GroupAbi::Speculative(spec) = &group.abi {
+                        for vf in spec.pre_abi_touched.values().flatten() {
+                            if self
+                                .env
+                                .items
+                                .get(&vf.item)
+                                .is_some_and(|e| e.caller_location)
+                            {
+                                pinned.insert(vf.item);
                             }
                         }
                     }
-                    Some(updated)
                 }
+                pinned
+            };
+            let abi_stripped_loc_items: Option<ItemIndex> = if abi_stripped_loc_ids.is_empty() {
+                None
+            } else {
+                let mut updated = self.env.items.clone();
+                for &id in &abi_stripped_loc_ids {
+                    if let Some(entry) = updated.get_mut(&id) {
+                        if entry.caller_location {
+                            entry.caller_location = false;
+                            entry.caller_location_def = None;
+                            if let Some(p) = &mut entry.params {
+                                *p = p.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                Some(updated)
             };
             let base_ctx = self.base_ctx();
             let ctx = match &abi_stripped_loc_items {
@@ -6621,12 +6690,13 @@ impl<'a> ThinLtoBatchCx<'a> {
                 LookupMap::with_capacity(funcs.len());
             let mut post_opt_meta: LookupMap<JsName, Arc<CachedOptPostMeta>> =
                 LookupMap::with_capacity(funcs.len());
-            let (ascii, ascii_facts_digest) = if whole_program_b1
+            let run_ascii_b1 = whole_program_b1
                 && PassConfig::from_opts(opts).ascii_analysis()
-                && self.str_region.has_non_fat_items()
-            {
-                let (facts, digest) = crate::profile::time("thin_lto.phase_c.ascii", || {
-                    prepare_bstr_ascii_thin_lto(
+                && self.str_region.has_non_fat_items();
+            let has_opt_cache = opt_cache_cx.is_some();
+            if run_ascii_b1 {
+                crate::profile::time("thin_lto.phase_c.ascii", || {
+                    prepare_opt_funcs_thin_lto(
                         &lcx,
                         &self.miss_groups,
                         &self.item_to_group,
@@ -6635,12 +6705,9 @@ impl<'a> ThinLtoBatchCx<'a> {
                         &mut prepared_meta,
                         &mut post_opt_meta,
                         opt_cache_cx.as_ref(),
-                    )
+                    );
                 });
-                (Some(facts), Some(digest))
-            } else {
-                (None, None)
-            };
+            }
             let post_dce_out = (whole_program_b1 && opts.is_optimized()).then(|| {
                 crate::profile::time("thin_lto.phase_c.post_dce", || {
                     let can_use_native_string = |name: &JsName| {
@@ -6656,11 +6723,13 @@ impl<'a> ThinLtoBatchCx<'a> {
                     let post_input = PostDceInput {
                         table: self.table,
                         live: self.live,
-                        items: ctx.items,
+                        items: self.env.items,
                         repr: self.repr,
                         str_region: self.str_region,
                         opts,
                         can_use_native_string: &can_use_native_string,
+                        pinned_loc_items: (!pinned_loc_items.is_empty())
+                            .then_some(&pinned_loc_items),
                     };
                     if let Some(cache) = phase_c_cache {
                         let pre_scans_ref = pre_opt_scans.as_ref();
@@ -6919,9 +6988,28 @@ impl<'a> ThinLtoBatchCx<'a> {
                     }
                 }
             }
-            let effective_ctx = post_dce_out
+            let merged_post_dce_items: Option<ItemIndex> = post_dce_out
                 .as_ref()
                 .and_then(|o| o.updated_items.as_ref())
+                .filter(|_| !abi_stripped_loc_ids.is_empty())
+                .map(|post_items| {
+                    let mut updated = post_items.clone();
+                    for &id in &abi_stripped_loc_ids {
+                        if let Some(entry) = updated.get_mut(&id) {
+                            if entry.caller_location {
+                                entry.caller_location = false;
+                                entry.caller_location_def = None;
+                                if let Some(p) = &mut entry.params {
+                                    *p = p.saturating_sub(1);
+                                }
+                            }
+                        }
+                    }
+                    updated
+                });
+            let effective_ctx = merged_post_dce_items
+                .as_ref()
+                .or_else(|| post_dce_out.as_ref().and_then(|o| o.updated_items.as_ref()))
                 .map(|items| Ctx { items, ..ctx });
             let repr_overrides = post_dce_out
                 .as_ref()
@@ -6933,6 +7021,22 @@ impl<'a> ThinLtoBatchCx<'a> {
                     ..lcx
                 });
             let lcx_ref = effective_lcx.as_ref().unwrap_or(&lcx);
+
+            let (ascii, ascii_facts_digest) = if run_ascii_b1 {
+                let (facts, digest) = crate::profile::time("thin_lto.phase_c.ascii", || {
+                    compute_bstr_ascii_thin_lto(
+                        lcx_ref,
+                        &self.miss_groups,
+                        &self.item_to_group,
+                        &funcs,
+                        &post_opt_meta,
+                        has_opt_cache.then_some(phase_c_cache).flatten(),
+                    )
+                });
+                (Some(facts), Some(digest))
+            } else {
+                (None, None)
+            };
 
             let erased_cast_facts = self.env.erased_cast_facts;
             let env_hash = self.ram_caches.map(|_| {
@@ -8022,14 +8126,28 @@ impl<'a> ThinLtoBatchCx<'a> {
                 },
             );
 
-            crate::profile::time("thin_lto.stage6.hoist", || {
+            let capture_pre_hoist = self.miss_mode.is_whole_program()
+                && PassConfig::from_opts(opts).hoist_consts()
+                && self.miss_groups.iter().any(|g| g.abi.is_speculative());
+            let pre_hoist_retained: Option<Vec<LoweredRow>> = capture_pre_hoist.then(|| {
+                lowered
+                    .iter()
+                    .filter_map(|row| match row {
+                        PhaseCRow::Retained(entry) => Some((**entry).clone()),
+                        PhaseCRow::Streamed { .. } | PhaseCRow::Declined { .. } => None,
+                    })
+                    .collect()
+            });
+
+            let pre_hoist_snapshot = crate::profile::time("thin_lto.stage6.hoist", || {
                 self.synthesize_stage6_hoist(
                     &mut lowered,
                     opts,
                     fat_str,
                     &mut synthesized_names,
                     &mut added_items,
-                );
+                    pre_hoist_retained,
+                )
             });
 
             let bigints_by_item = crate::profile::time("thin_lto.stage6.bigint", || {
@@ -8094,6 +8212,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                 fat_str_opt,
                 bigints_by_item,
                 recursive_fns,
+                pre_hoist_snapshot,
             }
         })
     }
@@ -8105,9 +8224,10 @@ impl<'a> ThinLtoBatchCx<'a> {
         fat_str: bool,
         synthesized_names: &mut BTreeSet<JsName>,
         added_items: &mut bool,
-    ) {
+        pre_hoist_retained: Option<Vec<LoweredRow>>,
+    ) -> Option<PreStage6HoistSnapshot> {
         if !PassConfig::from_opts(opts).hoist_consts() {
-            return;
+            return None;
         }
         if self.miss_mode.is_whole_program() {
             let pre_hoist_keys: BTreeSet<JsName> = self.table.keys().cloned().collect();
@@ -8134,12 +8254,19 @@ impl<'a> ThinLtoBatchCx<'a> {
             if hoisted_any {
                 *added_items = true;
             }
+            let mut hoist_synthesized_names: BTreeSet<JsName> = BTreeSet::new();
             for name in self.table.keys() {
                 if !pre_hoist_keys.contains(name) {
                     synthesized_names.insert(name.clone());
+                    hoist_synthesized_names.insert(name.clone());
                     *added_items = true;
                 }
             }
+            return pre_hoist_retained.map(|retained_rows| PreStage6HoistSnapshot {
+                retained_rows,
+                skipped_summary,
+                hoist_synthesized_names,
+            });
         } else if !lowered.is_empty() && !self.miss_groups.is_empty() {
             let mut retained_only: Vec<LoweredRow> = std::mem::take(lowered)
                 .into_iter()
@@ -8186,6 +8313,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                 .map(|row| PhaseCRow::Retained(Box::new(row)))
                 .collect();
         }
+        None
     }
 
     fn compute_recursive_fns(&self, lowered: &[LoweredRow]) -> Option<HashSet<String>> {
@@ -8627,6 +8755,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                 fat_str_opt,
                 bigints_by_item,
                 recursive_fns: precomputed_recursive_fns,
+                pre_hoist_snapshot,
             } = batch;
             let opts = self.env.opts;
             let needs_telemetry = opts.needs_lane_telemetry();
@@ -8777,6 +8906,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                     fat_str_opt,
                     bigints_by_item,
                     recursive_fns,
+                    pre_hoist_snapshot,
                 }))
             }
         })
@@ -8796,6 +8926,7 @@ impl<'a> ThinLtoBatchCx<'a> {
             fat_str_opt,
             mut bigints_by_item,
             recursive_fns,
+            pre_hoist_snapshot,
         } = retry;
         let opts = self.env.opts;
         let fat_str = self.env.fat_str;
@@ -8818,7 +8949,9 @@ impl<'a> ThinLtoBatchCx<'a> {
         }
 
         let mut retry_lowered = rolled.retried_rows;
-        if !retry_lowered.is_empty() {
+        if !retry_lowered.is_empty()
+            || (pre_hoist_snapshot.is_some() && !rolled.removed_clones.is_empty())
+        {
             let mut retry_const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
             for row in &mut retry_lowered {
                 if let Ok(lowering) = &mut row.result {
@@ -8844,7 +8977,76 @@ impl<'a> ThinLtoBatchCx<'a> {
                 es2018_target,
                 Some(&mut synthesized_names),
             );
-            if PassConfig::from_opts(opts).hoist_consts() {
+            if let Some(mut snapshot) = pre_hoist_snapshot {
+                // Whole-program Stage 6 hoisting (`split_bigint_props_cached` and
+                // `encode_internal_tags`) mutated statics and sibling functions in lockstep
+                // before `prepare_batch` rolled back speculative ABI groups. Re-run whole-program
+                // hoisting from the pre-Stage-6 CoW snapshot with the retried rows spliced in so
+                // every static and function agrees on split BigInt properties and encoded tags.
+                for stale in &snapshot.hoist_synthesized_names {
+                    self.table.remove(stale);
+                    self.defined.remove(stale);
+                    self.live.remove(stale);
+                    synthesized_names.remove(stale);
+                }
+                if !snapshot.hoist_synthesized_names.is_empty() {
+                    ordered_commits.retain(|entry| {
+                        !snapshot
+                            .hoist_synthesized_names
+                            .contains(&entry.commit.name)
+                    });
+                }
+                if !rolled.removed_clones.is_empty() {
+                    snapshot
+                        .retained_rows
+                        .retain(|row| !rolled.removed_clones.contains(&row.name));
+                }
+                let mut replacements: BTreeMap<JsName, LoweredRow> = retry_lowered
+                    .into_iter()
+                    .map(|r| (r.name.clone(), r))
+                    .collect();
+                for row in &mut snapshot.retained_rows {
+                    if let Some(rep) = replacements.remove(&row.name) {
+                        *row = rep;
+                    }
+                }
+                snapshot.retained_rows.extend(replacements.into_values());
+
+                let mut rebuilt_rows: Vec<ThinLtoRow> = snapshot
+                    .retained_rows
+                    .into_iter()
+                    .map(|r| PhaseCRow::Retained(Box::new(r)))
+                    .collect();
+                let pre_hoist_keys: BTreeSet<JsName> = self.table.keys().cloned().collect();
+                let hoisted_any = crate::profile::time("thin_lto.hoist_consts.retry", || {
+                    crate::link::hoist_consts::run_sparse_cached(
+                        self.table,
+                        &mut rebuilt_rows,
+                        &snapshot.skipped_summary,
+                        self.defined,
+                        self.live,
+                        opts,
+                        fat_str,
+                        self.ram_caches.map(|c| &c.phase_c_analyses),
+                    )
+                });
+                if hoisted_any {
+                    added_items = true;
+                }
+                for name in self.table.keys() {
+                    if !pre_hoist_keys.contains(name) {
+                        synthesized_names.insert(name.clone());
+                        added_items = true;
+                    }
+                }
+                retry_lowered = rebuilt_rows
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        PhaseCRow::Retained(entry) => Some(*entry),
+                        PhaseCRow::Streamed { .. } | PhaseCRow::Declined { .. } => None,
+                    })
+                    .collect();
+            } else if PassConfig::from_opts(opts).hoist_consts() {
                 let reserved_names: BTreeSet<JsName> = self
                     .defined
                     .iter()

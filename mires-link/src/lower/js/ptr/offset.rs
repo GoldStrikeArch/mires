@@ -125,6 +125,10 @@ impl<'a> JsCx<'a> {
             .into_expr()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches raw pointer arithmetic across World-2, window, scaled, prefix/field, and plain slots"
+    )]
     fn ptr_add_raw(
         &mut self,
         pointee: TypeId,
@@ -338,9 +342,17 @@ impl<'a> JsCx<'a> {
                 jsast::binary(
                     BinOp::And,
                     jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::member(pointer.clone(), ptr::PtrProp::FieldParent.as_str()),
-                        jsast::undefined(),
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(pointer.clone(), ptr::PtrProp::FieldParent.as_str()),
+                            jsast::undefined(),
+                        ),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(pointer.clone(), ptr::PtrProp::FieldOwned.as_str()),
+                            jsast::undefined(),
+                        ),
                     ),
                     jsast::binary(
                         BinOp::StrictEq,
@@ -521,12 +533,7 @@ impl<'a> JsCx<'a> {
                 )
             };
         }
-        if size > 1
-            && (lhs_w.needs_w2_guard()
-                || rhs_w.needs_w2_guard()
-                || lhs_w.is_world2_linear()
-                || rhs_w.is_world2_linear())
-        {
+        if size > 1 {
             return shim_call(
                 ShimHelper::OffsetFrom,
                 vec![lhs.into_expr(), rhs.into_expr(), jsast::num(size as f64)],
@@ -884,11 +891,19 @@ impl<'a> JsCx<'a> {
                 let s_id = jsast::id("$s");
                 let is_obj = jsast::binary(
                     BinOp::And,
-                    jsast::binary(BinOp::StrictNe, s_id.clone(), jsast::null()),
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictNe, s_id.clone(), jsast::null()),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(jsast::UnOp::TypeOf, s_id.clone()),
+                            jsast::string("object"),
+                        ),
+                    ),
                     jsast::binary(
                         BinOp::StrictEq,
-                        jsast::unary(jsast::UnOp::TypeOf, s_id.clone()),
-                        jsast::string("object"),
+                        jsast::member(s_id.clone(), ptr::SCALE),
+                        jsast::undefined(),
                     ),
                 );
                 let record = jsast::cond(
@@ -1318,10 +1333,13 @@ impl<'a> JsCx<'a> {
                     {
                         return Ok(windowed);
                     }
-                    Ok(shim_call(
-                        ShimHelper::ChunkSlice,
-                        vec![data, meta, jsast::num(length as f64)],
-                    ))
+                    let mut args = vec![data, meta, jsast::num(length as f64)];
+                    if let Some(es) = size_of(table, arr_elem) {
+                        if es > 1 {
+                            args.push(jsast::num(es as f64));
+                        }
+                    }
+                    Ok(shim_call(ShimHelper::ChunkSlice, args))
                 } else if let Some(size) = self.byte_layout_union_size(*element) {
                     let data = match from_pointee {
                         Some(fp) if table.peeled(fp) != table.peeled(*element) => {
@@ -2579,6 +2597,130 @@ impl<'a> JsCx<'a> {
         false
     }
 
+    /// True iff SSA value `v` is proven to evaluate to a plain `{ $b, $o }` / `{ $b, $o, $l }`
+    /// slot carrying neither `$s` (scaled non-scalar byte stride) nor `$es` (erased element size).
+    fn is_proven_unscaled_unerased_slot_val(&self, mut v: ValueId) -> bool {
+        if !self.plans.byte_views.elide_scale_scalar() {
+            return false;
+        }
+        let table = self.table;
+        for _ in 0..16 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l,
+                    ..
+                } => v = *l,
+                OpKind::Intrinsic { name, args, .. }
+                    if matches!(self.interns.str(*name), Some("offset" | "arith_offset"))
+                        && !args.is_empty() =>
+                {
+                    v = args[0];
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if table.crosses_transparent_union(*from)
+                        || table.crosses_transparent_union(*to)
+                    {
+                        return false;
+                    }
+                    let (Some(from_pt), Some(to_pt)) = (
+                        value::pointee_of(table, *from),
+                        value::pointee_of(table, *to),
+                    ) else {
+                        return false;
+                    };
+                    let from_peeled = table.peeled(from_pt);
+                    let to_peeled = table.peeled(to_pt);
+                    if table.is_zst(from_peeled)
+                        || table.is_zst(to_peeled)
+                        || table.unsized_tail(from_peeled).is_some()
+                        || table.unsized_tail(to_peeled).is_some()
+                    {
+                        return false;
+                    }
+                    let same_pointee = from_peeled == to_peeled;
+                    let flat_to_byte = (self.pod_flat_layout(from_pt).is_some()
+                        || self.flat_array_shape(from_pt).is_some())
+                        && matches!(
+                            value::kind(table, to_peeled),
+                            Some(TypeKind::Integer {
+                                width: IntWidth::W8,
+                                ..
+                            })
+                        );
+                    if same_pointee || flat_to_byte {
+                        v = *src;
+                    } else {
+                        return false;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
+                    if self.is_flat_buf_or_safe_ref_ty(self.func.values[*src].ty) {
+                        return true;
+                    }
+                    v = *src;
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                } if path.is_empty() => {
+                    return self.is_flat_buf_or_safe_ref_ty(self.func.cells[*c].ty);
+                }
+                OpKind::SliceView { ptr, .. } => {
+                    let ptr_ty = self.func.values[*ptr].ty;
+                    if value::pointee_of(table, ptr_ty)
+                        .is_some_and(|pt| self.flat_array_shape(pt).is_some())
+                    {
+                        return true;
+                    }
+                    v = *ptr;
+                }
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecAsSlice
+                            | StandardOperation::NativeVecAsMutSlice
+                            | StandardOperation::NativeVecAsPtr
+                            | StandardOperation::NativeVecAsMutPtr,
+                        ),
+                    ..
+                } => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn is_statically_prefix_or_field_slot_expr(expr: &Expr) -> bool {
         let (_, tail) = peel_seq_ref(expr);
         match tail {
@@ -2635,10 +2777,16 @@ impl<'a> JsCx<'a> {
             }
             let Some(def) = self.def_of(v) else {
                 for (blk_id, blk) in self.func.blocks.iter_enumerated() {
-                    if blk_id.0 == 0 {
-                        continue;
-                    }
                     if let Some(pos) = blk.params.iter().position(|&p| p == v) {
+                        if blk_id.0 == 0 {
+                            if self.heap().has_escaping_field_slot_ptrs() {
+                                // Unproven raw-pointer function parameter (not proven numeric-off)
+                                // may arrive as a struct/tuple field slot (`{ $b, $o: "f", $bo }`)
+                                // when the program creates escaping field-slot raw pointers.
+                                return true;
+                            }
+                            continue;
+                        }
                         for pred in &self.func.blocks {
                             for (target, args) in pred.term.edges() {
                                 if target == blk_id {
@@ -2694,10 +2842,11 @@ impl<'a> JsCx<'a> {
                                 }
                                 Proj::Downcast { variant: v } => variant = Some(v),
                                 Proj::Field { field, ty } => {
-                                    let is_named = table
-                                        .field(cur_ty, variant.map(VariantIdx), FieldIdx(field))
-                                        .is_some_and(|f| matches!(f.key, FieldKey::Name(_)));
-                                    if is_named {
+                                    let is_field_slot = table.transparent_field(cur_ty).is_none()
+                                        && table
+                                            .field(cur_ty, variant.map(VariantIdx), FieldIdx(field))
+                                            .is_some();
+                                    if is_field_slot {
                                         has_named_field = true;
                                     }
                                     cur_ty = ty;
@@ -2743,7 +2892,11 @@ impl<'a> JsCx<'a> {
                     ) {
                         let fp = table.peeled(fp_raw);
                         let tp = table.peeled(tp_raw);
-                        if fp == tp {
+                        if table.unsized_tail(fp).is_some()
+                            || matches!(value::kind(table, fp), Some(TypeKind::Dynamic { .. }))
+                        {
+                            return true;
+                        } else if fp == tp {
                             work.push(*src);
                         } else if (size_of(table, fp) == Some(0)
                             && size_of(table, tp).is_some_and(|s| s > 0))
@@ -2842,7 +2995,33 @@ impl<'a> JsCx<'a> {
                                         slot.off.clone(),
                                         meta.clone(),
                                     );
-                                    return NonByteSliceInline::Direct(sequenced_vec(prefix, lit));
+                                    let meta_pos =
+                                        matches!(meta, Expr::Num(n) if *n > 0.0 && n.is_finite());
+                                    let out = if meta_pos {
+                                        lit
+                                    } else {
+                                        let unscaled = jsast::binary(
+                                            BinOp::And,
+                                            jsast::binary(
+                                                BinOp::StrictEq,
+                                                jsast::member(
+                                                    then_expr.as_ref().clone(),
+                                                    ptr::SCALE,
+                                                ),
+                                                jsast::undefined(),
+                                            ),
+                                            jsast::binary(
+                                                BinOp::StrictEq,
+                                                jsast::member(
+                                                    then_expr.as_ref().clone(),
+                                                    ptr::PtrProp::ElemSize.as_str(),
+                                                ),
+                                                jsast::undefined(),
+                                            ),
+                                        );
+                                        jsast::cond(unscaled, lit, then_expr.as_ref().clone())
+                                    };
+                                    return NonByteSliceInline::Direct(sequenced_vec(prefix, out));
                                 }
                             }
                         }
@@ -2863,15 +3042,39 @@ impl<'a> JsCx<'a> {
                 }
             }
             if let Expr::Ident(name) = tail {
-                if self.unique_ssa_ident_value(name).is_some_and(|v| {
+                if let Some(v) = self.unique_ssa_ident_value(name).filter(|&v| {
                     self.is_proven_object_slice_val(v) && self.is_proven_numeric_off_slot_val(v)
                 }) {
+                    let meta_pos = matches!(meta, Expr::Num(n) if *n > 0.0 && n.is_finite());
                     let lit = ptr::fat_slice(
                         ptr::slot_buf(tail.clone()),
                         ptr::slot_off(tail.clone()),
                         meta.clone(),
                     );
-                    return NonByteSliceInline::Direct(sequenced_vec(prefix, lit));
+                    let out = if meta_pos || self.is_proven_unscaled_unerased_slot_val(v) {
+                        lit
+                    } else {
+                        let unscaled = jsast::binary(
+                            BinOp::And,
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(tail.clone(), ptr::SCALE),
+                                jsast::undefined(),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(tail.clone(), ptr::PtrProp::ElemSize.as_str()),
+                                jsast::undefined(),
+                            ),
+                        );
+                        let fallback = if is_zero_num(meta) {
+                            tail.clone()
+                        } else {
+                            shim_call(ShimHelper::SliceFromParts, vec![tail.clone(), meta.clone()])
+                        };
+                        jsast::cond(unscaled, lit, fallback)
+                    };
+                    return NonByteSliceInline::Direct(sequenced_vec(prefix, out));
                 }
             }
             return if unwrapped_nested {

@@ -108,14 +108,14 @@ pub(in super::super) fn static_str_of(
 
 /// Returns `true` iff `key` is a React DOM event handler prop name (`onClick`, `onChange`,
 /// `onClickCapture`, etc.: `"on"` followed by an ASCII uppercase letter).
-pub(super) fn is_dom_event_prop_key(key: &str) -> bool {
+pub(in super::super) fn is_dom_event_prop_key(key: &str) -> bool {
     key.starts_with("on") && key.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
 }
 
 /// Peels trivial copies, moves, casts, single-field wrappers (`JsString`, `JsValue`), and
 /// pass-through host intrinsics to recover a compile-time string literal (e.g. an intrinsic
 /// HTML/SVG element tag like `"button"` or a DOM event prop key like `"onClick"`).
-pub(super) fn static_tag_str_of(
+pub(in super::super) fn static_tag_str_of(
     func: &Func,
     interns: &Interns,
     defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
@@ -174,7 +174,7 @@ pub(super) fn static_tag_str_of(
 
 /// Returns `true` iff every occurrence of `val` in an `ObjLit` argument list is a property value
 /// whose static string key is a React DOM event handler prop (`onClick`, `onChange`, etc.).
-pub(super) fn objlit_stores_val_only_in_dom_event_props(
+pub(in super::super) fn objlit_stores_val_only_in_dom_event_props(
     func: &Func,
     interns: &Interns,
     defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
@@ -204,7 +204,7 @@ pub(super) fn objlit_stores_val_only_in_dom_event_props(
 /// Returns `true` iff `op` constructs a React 19 direct element literal for an **intrinsic DOM
 /// tag** (`{ $$typeof: ..., type: "<tag>", key: ..., ref: ..., props: val }`) and `val` appears
 /// ONLY in the `"props"` value slot.
-pub(super) fn is_intrinsic_react_element_objlit(
+pub(in super::super) fn is_intrinsic_react_element_objlit(
     op: &Op,
     func: &Func,
     interns: &Interns,

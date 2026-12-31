@@ -31,6 +31,14 @@ globalThis.__rt._boxes = {
     }
     return k[_box_sym];
   },
+  peek_child: (k) => {
+    if (_box_tracked === null || !_box_tracked.has(k)) return undefined;
+    if (_box_fb !== null) {
+      const fv = _box_fb.get(k);
+      if (fv !== undefined) return fv;
+    }
+    return k[_box_sym];
+  },
   has: (k) => {
     if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
     if (_box_fb !== null && _box_fb.has(k)) return true;
@@ -63,12 +71,22 @@ const _box_desc = globalThis.__rt._fast_sym
   ? null
   : { value: undefined, writable: true, configurable: true };
 let _box_fb = null;
+let _box_tracked = null;
 function _box_get_fb(k) {
   const fv = _box_fb.get(k);
   return fv !== undefined ? fv : k[_box_sym];
 }
 function _box_set_obj(k, v) {
   "use strict";
+  if (
+    v !== undefined &&
+    v !== null &&
+    v.$b !== undefined &&
+    !(_has_boxed && globalThis.__rt._boxed.has(v.$b))
+  ) {
+    if (_box_tracked === null) _box_tracked = new WeakSet();
+    _box_tracked.add(k);
+  }
   if (globalThis.__rt._fast_sym) {
     try {
       k[_box_sym] = v;
@@ -449,11 +467,13 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
       typeof p.$o === "number" &&
       p.$s === undefined &&
       !p.$f &&
-      p.$bo === undefined
+      p.$bo === undefined &&
+      !p.$es &&
+      !p.$pr
     ) {
       if (
         (_has_views && b[globalThis.__rt._view_sym]) ||
-        (byte && (_has_exotic_blocks || (globalThis.__rt._bv !== null && p.$es !== undefined)))
+        (byte && _has_exotic_blocks)
       ) {
         return _slice_from_parts_slow(p, len, byte);
       }
@@ -511,11 +531,31 @@ function _slice_from_parts_slow(p, len, byte) {
       else return { $b: a, $o: 0, $l: len };
     } else return { $b: a, $o: 0, $l: len };
   }
+  if (p.$fp !== undefined) {
+    if (globalThis.__rt._boxes !== null && p.$fp !== null && typeof p.$fp === "object") {
+      const fval = p.$fp[p.$fk];
+      const fslot =
+        fval !== null && fval !== undefined && typeof fval === "object"
+          ? globalThis.__rt._boxes.get(fval)
+          : undefined;
+      if (fslot !== undefined && fslot.$f === 1 && fslot.$bo !== undefined && fslot.$bo === -p.$bo) {
+        const parentSlot = globalThis.__rt._boxes.get(p.$fp) || { $b: [p.$fp], $o: 0 };
+        return { $b: parentSlot, $o: 0, $l: len };
+      }
+    }
+    return { $b: p.$b, $o: p.$o, $l: len, $fp: p.$fp, $fk: p.$fk, $bo: p.$bo, $s: p.$s };
+  }
   if (p.$s !== undefined) {
     if (len > 0 && byte !== 0) {
       throw __rt.abort_error(new Error("mires: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
     }
-    if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$o !== 0) {
+    if (
+      byte !== 0 &&
+      p.$b !== null &&
+      typeof p.$b === "object" &&
+      typeof p.$o === "number" &&
+      p.$o !== 0
+    ) {
       let sb = p.$b;
       if (_has_boxed && globalThis.__rt._boxed.has(sb) && sb[0] !== null && typeof sb[0] === "object") {
         sb = sb[0];
@@ -578,6 +618,15 @@ function _slice_from_parts_slow(p, len, byte) {
     }
     return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $l: len };
   }
+  if (p.$es !== undefined || p.$pr !== undefined) {
+    const out = { $b: p.$b, $o: p.$o, $l: len };
+    if (p.$es !== undefined) out.$es = p.$es;
+    if (p.$pr !== undefined) {
+      out.$pr = p.$pr;
+      if (p.$ps !== undefined) out.$ps = p.$ps;
+    }
+    return out;
+  }
   return { $b: p.$b, $o: p.$o, $l: len };
 }
 
@@ -591,6 +640,8 @@ globalThis.__rt.sfp = (p, len) =>
     p.$s === undefined &&
     p.$f === undefined &&
     p.$bo === undefined &&
+    !p.$es &&
+    !p.$pr &&
     (!_has_views || p.$b[globalThis.__rt._view_sym] === undefined)
     ? { $b: p.$b, $o: p.$o, $l: len }
     : globalThis.__rt.slice_from_parts(p, len);

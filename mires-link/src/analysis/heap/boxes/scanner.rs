@@ -289,8 +289,11 @@ impl<'a> BoxFuncScanner<'a> {
             OpKind::RawView { root, path, .. } => self.scan_raw_view(block, op_idx, op, root, path),
             OpKind::SliceView { ptr, .. } => self.scan_slice_view(op, *ptr),
             OpKind::Binary {
-                op: bin_op, l, ty, ..
-            } => self.scan_binary(*bin_op, *l, *ty),
+                op: bin_op,
+                l,
+                r,
+                ty,
+            } => self.scan_binary(*bin_op, *l, *r, *ty),
             OpKind::Intrinsic { name, args, .. } => self.scan_intrinsic(op, *name, args),
             OpKind::Call {
                 callee,
@@ -1678,14 +1681,14 @@ impl<'a> BoxFuncScanner<'a> {
                 }
             }
         }
-        if from_is_ref && !to_is_ref && table.is_zst(from_pt) {
+        if from_is_ref && !to_is_ref && is_zst_or_zst_slice(table, from_pt) {
             self.acc
                 .ref_to_raw_zst_ptrs
                 .insert(zst_key_of(table, from_pt));
         }
-        if !from_is_ref && !to_is_dyn && table.is_zst(from_pt) {
+        if !from_is_ref && !to_is_dyn && is_zst_or_zst_slice(table, from_pt) {
             let fz = zst_key_of(table, from_pt);
-            if let Some(tp) = to_pt.filter(|tp| table.is_zst(*tp)) {
+            if let Some(tp) = to_pt.filter(|tp| is_zst_or_zst_slice(table, *tp)) {
                 let tz = zst_key_of(table, tp);
                 if fz != tz {
                     self.acc.zst_ptr_edges.insert((fz, tz));
@@ -1882,22 +1885,23 @@ impl<'a> BoxFuncScanner<'a> {
                 mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
             }
         }
-        if from_is_ref && !to_is_ref && table.is_zst(from_pt) {
+        if from_is_ref && !to_is_ref && is_zst_or_zst_slice(table, from_pt) {
             let fz = zst_key_of(table, from_pt);
             self.acc.ref_to_raw_zst_ptrs.insert(fz);
             if (*kind == CastKind::PointerExposeProvenance
                 && !op
                     .result
                     .is_some_and(|r| is_align_mask_or_null_check(func, r)))
-                || (*kind == CastKind::Transmute && !to_pt.is_some_and(|tp| table.is_zst(tp)))
+                || (*kind == CastKind::Transmute
+                    && !to_pt.is_some_and(|tp| is_zst_or_zst_slice(table, tp)))
             {
                 self.acc.observed_zst_ptrs.insert(fz);
             }
         }
-        if !from_is_ref && table.is_zst(from_pt) {
+        if !from_is_ref && is_zst_or_zst_slice(table, from_pt) {
             let fz = zst_key_of(table, from_pt);
             if *kind != CastKind::PointerExposeProvenance
-                && to_pt.is_some_and(|tp| table.is_zst(tp))
+                && to_pt.is_some_and(|tp| is_zst_or_zst_slice(table, tp))
             {
                 if let Some(tp) = to_pt {
                     let tz = zst_key_of(table, tp);
@@ -2332,7 +2336,7 @@ impl<'a> BoxFuncScanner<'a> {
                 .and_then(|r| func.ty(r))
                 .and_then(|t| value::pointee_of(table, t))
             {
-                if table.is_zst(res_pt) {
+                if is_zst_or_zst_slice(table, res_pt) {
                     self.acc
                         .ref_to_raw_zst_ptrs
                         .insert(zst_key_of(table, res_pt));
@@ -2592,7 +2596,7 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn scan_binary(&mut self, bin_op: BinaryOp, lhs: ValueId, ty: TypeId) {
+    fn scan_binary(&mut self, bin_op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TypeId) {
         if !matches!(
             bin_op,
             BinaryOp::Eq
@@ -2619,14 +2623,24 @@ impl<'a> BoxFuncScanner<'a> {
             if !skip_weakmap_for_buffer_offset {
                 mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
             }
-            if value::is_raw(table, ty) && table.is_zst(pt) {
+            let is_const_null = |v: ValueId| {
+                matches!(
+                    self.val_defs.get(v.0 as usize).copied().flatten(),
+                    Some(OpKind::Const(ConstTree::Address(0)))
+                )
+            };
+            if value::is_raw(table, ty) && is_zst_or_zst_slice(table, pt) {
                 self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
             } else if (matches!(
                 bin_op,
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-            ) || (bin_op == BinaryOp::Offset
+            ) || (matches!(bin_op, BinaryOp::Eq | BinaryOp::Ne)
                 && value::is_raw(table, ty)
-                && !skip_weakmap_for_buffer_offset))
+                && !is_const_null(lhs)
+                && !is_const_null(rhs))
+                || (bin_op == BinaryOp::Offset
+                    && value::is_raw(table, ty)
+                    && !skip_weakmap_for_buffer_offset))
                 && is_direct_slot_pointee(table, pt)
             {
                 self.acc
@@ -2682,7 +2696,7 @@ impl<'a> BoxFuncScanner<'a> {
                         }
                         if !value::is_raw(table, dt) {
                             self.mark(pt);
-                            if table.is_zst(pt) {
+                            if is_zst_or_zst_slice(table, pt) {
                                 let zk = zst_key_of(table, pt);
                                 self.acc.ref_to_raw_zst_ptrs.insert(zk);
                                 self.acc.observed_zst_ptrs.insert(zk);
@@ -2771,7 +2785,7 @@ impl<'a> BoxFuncScanner<'a> {
                 if let Some(dt) = func.ty(arg) {
                     if value::is_raw(table, dt) {
                         if let Some(pt) = value::pointee_of(table, dt) {
-                            if table.is_zst(pt) {
+                            if is_zst_or_zst_slice(table, pt) {
                                 self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
                             }
                         }
@@ -2973,7 +2987,7 @@ impl<'a> BoxFuncScanner<'a> {
                 if value::is_raw(table, dt) {
                     if let Some(pt) = value::pointee_of(table, dt) {
                         mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
-                        if table.is_zst(pt) {
+                        if is_zst_or_zst_slice(table, pt) {
                             self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
                         }
                     }
@@ -2981,6 +2995,20 @@ impl<'a> BoxFuncScanner<'a> {
             }
         }
     }
+}
+
+/// Returns `true` for a sized ZST (`()`, `[T; 0]`, `[(); N]`, empty structs) or an unsized slice
+/// of ZST elements (`[()]`, `[Align32Zst]`). Needed because `TypeTable::is_zst` is `false` for
+/// unsized `[Z]` slices, yet `slice::as_ptr` (`&[Z] -> *const Z`) and raw slice casts observe the
+/// underlying ZST element key via `zst_key_of`.
+fn is_zst_or_zst_slice(table: &TypeTable, ty: TypeId) -> bool {
+    if table.is_zst(ty) {
+        return true;
+    }
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Slice(elem)) if table.is_zst(*elem)
+    )
 }
 
 /// Recognizes `core::fmt::rt::ArgumentType::Placeholder { value, formatter, .. }` purely from

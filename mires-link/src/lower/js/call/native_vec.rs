@@ -6762,6 +6762,7 @@ impl JsCx<'_> {
                         "Vec::push_mut on Utf16Str Vec<u16>",
                     ));
                 }
+                let val_expr = self.bind_atom(&mut setup, val_expr).into_expr();
                 if let Some(pair_id) = self
                     .state
                     .cur_op_loc
@@ -6830,13 +6831,10 @@ impl JsCx<'_> {
                 tracked,
                 ..
             } => {
+                let val = self.bind_atom(&mut setup, val_expr).into_expr();
                 if !is_mut && !tracked {
                     if bare {
-                        setup.push(jsast::expr_stmt(jsast::method_call(
-                            v,
-                            "push",
-                            vec![val_expr],
-                        )));
+                        setup.push(jsast::expr_stmt(jsast::method_call(v, "push", vec![val])));
                         return Ok(Some(Lowered::Done(setup)));
                     }
                     let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
@@ -6844,7 +6842,7 @@ impl JsCx<'_> {
                     setup.push(jsast::expr_stmt(jsast::method_call(
                         b.clone(),
                         "push",
-                        vec![val_expr],
+                        vec![val],
                     )));
                     setup.push(jsast::assign_stmt(
                         jsast::AssignTarget::member(v, "len"),
@@ -6852,7 +6850,6 @@ impl JsCx<'_> {
                     ));
                     return Ok(Some(Lowered::Done(setup)));
                 }
-                let val = self.bind_temp_if_needed(val_expr, &mut setup);
                 let b = if bare {
                     v.clone()
                 } else {
@@ -6898,11 +6895,7 @@ impl JsCx<'_> {
                 Ok(Some(Lowered::Value(setup, ret_expr)))
             }
             NativeVecStorage::TypedArray(kind) => {
-                let val = if is_mut {
-                    self.bind_temp_if_needed(val_expr, &mut setup)
-                } else {
-                    val_expr
-                };
+                let val = self.bind_atom(&mut setup, val_expr).into_expr();
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
                 setup.push(bl);
                 setup.push(jsast::if_(
@@ -6947,11 +6940,7 @@ impl JsCx<'_> {
                 tracked,
                 ..
             } => {
-                let val = if is_mut || tracked {
-                    self.bind_temp_if_needed(val_expr, &mut setup)
-                } else {
-                    val_expr
-                };
+                let val = self.bind_atom(&mut setup, val_expr).into_expr();
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
                 setup.push(bl);
                 setup.push(jsast::if_(

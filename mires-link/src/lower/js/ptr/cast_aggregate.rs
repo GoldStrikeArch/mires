@@ -49,6 +49,89 @@ pub(super) struct InitAggPtrCast {
     pub(super) materialization: super::cast::CastMaterialization,
 }
 
+fn unwrap_unscale_refuse_stmt(raw_id: &Expr) -> mires_jsast::jsast::Stmt {
+    let rt_id_ref = jsast::id("__rt");
+    let ur_id = jsast::id("$ur");
+    let raw_off_num = jsast::cond(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(jsast::UnOp::TypeOf, ptr::slot_off(raw_id.clone())),
+            jsast::string("number"),
+        ),
+        ptr::slot_off(raw_id.clone()),
+        jsast::num(0),
+    );
+    let byte_off = jsast::binary(
+        BinOp::Add,
+        jsast::member(ur_id.clone(), "off"),
+        jsast::binary(
+            BinOp::Mul,
+            raw_off_num,
+            jsast::member(ur_id.clone(), "size"),
+        ),
+    );
+    jsast::if_(
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(rt_id_ref.clone(), "_unscale_refuse_of"),
+                    jsast::null(),
+                ),
+                raw_id.clone(),
+            ),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, raw_id.clone()),
+                    jsast::string("object"),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    ptr::slot_buf(raw_id.clone()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(jsast::UnOp::TypeOf, ptr::slot_buf(raw_id.clone())),
+                        jsast::string("object"),
+                    ),
+                ),
+            ),
+        ),
+        vec![
+            jsast::const_(
+                "$ur",
+                jsast::method_call(
+                    jsast::member(rt_id_ref, "_unscale_refuse_of"),
+                    "get",
+                    vec![ptr::slot_buf(raw_id.clone())],
+                ),
+            ),
+            jsast::if_(
+                jsast::binary(BinOp::StrictNe, ur_id.clone(), jsast::undefined()),
+                vec![jsast::expr_stmt(jsast::assign(
+                    jsast::AssignTarget::ident("$raw".to_owned()),
+                    jsast::cond(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(ur_id.clone(), "origScale"),
+                            jsast::undefined(),
+                        ),
+                        jsast::object_of(vec![
+                            (ptr::BUF, jsast::member(ur_id.clone(), "buf")),
+                            (ptr::OFF, byte_off.clone()),
+                            (ptr::SCALE, jsast::member(ur_id.clone(), "origScale")),
+                        ]),
+                        ptr::slot(jsast::member(ur_id, "buf"), byte_off),
+                    ),
+                ))],
+            ),
+        ],
+    )
+}
+
 fn build_reshape_to_tail_iife(
     value: Expr,
     header_factory: Expr,
@@ -251,7 +334,8 @@ fn build_reshape_to_tail_iife(
             ),
             vec![jsast::ret(ptr::fat_dyn(p_id.clone(), str_len_expr))],
         ),
-        jsast::const_("$raw", unwrap_raw),
+        jsast::let_("$raw", unwrap_raw),
+        unwrap_unscale_refuse_stmt(&raw_id),
         jsast::const_("$b", extract_buf),
         jsast::const_("$blk", lookup_blk),
         jsast::if_(

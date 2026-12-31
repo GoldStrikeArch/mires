@@ -218,8 +218,10 @@ impl BoxedSet {
     pub(super) fn any_boxed(&self) -> bool {
         self.all_adts_boxed
             || self.all_non_adt_boxed
+            || self.all_arrays_boxed
             || !self.boxed_defs.is_empty()
             || !self.boxed_non_adt_keys.is_empty()
+            || !self.boxed_array_elems.is_empty()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -424,45 +426,50 @@ pub(super) fn dyn_principal_of_pointee(table: &TypeTable, ty: TypeId) -> Option<
 /// allowing type-erased reference casts (`&T as *const Opaque`) to remain isolated from unrelated
 /// ZST pointer operations (`*const () as usize` in `Arc::drop`).
 pub(super) fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
-    let peeled = table.peeled(ty);
-    let Some(desc) = table.get(peeled) else {
-        return ZstKey::Other;
-    };
-    match &desc.kind {
-        TypeKind::Tuple(elems) => {
-            if elems.is_empty() {
-                ZstKey::Unit
-            } else {
-                ZstKey::Other
+    let mut cur = ty;
+    for _ in 0..8 {
+        let peeled = table.peeled(cur);
+        let Some(desc) = table.get(peeled) else {
+            return ZstKey::Other;
+        };
+        match &desc.kind {
+            TypeKind::Tuple(elems) => {
+                return if elems.is_empty() {
+                    ZstKey::Unit
+                } else {
+                    ZstKey::Other
+                };
             }
-        }
-        TypeKind::Adt { def, .. } => ZstKey::Adt(*def),
-        TypeKind::Array { length, .. } => {
-            if *length == 0 {
-                ZstKey::Array0
-            } else {
-                ZstKey::Other
+            TypeKind::Adt { def, .. } => return ZstKey::Adt(*def),
+            TypeKind::Array { element, length } => {
+                if *length == 0 {
+                    return ZstKey::Array0;
+                }
+                cur = *element;
             }
+            TypeKind::Slice(element) => {
+                cur = *element;
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => return ZstKey::Other,
         }
-        TypeKind::Bool
-        | TypeKind::Char
-        | TypeKind::Integer { .. }
-        | TypeKind::Float(_)
-        | TypeKind::Str
-        | TypeKind::Never
-        | TypeKind::Slice(_)
-        | TypeKind::Reference { .. }
-        | TypeKind::RawPointer { .. }
-        | TypeKind::Pattern(_)
-        | TypeKind::Opaque
-        | TypeKind::FnDef { .. }
-        | TypeKind::FnPtr { .. }
-        | TypeKind::Dynamic { .. }
-        | TypeKind::Closure { .. }
-        | TypeKind::Coroutine(_)
-        | TypeKind::CoroutineClosure { .. }
-        | TypeKind::Foreign(_) => ZstKey::Other,
     }
+    ZstKey::Other
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1038,6 +1045,9 @@ impl BoxScanAcc {
                 }
             }
         }
+        let has_escaping_field_slot_ptrs = !self.ref_to_raw_slot_ptrs.is_empty()
+            || !raw_field_projected_defs.is_empty()
+            || !self.raw_field_projected.boxed_non_adt_keys.is_empty();
         FinalizedBoxes {
             boxed_defs,
             boxed_non_adt_keys,
@@ -1047,6 +1057,7 @@ impl BoxScanAcc {
             slot_mutated_boxed_defs,
             observed_zst_fields,
             plain_box_only,
+            has_escaping_field_slot_ptrs,
         }
     }
 }
@@ -1102,6 +1113,7 @@ pub(super) struct FinalizedBoxes {
     pub(super) slot_mutated_boxed_defs: BTreeSet<DefinitionId>,
     pub(super) observed_zst_fields: TrackedSet<ZstKey>,
     pub(super) plain_box_only: bool,
+    pub(super) has_escaping_field_slot_ptrs: bool,
 }
 
 #[cfg(test)]

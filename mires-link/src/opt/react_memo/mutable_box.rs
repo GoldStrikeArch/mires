@@ -4644,6 +4644,40 @@ impl MutableBoxAnalysis {
         Self { vals, fields }
     }
 
+    /// Returns `true` iff a `Callback0..4` op constructs a closure that captures or reads a
+    /// mutable or non-`Freeze` `HostBox` (or interior-mutable handle), or whose closure body
+    /// cannot be statically resolved.
+    pub(super) fn callback_reads_mutable_host_box(
+        &self,
+        op: &Op,
+        ctx: &BoxReadCheckCtx<'_>,
+    ) -> bool {
+        let OpKind::Call { args, .. } = &op.kind else {
+            return true;
+        };
+        if args.len() != 1 {
+            return true;
+        }
+        let clos = args[0];
+        if self.vals[clos]
+            || self.fields.contains_key(&clos)
+            || type_contains_interior_mutability(ctx.interns, ctx.func.values[clos].ty, 16)
+        {
+            return true;
+        }
+        let Some(cfn) = resolve_closure_fn_name(ctx.func.values[clos].ty, ctx.interns, ctx.items)
+        else {
+            return true;
+        };
+        ctx.mb_facts.reads_non_freeze_box.contains(&cfn)
+            || ctx.mb_facts.reads_mutable_box_anywhere.contains(&cfn)
+            || ctx
+                .mb_facts
+                .reads_host_box_params
+                .get(&cfn)
+                .is_some_and(|rs| self.closure_arg_reads_mutable(clos, rs, ctx))
+    }
+
     /// Returns `true` iff `op` reads the payload or property of a mutable `HostBox` / `useRef`
     /// handle, reads a `HostBox` with a non-`Freeze` payload (e.g. `Cell`/`RefCell`/`Mutex`/
     /// `Atomic*`/`HostBox`), probes box liveness (`BoxAlive`), or reads a `HostBox` whose handle

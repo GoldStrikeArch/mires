@@ -119,6 +119,10 @@ pub(crate) struct PostDceInput<'a> {
     pub(crate) str_region: &'a InstalledStrRegion,
     pub(crate) opts: &'a Opts,
     pub(crate) can_use_native_string: &'a dyn Fn(&JsName) -> bool,
+    /// Items whose `$loc` parameter must stay pinned during `post_dce` (e.g. items touched by a
+    /// speculative ThinLTO ABI plan that stripped caller locations, so a later ABI rollback cannot
+    /// desynchronize `post_dce`'s stripped-caller-location decisions from restored `PreAbi` bodies).
+    pub(crate) pinned_loc_items: Option<&'a BTreeSet<ItemId>>,
 }
 
 fn item_index_crate_is_core(items: &ItemIndex, crate_id: u64) -> bool {
@@ -523,10 +527,11 @@ fn compute_post_dce_env_digest(
         str_region,
         opts,
         can_use_native_string,
+        pinned_loc_items,
     } = *input;
 
     let mut h = Hasher128::new();
-    h.write(b"mires.phase_c.post_dce_env.v1\0");
+    h.write(b"mires.phase_c.post_dce_env.v2\0");
     h.write(&crate::link::partition::cache::exe_fingerprint().to_bytes());
     h.write(&[
         u8::from(complete),
@@ -536,6 +541,15 @@ fn compute_post_dce_env_digest(
     h.write(&(opts.roots().len() as u64).to_le_bytes());
     for r in opts.roots() {
         hash_post_dce_str_lp(&mut h, r);
+    }
+    if let Some(pinned) = pinned_loc_items {
+        h.write(&[1]);
+        h.write(&(pinned.len() as u64).to_le_bytes());
+        for &id in pinned {
+            hash_post_dce_item_id(&mut h, id);
+        }
+    } else {
+        h.write(&[0]);
     }
     if let InstalledStrRegion::HostUtf16Partition(active) = str_region {
         h.write(&[1]);
@@ -686,6 +700,7 @@ fn optimize_whole_program_post_dce_inner(
         str_region,
         opts,
         can_use_native_string,
+        pinned_loc_items,
     } = input;
     let complete = is_all_live_fns_complete(table, live, funcs, repr);
 
@@ -951,6 +966,7 @@ fn optimize_whole_program_post_dce_inner(
             repr,
             str_region,
             opts,
+            pinned_loc_items,
             &interns_meta,
             &mut scans,
             complete,
@@ -1393,6 +1409,7 @@ mod snapshot_delta_tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_use,
+                pinned_loc_items: None,
             },
             Some((&|_| Some(d1), &|_| Some(d1), &cache)),
         );
@@ -1406,6 +1423,7 @@ mod snapshot_delta_tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_use,
+                pinned_loc_items: None,
             },
             true,
         );
@@ -1432,6 +1450,7 @@ mod snapshot_delta_tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_use,
+                pinned_loc_items: None,
             },
             Some((&|_| Some(d2), &|_| Some(d2), &cache)),
         );
@@ -1458,6 +1477,7 @@ mod snapshot_delta_tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_use,
+                pinned_loc_items: None,
             },
             Some((&|_| Some(d3), &|_| Some(d3), &cache)),
         );

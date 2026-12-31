@@ -15326,4 +15326,249 @@ fn missing_interned_field_and_const_strings_decline_loudly() {
     );
 }
 
+#[test]
+fn store_through_unfolded_deref_field_borrow_preserves_object_identity() {
+    let mut interns = world();
+    let x_name = interns.intern_str("x");
+    let y_name = interns.intern_str("y");
+    let pair_name = interns.intern_str("StatePair");
+    let tup_ty = TypeId(9101);
+    let mut tup_desc = descriptor(
+        tup_ty,
+        TypeKind::Adt {
+            def: def(9101),
+            args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: pair_name,
+                fields: mires_object::index_vec::IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(x_name),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(y_name),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ]),
+                meta: mires_object::jir::types::StructMeta::default(),
+            },
+        },
+        8,
+    );
+    tup_desc.js.is_indirect = true;
+    tup_desc.js.needs_clone = true;
+    interns.types.insert(tup_desc);
+
+    let state_name = interns.intern_str("state");
+    let scan_name = interns.intern_str("Scan");
+    let scan_ty = TypeId(9102);
+    let mut scan_desc = descriptor(
+        scan_ty,
+        TypeKind::Adt {
+            def: def(9102),
+            args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: scan_name,
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(state_name),
+                    ty: tup_ty,
+                    offset: 0,
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
+            },
+        },
+        8,
+    );
+    scan_desc.js.is_indirect = true;
+    scan_desc.js.needs_clone = true;
+    interns.types.insert(scan_desc);
+
+    let ref_scan = TypeId(9103);
+    interns
+        .types
+        .insert(pointer(ref_scan, scan_ty, PointerForm::Thin, false));
+    let ref_tup = TypeId(9104);
+    interns
+        .types
+        .insert(pointer(ref_tup, tup_ty, PointerForm::Thin, false));
+
+    let e = RBlockId(0);
+    let mut b = FuncBuilder::new(item(9101), signature(vec![ref_scan], U32));
+    let p_scan = b.param(ref_scan, NO_ORIGIN);
+    let v_state = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(p_scan),
+            path: vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: tup_ty,
+                },
+            ],
+            mutable: true,
+        },
+        ref_tup,
+        NO_ORIGIN,
+    );
+    let v_old = b.op(e, OpKind::Deref(v_state), tup_ty, NO_ORIGIN);
+    let v_old0 = b.op(
+        e,
+        OpKind::Field {
+            base: v_old,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let c1 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        U32,
+        NO_ORIGIN,
+    );
+    let v_inc = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: v_old0,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let c77 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 77,
+            width: IntWidth::W32,
+        }),
+        U32,
+        NO_ORIGIN,
+    );
+    let v_new = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: tup_ty,
+            variant: 0,
+            active_field: None,
+            fields: vec![v_inc, c77],
+        },
+        tup_ty,
+        NO_ORIGIN,
+    );
+    // Reborrow `&mut *v_state` unfolds in `pointee_place_inner` to `[Deref, Field(state)]`
+    // on `p_scan`; `StoreThrough` must overwrite `p_scan.state` in place instead of rebinding
+    // the property and breaking existing aliases to `p_scan.state`.
+    let v_reborrow = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(v_state),
+            path: vec![Proj::Deref],
+            mutable: true,
+        },
+        ref_tup,
+        NO_ORIGIN,
+    );
+    b.effect(
+        e,
+        OpKind::StoreThrough {
+            ptr: v_reborrow,
+            v: v_new,
+        },
+        NO_ORIGIN,
+    );
+    let v_after = b.op(e, OpKind::Deref(v_state), tup_ty, NO_ORIGIN);
+    let v_out = b.op(
+        e,
+        OpKind::Field {
+            base: v_after,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(e, RTerm::Return(Some(v_out)));
+    let f = b.finish();
+    let pl = plan_of(&f, &[(0, "scan")]);
+    let opts = crate::opts::Opts::default();
+    let items = super::host::ItemIndex::new();
+    let vtables = super::unsize::VtableIndex::new();
+    let sum = summary(&[]);
+    let body = body_of(fn_body_kind(), f.sig.clone());
+    let js_name = JsName::new("bump_state".to_owned());
+    let plans = crate::lower::WholeProgramPlans {
+        items: &items,
+        drop_glue: super::host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let input = LowerInput {
+        name: &js_name,
+        summary: &sum,
+        body: crate::item::BodyRef::Decoded(&body),
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &opts,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        str_repr: crate::lower::StrWireRepr::default(),
+        origin_object: None,
+        plans: &plans,
+        ascii: None,
+    };
+    let lowered = function::lower_raw(
+        &input,
+        &f,
+        &pl,
+        straight(&f),
+        crate::lower::LoweringPhase::Final {
+            abi: None,
+            bigints: None,
+        },
+    )
+    .expect("unfolded deref-field borrow StoreThrough must lower cleanly");
+    let js = jsast::stmt_to_string(&lowered.decl);
+    let shim = crate::runtime_shim::SHIM;
+    let script = format!(
+        r#"
+const assert = require("assert");
+{shim}
+{js}
+const scan = {{ state: {{ x: 10, y: 20 }} }};
+const alias = scan.state;
+const out = bump_state(scan);
+assert.strictEqual(out, 11);
+assert.strictEqual(scan.state, alias, "StoreThrough must preserve state object identity");
+assert.strictEqual(alias.x, 11);
+assert.strictEqual(alias.y, 77);
+"#
+    );
+    let run = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node must run");
+    assert!(
+        run.status.success(),
+        "Node.js execution failed:\nstdout:\n{}\nstderr:\n{}\njs:\n{js}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 mod invoke;

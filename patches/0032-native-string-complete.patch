@@ -109,7 +109,7 @@ so custom-allocator `Err(TryReserveError)` semantics are preserved fail-closed.
 +        // SAFETY: `front <= self.len()`, on a UTF-8 boundary.
 +        out.push_str(unsafe { self.as_str().get_unchecked(front..) });
 +        drop(searcher);
-+        *self = out;
++        mires_str_clone_from(self, &out);
      }
  
      /// Retains only the characters specified by the predicate.
@@ -140,7 +140,7 @@ so custom-allocator `Err(TryReserveError)` semantics are preserved fail-closed.
 +            impl Drop for CommitOnDrop<'_> {
 +                fn drop(&mut self) {
 +                    if self.copied {
-+                        *self.dst = core::mem::take(&mut self.out);
++                        mires_str_clone_from(self.dst, &self.out);
 +                    } else if self.kept_prefix < self.dst.len() {
 +                        mires_str_truncate_unchecked(self.dst, self.kept_prefix);
 +                    }

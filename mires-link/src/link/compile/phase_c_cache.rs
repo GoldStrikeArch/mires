@@ -3568,6 +3568,7 @@ mod tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_native,
+                pinned_loc_items: None,
             },
         );
         assert!(
@@ -3588,6 +3589,7 @@ mod tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_native,
+                pinned_loc_items: None,
             },
             |n| digests.get(n).copied(),
             |n| digests.get(n).copied(),
@@ -3608,6 +3610,7 @@ mod tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_native,
+                pinned_loc_items: None,
             },
             |n| digests.get(n).copied(),
             |n| digests.get(n).copied(),
@@ -4545,6 +4548,7 @@ mod tests {
                     str_region: &str_region,
                     opts: &opts,
                     can_use_native_string: &can_native,
+                    pinned_loc_items: None,
                 },
             );
             let mut f_cached = base;
@@ -4558,6 +4562,7 @@ mod tests {
                     str_region: &str_region,
                     opts: &opts,
                     can_use_native_string: &can_native,
+                    pinned_loc_items: None,
                 },
                 |n| digests.get(n).copied(),
                 |n| digests.get(n).copied(),
@@ -5034,6 +5039,7 @@ mod tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_native,
+                pinned_loc_items: None,
             },
             |n| meta_a.get(n).map(|m| m.post_opt_with_types_digest),
             |n| meta_a.get(n).map(|m| m.post_opt_raw_ids_func_hash),
@@ -5086,6 +5092,7 @@ mod tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_native,
+                pinned_loc_items: None,
             },
         );
         let mut f_cached = funcs_b;
@@ -5099,6 +5106,7 @@ mod tests {
                 str_region: &str_region,
                 opts: &opts,
                 can_use_native_string: &can_native,
+                pinned_loc_items: None,
             },
             |n| meta_b.get(n).map(|m| m.post_opt_with_types_digest),
             |n| meta_b.get(n).map(|m| m.post_opt_raw_ids_func_hash),

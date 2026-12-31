@@ -8,7 +8,8 @@ mod stabilize;
 
 pub(super) use helpers::{
     is_callable_box_payload, is_direct_react_element_objlit, is_fresh_detached_array_val,
-    is_js_arg_prop_get, is_new_js_map_call, js_arg_method_name, static_str_of,
+    is_intrinsic_react_element_objlit, is_js_arg_prop_get, is_new_js_map_call, js_arg_method_name,
+    objlit_stores_val_only_in_dom_event_props, static_str_of, static_tag_str_of,
     unique_block_param_arg, unique_cell_store_val, unwrap_trivial_value,
 };
 pub(super) use inner_cache::{

@@ -111,8 +111,15 @@ globalThis.__rt.cb_mut = (fn) => {
 globalThis.__rt.cb_disposable = (fn, drop) => {
   let dead = false;
   let busy = false;
+  let pendingDrop = false;
   const hasDrop = drop !== undefined && drop !== null;
   const reg = hasDrop ? globalThis.__rt._drop_fr() : null;
+  const finishDrop = () => {
+    if (hasDrop) {
+      if (reg !== null) reg.unregister(f);
+      drop();
+    }
+  };
   const f = (...a) => {
     if (dead) throw new Error("mires callback was already disposed");
     if (busy) throw new Error("mires callback re-entrantly invoked");
@@ -121,16 +128,20 @@ globalThis.__rt.cb_disposable = (fn, drop) => {
       return fn(...a);
     } finally {
       busy = false;
+      if (pendingDrop) {
+        pendingDrop = false;
+        finishDrop();
+      }
     }
   };
   f.dispose = () => {
     if (dead) return;
-    if (busy) throw new Error("mires callback cannot be disposed while running");
     dead = true;
-    if (hasDrop) {
-      if (reg !== null) reg.unregister(f);
-      drop();
+    if (busy) {
+      pendingDrop = true;
+      return;
     }
+    finishDrop();
   };
   if (reg !== null) reg.register(f, drop, f);
   return f;

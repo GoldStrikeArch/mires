@@ -954,7 +954,11 @@ impl<'a> JsCx<'a> {
             // from absence on ZST-valued maps such as `BTreeSet` (`BTreeMap<K, ()>`).
             jsast::num(1)
         } else {
-            self.expr_of(val)?
+            // Evaluate and bind `val` strictly BEFORE mutating/probing the map (`t1_put`, `get`)
+            // so expressions reading or mutating `map` (e.g. `let n = ids.len(); ids.insert(k, n)`)
+            // observe pre-insert state.
+            let raw = self.expr_of(val)?;
+            self.bind_if_complex(raw, &mut prelude)
         };
 
         if let Some(layout) = meta.tier1_layout() {

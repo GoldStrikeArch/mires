@@ -19,8 +19,11 @@ globalThis.__rt.offset_from = (a, b, es) => {
   if (
     a !== null && b !== null && typeof a === "object" && typeof b === "object" &&
     a.$b !== undefined && a.$b === b.$b &&
+    typeof a.$o === "number" && typeof b.$o === "number" &&
     a.$pr === undefined && b.$pr === undefined &&
-    a.$w === undefined && b.$w === undefined
+    a.$w === undefined && b.$w === undefined &&
+    a.$s === undefined && b.$s === undefined &&
+    a.$bo === undefined && b.$bo === undefined
   ) {
     return a.$o === b.$o ? 0 : a.$o - b.$o;
   }
@@ -36,29 +39,190 @@ globalThis.__rt.offset_from = (a, b, es) => {
   if (a === null || b === null || (a === undefined && b === undefined)) return 0;
   while (a !== null && typeof a === "object" && a.$pr !== undefined && a.$ps === undefined) a = a.$pr;
   while (b !== null && typeof b === "object" && b.$pr !== undefined && b.$ps === undefined) b = b.$pr;
-  if (a.$b === b.$b && a.$w === undefined && b.$w === undefined) return a.$o === b.$o ? 0 : a.$o - b.$o;
+  if (
+    a.$b === b.$b &&
+    typeof a.$o === "number" && typeof b.$o === "number" &&
+    a.$w === undefined && b.$w === undefined &&
+    a.$s === undefined && b.$s === undefined &&
+    a.$bo === undefined && b.$bo === undefined
+  ) {
+    return a.$o === b.$o ? 0 : a.$o - b.$o;
+  }
   const unwrap = (p) => {
-    const w = p.$w !== undefined ? p.$w : 1;
-    if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object") {
-      const ev = globalThis.__rt._element_view_of.get(p.$b);
-      if (ev !== undefined) {
-        return {
-          buf: ev.buf,
-          off: p.$s !== undefined ? ev.off * p.$s + p.$o : ev.off + p.$o,
-          w,
-        };
+    let w = p.$w !== undefined ? p.$w : 1;
+    let buf = p.$b;
+    let off = p.$o;
+    let inB = p.$s !== undefined;
+    let elemEs = p.$s !== undefined ? p.$s : (p.$es !== undefined ? p.$es : (es > 0 ? es : 1));
+    if (p.$bo !== undefined) {
+      off = p.$bo;
+      w = 1;
+      inB = true;
+      if (p.$ps !== undefined) elemEs = p.$ps;
+    }
+    for (let depth = 0; depth < 16 && buf !== null && typeof buf === "object"; depth++) {
+      if (globalThis.__rt._bv !== null) {
+        const bv = globalThis.__rt._bv.get_bv(buf);
+        if (bv !== undefined) {
+          if (bv.pr !== undefined) {
+            const base = unwrap(bv.pr);
+            const baseEs = base.elemEs !== undefined ? base.elemEs : bv.ps;
+            const baseOff = base.inB ? base.off : base.off * baseEs;
+            return { buf: base.buf, off: baseOff + (typeof off === "number" ? off : 0), w: 1, inB: true, elemEs: baseEs };
+          }
+          off = (typeof off === "number" ? off : 0) + (bv.bo !== undefined ? bv.bo : 0);
+          inB = true;
+          w = 1;
+          elemEs = bv.size;
+          buf = bv.buf;
+          continue;
+        }
       }
-      if (p.$w === undefined && globalThis.__rt._boxed.has(p.$b)) {
-        const held = p.$b[0];
-        if (held !== null && typeof held === "object") {
-          const bev = globalThis.__rt._element_view_of.get(held);
-          if (bev !== undefined) {
-            return { buf: bev.buf, off: bev.off + p.$o * bev.n, w: bev.n };
+      if (globalThis.__rt._field_view_of !== null) {
+        const fvo = globalThis.__rt._field_view_of.get(buf);
+        if (fvo !== undefined) {
+          if (fvo.bo !== undefined) {
+            const step = inB ? 1 : elemEs;
+            off = (typeof off === "number" ? off * step : 0) + fvo.bo;
+            inB = true;
+            w = 1;
+            elemEs = fvo.ps !== undefined ? fvo.ps : 1;
+            buf = fvo.obj;
+            continue;
+          }
+          if (fvo.f && Object.prototype.hasOwnProperty.call(fvo.obj, fvo.key)) {
+            const held = fvo.obj[fvo.key];
+            if (held !== null && typeof held === "object") {
+              buf = held;
+              off = typeof off === "number" ? off : 0;
+              continue;
+            }
+          }
+          buf = fvo.obj;
+          off = fvo.key;
+          break;
+        }
+      }
+      if (globalThis.__rt._scalar_view_of !== null) {
+        const sv = globalThis.__rt._scalar_view_of.get(buf);
+        if (sv !== undefined) {
+          off = (inB ? off : off * sv.size) + sv.phase;
+          inB = true;
+          w = 1;
+          elemEs = 1;
+          buf = sv.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._pod_view_of !== null) {
+        const pv = globalThis.__rt._pod_view_of.get(buf);
+        if (pv !== undefined) {
+          buf = pv.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._pod_unbyte_of !== null) {
+        const ub = globalThis.__rt._pod_unbyte_of.get(buf);
+        if (ub !== undefined) {
+          off = ub.off + (inB ? off : off * ub.size);
+          inB = true;
+          w = 1;
+          elemEs = 1;
+          buf = ub.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._sign_view_of !== null) {
+        const sgn = globalThis.__rt._sign_view_of.get(buf);
+        if (sgn !== undefined) {
+          buf = sgn;
+          continue;
+        }
+      }
+      if (globalThis.__rt._unscale_refuse_of !== null) {
+        const ur = globalThis.__rt._unscale_refuse_of.get(buf);
+        if (ur !== undefined) {
+          off = ur.off + (inB ? off : off * ur.size);
+          inB = true;
+          w = 1;
+          elemEs = ur.origScale !== undefined && !ur.isBv ? ur.origScale : 1;
+          buf = ur.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._element_view_of !== null) {
+        const ev = globalThis.__rt._element_view_of.get(buf);
+        if (ev !== undefined) {
+          const evEs = ev.es !== undefined ? ev.es : elemEs;
+          off = inB ? ev.off * evEs + off : ev.off + off;
+          buf = ev.buf;
+          continue;
+        }
+        if (w === 1 && globalThis.__rt._boxed.has(buf)) {
+          const held = buf[0];
+          if (held !== null && typeof held === "object") {
+            const bev = globalThis.__rt._element_view_of.get(held);
+            if (bev !== undefined) {
+              const evEs = bev.es !== undefined ? bev.es : elemEs;
+              off = inB ? bev.off * evEs + off : bev.off + off * bev.n;
+              if (!inB) w = bev.n;
+              buf = bev.buf;
+              continue;
+            }
           }
         }
       }
+      break;
     }
-    return { buf: p.$b, off: p.$o, w };
+    return { buf, off, w, inB, elemEs };
+  };
+  const climbBoxes = (u) => {
+    if (globalThis.__rt._boxes === null) return u;
+    let cur = u;
+    for (let depth = 0; depth < 16 && cur.buf !== null && typeof cur.buf === "object"; depth++) {
+      const slot = globalThis.__rt._boxes.get(cur.buf);
+      if (slot === undefined || slot.$b === undefined || slot.$b === cur.buf) break;
+      if (slot.$f === 1 && slot.$bo !== undefined) {
+        cur = {
+          buf: slot.$b,
+          off: (cur.inB ? cur.off : cur.off * cur.elemEs) + slot.$bo,
+          w: 1,
+          inB: true,
+          elemEs: slot.$ps !== undefined ? slot.$ps : 1,
+        };
+        continue;
+      }
+      if (typeof slot.$o === "number" && slot.$s !== undefined) {
+        cur = {
+          buf: slot.$b,
+          off: (cur.inB ? cur.off : cur.off * cur.elemEs) + slot.$o,
+          w: 1,
+          inB: true,
+          elemEs: slot.$s,
+        };
+        continue;
+      }
+      if (
+        typeof slot.$o === "number" &&
+        slot.$s === undefined &&
+        !(_has_boxed && globalThis.__rt._boxed.has(slot.$b))
+      ) {
+        const blk = globalThis.__rt._blk_get(slot.$b);
+        const step = slot.$es !== undefined ? slot.$es : (blk !== undefined ? blk.es : undefined);
+        if (step !== undefined) {
+          cur = {
+            buf: slot.$b,
+            off: (cur.inB ? cur.off : cur.off * cur.elemEs) + slot.$o * step,
+            w: 1,
+            inB: true,
+            elemEs: step,
+          };
+          continue;
+        }
+      }
+      break;
+    }
+    return cur;
   };
   let ua = unwrap(a);
   let ub = unwrap(b);
@@ -69,6 +233,14 @@ globalThis.__rt.offset_from = (a, b, es) => {
     }
     if (typeof ub.buf === "object" && ub.buf !== null) {
       while ((next = globalThis.__rt._nv_alias_of.get(ub.buf)) !== undefined) ub.buf = next;
+    }
+  }
+  if (ua.buf !== ub.buf) {
+    const ca = climbBoxes(ua);
+    const cb = climbBoxes(ub);
+    if (ca.buf === cb.buf) {
+      ua = ca;
+      ub = cb;
     }
   }
   if (ua.buf !== ub.buf) {
@@ -90,6 +262,12 @@ globalThis.__rt.offset_from = (a, b, es) => {
     }
   }
   if (ua.buf === ub.buf) {
+    if (ua.off === ub.off && ua.inB === ub.inB) return 0;
+    if (ua.inB || ub.inB) {
+      const aB = ua.inB ? ua.off : ua.off * (es > 0 ? es : 1);
+      const bB = ub.inB ? ub.off : ub.off * (es > 0 ? es : 1);
+      return es > 1 ? Math.trunc((aB - bB) / es) : aB - bB;
+    }
     const w = ua.w > 1 ? ua.w : ub.w;
     return w > 1 ? Math.trunc((ua.off - ub.off) / w) : ua.off - ub.off;
   }
@@ -868,7 +1046,16 @@ globalThis.__rt.offset = (p, count, size) => {
       "mires: pointer arithmetic cannot leave a zero-offset aggregate field",
     ));
   }
-  if (p.$s === undefined) return { $b: p.$b, $o: p.$o + count };
+  if (typeof p.$o === "string" || p.$f === 1 || p.$bo !== undefined) {
+    if (count === 0) return p;
+    const fv = globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps);
+    return size > 1 ? { $b: fv, $o: count, $es: size } : { $b: fv, $o: count };
+  }
+  if (p.$s === undefined) {
+    return p.$es !== undefined
+      ? { $b: p.$b, $o: p.$o + count, $es: p.$es }
+      : { $b: p.$b, $o: p.$o + count };
+  }
   const moved = { $b: p.$b, $o: p.$o + count, $s: p.$s };
   if (p.$pv !== undefined) {
     moved.$pv = p.$pv;
@@ -1655,6 +1842,21 @@ globalThis.__rt.dyn_from_raw = (data, meta) => {
       }
     }
     if (data.$s === undefined) {
+      if (data.$o === 0 && globalThis.__rt._field_view_of !== null) {
+        const fv = globalThis.__rt._field_view_of.get(data.$b);
+        if (fv !== undefined && fv.f && fv.obj !== null && typeof fv.obj === "object") {
+          const inner = fv.obj[fv.key];
+          if (
+            inner !== null &&
+            inner !== undefined &&
+            typeof inner === "object" &&
+            !("$b" in inner && "$o" in inner) &&
+            !("$p" in inner && "$m" in inner)
+          ) {
+            return { $p: inner, $m: meta };
+          }
+        }
+      }
       if (globalThis.__rt._boxed.has(data.$b)) {
         return { $p: data.$b[data.$o], $m: meta };
       }

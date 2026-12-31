@@ -413,7 +413,20 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
 globalThis.__rt.unref = (p) => {
   if (p === null || typeof p !== "object") return p;
   if ("$p" in p) return p;
-  if (!("$b" in p)) p = globalThis.__rt.box(p);
+  if (!("$b" in p)) {
+    if (globalThis.__rt._element_view_of !== null) {
+      const ev = globalThis.__rt._element_view_of.get(p);
+      if (ev !== undefined) return { $b: ev.buf, $o: ev.off, $w: ev.n };
+    }
+    if (
+      (Array.isArray(p) || ArrayBuffer.isView(p)) &&
+      globalThis.__rt._blocks !== null &&
+      globalThis.__rt._blk_get(p) !== undefined
+    ) {
+      return { $b: p, $o: 0, $w: p.length };
+    }
+    p = globalThis.__rt.box(p);
+  }
   if (typeof p.$o === "string" || p.$f === 1) {
     return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
   }
@@ -459,7 +472,7 @@ globalThis.__rt.unwindow_slice = (p, len) => {
 globalThis.__rt._chunk_views = null;
 globalThis.__rt._chunk_view_of = null;
 
-globalThis.__rt.chunk_slice = (p, len, width) => {
+globalThis.__rt.chunk_slice = (p, len, width, elemSize) => {
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p);
   }
@@ -475,6 +488,25 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
   }
   if (typeof p.$o === "string" || p.$f === 1) {
     p = { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0 };
+  }
+  if (elemSize !== undefined && elemSize > 1 && width > 0 && typeof p.$o === "number") {
+    const chunkBytes = elemSize * width;
+    if (p.$s !== undefined) {
+      if (p.$s === elemSize && p.$o % elemSize === 0) {
+        p = { $b: p.$b, $o: p.$o / elemSize, $w: width };
+      } else if (p.$s === chunkBytes && p.$o % chunkBytes === 0) {
+        p = { $b: p.$b, $o: p.$o / chunkBytes };
+      }
+    } else if (_has_byte_views && p.$b !== null && typeof p.$b === "object") {
+      const bv = globalThis.__rt._byte_view_of.get(p.$b);
+      if (bv !== undefined && bv.key === undefined) {
+        if (bv.size === elemSize && p.$o % elemSize === 0) {
+          p = { $b: bv.buf, $o: p.$o / elemSize, $w: width };
+        } else if (bv.size === chunkBytes && p.$o % chunkBytes === 0) {
+          p = { $b: bv.buf, $o: p.$o / chunkBytes };
+        }
+      }
+    }
   }
   if (p.$w === undefined && (len === 0 || Array.isArray(p.$b[p.$o]) || ArrayBuffer.isView(p.$b[p.$o]))) {
     return { $b: p.$b, $o: p.$o, $l: len };
@@ -494,6 +526,15 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     }
     if (srcBuf === undefined) {
       srcBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
+    }
+    if (globalThis.__rt._flatten_view_of !== null && srcBuf !== null && typeof srcBuf === "object") {
+      const fv = globalThis.__rt._flatten_view_of.get(srcBuf);
+      if (fv !== undefined && fv.n === width && typeof baseOff === "number" && baseOff >= 0 && baseOff % width === 0) {
+        const off = baseOff / width;
+        if (off + len <= fv.buf.length) {
+          return { $b: fv.buf, $o: off, $l: len };
+        }
+      }
     }
     if (globalThis.__rt._element_view_of !== null && srcBuf !== null && typeof srcBuf === "object") {
       const ev = globalThis.__rt._element_view_of.get(srcBuf);
@@ -2231,6 +2272,9 @@ globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
       }
       return { $b: scalar.buf, $o: p.$o * size + scalar.phase };
     }
+  }
+  if (p.$s !== undefined) {
+    return p;
   }
   if (typeof p.$o !== "number" || p.$f === 1 || p.$bo !== undefined) {
     return { $b: globalThis.__rt._byte_view(p.$b, size, kind, !!signed, p.$o, undefined, p.$ps, p.$bo), $o: 0 };

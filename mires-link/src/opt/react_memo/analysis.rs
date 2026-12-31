@@ -2701,12 +2701,28 @@ impl<'a> StabilityState<'a> {
                 | HostIntrinsic::ObjLit
                 | HostIntrinsic::StrictEq
                 | HostIntrinsic::Add
-                | HostIntrinsic::VecArr
-                | HostIntrinsic::Callback0
+                | HostIntrinsic::VecArr => args.iter().all(|&a| self.stable[a]),
+                HostIntrinsic::Callback0
                 | HostIntrinsic::Callback1
                 | HostIntrinsic::Callback2
                 | HostIntrinsic::Callback3
-                | HostIntrinsic::Callback4 => args.iter().all(|&a| self.stable[a]),
+                | HostIntrinsic::Callback4 => {
+                    let check_ctx = BoxReadCheckCtx {
+                        func: self.func,
+                        interns: self.interns,
+                        items: self.items,
+                        mb_facts: &facts.mutable_box,
+                        du: self.du,
+                        stable_values: Some(&self.stable),
+                    };
+                    args.iter().all(|&a| self.stable[a])
+                        && !super::scopes::is_unsafe_mutable_callback(
+                            op,
+                            self.mutable_box,
+                            &check_ctx,
+                            &facts.element_ctors,
+                        )
+                }
                 _ => false,
             }
         } else if let Some(summary) = direct_react_hook_return_summary(op, self.interns) {

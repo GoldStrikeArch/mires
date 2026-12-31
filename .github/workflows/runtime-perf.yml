@@ -37,12 +37,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: runtime-perf
-      - name: Test measurement and regression rules
-        run: npm run test:perf
       - name: Install benchmark dependencies
         run: |
           npm ci --ignore-scripts
           npm ci --prefix experiments/library-matrix --ignore-scripts
+      - name: Test measurement and regression rules
+        run: npm run test:perf
       - name: Compare release-speed bundles
         env:
           SUITE: ${{ inputs.suite || 'full' }}

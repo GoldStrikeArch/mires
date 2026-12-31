@@ -1085,7 +1085,11 @@ fn assemble_partition_heap_solve_result(
         .with(HeapPlanFlags::NATIVE_VEC, native_vec_enabled)
         .with(HeapPlanFlags::NATIVE_RC, next_native_rc)
         .with(HeapPlanFlags::RC_RETYPE_REACHABLE, rc_retype_reachable)
-        .with(HeapPlanFlags::FAT_STR, cx.fat_str);
+        .with(HeapPlanFlags::FAT_STR, cx.fat_str)
+        .with(
+            HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS,
+            boxes.has_escaping_field_slot_ptrs || has_fallback_fn,
+        );
     let plain_box_only = boxes.plain_box_only;
     let plan = build_final_heap_plan(FinalHeapPlanParts {
         typed_heap_mode: cx.typed_heap_mode,
@@ -2637,18 +2641,14 @@ fn unsize_dep_satisfied_dense(
         .addr_free_vtables
         .get(&(dep.concrete, Some(dep.principal)))
     {
-        if target != TARGET_NONE {
-            return (vtable_bits[target as usize] & bit) != 0;
-        }
+        return target != TARGET_NONE && (vtable_bits[target as usize] & bit) != 0;
     }
     if dep.peeled != dep.concrete {
         if let Some(&target) = index
             .addr_free_vtables
             .get(&(dep.peeled, Some(dep.principal)))
         {
-            if target != TARGET_NONE {
-                return (vtable_bits[target as usize] & bit) != 0;
-            }
+            return target != TARGET_NONE && (vtable_bits[target as usize] & bit) != 0;
         }
     }
     false
