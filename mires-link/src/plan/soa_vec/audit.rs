@@ -345,6 +345,7 @@ impl SoaFuncAuditor<'_> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -551,6 +552,22 @@ impl SoaFuncAuditor<'_> {
                     }
                 }
             }
+            OpKind::NativeRc(rc) => {
+                // Fail closed whenever a NativeRc SSA op mentions a candidate `T` in its
+                // metadata types, operands, or result (mirroring intercepted `NativeRc*`
+                // calls and `NativeRcFromVec`/`NativeRcFromSliceCopy`).
+                rc.for_each_type(|ty| self.collect_any_mentions(ty, to_disqualify));
+                rc.for_each_use(|v| {
+                    if let Some(d) = self.func.values.get(v) {
+                        self.collect_any_mentions(d.ty, to_disqualify);
+                    }
+                });
+                if let Some(res) = op.result {
+                    if let Some(d) = self.func.values.get(res) {
+                        self.collect_any_mentions(d.ty, to_disqualify);
+                    }
+                }
+            }
             OpKind::Drop {
                 glue: DropGlue::None | DropGlue::Direct(_),
                 ..
@@ -650,6 +667,7 @@ impl SoaFuncAuditor<'_> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             });
@@ -721,6 +739,7 @@ impl SoaFuncAuditor<'_> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             });
@@ -793,6 +812,7 @@ impl SoaFuncAuditor<'_> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             });

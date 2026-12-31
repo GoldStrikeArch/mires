@@ -1964,8 +1964,10 @@ impl EstimateCx<'_> {
             }
             OpKind::Copy(v) => {
                 if let Some(def) = self.func.values.get(*v) {
-                    if !matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap)
-                        && table.needs_clone(def.ty)
+                    if !matches!(
+                        def.carrier,
+                        Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+                    ) && table.needs_clone(def.ty)
                     {
                         *needs_rt = true;
                     }
@@ -1990,6 +1992,11 @@ impl EstimateCx<'_> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_) => {}
+            OpKind::NativeRc(rc) => {
+                if rc.meta.needs_raw_map() || rc.may_abort() || rc.effects().calls_unknown() {
+                    *needs_rt = true;
+                }
+            }
         }
     }
 
@@ -2065,8 +2072,10 @@ impl EstimateCx<'_> {
             OpKind::Move(_) => 0,
             OpKind::Copy(v) => match self.func.values.get(*v) {
                 Some(def)
-                    if !matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap)
-                        && table.needs_clone(def.ty) =>
+                    if !matches!(
+                        def.carrier,
+                        Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+                    ) && table.needs_clone(def.ty) =>
                 {
                     12
                 }
@@ -2075,7 +2084,10 @@ impl EstimateCx<'_> {
             OpKind::Aggregate { ty, fields, .. } => {
                 if op.result.is_some_and(|v| {
                     self.func.values.get(v).is_some_and(|def| {
-                        matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap)
+                        matches!(
+                            def.carrier,
+                            Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+                        )
                     })
                 }) {
                     return 0;
@@ -2291,6 +2303,47 @@ impl EstimateCx<'_> {
                 | mires_jir_ssa::repr::NativeMapAction::SetInsert { .. }
                 | mires_jir_ssa::repr::NativeMapAction::Remove { .. } => 24,
             },
+            OpKind::NativeRc(op) => Self::native_rc_op_bytes(op),
+        }
+    }
+
+    fn native_rc_op_bytes(op: &mires_jir_ssa::repr::NativeRcOp) -> u64 {
+        use mires_jir_ssa::repr::NativeRcAction as A;
+        match &op.action {
+            A::Deref { .. }
+            | A::GetMutUnchecked { .. }
+            | A::StrongCount { .. }
+            | A::WeakCount { .. }
+            | A::IsUnique { .. }
+            | A::PtrEq { .. }
+            | A::WeakStrongCount { .. }
+            | A::WeakWeakCount { .. }
+            | A::WeakPtrEq { .. }
+            | A::DowncastUnchecked { .. } => 8,
+            A::New { .. }
+            | A::NewCyclicAlloc
+            | A::WeakNew
+            | A::Clone { .. }
+            | A::Downgrade { .. }
+            | A::WeakClone { .. }
+            | A::WeakDrop { .. }
+            | A::AsPtr { .. }
+            | A::IntoRaw { .. }
+            | A::WeakAsPtr { .. }
+            | A::WeakIntoRaw { .. } => 14,
+            A::FromVec { .. }
+            | A::FromSliceCopy { .. }
+            | A::FromStr { .. }
+            | A::FromString { .. }
+            | A::NewCyclicInit { .. }
+            | A::Drop { .. }
+            | A::DetachWeak { .. }
+            | A::TryTake { .. }
+            | A::WeakUpgrade { .. }
+            | A::FromRaw { .. }
+            | A::IncStrong { .. }
+            | A::DecStrong { .. }
+            | A::WeakFromRaw { .. } => 28,
         }
     }
 

@@ -19,7 +19,9 @@ use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, StandardOperation,
 use crate::jir::types::{AdtKind, BoundaryKind, RepresentationCandidate, TypeKind};
 use crate::jir::TypeTable;
 
-use crate::opt::dynamic_witness::{self, ActualSource, GvnShadowSite, WitnessPass};
+use crate::opt::dynamic_witness::{
+    self, ActualSource, EmitSliceLenSpec, GvnShadowSite, SliceSource, WitnessPass,
+};
 use crate::opt::witness::{ClosedWitness, IntBytes};
 
 use super::key::{
@@ -305,7 +307,8 @@ impl GvnState<'_> {
             let carrier_ok = (cur_def.carrier == Carrier::Baseline
                 && src_def.carrier == Carrier::Baseline
                 && is_cse_result_ty(self.table, cur_def))
-                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap);
+                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap)
+                || (cur_def.carrier == Carrier::NativeRc && src_def.carrier == Carrier::NativeRc);
             if !carrier_ok
                 || cur_def.ty != src_def.ty
                 || self.is_mutated(cur)
@@ -599,6 +602,7 @@ impl GvnState<'_> {
                 self.record_or_subst_load(func, bb, idx, key, res);
             }
             OpKind::NativeMap(m) => self.gvn_native_map(func, site, m),
+            OpKind::NativeRc(rc) => self.gvn_native_rc(func, site, rc),
             OpKind::Call {
                 semantic: CallSemantic::Standard(std_op),
                 args,
@@ -1114,6 +1118,12 @@ impl GvnState<'_> {
                     | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { mutable: false, .. }
                     | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
             ),
+            OpKind::NativeRc(rc) => matches!(
+                rc.action,
+                mires_jir_ssa::repr::NativeRcAction::Deref { .. }
+                    | mires_jir_ssa::repr::NativeRcAction::PtrEq { .. }
+                    | mires_jir_ssa::repr::NativeRcAction::WeakPtrEq { .. }
+            ),
             _ => false,
         };
         let allow_native_map_carrier = matches!(
@@ -1243,6 +1253,18 @@ impl GvnState<'_> {
                             let target = self.resolve_subst(src);
                             if target != site.res {
                                 self.record_subst(func, site.res, target);
+                                if self.can_emit_gvn_shadow(func, site.res, target) {
+                                    self.changed = true;
+                                    self.shadow_checks.push(GvnShadowSite {
+                                        pass: WitnessPass::Gvn,
+                                        block: site.bb,
+                                        anchor_val: site.res,
+                                        actual: ActualSource::Existing(site.res),
+                                        expected: target,
+                                        ty: func.values[site.res].ty,
+                                        origin: func.blocks[site.bb].plain_ops[site.idx].origin,
+                                    });
+                                }
                                 return;
                             }
                         }
@@ -1260,7 +1282,23 @@ impl GvnState<'_> {
                 field,
                 res_ty: site.res_ty,
             };
-            self.record_or_subst_expr(func, key, site.res);
+            if self.record_or_subst_expr(func, key, site.res) {
+                if let Some(existing) = self.subst.get(site.res) {
+                    let target = self.resolve_subst(existing);
+                    if self.can_emit_gvn_shadow(func, site.res, target) {
+                        self.changed = true;
+                        self.shadow_checks.push(GvnShadowSite {
+                            pass: WitnessPass::Gvn,
+                            block: site.bb,
+                            anchor_val: site.res,
+                            actual: ActualSource::Existing(site.res),
+                            expected: target,
+                            ty: func.values[site.res].ty,
+                            origin: func.blocks[site.bb].plain_ops[site.idx].origin,
+                        });
+                    }
+                }
+            }
             return;
         }
         // Read-only canonical tagged-object JS enum field projection (e.g. `Node.kind` -> `f.f5[c]`
@@ -1545,6 +1583,80 @@ impl GvnState<'_> {
         }
     }
 
+    fn gvn_native_rc(&mut self, func: &Func, site: OpSite, rc: &mires_jir_ssa::repr::NativeRcOp) {
+        use mires_jir_ssa::repr::NativeRcAction as A;
+        match rc.action {
+            A::Deref { recv } => {
+                let key = LoadKey::StdRead {
+                    op: StdReadOp::RcDeref,
+                    recv: self.std_recv_key(func, recv),
+                    ty: site.res_ty,
+                };
+                self.record_or_subst_load(func, site.bb, site.idx, key, site.res);
+            }
+            A::PtrEq {
+                lhs,
+                rhs,
+                check_meta,
+            } => {
+                let key = LoadKey::NativeRcPtrEq {
+                    lhs: self.std_recv_key(func, lhs),
+                    rhs: self.std_recv_key(func, rhs),
+                    check_meta,
+                    ty: site.res_ty,
+                };
+                self.record_or_subst_load(func, site.bb, site.idx, key, site.res);
+            }
+            A::WeakPtrEq { lhs, rhs } => {
+                let key = LoadKey::NativeRcWeakPtrEq {
+                    lhs: self.std_recv_key(func, lhs),
+                    rhs: self.std_recv_key(func, rhs),
+                    ty: site.res_ty,
+                };
+                self.record_or_subst_load(func, site.bb, site.idx, key, site.res);
+            }
+            _ => {}
+        }
+    }
+
+    fn push_slice_len_shadow(
+        &mut self,
+        func: &Func,
+        block: RBlockId,
+        anchor_val: ValueId,
+        source: SliceSource,
+        expected_slice: ValueId,
+        origin: crate::jir::OriginId,
+    ) {
+        if !self.emit_dynamic_witness || self.bool_ty.is_none() {
+            return;
+        }
+        let anchor_def = func.values[anchor_val];
+        if anchor_val == expected_slice
+            || anchor_def.carrier != Carrier::Baseline
+            || func.values[expected_slice].carrier != Carrier::Baseline
+            || !dynamic_witness::is_ptr_metadata_len_ty(self.table, anchor_def.ty)
+        {
+            return;
+        }
+        let Some(len_ty) = dynamic_witness::find_u32_ty(self.table) else {
+            return;
+        };
+        self.changed = true;
+        self.shadow_checks.push(GvnShadowSite {
+            pass: WitnessPass::Gvn,
+            block,
+            anchor_val,
+            actual: ActualSource::EmitSliceLen(Box::new(EmitSliceLenSpec {
+                source,
+                slice_ty: anchor_def.ty,
+            })),
+            expected: expected_slice,
+            ty: len_ty,
+            origin,
+        });
+    }
+
     fn gvn_std_read(
         &mut self,
         func: &mut FuncMut<'_>,
@@ -1584,6 +1696,18 @@ impl GvnState<'_> {
         };
         if can_share_res && self.loads.get(&exact_key).is_some() {
             self.record_or_subst_load(func, site.bb, site.idx, exact_key, site.res);
+            if let Some(existing) = self.subst.get(site.res) {
+                let target = self.resolve_subst(existing);
+                let origin = func.blocks[site.bb].plain_ops[site.idx].origin;
+                self.push_slice_len_shadow(
+                    func,
+                    site.bb,
+                    site.res,
+                    SliceSource::Existing(site.res),
+                    target,
+                    origin,
+                );
+            }
             return;
         }
 
@@ -1613,11 +1737,27 @@ impl GvnState<'_> {
                         // Dominating `&mut [T]` already exists: reborrow directly if never moved,
                         // or split into `s_dom_mut = Call(...)` + reborrows if `dom_s` is moved.
                         if !self.is_moved(dom_s) && !self.is_mutated(dom_s) {
+                            let orig_op = self
+                                .emit_dynamic_witness
+                                .then(|| func.blocks[site.bb].plain_ops[site.idx].clone());
                             func.plain_ops_mut(site.bb)[site.idx].kind = OpKind::BorrowView {
                                 root: Root::Value(dom_s),
                                 path: vec![Proj::Deref],
                                 mutable: is_mut,
                             };
+                            if let Some(orig_op) = orig_op {
+                                self.push_slice_len_shadow(
+                                    func,
+                                    site.bb,
+                                    site.res,
+                                    SliceSource::Emit {
+                                        helpers: Vec::new(),
+                                        kind: orig_op.kind,
+                                    },
+                                    dom_s,
+                                    orig_op.origin,
+                                );
+                            }
                             self.changed = true;
                             return;
                         }
@@ -1858,11 +1998,27 @@ impl GvnState<'_> {
                 if let Some(c_pos) = func.blocks[c_bb].plain_ops.iter().position(|op| {
                     op.result == Some(c_val) && matches!(op.kind, OpKind::Call { .. })
                 }) {
+                    let orig_op = self
+                        .emit_dynamic_witness
+                        .then(|| func.blocks[c_bb].plain_ops[c_pos].clone());
                     func.plain_ops_mut(c_bb)[c_pos].kind = OpKind::BorrowView {
                         root: Root::Value(s_dom_mut),
                         path: vec![Proj::Deref],
                         mutable: c_mut,
                     };
+                    if let Some(orig_op) = orig_op {
+                        self.push_slice_len_shadow(
+                            func,
+                            c_bb,
+                            c_val,
+                            SliceSource::Emit {
+                                helpers: Vec::new(),
+                                kind: orig_op.kind,
+                            },
+                            s_dom_mut,
+                            orig_op.origin,
+                        );
+                    }
                 }
             }
             self.changed = true;

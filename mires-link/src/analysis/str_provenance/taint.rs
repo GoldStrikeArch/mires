@@ -793,6 +793,7 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {}
         }
 
@@ -1019,6 +1020,7 @@ pub(super) fn dispatch_op_sinks<S: ProvenanceOpSink>(
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_)
         | OpKind::VtableEq { .. } => sink.on_other_op(op)?,
     }
     ControlFlow::Continue(())
@@ -1201,6 +1203,7 @@ impl SummarySink<'_> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -1616,6 +1619,7 @@ fn func_has_unbounded_subslice_to_bytes(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
                 if let Some(res) = op.result {
@@ -1652,6 +1656,7 @@ fn func_has_unbounded_subslice_to_bytes(
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if next && !val_t[res.0 as usize] {
@@ -1913,6 +1918,7 @@ impl ValueTransfer<WholeParamMask> for WholeParamTransfer<'_> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => WholeParamMask(0),
         }
     }

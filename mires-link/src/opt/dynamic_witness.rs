@@ -91,6 +91,9 @@ pub enum WitnessPass {
     JsString,
     SliceSort,
     ScalarCmp,
+    NativeRc,
+    NativeVec,
+    SoaVec,
 }
 
 impl WitnessPass {
@@ -107,6 +110,9 @@ impl WitnessPass {
             Self::JsString => "dynamic witness [js_string]",
             Self::SliceSort => "dynamic witness [slice_sort]",
             Self::ScalarCmp => "dynamic witness [scalar_cmp]",
+            Self::NativeRc => "dynamic witness [native_rc]",
+            Self::NativeVec => "dynamic witness [native_vec]",
+            Self::SoaVec => "dynamic witness [soa_vec]",
         }
     }
 
@@ -135,6 +141,13 @@ impl WitnessPass {
             Self::ScalarCmp => {
                 "mires dynamic witness [scalar_cmp]: scalar compare_bytes invariant violated"
             }
+            Self::NativeRc => {
+                "mires dynamic witness [native_rc]: NativeRc refcount invariant violated"
+            }
+            Self::NativeVec => {
+                "mires dynamic witness [native_vec]: NativeVec storage invariant violated"
+            }
+            Self::SoaVec => "mires dynamic witness [soa_vec]: SoA Vec column invariant violated",
         }
     }
 
@@ -142,7 +155,8 @@ impl WitnessPass {
     /// `1_000_000+` for BCE, `2_000_000+` for GVN, `3_000_000+` for LICM, `4_000_000+` for
     /// SliceForward, `5_000_000+` for AbiFlat, `6_000_000+` for EnumRepr, `7_000_000+` for
     /// PodFlat, `8_000_000+` for StaticFold, `9_000_000+` for JsString, `10_000_000+` for
-    /// SliceSort, `11_000_000+` for ScalarCmp (scaled for narrower integer types).
+    /// SliceSort, `11_000_000+` for ScalarCmp, `12_000_000+` for NativeRc, `13_000_000+` for
+    /// NativeVec, `14_000_000+` for SoaVec (scaled for narrower integer types).
     pub const fn numeric_code(self, site_id: u32, bytes: u8) -> u128 {
         let prefix: u128 = match self {
             Self::Bce => 1,
@@ -156,6 +170,9 @@ impl WitnessPass {
             Self::JsString => 9,
             Self::SliceSort => 10,
             Self::ScalarCmp => 11,
+            Self::NativeRc => 12,
+            Self::NativeVec => 13,
+            Self::SoaVec => 14,
         };
         match bytes {
             4.. => prefix * 1_000_000 + (site_id as u128 % 1_000_000),
@@ -216,6 +233,34 @@ pub struct EmitReadSpec {
     pub read_kind: OpKind,
 }
 
+/// Payload for emitting a fresh scalar read preceded by a topologically ordered chain of cloned
+/// helper ops (such as `BorrowView -> Deref -> Field`).
+#[derive(Clone, Debug)]
+pub struct EmitReadChainSpec {
+    pub helpers: Vec<ClonedHelper>,
+    pub read_kind: OpKind,
+}
+
+/// Source of the live slice value whose `PtrMetadata` length is compared against a forwarded or
+/// hoisted slice's `PtrMetadata`.
+#[derive(Clone, Debug)]
+pub enum SliceSource {
+    /// Existing live slice SSA value already defined in the block.
+    Existing(ValueId),
+    /// Re-emit a slice-producing op preceded by a topologically ordered chain of cloned helpers.
+    Emit {
+        helpers: Vec<ClonedHelper>,
+        kind: OpKind,
+    },
+}
+
+/// Payload for comparing `PtrMetadata(live_slice) == PtrMetadata(expected_slice)`.
+#[derive(Clone, Debug)]
+pub struct EmitSliceLenSpec {
+    pub source: SliceSource,
+    pub slice_ty: TypeId,
+}
+
 /// Source of the live ("actual") scalar value checked against an optimizer-forwarded value.
 #[derive(Clone, Debug)]
 pub enum ActualSource {
@@ -223,6 +268,11 @@ pub enum ActualSource {
     Existing(ValueId),
     /// Emit a fresh read (plus optional helper op) right before the shadow comparison.
     EmitRead(Box<EmitReadSpec>),
+    /// Emit a fresh read preceded by a topologically ordered chain of helper ops.
+    EmitReadChain(Box<EmitReadChainSpec>),
+    /// Compare `PtrMetadata(live_slice)` against `PtrMetadata(expected)` (where `expected` is a
+    /// slice or `&str` reference).
+    EmitSliceLen(Box<EmitSliceLenSpec>),
 }
 
 /// Location and diagnostic metadata for one materialized dynamic shadow check.
@@ -241,12 +291,22 @@ pub struct ShadowCheckSite<'a> {
 pub struct GvnShadowSite {
     pub pass: WitnessPass,
     pub block: RBlockId,
-    /// Anchor value identifying the exact op in `block.plain_ops` even after dead-store sweeping.
+    /// Anchor value identifying the exact op in `block.plain_ops` (or a block param of `block`
+    /// for `split_idx == 0` checks) even after dead-store sweeping.
     pub anchor_val: ValueId,
     pub actual: ActualSource,
     pub expected: ValueId,
     pub ty: TypeId,
     pub origin: OriginId,
+}
+
+/// How a [`LicmShadowSite`] compares the live in-loop re-read against `hoisted_val`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LicmCheckMode {
+    /// Direct scalar equality (`live_val == hoisted_val`).
+    Scalar,
+    /// Slice/str metadata length equality (`PtrMetadata(live_slice) == PtrMetadata(hoisted_val)`).
+    SlicePtrMetadata { len_ty: TypeId },
 }
 
 /// A LICM hoisted-read site scheduled for post-loop shadow check materialization.
@@ -257,9 +317,10 @@ pub struct LicmShadowSite {
     pub insert_at: usize,
     pub seq: usize,
     pub hoisted_val: ValueId,
-    pub helper: Option<ClonedHelper>,
+    pub helpers: Vec<ClonedHelper>,
     pub read_kind: OpKind,
     pub ty: TypeId,
+    pub mode: LicmCheckMode,
     pub origin: OriginId,
 }
 
@@ -314,6 +375,38 @@ pub fn find_bool_ty(table: &TypeTable) -> Option<TypeId> {
             matches!(d.kind, TypeKind::Bool) && d.js.transparent.is_none() && d.js.peeled == d.id
         })
         .map(|d| d.id)
+}
+
+/// Finds a non-transparent unsigned 32-bit integer type (`u32`/`usize` on mires's 32-bit target)
+/// suitable for `UnaryOp::PtrMetadata` shadow checks.
+pub fn find_u32_ty(table: &TypeTable) -> Option<TypeId> {
+    table
+        .iter()
+        .find(|d| {
+            d.js.transparent.is_none()
+                && d.js.peeled == d.id
+                && !table.crosses_transparent_union(d.id)
+                && matches!(
+                    d.kind,
+                    TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }
+                )
+        })
+        .map(|d| d.id)
+}
+
+/// Whether `ty` is a slice or `str` pointer/reference whose `UnaryOp::PtrMetadata` yields a
+/// comparable `u32`/`usize` length.
+pub fn is_ptr_metadata_len_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(pointee) = table.pointee(ty) else {
+        return false;
+    };
+    matches!(
+        table.get(table.peeled(pointee)).map(|d| &d.kind),
+        Some(TypeKind::Slice(_) | TypeKind::Str)
+    )
 }
 
 fn find_ref_str_ty(table: &TypeTable) -> Option<TypeId> {
@@ -604,6 +697,38 @@ fn push_scalar_eq_ops(
     }
 }
 
+fn emit_cloned_helper_chain(
+    func: &mut Func,
+    setup_ops: &mut Vec<Op>,
+    helpers: Vec<ClonedHelper>,
+    read_kind: &mut OpKind,
+) {
+    let mut remap: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    for mut h in helpers {
+        if !remap.is_empty() {
+            h.kind.visit_values_mut(|v| {
+                if let Some(&mapped) = remap.get(v) {
+                    *v = mapped;
+                }
+            });
+        }
+        let helper_val = alloc_value(func, h.ty, h.origin);
+        setup_ops.push(Op {
+            result: Some(helper_val),
+            kind: h.kind,
+            origin: h.origin,
+        });
+        remap.insert(h.orig_val, helper_val);
+    }
+    if !remap.is_empty() {
+        read_kind.visit_values_mut(|v| {
+            if let Some(&mapped) = remap.get(v) {
+                *v = mapped;
+            }
+        });
+    }
+}
+
 /// Emits a scalar equality check (`actual == expected`, or NaN-safe float equivalence) at `site`
 /// trapping via [`emit_shadow_abort_check`] on mismatch.
 pub fn emit_scalar_eq_shadow_check(
@@ -620,37 +745,33 @@ pub fn emit_scalar_eq_shadow_check(
         return None;
     }
     let exp_def = func.values.get(expected).copied()?;
-    if exp_def.ty != ty || exp_def.carrier != Carrier::Baseline {
+    if exp_def.carrier != Carrier::Baseline {
         return None;
     }
 
     let origin = site.origin;
     let mut setup_ops = Vec::with_capacity(6);
-    let actual = match actual_source {
+    let (actual, expected_val) = match actual_source {
         ActualSource::Existing(val) => {
+            if exp_def.ty != ty {
+                return None;
+            }
             let val_def = func.values.get(val).copied()?;
             if val_def.ty != ty || val_def.carrier != Carrier::Baseline {
                 return None;
             }
-            val
+            (val, expected)
         }
         ActualSource::EmitRead(spec) => {
+            if exp_def.ty != ty {
+                return None;
+            }
             let EmitReadSpec {
                 helper,
                 mut read_kind,
             } = *spec;
             if let Some(h) = helper {
-                let helper_val = alloc_value(func, h.ty, h.origin);
-                setup_ops.push(Op {
-                    result: Some(helper_val),
-                    kind: h.kind,
-                    origin: h.origin,
-                });
-                read_kind.visit_values_mut(|v| {
-                    if *v == h.orig_val {
-                        *v = helper_val;
-                    }
-                });
+                emit_cloned_helper_chain(func, &mut setup_ops, vec![h], &mut read_kind);
             }
             let live_val = alloc_value(func, ty, origin);
             setup_ops.push(Op {
@@ -658,7 +779,72 @@ pub fn emit_scalar_eq_shadow_check(
                 kind: read_kind,
                 origin,
             });
-            live_val
+            (live_val, expected)
+        }
+        ActualSource::EmitReadChain(spec) => {
+            if exp_def.ty != ty {
+                return None;
+            }
+            let EmitReadChainSpec {
+                helpers,
+                mut read_kind,
+            } = *spec;
+            emit_cloned_helper_chain(func, &mut setup_ops, helpers, &mut read_kind);
+            let live_val = alloc_value(func, ty, origin);
+            setup_ops.push(Op {
+                result: Some(live_val),
+                kind: read_kind,
+                origin,
+            });
+            (live_val, expected)
+        }
+        ActualSource::EmitSliceLen(spec) => {
+            let EmitSliceLenSpec { source, slice_ty } = *spec;
+            if !is_ptr_metadata_len_ty(table, exp_def.ty)
+                || !is_ptr_metadata_len_ty(table, slice_ty)
+            {
+                return None;
+            }
+            let live_slice = match source {
+                SliceSource::Existing(val) => {
+                    let val_def = func.values.get(val).copied()?;
+                    if val_def.ty != slice_ty || val_def.carrier != Carrier::Baseline {
+                        return None;
+                    }
+                    val
+                }
+                SliceSource::Emit { helpers, mut kind } => {
+                    emit_cloned_helper_chain(func, &mut setup_ops, helpers, &mut kind);
+                    let s = alloc_value(func, slice_ty, origin);
+                    setup_ops.push(Op {
+                        result: Some(s),
+                        kind,
+                        origin,
+                    });
+                    s
+                }
+            };
+            let actual_len = alloc_value(func, ty, origin);
+            setup_ops.push(Op {
+                result: Some(actual_len),
+                kind: OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: live_slice,
+                    ty: slice_ty,
+                },
+                origin,
+            });
+            let expected_len = alloc_value(func, ty, origin);
+            setup_ops.push(Op {
+                result: Some(expected_len),
+                kind: OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: expected,
+                    ty: exp_def.ty,
+                },
+                origin,
+            });
+            (actual_len, expected_len)
         }
     };
 
@@ -668,7 +854,7 @@ pub fn emit_scalar_eq_shadow_check(
         &mut setup_ops,
         ScalarEqCmp {
             actual,
-            expected,
+            expected: expected_val,
             ty,
             bool_ty,
             origin,
@@ -770,19 +956,25 @@ pub fn materialize_gvn_checks(
     if sites.is_empty() {
         return false;
     }
-    // Resolve current op positions via `anchor_val` (immune to dead-store compaction) and group per
-    // block in descending index order so splitting never invalidates earlier indices.
+    // Resolve current op positions via `anchor_val` (immune to dead-store compaction), falling
+    // back to `split_idx == 0` when `anchor_val` is a block parameter of `site.block` (e.g.
+    // diamond-load merges). Group per block in descending index order so splitting never
+    // invalidates earlier indices.
     let mut resolved: Vec<(RBlockId, usize, usize, GvnShadowSite)> =
         Vec::with_capacity(sites.len());
     for (seq, site) in sites.into_iter().enumerate() {
-        let Some(pos) = func.blocks[site.block]
+        let split_idx = if let Some(pos) = func.blocks[site.block]
             .plain_ops
             .iter()
             .position(|op| op.result == Some(site.anchor_val))
-        else {
+        {
+            pos + 1
+        } else if func.blocks[site.block].params.contains(&site.anchor_val) {
+            0
+        } else {
             continue;
         };
-        resolved.push((site.block, pos + 1, seq, site));
+        resolved.push((site.block, split_idx, seq, site));
     }
     resolved.sort_by(|a, b| {
         b.0 .0
@@ -839,6 +1031,25 @@ pub fn materialize_licm_checks(
 
     let mut changed = false;
     for site in sites {
+        let (actual_source, cmp_ty) = match site.mode {
+            LicmCheckMode::Scalar => (
+                ActualSource::EmitReadChain(Box::new(EmitReadChainSpec {
+                    helpers: site.helpers,
+                    read_kind: site.read_kind,
+                })),
+                site.ty,
+            ),
+            LicmCheckMode::SlicePtrMetadata { len_ty } => (
+                ActualSource::EmitSliceLen(Box::new(EmitSliceLenSpec {
+                    source: SliceSource::Emit {
+                        helpers: site.helpers,
+                        kind: site.read_kind,
+                    },
+                    slice_ty: site.ty,
+                })),
+                len_ty,
+            ),
+        };
         if emit_scalar_eq_shadow_check(
             func,
             table,
@@ -851,12 +1062,9 @@ pub fn materialize_licm_checks(
                 site_id: site.seq as u32,
                 origin: site.origin,
             },
-            ActualSource::EmitRead(Box::new(EmitReadSpec {
-                helper: site.helper,
-                read_kind: site.read_kind,
-            })),
+            actual_source,
             site.hoisted_val,
-            site.ty,
+            cmp_ty,
         )
         .is_some()
         {
@@ -1784,9 +1992,29 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
                 | OpKind::Discriminant(v)
                 | OpKind::Field { base: v, .. }
                 | OpKind::Unary { v, .. }
-                    if total_uses[*v] == 1 =>
-                {
+                | OpKind::Copy(v)
+                | OpKind::Move(v)
+                | OpKind::Cast { v, .. }
+                | OpKind::BorrowView {
+                    root: Root::Value(v),
+                    ..
+                } if total_uses[*v] == 1 => {
                     private_reads.insert(*v);
+                }
+                OpKind::Call { args, .. } => {
+                    for &arg in args {
+                        if total_uses[arg] == 1 {
+                            private_reads.insert(arg);
+                        }
+                    }
+                }
+                OpKind::SliceView { ptr, len } => {
+                    if total_uses[*ptr] == 1 {
+                        private_reads.insert(*ptr);
+                    }
+                    if total_uses[*len] == 1 {
+                        private_reads.insert(*len);
+                    }
                 }
                 _ => {}
             }
@@ -1912,6 +2140,9 @@ mod tests {
             interns.intern_str(WitnessPass::JsString.default_message());
             interns.intern_str(WitnessPass::SliceSort.default_message());
             interns.intern_str(WitnessPass::ScalarCmp.default_message());
+            interns.intern_str(WitnessPass::NativeRc.default_message());
+            interns.intern_str(WitnessPass::NativeVec.default_message());
+            interns.intern_str(WitnessPass::SoaVec.default_message());
         }
         let point_name = interns.intern_str("Point");
         let fx = interns.intern_str("x");
@@ -3304,9 +3535,10 @@ mod tests {
                 insert_at: 1,
                 seq: 0,
                 hoisted_val: hoisted,
-                helper: None,
+                helpers: Vec::new(),
                 read_kind: OpKind::Deref(ptr),
                 ty: U32,
+                mode: LicmCheckMode::Scalar,
                 origin: O,
             }],
         ));
@@ -5229,5 +5461,199 @@ mod tests {
                 "#,
             );
         }
+    }
+
+    #[test]
+    fn wave1c_witness_pass_tags_and_js_shadow_statements() {
+        let cases = [
+            (
+                WitnessPass::NativeRc,
+                12u128,
+                "dynamic witness [native_rc]",
+                "rc_clone pre-increment count invariant violated",
+            ),
+            (
+                WitnessPass::NativeVec,
+                13u128,
+                "dynamic witness [native_vec]",
+                "push post-invariant violated",
+            ),
+            (
+                WitnessPass::SoaVec,
+                14u128,
+                "dynamic witness [soa_vec]",
+                "SoA Vec push post-invariant violated",
+            ),
+        ];
+        for (pass, prefix, expected_short, detail) in cases {
+            assert_eq!(pass.short_message(), expected_short);
+            assert!(
+                pass.default_message().contains(expected_short),
+                "default_message must include short label: {}",
+                pass.default_message()
+            );
+            assert_eq!(pass.numeric_code(42, 4), prefix * 1_000_000 + 42);
+            assert_eq!(pass.numeric_code(42, 2), prefix * 1_000 + 42);
+            assert_eq!(pass.numeric_code(42, 1), prefix);
+
+            let cond = jsast::binary(jsast::BinOp::Ge, jsast::id("x"), jsast::num(1));
+            let stmt = js_shadow_abort_stmt(pass, detail, cond.clone());
+            let decl = jsast::function("check_stmt", vec!["x".to_owned()], vec![stmt]);
+            verify_decl(&decl, &VerifyConfig::default()).expect("shadow stmt AST verifies");
+            let stmt_js = jsast::stmt_to_string(&decl);
+            let expected_msg = format!("mires {expected_short}: {detail}");
+            assert!(stmt_js.contains(&expected_msg), "JS:\n{stmt_js}");
+            assert!(stmt_js.contains("__rt.js_abort"), "JS:\n{stmt_js}");
+
+            let expr = js_shadow_abort_expr(pass, detail, cond);
+            let expr_decl =
+                jsast::function("check_expr", vec!["x".to_owned()], vec![jsast::ret(expr)]);
+            verify_decl(&expr_decl, &VerifyConfig::default()).expect("shadow expr AST verifies");
+            let expr_js = jsast::stmt_to_string(&expr_decl);
+            assert!(expr_js.contains(&expected_msg), "JS:\n{expr_js}");
+            assert!(expr_js.contains("__rt.js_abort"), "JS:\n{expr_js}");
+        }
+    }
+
+    #[test]
+    fn wave1c_multi_hop_licm_chain_and_block_param_gvn_checks_verify() {
+        let interns = test_interns(true);
+
+        // 1. Multi-hop LICM chain: `BorrowView -> Deref -> Field` + `SlicePtrMetadata`.
+        let mut b = FuncBuilder::new(item(90), sig(vec![MUT_REF_POINT, REF_SLICE_U32], U32));
+        let e = FuncBuilder::ENTRY;
+        let pt_ref = b.param(MUT_REF_POINT, O);
+        let sl = b.param(REF_SLICE_U32, O);
+        let bv = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(pt_ref),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_POINT,
+            O,
+        );
+        let derefed = b.op(e, OpKind::Deref(bv), POINT, O);
+        let hoisted_x = b.op(
+            e,
+            OpKind::Field {
+                base: derefed,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        let hoisted_sl = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_SLICE_U32,
+            O,
+        );
+        let body = b.block();
+        b.terminate(e, RTerm::Goto(BlockTarget::bare(body)));
+        b.terminate(body, RTerm::Return(Some(hoisted_x)));
+        let mut func = b.finish();
+        assert!(materialize_licm_checks(
+            &mut func,
+            &interns.types,
+            Some(&interns),
+            vec![
+                LicmShadowSite {
+                    pass: WitnessPass::Licm,
+                    block: body,
+                    insert_at: 0,
+                    seq: 0,
+                    hoisted_val: hoisted_x,
+                    helpers: vec![
+                        ClonedHelper {
+                            orig_val: bv,
+                            kind: OpKind::BorrowView {
+                                root: Root::Value(pt_ref),
+                                path: vec![Proj::Deref],
+                                mutable: false,
+                            },
+                            ty: REF_POINT,
+                            origin: O,
+                        },
+                        ClonedHelper {
+                            orig_val: derefed,
+                            kind: OpKind::Deref(bv),
+                            ty: POINT,
+                            origin: O,
+                        },
+                    ],
+                    read_kind: OpKind::Field {
+                        base: derefed,
+                        variant: None,
+                        field: 0,
+                    },
+                    ty: U32,
+                    mode: LicmCheckMode::Scalar,
+                    origin: O,
+                },
+                LicmShadowSite {
+                    pass: WitnessPass::Licm,
+                    block: body,
+                    insert_at: 0,
+                    seq: 1,
+                    hoisted_val: hoisted_sl,
+                    helpers: Vec::new(),
+                    read_kind: OpKind::BorrowView {
+                        root: Root::Value(sl),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    ty: REF_SLICE_U32,
+                    mode: LicmCheckMode::SlicePtrMetadata { len_ty: U32 },
+                    origin: O,
+                },
+            ],
+        ));
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("multi-hop LICM + slice metadata shadow checks must verify");
+        let js = lower_and_verify_js("licm_multi_hop", &verified, &interns, Profile::ReleaseSpeed);
+        assert!(js.contains("dynamic witness [licm]"), "JS:\n{js}");
+
+        // 2. GVN block-param anchor (`split_idx == 0`, as in `diamond_loads`).
+        let mut gb = FuncBuilder::new(item(91), sig(vec![U32, U32], U32));
+        let ge = FuncBuilder::ENTRY;
+        let expected = gb.param(U32, O);
+        let incoming = gb.param(U32, O);
+        let join = gb.block();
+        let join_param = gb.block_param(join, U32, O);
+        gb.terminate(ge, RTerm::Goto(BlockTarget::new(join, vec![incoming])));
+        gb.terminate(join, RTerm::Return(Some(expected)));
+        let mut gfunc = gb.finish();
+        assert!(materialize_gvn_checks(
+            &mut gfunc,
+            &interns.types,
+            Some(&interns),
+            vec![GvnShadowSite {
+                pass: WitnessPass::Gvn,
+                block: join,
+                anchor_val: join_param,
+                actual: ActualSource::Existing(join_param),
+                expected,
+                ty: U32,
+                origin: O,
+            }],
+        ));
+        let gverified = gfunc
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("block-param GVN shadow check must verify");
+        let gjs = lower_and_verify_js(
+            "gvn_diamond_param",
+            &gverified,
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(gjs.contains("dynamic witness [gvn]"), "JS:\n{gjs}");
     }
 }

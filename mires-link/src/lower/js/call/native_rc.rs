@@ -16,7 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Func, NativeRcAction, NativeRcTier, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+};
 use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
 use mires_object::item::JsName;
@@ -33,6 +35,7 @@ use crate::analysis::heap::native_rc::{
 };
 use crate::jir::decline::OpClass;
 use crate::lower::WholeProgramPlans;
+use crate::opt::dynamic_witness::{self, WitnessPass};
 
 use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt};
 use super::super::{decline, shim_call, value, JsCx, Res};
@@ -55,21 +58,26 @@ use super::Lowered;
     clippy::too_many_lines,
     reason = "fail-closed whole-function verifier for ephemeral NativeRcDowngrade + NativeWeakPtrEq + Drop chains"
 )]
-fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
+pub(crate) fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
     func: &Func,
     table: &TypeTable,
 ) -> EphemeralPtrEqWeakOps {
-    let has_weak_ptr_eq = func.blocks.iter().any(|block| {
-        block.plain_ops.iter().any(|op| {
-            matches!(
-                op.kind,
-                OpKind::Call {
-                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
-                    ..
-                }
-            )
-        })
-    });
+    let is_weak_ptr_eq_op = |kind: &OpKind| {
+        matches!(
+            kind,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                ..
+            }
+        ) || matches!(
+            kind,
+            OpKind::NativeRc(rc) if matches!(rc.action, NativeRcAction::WeakPtrEq { .. })
+        )
+    };
+    let has_weak_ptr_eq = func
+        .blocks
+        .iter()
+        .any(|block| block.plain_ops.iter().any(|op| is_weak_ptr_eq_op(&op.kind)));
     if !has_weak_ptr_eq {
         return EphemeralPtrEqWeakOps::default();
     }
@@ -277,13 +285,7 @@ fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
                 .iter()
                 .enumerate()
             {
-                if matches!(
-                    op.kind,
-                    OpKind::Call {
-                        semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
-                        ..
-                    }
-                ) {
+                if is_weak_ptr_eq_op(&op.kind) {
                     has_ptr_eq_here = true;
                 }
                 if let OpKind::CellStore { cell, .. } = op.kind {
@@ -298,15 +300,19 @@ fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
 
         let mut cands: Vec<EphemeralCand> = Vec::new();
         for (start_pos, &(start_bi, start_oi, op)) in flat_ops.iter().enumerate() {
-            let OpKind::Call {
-                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
-                args,
-                ..
-            } = &op.kind
-            else {
-                continue;
+            let is_downgrade = match &op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                    args,
+                    ..
+                } => args.len() == 1,
+                OpKind::NativeRc(rc) => matches!(rc.action, NativeRcAction::Downgrade { .. }),
+                _ => false,
             };
-            let (Some(w), true) = (op.result, args.len() == 1) else {
+            if !is_downgrade {
+                continue;
+            }
+            let Some(w) = op.result else {
                 continue;
             };
             if !func.ty(w).is_some_and(|t| is_global_weak_ty(table, t))
@@ -462,6 +468,17 @@ fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
                         {
                             saw_ptr_eq = true;
                         }
+                        OpKind::NativeRc(rc)
+                            if matches!(
+                                rc.action,
+                                NativeRcAction::WeakPtrEq { lhs, rhs }
+                                    if !weak_vals.contains(&lhs)
+                                        && !weak_vals.contains(&rhs)
+                                        && (weak_refs.contains(&lhs) || weak_refs.contains(&rhs))
+                            ) =>
+                        {
+                            saw_ptr_eq = true;
+                        }
                         OpKind::Call {
                             semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
                             args: call_args,
@@ -470,6 +487,18 @@ fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
                             saw_drop = true;
                             drop_args.push(call_args[0]);
                             drop_positions.push((ubi, uoi));
+                        }
+                        OpKind::NativeRc(rc)
+                            if matches!(
+                                rc.action,
+                                NativeRcAction::WeakDrop { recv } if weak_refs.contains(&recv)
+                            ) =>
+                        {
+                            if let NativeRcAction::WeakDrop { recv } = rc.action {
+                                saw_drop = true;
+                                drop_args.push(recv);
+                                drop_positions.push((ubi, uoi));
+                            }
                         }
                         OpKind::Drop {
                             root: Root::Value(rv),
@@ -573,11 +602,26 @@ fn find_ephemeral_ptr_eq_weak_ops_for_lowering(
                                 ),
                             ..
                         } => true,
+                        OpKind::NativeRc(rc)
+                            if matches!(
+                                rc.action,
+                                NativeRcAction::Downgrade { .. }
+                                    | NativeRcAction::WeakPtrEq { .. }
+                                    | NativeRcAction::Deref { .. }
+                            ) =>
+                        {
+                            true
+                        }
                         OpKind::Call {
                             semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
                             ..
                         }
                         | OpKind::Drop { .. } => allowed_drop_locs.contains(&(kbi, koi)),
+                        OpKind::NativeRc(rc)
+                            if matches!(rc.action, NativeRcAction::WeakDrop { .. }) =>
+                        {
+                            allowed_drop_locs.contains(&(kbi, koi))
+                        }
                         _ => false,
                     }
                 });
@@ -701,7 +745,7 @@ impl NativeRcPointee {
 /// `build_native_rc_drop_stmts`, and `resolve_native_rc_drop_glue` so every lowering site agrees
 /// 100% and fails closed whenever a post-`HeapPlan` layout pass (`PodFlat`, `FlatFields`, `SoA`,
 /// `SplitI64Fields`, `raw_byte_derefs`, or committed `rc_cell`) applies to `pointee_ty`.
-pub(in super::super) fn is_intrusive_native_rc_pointee_in_plans(
+pub(crate) fn is_intrusive_native_rc_pointee_in_plans(
     table: &TypeTable,
     plans: &WholeProgramPlans<'_>,
     pointee_ty: TypeId,
@@ -1078,13 +1122,196 @@ pub(in super::super) fn native_rc_cell_dec_weak(cell: Expr) -> Expr {
     )
 }
 
+fn rc_shadow_live_cell(cell: &Expr, detail: &str) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::Ge,
+            jsast::member(cell.clone(), RC_STRONG),
+            jsast::num(1),
+        ),
+        jsast::binary(
+            BinOp::Ge,
+            jsast::member(cell.clone(), RC_WEAK),
+            jsast::num(1),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(WitnessPass::NativeRc, detail, cond)
+}
+
+fn rc_shadow_released_cell(cell: &Expr, detail: &str) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(cell.clone(), RC_STRONG),
+            jsast::num(0),
+        ),
+        jsast::binary(
+            BinOp::Ge,
+            jsast::member(cell.clone(), RC_WEAK),
+            jsast::num(0),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(WitnessPass::NativeRc, detail, cond)
+}
+
+fn rc_shadow_unique_cell(cell: &Expr, detail: &str) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(cell.clone(), RC_STRONG),
+            jsast::num(1),
+        ),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(cell.clone(), RC_WEAK),
+            jsast::num(1),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(WitnessPass::NativeRc, detail, cond)
+}
+
+fn rc_shadow_valid_counts(cell: &Expr, detail: &str) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::Ge,
+                jsast::member(cell.clone(), RC_STRONG),
+                jsast::num(0),
+            ),
+            jsast::binary(
+                BinOp::Ge,
+                jsast::member(cell.clone(), RC_WEAK),
+                jsast::num(0),
+            ),
+        ),
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(cell.clone(), RC_STRONG),
+                jsast::num(0),
+            ),
+            jsast::binary(
+                BinOp::Ge,
+                jsast::member(cell.clone(), RC_WEAK),
+                jsast::num(1),
+            ),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(WitnessPass::NativeRc, detail, cond)
+}
+
+/// Guarded on live `c.$wc > 0`: asserts `c.$rc === 0 || c.$wc >= 2` (and `c.$wc >= 0`),
+/// remaining sound for `Weak::new()` (`$rc === 0, $wc === 0`) and `Rc::new_cyclic`
+/// (`$rc === 0, $wc >= 1`).
+fn rc_shadow_weak_drop_live(cell: &Expr) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::Ge,
+            jsast::member(cell.clone(), RC_WEAK),
+            jsast::num(0),
+        ),
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(cell.clone(), RC_WEAK),
+                jsast::num(0),
+            ),
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(cell.clone(), RC_STRONG),
+                    jsast::num(0),
+                ),
+                jsast::binary(
+                    BinOp::Ge,
+                    jsast::member(cell.clone(), RC_WEAK),
+                    jsast::num(2),
+                ),
+            ),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(
+        WitnessPass::NativeRc,
+        "weak_drop refcount invariant violated",
+        cond,
+    )
+}
+
+fn rc_shadow_detach_pre(old_cell: &Expr) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(old_cell.clone(), RC_STRONG),
+            jsast::num(1),
+        ),
+        jsast::binary(
+            BinOp::Ge,
+            jsast::member(old_cell.clone(), RC_WEAK),
+            jsast::num(2),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(
+        WitnessPass::NativeRc,
+        "rc_detach_weak pre-detach count invariant violated",
+        cond,
+    )
+}
+
+fn rc_shadow_detach_post(old_cell: &Expr, fresh: &Expr) -> Stmt {
+    let old_ok = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(old_cell.clone(), RC_STRONG),
+            jsast::num(0),
+        ),
+        jsast::binary(
+            BinOp::Ge,
+            jsast::member(old_cell.clone(), RC_WEAK),
+            jsast::num(1),
+        ),
+    );
+    let fresh_ok = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(fresh.clone(), RC_STRONG),
+            jsast::num(1),
+        ),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(fresh.clone(), RC_WEAK),
+            jsast::num(1),
+        ),
+    );
+    dynamic_witness::js_shadow_abort_stmt(
+        WitnessPass::NativeRc,
+        "rc_detach_weak post-detach count invariant violated",
+        jsast::binary(BinOp::And, old_ok, fresh_ok),
+    )
+}
+
 /// `if (c.$wc > 0 && (c.$wc -= 1) === 0 && c.$v !== undefined) { c.$v = undefined; }`
 ///
 /// Works uniformly for standard `{ $rc, $wc, $v }` cells (clearing `$v` when `$wc` reaches `0`)
 /// and intrusive `{ $rc, $wc, ...fields }` cells (where `$v` is absent so the hidden class is
 /// never mutated).
 pub(in super::super) fn emit_native_weak_drop_stmts(cell: Expr) -> Vec<Stmt> {
-    vec![jsast::if_(
+    let mut out = Vec::new();
+    if dynamic_witness::enabled() {
+        out.push(rc_shadow_weak_drop_live(&cell));
+    }
+    out.push(jsast::if_(
         jsast::binary(
             BinOp::And,
             jsast::binary(
@@ -1110,19 +1337,25 @@ pub(in super::super) fn emit_native_weak_drop_stmts(cell: Expr) -> Vec<Stmt> {
             jsast::AssignTarget::member(cell, RC_VAL),
             jsast::undefined(),
         )],
-    )]
+    ));
+    out
 }
 
 fn emit_native_weak_drop_stmts_for(cell: Expr, is_intrusive: bool) -> Vec<Stmt> {
     if is_intrusive {
-        vec![jsast::if_(
+        let mut out = Vec::new();
+        if dynamic_witness::enabled() {
+            out.push(rc_shadow_weak_drop_live(&cell));
+        }
+        out.push(jsast::if_(
             jsast::binary(
                 BinOp::Gt,
                 jsast::member(cell.clone(), RC_WEAK),
                 jsast::num(0),
             ),
             vec![jsast::expr_stmt(native_rc_cell_dec_weak(cell))],
-        )]
+        ));
+        out
     } else {
         emit_native_weak_drop_stmts(cell)
     }
@@ -1235,6 +1468,37 @@ pub(in super::super) fn resolve_native_rc_drop_glue(
         return NativeRcDropGlue::Unavailable;
     }
     resolve_native_rc_drop_glue_inner(table, plans, ty)
+}
+
+/// Returns `true` iff dropping a `NativeRc<pointee_ty>` payload cannot execute any user
+/// `Drop::drop` glue under the active `WholeProgramPlans`.
+///
+/// Fails closed (`false`) for `dyn Trait` (whose vtable drop slot may invoke arbitrary user
+/// destructors), custom unsized DSTs, unknown types, and any sized/slice pointee whose drop glue
+/// is live or unavailable.
+pub(crate) fn native_rc_pointee_drop_is_noop(
+    table: &TypeTable,
+    plans: &WholeProgramPlans<'_>,
+    pointee_ty: TypeId,
+) -> bool {
+    let Some(desc) = table.get(pointee_ty) else {
+        return false;
+    };
+    if desc.layout.is_sized() {
+        return matches!(
+            resolve_native_rc_drop_glue_inner(table, plans, pointee_ty),
+            NativeRcDropGlue::Noop
+        );
+    }
+    match value::kind(table, table.peeled(pointee_ty)) {
+        Some(TypeKind::Str) => true,
+        Some(TypeKind::Slice(elem)) => matches!(
+            resolve_native_rc_drop_glue_inner(table, plans, *elem),
+            NativeRcDropGlue::Noop
+        ),
+        Some(TypeKind::Dynamic { .. }) => false,
+        _ => false,
+    }
 }
 
 fn resolve_native_rc_drop_glue_inner(
@@ -1507,6 +1771,23 @@ fn dyn_pointee_is_noop_drop(
     ) && heap.is_noop_drop_dyn_ty(table, peeled)
 }
 
+/// Policy options for [`build_native_rc_drop_stmts_with_options`] and shared `Drop`/`DecStrong`
+/// emission across `OpKind::NativeRc` and legacy `OpKind::Call`.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct NativeRcDropOptions {
+    pub is_intrusive: bool,
+    pub count_observed: bool,
+    pub drop_is_noop: bool,
+}
+
+/// Query kind for shared `StrongCount` / `WeakCount` / `IsUnique` emission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in super::super) enum RcCountQuery {
+    StrongCount,
+    WeakCount,
+    IsUnique,
+}
+
 /// Emits the complete `NativeRc` strong-count decrement and conditional payload drop statements
 /// for an already-bound `carrier` (`r`) and `cell` (`c`), returning `None` only when the pointee
 /// needs dropping and its drop glue is unavailable in `plans.drop_glue`.
@@ -1518,27 +1799,40 @@ pub(in super::super) fn build_native_rc_drop_stmts(
     cell: &Expr,
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Option<Vec<Stmt>> {
+    let is_intrusive = matches!(
+        &pointee,
+        NativeRcPointee::Sized {
+            ty,
+            field_keys: Some(_),
+            ..
+        } if is_intrusive_native_rc_pointee_in_plans(table, plans, *ty)
+    );
     build_native_rc_drop_stmts_with_options(
-        table, plans, pointee, false, true, carrier, cell, alloc_temp,
+        table,
+        plans,
+        pointee,
+        NativeRcDropOptions {
+            is_intrusive,
+            count_observed: true,
+            drop_is_noop: false,
+        },
+        (carrier, cell),
+        alloc_temp,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared drop-stmt builder parameterized by pointee layout, dyn noop, count_observed, and bound exprs"
-)]
 fn build_native_rc_drop_stmts_with_options(
     table: &TypeTable,
     plans: &WholeProgramPlans<'_>,
     pointee: NativeRcPointee,
-    dyn_noop: bool,
-    count_observed: bool,
-    carrier: &Expr,
-    cell: &Expr,
+    opts: NativeRcDropOptions,
+    handles: (&Expr, &Expr),
     alloc_temp: &mut impl FnMut() -> String,
 ) -> Option<Vec<Stmt>> {
+    let (carrier, cell) = handles;
+    let count_observed = opts.count_observed;
     let track_unwind = plans.track_panic_unwind;
-    let zero_branch = match pointee {
+    let mut zero_branch = match pointee {
         NativeRcPointee::Str => release_stmts_for(cell, None, count_observed, true),
         NativeRcPointee::Sized {
             ty,
@@ -1548,8 +1842,7 @@ fn build_native_rc_drop_stmts_with_options(
             gc_field_keys,
             ..
         } => {
-            let is_intrusive =
-                field_keys.is_some() && is_intrusive_native_rc_pointee_in_plans(table, plans, ty);
+            let is_intrusive = opts.is_intrusive && field_keys.is_some();
             let intrusive_gc_keys = is_intrusive.then_some(gc_field_keys.as_slice());
             let tombstone_unsized = !is_intrusive
                 && (indirect
@@ -1558,7 +1851,12 @@ fn build_native_rc_drop_stmts_with_options(
                             value::kind(table, table.peeled(ty)),
                             Some(TypeKind::Array { .. })
                         )));
-            match resolve_native_rc_drop_glue_inner(table, plans, ty) {
+            let glue_action = if opts.drop_is_noop {
+                NativeRcDropGlue::Noop
+            } else {
+                resolve_native_rc_drop_glue_inner(table, plans, ty)
+            };
+            match glue_action {
                 NativeRcDropGlue::Noop => {
                     release_stmts_for(cell, intrusive_gc_keys, count_observed, tombstone_unsized)
                 }
@@ -1589,28 +1887,37 @@ fn build_native_rc_drop_stmts_with_options(
             elem_zst,
             elem_indirect,
             ..
-        } => match resolve_native_rc_drop_glue_inner(table, plans, elem_ty) {
-            NativeRcDropGlue::Noop => release_stmts_for(cell, None, count_observed, true),
-            NativeRcDropGlue::Unavailable => return None,
-            NativeRcDropGlue::Call(elem_glue) => build_native_rc_slice_drop_zero_branch(
-                carrier,
-                cell,
-                SliceDropSpec {
-                    elem_glue: &elem_glue,
-                    elem_layout: if elem_zst {
-                        SliceElemLayout::Zst
-                    } else if elem_indirect {
-                        SliceElemLayout::Indirect
-                    } else {
-                        SliceElemLayout::Direct
+        } => {
+            let glue_action = if opts.drop_is_noop {
+                NativeRcDropGlue::Noop
+            } else {
+                resolve_native_rc_drop_glue_inner(table, plans, elem_ty)
+            };
+            match glue_action {
+                NativeRcDropGlue::Noop => release_stmts_for(cell, None, count_observed, true),
+                NativeRcDropGlue::Unavailable => return None,
+                NativeRcDropGlue::Call(elem_glue) => build_native_rc_slice_drop_zero_branch(
+                    carrier,
+                    cell,
+                    SliceDropSpec {
+                        elem_glue: &elem_glue,
+                        elem_layout: if elem_zst {
+                            SliceElemLayout::Zst
+                        } else if elem_indirect {
+                            SliceElemLayout::Indirect
+                        } else {
+                            SliceElemLayout::Direct
+                        },
+                        track_unwind,
+                        count_observed,
                     },
-                    track_unwind,
-                    count_observed,
-                },
-                alloc_temp,
-            ),
-        },
-        NativeRcPointee::Dyn if dyn_noop => dyn_cell_release_stmts(carrier, cell, count_observed),
+                    alloc_temp,
+                ),
+            }
+        }
+        NativeRcPointee::Dyn if opts.drop_is_noop => {
+            dyn_cell_release_stmts(carrier, cell, count_observed)
+        }
         NativeRcPointee::Dyn => {
             let m_name = alloc_temp();
             let m_id = jsast::id(m_name.clone());
@@ -1636,19 +1943,32 @@ fn build_native_rc_drop_stmts_with_options(
             wrap_drop_stmts_with_release(release, call_drop, track_unwind, alloc_temp)
         }
     };
-    if zero_branch.is_empty() {
-        return Some(vec![jsast::expr_stmt(native_rc_cell_dec_strong(
-            cell.clone(),
-        ))]);
+    let mut out = Vec::new();
+    if dynamic_witness::enabled() {
+        out.push(rc_shadow_live_cell(
+            cell,
+            "rc_drop pre-decrement count invariant violated",
+        ));
     }
-    Some(vec![jsast::if_(
+    if dynamic_witness::enabled() && count_observed {
+        zero_branch.push(rc_shadow_released_cell(
+            cell,
+            "rc_drop post-release count invariant violated",
+        ));
+    }
+    if zero_branch.is_empty() {
+        out.push(jsast::expr_stmt(native_rc_cell_dec_strong(cell.clone())));
+        return Some(out);
+    }
+    out.push(jsast::if_(
         jsast::binary(
             BinOp::StrictEq,
             native_rc_cell_dec_strong(cell.clone()),
             jsast::num(0),
         ),
         zero_branch,
-    )])
+    ));
+    Some(out)
 }
 
 #[derive(Clone, Copy)]
@@ -1910,7 +2230,7 @@ impl JsCx<'_> {
         k_id
     }
 
-    fn wrap_native_rc_val(&self, ty: TypeId, carrier: Expr) -> Expr {
+    pub(in super::super) fn wrap_native_rc_val(&self, ty: TypeId, carrier: Expr) -> Expr {
         if !self.table.is_indirect(ty) {
             carrier
         } else {
@@ -1919,7 +2239,12 @@ impl JsCx<'_> {
         }
     }
 
-    fn unwrap_native_rc_ref(&mut self, ty: TypeId, arg: Expr, prelude: &mut Vec<Stmt>) -> Expr {
+    pub(in super::super) fn unwrap_native_rc_ref(
+        &mut self,
+        ty: TypeId,
+        arg: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
         if !self.table.is_indirect(ty) {
             let r_ref = self.bind_ident_or_temp(arg, prelude);
             ptr::slot_element(r_ref)
@@ -1947,7 +2272,7 @@ impl JsCx<'_> {
         }
     }
 
-    fn unwrap_native_rc_val(
+    pub(in super::super) fn unwrap_native_rc_val(
         &mut self,
         ty: TypeId,
         arg: Expr,
@@ -1965,15 +2290,32 @@ impl JsCx<'_> {
         }
     }
 
-    fn intrusive_field_keys_for_sized<'a>(
+    fn resolve_legacy_tier(
         &self,
-        ty: TypeId,
-        field_keys: &'a Option<Vec<String>>,
-    ) -> Option<&'a [String]> {
-        if is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty) {
-            field_keys.as_deref()
+        handle_ty: Option<TypeId>,
+        pointee: &NativeRcPointee,
+    ) -> NativeRcTier {
+        let count_observed =
+            handle_ty.is_none_or(|ty| self.plans.heap.native_rc_is_count_observed(ty));
+        let needs_raw_map = handle_ty.is_none_or(|ty| self.heap().native_rc_needs_raw_map(ty));
+        let is_intrusive = matches!(
+            pointee,
+            NativeRcPointee::Sized {
+                ty,
+                field_keys: Some(_),
+                ..
+            } if is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, *ty)
+        );
+        if is_intrusive {
+            NativeRcTier::Intrusive {
+                count_observed,
+                needs_raw_map,
+            }
         } else {
-            None
+            NativeRcTier::Counted {
+                count_observed,
+                needs_raw_map,
+            }
         }
     }
 
@@ -2041,7 +2383,7 @@ impl JsCx<'_> {
         map_id
     }
 
-    fn materialize_slice_arg(&mut self, arg: ValueId) -> Res<Expr> {
+    pub(in super::super) fn materialize_slice_arg(&mut self, arg: ValueId) -> Res<Expr> {
         if let Some((bv, mat)) = self
             .bstr_enabled()
             .then(|| self.byte_view(arg).zip(self.lazy_byte_view_mat(arg)))
@@ -2053,7 +2395,7 @@ impl JsCx<'_> {
         }
     }
 
-    fn build_slice_copy_to_fresh_buf(
+    pub(in super::super) fn build_slice_copy_to_fresh_buf(
         &mut self,
         src_ref: Expr,
         elem_ta: Option<TypedArrayKind>,
@@ -2314,19 +2656,47 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let rc_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized {
+        let Some(pointee @ NativeRcPointee::Sized { ty, .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let is_intrusive = is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty);
+        Ok(Some(self.emit_native_rc_new(
+            rc_ty,
+            pointee,
+            is_intrusive,
+            *val_v,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_new(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        val_v: ValueId,
+    ) -> Res<Lowered> {
+        let NativeRcPointee::Sized {
             ty,
             zst,
             indirect,
             field_keys,
             ..
-        }) = self.classify_rc_ty(rc_ty)
+        } = pointee
         else {
-            return Ok(None);
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc::New requires Sized pointee",
+            ));
         };
         let mut prelude = Vec::new();
-        let val_expr = self.expr_of(*val_v)?;
-        if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
+        let val_expr = self.expr_of(val_v)?;
+        if is_intrusive {
+            let Some(keys) = field_keys.as_deref() else {
+                return Err(decline(
+                    OpClass::Call,
+                    "intrusive NativeRc::New requires struct field keys",
+                ));
+            };
             let mut candidate = strip_zst_intrusive_expr(self.table, self.interns, ty, val_expr);
             let cell = if can_prepend_intrusive_native_rc(&candidate, keys) {
                 prepend_intrusive_native_rc_to_expr(&mut candidate);
@@ -2341,10 +2711,10 @@ impl JsCx<'_> {
                 }
                 jsast::object(props)
             };
-            return Ok(Some(Lowered::Value(
+            return Ok(Lowered::Value(
                 prelude,
                 self.wrap_native_rc_val(rc_ty, cell),
-            )));
+            ));
         }
         let stored = if zst {
             if !jsast::is_droppable(&val_expr) {
@@ -2361,10 +2731,10 @@ impl JsCx<'_> {
         } else {
             cell
         };
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(rc_ty, cell),
-        )))
+        ))
     }
 
     fn lower_native_rc_clone(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -2377,21 +2747,42 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let r_expr = self.expr_of(*recv)?;
+        Ok(Some(self.emit_native_rc_clone(rc_ty, &pointee, *recv)?))
+    }
+
+    pub(in super::super) fn emit_native_rc_clone(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: &NativeRcPointee,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        let r_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
         let (b_r, r_id) = self.temp(carrier);
         prelude.push(b_r);
         let cell = if pointee.is_fat() {
-            jsast::member(r_id.clone(), ptr::PTR)
+            if dynamic_witness::enabled() {
+                let (b_c, c_id) = self.temp(jsast::member(r_id.clone(), ptr::PTR));
+                prelude.push(b_c);
+                c_id
+            } else {
+                jsast::member(r_id.clone(), ptr::PTR)
+            }
         } else {
             r_id.clone()
         };
+        if dynamic_witness::enabled() {
+            prelude.push(rc_shadow_live_cell(
+                &cell,
+                "rc_clone pre-increment count invariant violated",
+            ));
+        }
         prelude.push(jsast::expr_stmt(native_rc_cell_inc_strong(cell)));
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(rc_ty, r_id),
-        )))
+        ))
     }
 
     fn lower_native_rc_deref_or_get_mut(
@@ -2408,9 +2799,61 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let r_expr = self.expr_of(*recv)?;
+        let is_intrusive = matches!(
+            &pointee,
+            NativeRcPointee::Sized {
+                ty,
+                field_keys: Some(_),
+                ..
+            } if is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, *ty)
+        );
+        self.emit_native_rc_deref_or_get_mut(rc_ty, pointee, is_intrusive, *recv, is_mut)
+    }
+
+    pub(in super::super) fn emit_native_rc_deref_or_get_mut(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        recv: ValueId,
+        is_mut: bool,
+    ) -> Res<Option<Lowered>> {
+        let r_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
-        let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        let mut carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
+        if is_mut && dynamic_witness::enabled() {
+            carrier = self.bind_ident_or_temp(carrier, &mut prelude);
+            let fat_cell = if pointee.is_fat() {
+                let (b_c, c_id) = self.temp(jsast::member(carrier.clone(), ptr::PTR));
+                prelude.push(b_c);
+                Some(c_id)
+            } else {
+                None
+            };
+            let cell = fat_cell.as_ref().unwrap_or(&carrier);
+            let in_checked_get_mut = self
+                .summary
+                .key
+                .item
+                .and_then(|id| self.plans.items.get(&id))
+                .is_some_and(|e| {
+                    matches!(
+                        e.standard,
+                        Some(StandardOperation::RcGetMut | StandardOperation::RcMakeMut)
+                    )
+                });
+            if in_checked_get_mut {
+                prelude.push(rc_shadow_unique_cell(
+                    cell,
+                    "rc_get_mut uniqueness invariant violated",
+                ));
+            } else {
+                prelude.push(rc_shadow_live_cell(
+                    cell,
+                    "rc_get_mut_unchecked live count invariant violated",
+                ));
+            }
+        }
         let out = match pointee {
             NativeRcPointee::Sized { ty, zst: true, .. } => {
                 if self.empty_zst_array_buf_expr(ty).is_some() {
@@ -2421,15 +2864,11 @@ impl JsCx<'_> {
                 }
             }
             NativeRcPointee::Sized {
-                ty,
                 indirect: true,
                 field_keys,
                 ..
             } => {
-                if self
-                    .intrusive_field_keys_for_sized(ty, &field_keys)
-                    .is_some()
-                {
+                if is_intrusive && field_keys.is_some() {
                     if is_mut {
                         // Analysis disqualifies intrusive NativeRc whenever get_mut/make_mut is
                         // reachable; fail closed defensively if invoked in synthetic tests.
@@ -2563,19 +3002,40 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let r_expr = self.expr_of(*recv)?;
+        let is_intrusive = matches!(
+            &pointee,
+            NativeRcPointee::Sized {
+                ty,
+                field_keys: Some(_),
+                ..
+            } if is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, *ty)
+        );
+        let opts = NativeRcDropOptions {
+            is_intrusive,
+            count_observed: self.plans.heap.native_rc_is_count_observed(rc_ty),
+            drop_is_noop: false,
+        };
+        Ok(Some(self.emit_native_rc_drop(rc_ty, pointee, opts, *recv)?))
+    }
+
+    pub(in super::super) fn emit_native_rc_drop(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        opts: NativeRcDropOptions,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        let r_expr = self.expr_of(recv)?;
         let mut stmts = Vec::new();
-        let count_observed = self.plans.heap.native_rc_is_count_observed(rc_ty);
-        let large_intrusive_gc_clear = count_observed
+        let large_intrusive_gc_clear = opts.count_observed
+            && opts.is_intrusive
             && matches!(
                 &pointee,
                 NativeRcPointee::Sized {
-                    ty,
                     field_keys: Some(_),
                     gc_field_keys,
                     ..
                 } if gc_field_keys.len() > INTRUSIVE_INLINE_GC_CLEAR_LIMIT
-                    && is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, *ty)
             );
         let in_rc_drop_impl = self
             .summary
@@ -2592,7 +3052,7 @@ impl JsCx<'_> {
             if let Some((rc_glue, pass_by_value)) = self.resolve_canonical_rc_drop_glue(rc_ty) {
                 let direct_rc = !self.table.is_indirect(rc_ty);
                 let keep_caller_slot =
-                    !direct_rc || (!pass_by_value && self.is_incoming_param_ref(*recv));
+                    !direct_rc || (!pass_by_value && self.is_incoming_param_ref(recv));
                 let (c_id, call_arg) = if keep_caller_slot {
                     let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
                     let c_id = self.bind_ident_or_temp(
@@ -2615,6 +3075,12 @@ impl JsCx<'_> {
                     };
                     (c_id, arg)
                 };
+                if dynamic_witness::enabled() {
+                    stmts.push(rc_shadow_live_cell(
+                        &c_id,
+                        "rc_drop pre-decrement count invariant violated",
+                    ));
+                }
                 stmts.push(jsast::if_else(
                     jsast::binary(
                         BinOp::StrictEq,
@@ -2627,7 +3093,7 @@ impl JsCx<'_> {
                     ))],
                     vec![jsast::expr_stmt(native_rc_cell_dec_strong(c_id))],
                 ));
-                return Ok(Some(Lowered::Done(stmts)));
+                return Ok(Lowered::Done(stmts));
             }
         }
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut stmts);
@@ -2643,14 +3109,16 @@ impl JsCx<'_> {
         let plans = self.plans;
         let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
             && dyn_pointee_is_noop_drop(table, plans.heap, rc_ty);
+        let eff_opts = NativeRcDropOptions {
+            drop_is_noop: opts.drop_is_noop || dyn_noop,
+            ..opts
+        };
         let Some(drop_stmts) = build_native_rc_drop_stmts_with_options(
             table,
             plans,
             pointee,
-            dyn_noop,
-            count_observed,
-            &r_id,
-            &c_id,
+            eff_opts,
+            (&r_id, &c_id),
             &mut || self.alloc_temp(),
         ) else {
             return Err(decline(
@@ -2659,7 +3127,7 @@ impl JsCx<'_> {
             ));
         };
         stmts.extend(drop_stmts);
-        Ok(Some(Lowered::Done(stmts)))
+        Ok(Lowered::Done(stmts))
     }
 
     fn lower_native_rc_counts_and_unique(
@@ -2676,19 +3144,42 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let r_expr = self.expr_of(*recv)?;
+        let query = match operation {
+            StandardOperation::NativeRcStrongCount => RcCountQuery::StrongCount,
+            StandardOperation::NativeRcWeakCount => RcCountQuery::WeakCount,
+            StandardOperation::NativeRcIsUnique => RcCountQuery::IsUnique,
+            _ => unreachable!("guarded by caller"),
+        };
+        Ok(Some(self.emit_native_rc_counts_and_unique(
+            rc_ty, &pointee, query, *recv,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_counts_and_unique(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: &NativeRcPointee,
+        query: RcCountQuery,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        let r_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
-        let cell_expr = if pointee.is_fat() {
+        let mut cell_expr = if pointee.is_fat() {
             jsast::member(carrier, ptr::PTR)
         } else {
             carrier
         };
-        let out = match operation {
-            StandardOperation::NativeRcStrongCount => {
-                jsast::u32_wrap(jsast::member(cell_expr, RC_STRONG))
-            }
-            StandardOperation::NativeRcWeakCount => {
+        if dynamic_witness::enabled() {
+            cell_expr = self.bind_ident_or_temp(cell_expr, &mut prelude);
+            prelude.push(rc_shadow_valid_counts(
+                &cell_expr,
+                "rc_counts invalid refcount state",
+            ));
+        }
+        let out = match query {
+            RcCountQuery::StrongCount => jsast::u32_wrap(jsast::member(cell_expr, RC_STRONG)),
+            RcCountQuery::WeakCount => {
                 let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
                 let implicit = jsast::cond(
                     jsast::binary(
@@ -2705,7 +3196,7 @@ impl JsCx<'_> {
                     implicit,
                 ))
             }
-            StandardOperation::NativeRcIsUnique => {
+            RcCountQuery::IsUnique => {
                 let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
                 jsast::binary(
                     BinOp::And,
@@ -2717,9 +3208,8 @@ impl JsCx<'_> {
                     jsast::binary(BinOp::StrictEq, jsast::member(c_id, RC_WEAK), jsast::num(1)),
                 )
             }
-            _ => unreachable!("guarded by caller"),
         };
-        Ok(Some(Lowered::Value(prelude, out)))
+        Ok(Lowered::Value(prelude, out))
     }
 
     fn lower_native_rc_downgrade(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -2739,15 +3229,30 @@ impl JsCx<'_> {
         if !self.heap().is_native_weak_ty(self.table, weak_ty) {
             return Ok(None);
         }
-        let r_expr = self.expr_of(*recv)?;
+        let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table)
+            .elided_downgrade_vals
+            .contains(&res_v);
+        Ok(Some(self.emit_native_rc_downgrade(
+            rc_ty, weak_ty, &pointee, *recv, ephemeral,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_downgrade(
+        &mut self,
+        rc_ty: TypeId,
+        weak_ty: TypeId,
+        pointee: &NativeRcPointee,
+        recv: ValueId,
+        ephemeral: bool,
+    ) -> Res<Lowered> {
+        let r_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(rc_ty, r_expr, &mut prelude);
-        let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table);
-        if ephemeral.elided_downgrade_vals.contains(&res_v) {
-            return Ok(Some(Lowered::Value(
+        if ephemeral {
+            return Ok(Lowered::Value(
                 prelude,
                 self.wrap_native_rc_val(weak_ty, carrier),
-            )));
+            ));
         }
         let (b_r, r_id) = self.temp(carrier);
         prelude.push(b_r);
@@ -2757,10 +3262,10 @@ impl JsCx<'_> {
             r_id.clone()
         };
         prelude.push(jsast::expr_stmt(native_rc_cell_inc_weak(cell)));
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(weak_ty, r_id),
-        )))
+        ))
     }
 
     fn lower_native_rc_detach_weak(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -2773,17 +3278,30 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        if let NativeRcPointee::Sized { ty, field_keys, .. } = &pointee {
-            if self
-                .intrusive_field_keys_for_sized(*ty, field_keys)
-                .is_some()
-            {
-                // Analysis disqualifies intrusive NativeRc whenever detach_weak is reachable;
-                // fail closed defensively.
-                return Ok(None);
-            }
+        let is_intrusive = matches!(
+            &pointee,
+            NativeRcPointee::Sized {
+                ty,
+                field_keys: Some(_),
+                ..
+            } if is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, *ty)
+        );
+        self.emit_native_rc_detach_weak(rc_ty, pointee, is_intrusive, *recv)
+    }
+
+    pub(in super::super) fn emit_native_rc_detach_weak(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        recv: ValueId,
+    ) -> Res<Option<Lowered>> {
+        if is_intrusive {
+            // Analysis disqualifies intrusive NativeRc whenever detach_weak is reachable;
+            // fail closed defensively.
+            return Ok(None);
         }
-        let r_expr = self.expr_of(*recv)?;
+        let r_expr = self.expr_of(recv)?;
         let mut stmts = Vec::new();
         let r_ref = self.bind_ident_or_temp(r_expr, &mut stmts);
         let (b_old, old_id) = self.temp(self.unwrap_native_rc_ref_bound(rc_ty, &r_ref));
@@ -2795,6 +3313,9 @@ impl JsCx<'_> {
         } else {
             old_id.clone()
         };
+        if dynamic_witness::enabled() {
+            stmts.push(rc_shadow_detach_pre(&old_cell));
+        }
         let (b_fresh, fresh_id) = match &pointee {
             NativeRcPointee::Sized { ty, zst: true, .. } => {
                 if let Some(empty_buf) = self.empty_zst_array_buf_expr(*ty) {
@@ -2859,7 +3380,10 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(old_cell.clone(), RC_VAL),
             jsast::undefined(),
         ));
-        stmts.push(jsast::expr_stmt(native_rc_cell_dec_weak(old_cell)));
+        stmts.push(jsast::expr_stmt(native_rc_cell_dec_weak(old_cell.clone())));
+        if dynamic_witness::enabled() {
+            stmts.push(rc_shadow_detach_post(&old_cell, &fresh_id));
+        }
         let new_carrier = if pointee.is_fat() {
             ptr::fat_dyn(fresh_id, jsast::member(old_id, ptr::META))
         } else {
@@ -2878,24 +3402,58 @@ impl JsCx<'_> {
         };
         let rc_ty = self.ty_of(*rc_arg)?;
         let res_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized {
+        let Some(pointee @ NativeRcPointee::Sized { ty, .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let is_intrusive = is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty);
+        Ok(Some(self.emit_native_rc_try_take(
+            rc_ty,
+            res_ty,
+            pointee,
+            is_intrusive,
+            *rc_arg,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_try_take(
+        &mut self,
+        rc_ty: TypeId,
+        res_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        rc_arg: ValueId,
+    ) -> Res<Lowered> {
+        let NativeRcPointee::Sized {
             ty,
             zst,
             indirect,
             field_keys,
             gc_field_keys,
             ..
-        }) = self.classify_rc_ty(rc_ty)
+        } = pointee
         else {
-            return Ok(None);
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc::TryTake requires Sized pointee",
+            ));
         };
-        let raw_rc = self.expr_of(*rc_arg)?;
+        let raw_rc = self.expr_of(rc_arg)?;
         let mut prelude = Vec::new();
         let (c_id, whole_rc) = self.unwrap_native_rc_val(rc_ty, raw_rc, &mut prelude);
+        if dynamic_witness::enabled() {
+            prelude.push(rc_shadow_live_cell(
+                &c_id,
+                "rc_try_take pre-check count invariant violated",
+            ));
+        }
         let out_name = self.alloc_temp();
         let out_id = jsast::id(out_name.clone());
 
-        let intrusive_keys = self.intrusive_field_keys_for_sized(ty, &field_keys);
+        let intrusive_keys = if is_intrusive {
+            field_keys.as_deref()
+        } else {
+            None
+        };
         let intrusive_gc_keys = intrusive_keys.is_some().then_some(gc_field_keys.as_slice());
         let mut ok_stmts = Vec::new();
         let mut released_by_helper = false;
@@ -2954,6 +3512,12 @@ impl JsCx<'_> {
                 tombstone_zst_array,
             ));
         }
+        if dynamic_witness::enabled() {
+            ok_stmts.push(rc_shadow_released_cell(
+                &c_id,
+                "rc_try_take post-release count invariant violated",
+            ));
+        }
         ok_stmts.push(jsast::assign_stmt(
             jsast::AssignTarget::ident(out_name.clone()),
             ok_wrapped,
@@ -2970,7 +3534,7 @@ impl JsCx<'_> {
                 err_wrapped,
             )],
         ));
-        Ok(Some(Lowered::Value(prelude, out_id)))
+        Ok(Lowered::Value(prelude, out_id))
     }
 
     fn lower_native_rc_from_vec(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -2980,17 +3544,32 @@ impl JsCx<'_> {
         let Some(res_v) = op.result else {
             return Ok(None);
         };
-        let vec_ty = self.ty_of(*v_arg)?;
         let rc_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Slice {
+        let Some(pointee @ NativeRcPointee::Slice { .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        Ok(Some(self.emit_native_rc_from_vec(rc_ty, pointee, *v_arg)?))
+    }
+
+    pub(in super::super) fn emit_native_rc_from_vec(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        v_arg: ValueId,
+    ) -> Res<Lowered> {
+        let NativeRcPointee::Slice {
             elem_zst,
             elem_ta,
             elem_utf16_str,
             ..
-        }) = self.classify_rc_ty(rc_ty)
+        } = pointee
         else {
-            return Ok(None);
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc::FromVec requires Slice pointee",
+            ));
         };
+        let vec_ty = self.ty_of(v_arg)?;
         if !self.heap().is_native_vec_ty(self.table, vec_ty)
             || self.soa_vec_layout(vec_ty).is_some()
         {
@@ -3000,7 +3579,7 @@ impl JsCx<'_> {
             ));
         }
         let is_bare = self.is_bare_arr_vec(vec_ty);
-        let v_expr = self.expr_of(*v_arg)?;
+        let v_expr = self.expr_of(v_arg)?;
         let mut prelude = Vec::new();
         let v_ref = self.bind_ident_or_temp(v_expr, &mut prelude);
         let len_prop = if is_bare { "length" } else { "len" };
@@ -3023,10 +3602,7 @@ impl JsCx<'_> {
             )
         };
         let fat = ptr::fat_dyn(rc_cell_literal(1.0, 1.0, buf), l_id);
-        Ok(Some(Lowered::Value(
-            prelude,
-            self.wrap_native_rc_val(rc_ty, fat),
-        )))
+        Ok(Lowered::Value(prelude, self.wrap_native_rc_val(rc_ty, fat)))
     }
 
     fn lower_native_rc_from_slice_copy(
@@ -3041,39 +3617,50 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let rc_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Slice {
+        let Some(pointee @ NativeRcPointee::Slice { .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.emit_native_rc_from_slice_copy(rc_ty, pointee, *s_arg)?,
+        ))
+    }
+
+    pub(in super::super) fn emit_native_rc_from_slice_copy(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        s_arg: ValueId,
+    ) -> Res<Lowered> {
+        let NativeRcPointee::Slice {
             elem_ty,
             elem_zst,
             elem_indirect,
             elem_ta,
             elem_utf16_str,
-        }) = self.classify_rc_ty(rc_ty)
+        } = pointee
         else {
-            return Ok(None);
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc::FromSliceCopy requires Slice pointee",
+            ));
         };
         let mut prelude = Vec::new();
         if elem_utf16_str {
-            let s_expr = self.expr_of(*s_arg)?;
+            let s_expr = self.expr_of(s_arg)?;
             let s_ref = self.bind_ident_or_temp(s_expr, &mut prelude);
             let fat = ptr::fat_dyn(
                 rc_cell_literal(1.0, 1.0, s_ref.clone()),
                 jsast::member(s_ref, "length"),
             );
-            return Ok(Some(Lowered::Value(
-                prelude,
-                self.wrap_native_rc_val(rc_ty, fat),
-            )));
+            return Ok(Lowered::Value(prelude, self.wrap_native_rc_val(rc_ty, fat)));
         }
-        let s_expr = self.materialize_slice_arg(*s_arg)?;
+        let s_expr = self.materialize_slice_arg(s_arg)?;
         if elem_zst {
             let fat = ptr::fat_dyn(
                 rc_cell_literal(1.0, 1.0, jsast::array(Vec::new())),
                 ptr::slot_len(s_expr),
             );
-            return Ok(Some(Lowered::Value(
-                prelude,
-                self.wrap_native_rc_val(rc_ty, fat),
-            )));
+            return Ok(Lowered::Value(prelude, self.wrap_native_rc_val(rc_ty, fat)));
         }
         let s_ref = self.bind_ident_or_temp(s_expr, &mut prelude);
         let elem_needs_clone = elem_indirect
@@ -3084,10 +3671,7 @@ impl JsCx<'_> {
             self.build_slice_copy_to_fresh_buf(s_ref, elem_ta, clone_ty);
         prelude.extend(copy_stmts);
         let fat = ptr::fat_dyn(rc_cell_literal(1.0, 1.0, dst_id), l_id);
-        Ok(Some(Lowered::Value(
-            prelude,
-            self.wrap_native_rc_val(rc_ty, fat),
-        )))
+        Ok(Lowered::Value(prelude, self.wrap_native_rc_val(rc_ty, fat)))
     }
 
     fn lower_native_rc_from_str(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3101,24 +3685,29 @@ impl JsCx<'_> {
         let Some(NativeRcPointee::Str) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
+        Ok(Some(self.emit_native_rc_from_str(rc_ty, *s_arg)?))
+    }
+
+    pub(in super::super) fn emit_native_rc_from_str(
+        &mut self,
+        rc_ty: TypeId,
+        s_arg: ValueId,
+    ) -> Res<Lowered> {
         let mut prelude = Vec::new();
         let fat = if self.is_fat_str() {
-            let s_expr = self.materialize_slice_arg(*s_arg)?;
+            let s_expr = self.materialize_slice_arg(s_arg)?;
             let s_ref = self.bind_ident_or_temp(s_expr, &mut prelude);
             let (copy_stmts, dst_id, l_id) =
                 self.build_slice_copy_to_fresh_buf(s_ref, Some(TypedArrayKind::U8), None);
             prelude.extend(copy_stmts);
             ptr::fat_dyn(rc_cell_literal(1.0, 1.0, dst_id), l_id)
         } else {
-            let s_expr = self.expr_of(*s_arg)?;
+            let s_expr = self.expr_of(s_arg)?;
             let s_id = self.bind_ident_or_temp(s_expr, &mut prelude);
             let len_expr = self.str_len(s_id.clone());
             ptr::fat_dyn(rc_cell_literal(1.0, 1.0, s_id), len_expr)
         };
-        Ok(Some(Lowered::Value(
-            prelude,
-            self.wrap_native_rc_val(rc_ty, fat),
-        )))
+        Ok(Lowered::Value(prelude, self.wrap_native_rc_val(rc_ty, fat)))
     }
 
     fn lower_native_rc_from_string(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3132,13 +3721,21 @@ impl JsCx<'_> {
         let Some(NativeRcPointee::Str) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
+        Ok(Some(self.emit_native_rc_from_string(rc_ty, *s_arg)?))
+    }
+
+    pub(in super::super) fn emit_native_rc_from_string(
+        &mut self,
+        rc_ty: TypeId,
+        s_arg: ValueId,
+    ) -> Res<Lowered> {
         if !self.heap().native_string_enabled() {
             return Err(decline(
                 OpClass::Call,
                 "NativeRcFromString requires NativeString",
             ));
         }
-        let raw = self.expr_of(*s_arg)?;
+        let raw = self.expr_of(s_arg)?;
         let mut prelude = Vec::new();
         let s_field = jsast::member(raw, "s");
         let fat = if self.is_fat_str() {
@@ -3153,10 +3750,7 @@ impl JsCx<'_> {
             let len_expr = self.str_len(s_id.clone());
             ptr::fat_dyn(rc_cell_literal(1.0, 1.0, s_id), len_expr)
         };
-        Ok(Some(Lowered::Value(
-            prelude,
-            self.wrap_native_rc_val(rc_ty, fat),
-        )))
+        Ok(Lowered::Value(prelude, self.wrap_native_rc_val(rc_ty, fat)))
     }
 
     fn lower_native_rc_as_ptr_or_into_raw(
@@ -3212,25 +3806,40 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let raw_expr = self.expr_of(*arg0)?;
+        let tier = self.resolve_legacy_tier(Some(rc_ty), &pointee);
+        Ok(Some(self.emit_native_rc_as_ptr_or_into_raw(
+            rc_ty, pointee, tier, *arg0, by_value,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_as_ptr_or_into_raw(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        tier: NativeRcTier,
+        arg0: ValueId,
+        by_value: bool,
+    ) -> Res<Lowered> {
+        let raw_expr = self.expr_of(arg0)?;
         let mut prelude = Vec::new();
         let carrier = if by_value {
             self.unwrap_native_rc_val(rc_ty, raw_expr, &mut prelude).0
         } else {
             self.unwrap_native_rc_ref(rc_ty, raw_expr, &mut prelude)
         };
-        let needs_raw_map = self.heap().native_rc_needs_raw_map(rc_ty);
-        let out = self.emit_live_cell_to_raw_ptr(pointee, carrier, needs_raw_map, &mut prelude)?;
-        Ok(Some(Lowered::Value(prelude, out)))
+        let out = self.emit_live_cell_to_raw_ptr(pointee, carrier, tier, &mut prelude)?;
+        Ok(Lowered::Value(prelude, out))
     }
 
     fn emit_live_cell_to_raw_ptr(
         &mut self,
         pointee: NativeRcPointee,
         carrier: Expr,
-        needs_raw_map: bool,
+        tier: NativeRcTier,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Expr> {
+        let needs_raw_map = tier.needs_raw_map();
+        let is_intrusive = tier.is_intrusive();
         match pointee {
             NativeRcPointee::Sized { ty, zst: true, .. } => {
                 // ZST array payloads store their empty buffer in `cell.$v` (matching `deref` and
@@ -3264,16 +3873,12 @@ impl JsCx<'_> {
                 ..
             } => Ok(ptr::slot(carrier, jsast::string(RC_VAL))),
             NativeRcPointee::Sized {
-                ty,
                 indirect: true,
                 zst: false,
                 field_keys,
                 ..
             } => {
-                if self
-                    .intrusive_field_keys_for_sized(ty, &field_keys)
-                    .is_some()
-                {
+                if is_intrusive && field_keys.is_some() {
                     // Intrusive cells store fields directly on `carrier` (no `$v` property and no
                     // enumerable `$rp` allowed): `__rt.box(carrier)` yields a canonical cached
                     // `{ $b: [carrier], $o: 0 }` `SlotPtr` identical to `(&*r) as *const T`.
@@ -3394,6 +3999,7 @@ impl JsCx<'_> {
     fn recover_live_rc_from_raw(
         &mut self,
         pointee: NativeRcPointee,
+        is_intrusive: bool,
         ptr_expr: Expr,
         abort_msg: &str,
         prelude: &mut Vec<Stmt>,
@@ -3411,16 +4017,9 @@ impl JsCx<'_> {
                 (c_id.clone(), c_id)
             }
             NativeRcPointee::Sized {
-                ty,
-                zst,
-                field_keys,
-                ..
+                zst, field_keys, ..
             } => {
-                let mode = if !zst
-                    && self
-                        .intrusive_field_keys_for_sized(ty, &field_keys)
-                        .is_some()
-                {
+                let mode = if !zst && is_intrusive && field_keys.is_some() {
                     1
                 } else {
                     2
@@ -3508,20 +4107,30 @@ impl JsCx<'_> {
         else {
             return Ok(None);
         };
-        if self
-            .intrusive_field_keys_for_sized(ty, &field_keys)
-            .is_some()
+        if field_keys.is_some()
+            && is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty)
         {
             return Ok(None);
         }
-        let src_expr = self.expr_of(*rc_v)?;
+        Ok(Some(self.emit_native_rc_downcast_unchecked(
+            src_ty, res_ty, *rc_v,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_downcast_unchecked(
+        &mut self,
+        src_ty: TypeId,
+        res_ty: TypeId,
+        rc_v: ValueId,
+    ) -> Res<Lowered> {
+        let src_expr = self.expr_of(rc_v)?;
         let mut prelude = Vec::new();
         let (carrier, _) = self.unwrap_native_rc_val(src_ty, src_expr, &mut prelude);
         let cell = jsast::member(carrier, ptr::PTR);
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(res_ty, cell),
-        )))
+        ))
     }
 
     fn lower_native_rc_from_raw(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3535,18 +4144,37 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let ptr_expr = self.expr_of(*ptr_v)?;
+        let is_intrusive = self
+            .resolve_legacy_tier(Some(rc_ty), &pointee)
+            .is_intrusive();
+        Ok(Some(self.emit_native_rc_from_raw(
+            rc_ty,
+            pointee,
+            is_intrusive,
+            *ptr_v,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_from_raw(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        ptr_v: ValueId,
+    ) -> Res<Lowered> {
+        let ptr_expr = self.expr_of(ptr_v)?;
         let mut prelude = Vec::new();
         let (_c_id, carrier) = self.recover_live_rc_from_raw(
             pointee,
+            is_intrusive,
             ptr_expr,
             "Rc::from_raw: invalid raw pointer",
             &mut prelude,
         )?;
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(rc_ty, carrier),
-        )))
+        ))
     }
 
     fn lower_native_rc_raw_count(&mut self, args: &[ValueId], inc: bool) -> Res<Option<Lowered>> {
@@ -3578,18 +4206,48 @@ impl JsCx<'_> {
         if self.is_fat_str() && matches!(pointee, NativeRcPointee::Str) {
             return Ok(None);
         }
-        let ptr_expr = self.expr_of(*ptr_v)?;
+        let is_intrusive = self.resolve_legacy_tier(None, &pointee).is_intrusive();
+        let opts = NativeRcDropOptions {
+            is_intrusive,
+            count_observed: true,
+            drop_is_noop: false,
+        };
+        Ok(Some(self.emit_native_rc_raw_count(
+            pointee_ty, pointee, opts, *ptr_v, inc,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_raw_count(
+        &mut self,
+        pointee_ty: TypeId,
+        pointee: NativeRcPointee,
+        opts: NativeRcDropOptions,
+        ptr_v: ValueId,
+        inc: bool,
+    ) -> Res<Lowered> {
+        if self.is_fat_str() && matches!(pointee, NativeRcPointee::Str) {
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc raw count on fat_str Rc<str> is unsupported",
+            ));
+        }
+        let ptr_expr = self.expr_of(ptr_v)?;
         let mut stmts = Vec::new();
         let abort_msg = if inc {
             "Rc::increment_strong_count: invalid raw pointer"
         } else {
             "Rc::decrement_strong_count: invalid raw pointer"
         };
-        let (c_id, carrier) =
-            self.recover_live_rc_from_raw(pointee.clone(), ptr_expr, abort_msg, &mut stmts)?;
+        let (c_id, carrier) = self.recover_live_rc_from_raw(
+            pointee.clone(),
+            opts.is_intrusive,
+            ptr_expr,
+            abort_msg,
+            &mut stmts,
+        )?;
         if inc {
             stmts.push(jsast::expr_stmt(native_rc_cell_inc_strong(c_id)));
-            return Ok(Some(Lowered::Done(stmts)));
+            return Ok(Lowered::Done(stmts));
         }
         let r_id = if pointee.is_fat() {
             let (b_r, r_id) = self.temp(carrier);
@@ -3602,14 +4260,16 @@ impl JsCx<'_> {
         let plans = self.plans;
         let dyn_noop = matches!(pointee, NativeRcPointee::Dyn)
             && dyn_pointee_is_noop_drop(table, plans.heap, pointee_ty);
+        let eff_opts = NativeRcDropOptions {
+            drop_is_noop: opts.drop_is_noop || dyn_noop,
+            ..opts
+        };
         let Some(drop_stmts) = build_native_rc_drop_stmts_with_options(
             table,
             plans,
             pointee,
-            dyn_noop,
-            true,
-            &r_id,
-            &c_id,
+            eff_opts,
+            (&r_id, &c_id),
             &mut || self.alloc_temp(),
         ) else {
             return Err(decline(
@@ -3618,7 +4278,7 @@ impl JsCx<'_> {
             ));
         };
         stmts.extend(drop_stmts);
-        Ok(Some(Lowered::Done(stmts)))
+        Ok(Lowered::Done(stmts))
     }
 
     fn lower_native_rc_new_cyclic_alloc(
@@ -3633,14 +4293,35 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let weak_ty = self.ty_of(res_v)?;
-        let Some(NativeRcPointee::Sized {
+        let Some(pointee @ NativeRcPointee::Sized { ty, .. }) = self.classify_weak_ty(weak_ty)
+        else {
+            return Ok(None);
+        };
+        let is_intrusive = is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty);
+        Ok(Some(self.emit_native_rc_new_cyclic_alloc(
+            weak_ty,
+            pointee,
+            is_intrusive,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_new_cyclic_alloc(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+    ) -> Res<Lowered> {
+        let NativeRcPointee::Sized {
             ty,
             zst,
             field_keys,
             ..
-        }) = self.classify_weak_ty(weak_ty)
+        } = pointee
         else {
-            return Ok(None);
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc::NewCyclicAlloc requires Sized pointee",
+            ));
         };
         // Exact upstream accounting (`0028-native-rc.patch`): `strong = 0`, `weak = 1`.
         // If `data_fn` panics, `Weak::drop` decrements `$wc` from 1 to 0; on success,
@@ -3648,7 +4329,13 @@ impl JsCx<'_> {
         // For ZST arrays (`[u32; 0]`, `[(); 3]`), pre-populate `$v` with the single empty array
         // buffer so pre-init `Weak::as_ptr`, live `Rc::as_ptr` / `&*r`, and post-drop `Weak::as_ptr`
         // all share one identity.
-        let cell = if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
+        let cell = if is_intrusive {
+            let Some(keys) = field_keys.as_deref() else {
+                return Err(decline(
+                    OpClass::Call,
+                    "intrusive NativeRc::NewCyclicAlloc requires struct field keys",
+                ));
+            };
             let mut props = Vec::with_capacity(keys.len() + 2);
             props.push((RC_STRONG.to_owned(), jsast::num(0)));
             props.push((RC_WEAK.to_owned(), jsast::num(1)));
@@ -3665,7 +4352,7 @@ impl JsCx<'_> {
             };
             rc_cell_literal(0.0, 1.0, init_val)
         };
-        Ok(Some(Lowered::value(self.wrap_native_rc_val(weak_ty, cell))))
+        Ok(Lowered::value(self.wrap_native_rc_val(weak_ty, cell)))
     }
 
     fn lower_native_rc_new_cyclic_init(
@@ -3684,21 +4371,51 @@ impl JsCx<'_> {
         if !self.heap().is_native_weak_ty(self.table, weak_ty) {
             return Ok(None);
         }
-        let Some(NativeRcPointee::Sized {
+        let Some(pointee @ NativeRcPointee::Sized { ty, .. }) = self.classify_rc_ty(rc_ty) else {
+            return Ok(None);
+        };
+        let is_intrusive = is_intrusive_native_rc_pointee_in_plans(self.table, self.plans, ty);
+        Ok(Some(self.emit_native_rc_new_cyclic_init(
+            (weak_ty, rc_ty),
+            pointee,
+            is_intrusive,
+            (*weak_v, *val_v),
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_new_cyclic_init(
+        &mut self,
+        handles: (TypeId, TypeId),
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        operands: (ValueId, ValueId),
+    ) -> Res<Lowered> {
+        let (weak_ty, rc_ty) = handles;
+        let (weak_v, val_v) = operands;
+        let NativeRcPointee::Sized {
             ty,
             zst,
             indirect,
             field_keys,
             ..
-        }) = self.classify_rc_ty(rc_ty)
+        } = pointee
         else {
-            return Ok(None);
+            return Err(decline(
+                OpClass::Call,
+                "NativeRc::NewCyclicInit requires Sized pointee",
+            ));
         };
-        let weak_expr = self.expr_of(*weak_v)?;
-        let val_expr = self.expr_of(*val_v)?;
+        let weak_expr = self.expr_of(weak_v)?;
+        let val_expr = self.expr_of(val_v)?;
         let mut prelude = Vec::new();
         let (c_id, _) = self.unwrap_native_rc_val(weak_ty, weak_expr, &mut prelude);
-        if let Some(keys) = self.intrusive_field_keys_for_sized(ty, &field_keys) {
+        if is_intrusive {
+            let Some(keys) = field_keys.as_deref() else {
+                return Err(decline(
+                    OpClass::Call,
+                    "intrusive NativeRc::NewCyclicInit requires struct field keys",
+                ));
+            };
             let candidate = if matches!(val_expr, Expr::Object(_)) {
                 value::strip_zst_struct_fields(self.table, self.interns, ty, val_expr)
             } else {
@@ -3750,10 +4467,10 @@ impl JsCx<'_> {
                 jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
                 jsast::num(1),
             ));
-            return Ok(Some(Lowered::Value(
+            return Ok(Lowered::Value(
                 prelude,
                 self.wrap_native_rc_val(rc_ty, c_id),
-            )));
+            ));
         }
         if zst {
             if !jsast::is_droppable(&val_expr) {
@@ -3804,10 +4521,10 @@ impl JsCx<'_> {
             jsast::AssignTarget::member(c_id.clone(), RC_STRONG),
             jsast::num(1),
         ));
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(rc_ty, c_id),
-        )))
+        ))
     }
 
     fn lower_native_weak_new(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3821,6 +4538,14 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
+        Ok(Some(self.emit_native_weak_new(weak_ty, pointee)?))
+    }
+
+    pub(in super::super) fn emit_native_weak_new(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: NativeRcPointee,
+    ) -> Res<Lowered> {
         let carrier = match pointee {
             NativeRcPointee::Sized { .. } => rc_dead_cell_expr(),
             NativeRcPointee::Slice { .. } | NativeRcPointee::Str => {
@@ -3833,9 +4558,7 @@ impl JsCx<'_> {
                 ));
             }
         };
-        Ok(Some(Lowered::value(
-            self.wrap_native_rc_val(weak_ty, carrier),
-        )))
+        Ok(Lowered::value(self.wrap_native_rc_val(weak_ty, carrier)))
     }
 
     fn lower_native_weak_clone(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3848,7 +4571,16 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let w_expr = self.expr_of(*recv)?;
+        Ok(Some(self.emit_native_weak_clone(weak_ty, &pointee, *recv)?))
+    }
+
+    pub(in super::super) fn emit_native_weak_clone(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: &NativeRcPointee,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        let w_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut prelude);
         let (b_r, r_id) = self.temp(carrier);
@@ -3868,10 +4600,10 @@ impl JsCx<'_> {
             ),
             vec![jsast::expr_stmt(native_rc_cell_inc_weak(c_id))],
         ));
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(weak_ty, r_id),
-        )))
+        ))
     }
 
     fn lower_native_weak_drop(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3884,11 +4616,33 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table);
-        if ephemeral.elided_weak_drop_args.contains(recv) {
-            return Ok(Some(Lowered::Done(Vec::new())));
+        let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table)
+            .elided_weak_drop_args
+            .contains(recv);
+        let is_intrusive = self
+            .resolve_legacy_tier(Some(weak_ty), &pointee)
+            .is_intrusive();
+        Ok(Some(self.emit_native_weak_drop(
+            weak_ty,
+            &pointee,
+            is_intrusive,
+            ephemeral,
+            *recv,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_weak_drop(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: &NativeRcPointee,
+        is_intrusive: bool,
+        ephemeral: bool,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        if ephemeral {
+            return Ok(Lowered::Done(Vec::new()));
         }
-        let w_expr = self.expr_of(*recv)?;
+        let w_expr = self.expr_of(recv)?;
         let mut stmts = Vec::new();
         let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut stmts);
         let cell_expr = if pointee.is_fat() {
@@ -3896,14 +4650,9 @@ impl JsCx<'_> {
         } else {
             carrier
         };
-        let is_intrusive = matches!(
-            &pointee,
-            NativeRcPointee::Sized { ty, field_keys, .. }
-                if self.intrusive_field_keys_for_sized(*ty, field_keys).is_some()
-        );
         let c_id = self.bind_ident_or_temp(cell_expr, &mut stmts);
         stmts.extend(emit_native_weak_drop_stmts_for(c_id, is_intrusive));
-        Ok(Some(Lowered::Done(stmts)))
+        Ok(Lowered::Done(stmts))
     }
 
     fn lower_native_weak_upgrade(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -3920,21 +4669,35 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let res_ty = self.ty_of(res_v)?;
-        let peeled_res = self.table.peeled(res_ty);
-        let variants = self.table.variants(peeled_res);
-        let Some(some_v) = variants
-            .iter()
-            .find(|v| value::variant_name(self.interns, v) == "Some")
-        else {
-            return Ok(None);
-        };
-        let Some(rc_ty) = some_v.fields.first().map(|f| f.ty) else {
+        let Some(rc_ty) = self.option_some_payload_ty(res_ty) else {
             return Ok(None);
         };
         if is_rc_cell_committed(self.table, self.plans, rc_ty) {
             return Ok(None);
         }
-        let w_expr = self.expr_of(*recv)?;
+        Ok(Some(self.emit_native_weak_upgrade(
+            weak_ty, rc_ty, res_ty, &pointee, *recv,
+        )?))
+    }
+
+    pub(in super::super) fn option_some_payload_ty(&self, res_ty: TypeId) -> Option<TypeId> {
+        let peeled_res = self.table.peeled(res_ty);
+        let variants = self.table.variants(peeled_res);
+        let some_v = variants
+            .iter()
+            .find(|v| value::variant_name(self.interns, v) == "Some")?;
+        some_v.fields.first().map(|f| f.ty)
+    }
+
+    pub(in super::super) fn emit_native_weak_upgrade(
+        &mut self,
+        weak_ty: TypeId,
+        rc_ty: TypeId,
+        res_ty: TypeId,
+        pointee: &NativeRcPointee,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        let w_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut prelude);
         let (b_r, r_id) = self.temp(carrier);
@@ -3946,6 +4709,12 @@ impl JsCx<'_> {
         } else {
             r_id.clone()
         };
+        if dynamic_witness::enabled() {
+            prelude.push(rc_shadow_valid_counts(
+                &c_id,
+                "weak_upgrade invalid refcount state",
+            ));
+        }
         let wrapped_rc = self.wrap_native_rc_val(rc_ty, r_id);
         let Some(some_expr) = self.build_native_rc_enum_variant(res_ty, "Some", Some(wrapped_rc))
         else {
@@ -3969,7 +4738,7 @@ impl JsCx<'_> {
             jsast::seq(vec![native_rc_cell_inc_strong(c_id), some_expr]),
             none_expr,
         );
-        Ok(Some(Lowered::Value(prelude, out)))
+        Ok(Lowered::Value(prelude, out))
     }
 
     fn lower_native_weak_counts(
@@ -3986,38 +4755,61 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let w_expr = self.expr_of(*recv)?;
+        let is_weak_count = match operation {
+            StandardOperation::NativeWeakStrongCount => false,
+            StandardOperation::NativeWeakWeakCount => true,
+            _ => unreachable!("guarded by caller"),
+        };
+        Ok(Some(self.emit_native_weak_counts(
+            weak_ty,
+            &pointee,
+            is_weak_count,
+            *recv,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_weak_counts(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: &NativeRcPointee,
+        is_weak_count: bool,
+        recv: ValueId,
+    ) -> Res<Lowered> {
+        let w_expr = self.expr_of(recv)?;
         let mut prelude = Vec::new();
         let carrier = self.unwrap_native_rc_ref(weak_ty, w_expr, &mut prelude);
-        let cell_expr = if pointee.is_fat() {
+        let mut cell_expr = if pointee.is_fat() {
             jsast::member(carrier, ptr::PTR)
         } else {
             carrier
         };
-        let out = match operation {
-            StandardOperation::NativeWeakStrongCount => {
-                jsast::u32_wrap(jsast::member(cell_expr, RC_STRONG))
-            }
-            StandardOperation::NativeWeakWeakCount => {
-                let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
-                // Rust stdlib semantic: `Weak::weak_count` returns 0 when `strong_count == 0`.
-                jsast::cond(
-                    jsast::binary(
-                        BinOp::Gt,
-                        jsast::member(c_id.clone(), RC_STRONG),
-                        jsast::num(0),
-                    ),
-                    jsast::u32_wrap(jsast::binary(
-                        BinOp::Sub,
-                        jsast::member(c_id, RC_WEAK),
-                        jsast::num(1),
-                    )),
+        if dynamic_witness::enabled() {
+            cell_expr = self.bind_ident_or_temp(cell_expr, &mut prelude);
+            prelude.push(rc_shadow_valid_counts(
+                &cell_expr,
+                "weak_counts invalid refcount state",
+            ));
+        }
+        let out = if is_weak_count {
+            let c_id = self.bind_ident_or_temp(cell_expr, &mut prelude);
+            // Rust stdlib semantic: `Weak::weak_count` returns 0 when `strong_count == 0`.
+            jsast::cond(
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::member(c_id.clone(), RC_STRONG),
                     jsast::num(0),
-                )
-            }
-            _ => unreachable!("guarded by caller"),
+                ),
+                jsast::u32_wrap(jsast::binary(
+                    BinOp::Sub,
+                    jsast::member(c_id, RC_WEAK),
+                    jsast::num(1),
+                )),
+                jsast::num(0),
+            )
+        } else {
+            jsast::u32_wrap(jsast::member(cell_expr, RC_STRONG))
         };
-        Ok(Some(Lowered::Value(prelude, out)))
+        Ok(Lowered::Value(prelude, out))
     }
 
     fn lower_native_weak_ptr_eq(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -4030,8 +4822,20 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let a_expr = self.expr_of(*a_arg)?;
-        let b_expr = self.expr_of(*b_arg)?;
+        Ok(Some(self.emit_native_weak_ptr_eq(
+            weak_ty, &pointee, *a_arg, *b_arg,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_weak_ptr_eq(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: &NativeRcPointee,
+        a_arg: ValueId,
+        b_arg: ValueId,
+    ) -> Res<Lowered> {
+        let a_expr = self.expr_of(a_arg)?;
+        let b_expr = self.expr_of(b_arg)?;
         let mut prelude = Vec::new();
         let a_car = self.unwrap_native_rc_ref(weak_ty, a_expr, &mut prelude);
         let b_car = self.unwrap_native_rc_ref(weak_ty, b_expr, &mut prelude);
@@ -4044,7 +4848,7 @@ impl JsCx<'_> {
         } else {
             jsast::binary(BinOp::StrictEq, a_car, b_car)
         };
-        Ok(Some(Lowered::Value(prelude, eq)))
+        Ok(Lowered::Value(prelude, eq))
     }
 
     fn lower_native_weak_as_ptr_or_into_raw(
@@ -4066,25 +4870,40 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let raw_expr = self.expr_of(*arg0)?;
+        let tier = self.resolve_legacy_tier(Some(weak_ty), &pointee);
+        Ok(Some(self.emit_native_weak_as_ptr_or_into_raw(
+            weak_ty, pointee, tier, *arg0, by_value,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_weak_as_ptr_or_into_raw(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: NativeRcPointee,
+        tier: NativeRcTier,
+        arg0: ValueId,
+        by_value: bool,
+    ) -> Res<Lowered> {
+        let raw_expr = self.expr_of(arg0)?;
         let mut prelude = Vec::new();
         let carrier = if by_value {
             self.unwrap_native_rc_val(weak_ty, raw_expr, &mut prelude).0
         } else {
             self.unwrap_native_rc_ref(weak_ty, raw_expr, &mut prelude)
         };
-        let needs_raw_map = self.heap().native_rc_needs_raw_map(weak_ty);
-        let out = self.emit_weak_cell_to_raw_ptr(pointee, carrier, needs_raw_map, &mut prelude)?;
-        Ok(Some(Lowered::Value(prelude, out)))
+        let out = self.emit_weak_cell_to_raw_ptr(pointee, carrier, tier, &mut prelude)?;
+        Ok(Lowered::Value(prelude, out))
     }
 
     fn emit_weak_cell_to_raw_ptr(
         &mut self,
         pointee: NativeRcPointee,
         carrier: Expr,
-        needs_raw_map: bool,
+        tier: NativeRcTier,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Expr> {
+        let needs_raw_map = tier.needs_raw_map();
+        let is_intrusive = tier.is_intrusive();
         match pointee {
             NativeRcPointee::Sized {
                 indirect: false,
@@ -4109,11 +4928,7 @@ impl JsCx<'_> {
                 ..
             } => {
                 let c_id = self.bind_ident_or_temp(carrier, prelude);
-                if !zst
-                    && self
-                        .intrusive_field_keys_for_sized(ty, &field_keys)
-                        .is_some()
-                {
+                if !zst && is_intrusive && field_keys.is_some() {
                     return Ok(jsast::cond(
                         jsast::binary(
                             BinOp::StrictEq,
@@ -4293,7 +5108,25 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_weak_ty(weak_ty) else {
             return Ok(None);
         };
-        let ptr_expr = self.expr_of(*ptr_v)?;
+        let is_intrusive = self
+            .resolve_legacy_tier(Some(weak_ty), &pointee)
+            .is_intrusive();
+        Ok(Some(self.emit_native_weak_from_raw(
+            weak_ty,
+            pointee,
+            is_intrusive,
+            *ptr_v,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_weak_from_raw(
+        &mut self,
+        weak_ty: TypeId,
+        pointee: NativeRcPointee,
+        is_intrusive: bool,
+        ptr_v: ValueId,
+    ) -> Res<Lowered> {
+        let ptr_expr = self.expr_of(ptr_v)?;
         let mut prelude = Vec::new();
         let p_id = self.bind_ident_or_temp(ptr_expr, &mut prelude);
         let c_name = self.alloc_temp();
@@ -4329,16 +5162,9 @@ impl JsCx<'_> {
                 c_id
             }
             NativeRcPointee::Sized {
-                ty,
-                zst,
-                field_keys,
-                ..
+                zst, field_keys, ..
             } => {
-                let mode = if !zst
-                    && self
-                        .intrusive_field_keys_for_sized(ty, &field_keys)
-                        .is_some()
-                {
+                let mode = if !zst && is_intrusive && field_keys.is_some() {
                     1
                 } else {
                     2
@@ -4453,10 +5279,10 @@ impl JsCx<'_> {
                 ptr::fat_dyn(c_id, m_id)
             }
         };
-        Ok(Some(Lowered::Value(
+        Ok(Lowered::Value(
             prelude,
             self.wrap_native_rc_val(weak_ty, carrier),
-        )))
+        ))
     }
 
     /// Lowers `Rc::ptr_eq` / `Arc::ptr_eq` (`RcPtrEq`, thin data address only) and
@@ -4480,8 +5306,21 @@ impl JsCx<'_> {
         let Some(pointee) = self.classify_rc_ty(rc_ty) else {
             return Ok(None);
         };
-        let a_expr = self.expr_of(*a_arg)?;
-        let b_expr = self.expr_of(*b_arg)?;
+        Ok(Some(self.emit_native_rc_ptr_eq(
+            rc_ty, &pointee, *a_arg, *b_arg, check_meta,
+        )?))
+    }
+
+    pub(in super::super) fn emit_native_rc_ptr_eq(
+        &mut self,
+        rc_ty: TypeId,
+        pointee: &NativeRcPointee,
+        a_arg: ValueId,
+        b_arg: ValueId,
+        check_meta: bool,
+    ) -> Res<Lowered> {
+        let a_expr = self.expr_of(a_arg)?;
+        let b_expr = self.expr_of(b_arg)?;
         let mut prelude = Vec::new();
         let a_car = self.unwrap_native_rc_ref(rc_ty, a_expr, &mut prelude);
         let b_car = self.unwrap_native_rc_ref(rc_ty, b_expr, &mut prelude);
@@ -4517,7 +5356,57 @@ impl JsCx<'_> {
         } else {
             jsast::binary(BinOp::StrictEq, a_car, b_car)
         };
-        Ok(Some(Lowered::Value(prelude, eq)))
+        Ok(Lowered::Value(prelude, eq))
+    }
+
+    fn val_comes_from_ephemeral_downgrade(&self, mut v: ValueId) -> bool {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } if *inner != v => v = *inner,
+                OpKind::NativeRc(rc) => {
+                    return rc.meta.ephemeral_weak
+                        && matches!(rc.action, NativeRcAction::Downgrade { .. });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn root_comes_from_ephemeral_downgrade(&self, root: &Root) -> bool {
+        match root {
+            Root::Value(v) => self.val_comes_from_ephemeral_downgrade(*v),
+            Root::Cell(target) => {
+                let mut saw_store = false;
+                for block in &self.func.blocks {
+                    for op in block.all_ops() {
+                        match &op.kind {
+                            OpKind::RawView {
+                                root: Root::Cell(c),
+                                ..
+                            } if c == target => return false,
+                            OpKind::CellStore { cell, v } if cell == target => {
+                                saw_store = true;
+                                if !self.val_comes_from_ephemeral_downgrade(*v) {
+                                    return false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                saw_store
+            }
+        }
     }
 
     /// Inlines direct `OpKind::Drop` sites on `NativeRc`, `NativeWeak`, and `NullNiche`
@@ -4553,6 +5442,9 @@ impl JsCx<'_> {
 
         if let Some(pointee) = self.classify_weak_ty(target_ty) {
             if !nullable && path.is_empty() {
+                if self.root_comes_from_ephemeral_downgrade(root) {
+                    return Ok(Some(Lowered::Done(Vec::new())));
+                }
                 let ephemeral = find_ephemeral_ptr_eq_weak_ops_for_lowering(self.func, self.table);
                 let is_elided = match root {
                     Root::Value(v) => ephemeral.elided_weak_vals.contains(v),
@@ -4578,11 +5470,9 @@ impl JsCx<'_> {
             } else {
                 carrier
             };
-            let is_intrusive = matches!(
-                &pointee,
-                NativeRcPointee::Sized { ty, field_keys, .. }
-                    if self.intrusive_field_keys_for_sized(*ty, field_keys).is_some()
-            );
+            let is_intrusive = self
+                .resolve_legacy_tier(Some(target_ty), &pointee)
+                .is_intrusive();
             let c_id = self.bind_ident_or_temp(cell_expr, &mut inner_stmts);
             inner_stmts.extend(emit_native_weak_drop_stmts_for(c_id, is_intrusive));
             if nullable {
@@ -4649,16 +5539,28 @@ impl JsCx<'_> {
         let table = self.table;
         let plans = self.plans;
         let count_observed = plans.heap.native_rc_is_count_observed(target_ty);
+        let is_intrusive = matches!(
+            &pointee,
+            NativeRcPointee::Sized {
+                ty,
+                field_keys: Some(_),
+                ..
+            } if is_intrusive_native_rc_pointee_in_plans(table, plans, *ty)
+        );
+        let drop_opts = NativeRcDropOptions {
+            is_intrusive,
+            count_observed,
+            drop_is_noop: dyn_noop,
+        };
         let large_intrusive_gc_clear = count_observed
+            && is_intrusive
             && matches!(
                 &pointee,
                 NativeRcPointee::Sized {
-                    ty,
                     field_keys: Some(_),
                     gc_field_keys,
                     ..
                 } if gc_field_keys.len() > INTRUSIVE_INLINE_GC_CLEAR_LIMIT
-                    && is_intrusive_native_rc_pointee_in_plans(table, plans, *ty)
             );
         let drop_stmts = if large_intrusive_gc_clear {
             if let Some((rc_glue, pass_by_value)) = self.resolve_canonical_rc_drop_glue(target_ty) {
@@ -4667,7 +5569,14 @@ impl JsCx<'_> {
                 } else {
                     val_id.clone()
                 };
-                vec![jsast::if_else(
+                let mut stmts = Vec::new();
+                if dynamic_witness::enabled() {
+                    stmts.push(rc_shadow_live_cell(
+                        &c_id,
+                        "rc_drop pre-decrement count invariant violated",
+                    ));
+                }
+                stmts.push(jsast::if_else(
                     jsast::binary(
                         BinOp::StrictEq,
                         jsast::member(c_id.clone(), RC_STRONG),
@@ -4675,16 +5584,15 @@ impl JsCx<'_> {
                     ),
                     vec![jsast::expr_stmt(jsast::call(jsast::id(rc_glue), vec![arg]))],
                     vec![jsast::expr_stmt(native_rc_cell_dec_strong(c_id))],
-                )]
+                ));
+                stmts
             } else {
                 let Some(stmts) = build_native_rc_drop_stmts_with_options(
                     table,
                     plans,
                     pointee,
-                    dyn_noop,
-                    count_observed,
-                    &carrier,
-                    &c_id,
+                    drop_opts,
+                    (&carrier, &c_id),
                     &mut || self.alloc_temp(),
                 ) else {
                     return Ok(None);
@@ -4696,10 +5604,8 @@ impl JsCx<'_> {
                 table,
                 plans,
                 pointee,
-                dyn_noop,
-                count_observed,
-                &carrier,
-                &c_id,
+                drop_opts,
+                (&carrier, &c_id),
                 &mut || self.alloc_temp(),
             ) else {
                 return Ok(None);
@@ -4863,20 +5769,14 @@ mod tests {
          -> String {
             let temps_before = cx.state.temps.len();
             let mut body_stmts = Vec::new();
+            let tier = NativeRcTier::Counted {
+                count_observed: true,
+                needs_raw_map,
+            };
             let out = if weak {
-                cx.emit_weak_cell_to_raw_ptr(
-                    pointee,
-                    jsast::id("c"),
-                    needs_raw_map,
-                    &mut body_stmts,
-                )
+                cx.emit_weak_cell_to_raw_ptr(pointee, jsast::id("c"), tier, &mut body_stmts)
             } else {
-                cx.emit_live_cell_to_raw_ptr(
-                    pointee,
-                    jsast::id("c"),
-                    needs_raw_map,
-                    &mut body_stmts,
-                )
+                cx.emit_live_cell_to_raw_ptr(pointee, jsast::id("c"), tier, &mut body_stmts)
             }
             .expect("raw ptr lowering succeeds");
             body_stmts.push(jsast::ret(out));

@@ -858,7 +858,8 @@ fn normalize_op_kind(
         | OpKind::Host { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
-        | OpKind::NativeMap(_) => return None,
+        | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_) => return None,
     };
     Some(norm)
 }
@@ -1234,7 +1235,8 @@ fn fp_op_kind(h: u64, kind: &OpKind, loc: &[ValueId], interns: Option<&Interns>)
         | OpKind::Host { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
-        | OpKind::NativeMap(_) => return None,
+        | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_) => return None,
     };
     Some(next)
 }

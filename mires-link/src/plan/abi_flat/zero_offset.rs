@@ -1817,7 +1817,8 @@ fn may_originate_from_const_array(body: &OffZeroBody<'_>, mut v: ValueId) -> boo
             | OpKind::Aggregate { .. }
             | OpKind::Repeat { .. }
             | OpKind::Call { .. }
-            | OpKind::SliceView { .. } => return false,
+            | OpKind::SliceView { .. }
+            | OpKind::NativeRc(_) => return false,
             _ => return true,
         }
     }

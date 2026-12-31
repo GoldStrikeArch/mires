@@ -685,6 +685,22 @@ fn is_caller_rooted_shared_ref(cx: FreezeReadCx<'_>, cur_v: ValueId, depth: u8) 
             ),
             _ => false,
         },
+        Some(OpKind::NativeRc(rc)) => match rc.action {
+            mires_jir_ssa::repr::NativeRcAction::Deref { recv } => {
+                shared_ref_pointee_unpeeled(cx.table, cx.func.values[recv].ty).is_some_and(
+                    |rc_ty| {
+                        is_shared_rc_slot_place_at(
+                            cx,
+                            PlaceRoot::Value(recv),
+                            &[ProjKey::Deref],
+                            rc_ty,
+                            depth + 1,
+                        )
+                    },
+                )
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1679,7 +1695,8 @@ impl GvnDiscrCtx<'_> {
             let carrier_ok = (cur_def.carrier == Carrier::Baseline
                 && src_def.carrier == Carrier::Baseline
                 && is_cse_result_ty(self.table, cur_def))
-                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap);
+                || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap)
+                || (cur_def.carrier == Carrier::NativeRc && src_def.carrier == Carrier::NativeRc);
             if !carrier_ok
                 || cur_def.ty != src_def.ty
                 || (self.val_flags[cur] & FLAG_MUTATED) != 0
@@ -2083,6 +2100,10 @@ impl GvnState<'_> {
             | LoadKey::NativeMapSlotReadVal { recv, .. }
             | LoadKey::NativeMapSlotReadRef { recv, .. }
             | LoadKey::NativeMapTier1Field { recv, .. } => !is_written_recv(recv),
+            LoadKey::NativeRcPtrEq { lhs, rhs, .. }
+            | LoadKey::NativeRcWeakPtrEq { lhs, rhs, .. } => {
+                !is_written_recv(lhs) && !is_written_recv(rhs)
+            }
             LoadKey::Discriminant { .. } => true,
         });
         self.diamond_loads
@@ -2569,6 +2590,11 @@ impl GvnState<'_> {
                 (native_map_recv_is_freeze_shared(freeze_cx, recv)
                     || matches!(recv, RecvKey::Place { root, path } if is_disjoint(*root, path)))
                     && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
+            }
+            LoadKey::NativeRcPtrEq { lhs, rhs, .. }
+            | LoadKey::NativeRcWeakPtrEq { lhs, rhs, .. } => {
+                matches!(lhs, RecvKey::Place { root, path } if is_disjoint(*root, path))
+                    && matches!(rhs, RecvKey::Place { root, path } if is_disjoint(*root, path))
             }
             LoadKey::RawPlace { .. } => false,
         });

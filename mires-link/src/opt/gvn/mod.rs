@@ -226,6 +226,20 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
+                OpKind::NativeRc(rc)
+                    if op.result.is_some()
+                        && matches!(
+                            rc.action,
+                            mires_jir_ssa::repr::NativeRcAction::Deref { .. }
+                                | mires_jir_ssa::repr::NativeRcAction::PtrEq { .. }
+                                | mires_jir_ssa::repr::NativeRcAction::WeakPtrEq { .. }
+                        ) =>
+                {
+                    std_reads += 1;
+                    if std_reads >= 2 {
+                        return true;
+                    }
+                }
                 OpKind::Call {
                     semantic: CallSemantic::Standard(std_op),
                     args,

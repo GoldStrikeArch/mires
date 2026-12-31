@@ -12,6 +12,8 @@ use mires_object::jir::types::{
 };
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::opt::dynamic_witness::{self, WitnessPass};
+
 use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt, TA_COPY_LOOP_MAX};
 use super::super::{value, JsCx, Res};
 use super::Lowered;
@@ -303,7 +305,144 @@ impl NativeVecInfo {
     }
 }
 
+/// Emits a dynamic shadow invariant check for a `NativeVec` storage layout.
+///
+/// Strictly returns `None` when `MIRES_DYNAMIC_WITNESS` is disabled. `v_expr` must be an
+/// already-bound local/ident so it is never evaluated with side effects multiple times.
+fn emit_native_vec_invariant_check_storage(
+    storage: NativeVecStorage,
+    v_expr: &Expr,
+    detail: &str,
+) -> Option<Stmt> {
+    if !dynamic_witness::enabled() {
+        return None;
+    }
+    let cond = match storage {
+        NativeVecStorage::TypedArray(_) => {
+            let len = jsast::member(v_expr.clone(), "len");
+            let cap = jsast::member(jsast::member(v_expr.clone(), "buf"), "length");
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Ge, len.clone(), jsast::num(0)),
+                    jsast::binary(jsast::BinOp::Le, len.clone(), cap),
+                ),
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::binary(jsast::BinOp::UShr, len.clone(), jsast::num(0)),
+                    len,
+                ),
+            )
+        }
+        NativeVecStorage::JsArray {
+            packed: true,
+            bare: false,
+            ..
+        } => {
+            let buf = jsast::member(v_expr.clone(), "buf");
+            let len = jsast::member(v_expr.clone(), "len");
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::method_call(jsast::id("Array"), "isArray", vec![buf.clone()]),
+                jsast::binary(jsast::BinOp::StrictEq, jsast::member(buf, "length"), len),
+            )
+        }
+        NativeVecStorage::JsArray {
+            packed: true,
+            bare: true,
+            ..
+        } => jsast::method_call(jsast::id("Array"), "isArray", vec![v_expr.clone()]),
+        NativeVecStorage::JsArray { packed: false, .. } => {
+            let buf = jsast::member(v_expr.clone(), "buf");
+            let len = jsast::member(v_expr.clone(), "len");
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::method_call(jsast::id("Array"), "isArray", vec![buf.clone()]),
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Ge, len.clone(), jsast::num(0)),
+                    jsast::binary(jsast::BinOp::Le, len, jsast::member(buf, "length")),
+                ),
+            )
+        }
+        NativeVecStorage::Utf16Str => {
+            let buf = jsast::member(v_expr.clone(), "buf");
+            let len = jsast::member(v_expr.clone(), "len");
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, buf.clone()),
+                    jsast::string("string"),
+                ),
+                jsast::binary(jsast::BinOp::StrictEq, jsast::member(buf, "length"), len),
+            )
+        }
+        NativeVecStorage::Zst => {
+            let len = jsast::member(v_expr.clone(), "len");
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(jsast::BinOp::Ge, len.clone(), jsast::num(0)),
+                jsast::binary(jsast::BinOp::Le, len, jsast::num(4_294_967_295.0)),
+            )
+        }
+    };
+    Some(dynamic_witness::js_shadow_abort_stmt(
+        WitnessPass::NativeVec,
+        detail,
+        cond,
+    ))
+}
+
+fn emit_native_vec_invariant_check(
+    info: &NativeVecInfo,
+    v_expr: &Expr,
+    detail: &str,
+) -> Option<Stmt> {
+    emit_native_vec_invariant_check_storage(info.storage, v_expr, detail)
+}
+
 impl JsCx<'_> {
+    /// Emits a dynamic shadow invariant check after `SetField` writes `Vec::len` (e.g. `set_len`
+    /// inside `drain`/`retain`), returning `None` when disabled or when `base_ty` is not a
+    /// `NativeVec`.
+    pub(in super::super) fn emit_native_vec_set_len_check(
+        &self,
+        base: ValueId,
+        base_ty: TypeId,
+        v_expr: &Expr,
+    ) -> Option<Stmt> {
+        if !dynamic_witness::enabled() {
+            return None;
+        }
+        let mut info = NativeVecInfo::from_vec_ty(self, base_ty)?;
+        if matches!(info.storage, NativeVecStorage::Utf16Str) {
+            let mut cur = base;
+            let mut is_ta_u16 = self.utf16_chains.typed_array_u16_values.contains(&cur);
+            for _ in 0..8 {
+                if is_ta_u16 {
+                    break;
+                }
+                match self.def_of(cur).map(|op| &op.kind) {
+                    Some(
+                        OpKind::Deref(next)
+                        | OpKind::Copy(next)
+                        | OpKind::Move(next)
+                        | OpKind::Cast { v: next, .. },
+                    ) => {
+                        cur = *next;
+                        is_ta_u16 = self.utf16_chains.typed_array_u16_values.contains(&cur);
+                    }
+                    _ => break,
+                }
+            }
+            if is_ta_u16 {
+                info.storage = NativeVecStorage::TypedArray(TypedArrayKind::U16);
+            }
+        }
+        emit_native_vec_invariant_check(&info, v_expr, "set_len invariant violated")
+    }
     /// Lowers `Vec::resize(&mut self, new_len, value)` on:
     /// - `Copy` primitive `Vec<T, Global>` (TypedArray numerics, `Utf16Str`, `bool`, `char`,
     ///   `i64`/`u64`, and primitive enums),
@@ -714,6 +853,11 @@ impl JsCx<'_> {
                     grow_body,
                     non_grow_body,
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(&info, &v, "resize post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 return Ok(Some(Lowered::Done(setup)));
             }
             NativeVecStorage::JsArray { packed: false, .. } => {
@@ -804,6 +948,13 @@ impl JsCx<'_> {
                             grow_body,
                             non_grow_body,
                         ));
+                        if let Some(chk) = emit_native_vec_invariant_check(
+                            &info,
+                            &v,
+                            "resize post-invariant violated",
+                        ) {
+                            setup.push(chk);
+                        }
                         return Ok(Some(Lowered::Done(setup)));
                     }
                     VecElemDrop::Noop => {
@@ -817,9 +968,14 @@ impl JsCx<'_> {
             }
         }
         setup.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(v, "len"),
+            jsast::AssignTarget::member(v.clone(), "len"),
             nl,
         ));
+        if let Some(chk) =
+            emit_native_vec_invariant_check(&info, &v, "resize post-invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -1111,7 +1267,16 @@ impl JsCx<'_> {
             | NativeVecStorage::Utf16Str
             | NativeVecStorage::JsArray { packed: true, .. } => {
                 let mut setup = Vec::new();
-                if !jsast::is_droppable(&v_expr) {
+                if dynamic_witness::enabled() {
+                    let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &v,
+                        "shrink_to_fit post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                } else if !jsast::is_droppable(&v_expr) {
                     setup.push(jsast::expr_stmt(v_expr));
                 }
                 Ok(Some(Lowered::Done(setup)))
@@ -1129,9 +1294,16 @@ impl JsCx<'_> {
                     ),
                     vec![jsast::expr_stmt(call_rt(
                         ShimHelper::NvShrinkTa,
-                        vec![v, l, jsast::num(f64::from(kind.raw_tag()))],
+                        vec![v.clone(), l, jsast::num(f64::from(kind.raw_tag()))],
                     ))],
                 ));
+                if let Some(chk) = emit_native_vec_invariant_check(
+                    info,
+                    &v,
+                    "shrink_to_fit post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             NativeVecStorage::JsArray { packed: false, .. } => {
@@ -1147,9 +1319,16 @@ impl JsCx<'_> {
                     ),
                     vec![jsast::expr_stmt(call_rt(
                         ShimHelper::NvShrinkArr,
-                        vec![v, l, jsast::num(info.align as f64)],
+                        vec![v.clone(), l, jsast::num(info.align as f64)],
                     ))],
                 ));
+                if let Some(chk) = emit_native_vec_invariant_check(
+                    info,
+                    &v,
+                    "shrink_to_fit post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
         }
@@ -2105,7 +2284,7 @@ impl JsCx<'_> {
                 match info.storage {
                     NativeVecStorage::Zst | NativeVecStorage::TypedArray(_) => {
                         setup.push(jsast::assign_stmt(
-                            jsast::AssignTarget::member(v, "len"),
+                            jsast::AssignTarget::member(v.clone(), "len"),
                             jsast::num(0),
                         ));
                     }
@@ -2115,7 +2294,7 @@ impl JsCx<'_> {
                         ..
                     } => {
                         setup.push(jsast::assign_stmt(
-                            jsast::AssignTarget::member(v, "length"),
+                            jsast::AssignTarget::member(v.clone(), "length"),
                             jsast::num(0),
                         ));
                     }
@@ -2129,7 +2308,7 @@ impl JsCx<'_> {
                             jsast::num(0),
                         ));
                         setup.push(jsast::assign_stmt(
-                            jsast::AssignTarget::member(v, "len"),
+                            jsast::AssignTarget::member(v.clone(), "len"),
                             jsast::num(0),
                         ));
                     }
@@ -2137,11 +2316,16 @@ impl JsCx<'_> {
                         // Preserve `v.buf.length === capacity()` and spare-capacity slot values
                         // (`as_ptr`/`set_len` may observe them); O(1) matches Rust `Vec::clear`.
                         setup.push(jsast::assign_stmt(
-                            jsast::AssignTarget::member(v, "len"),
+                            jsast::AssignTarget::member(v.clone(), "len"),
                             jsast::num(0),
                         ));
                     }
                     NativeVecStorage::Utf16Str => unreachable!("filtered above"),
+                }
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "clear post-invariant violated")
+                {
+                    setup.push(chk);
                 }
                 Ok(Some(Lowered::Done(setup)))
             }
@@ -2160,6 +2344,11 @@ impl JsCx<'_> {
                     jsast::binary(jsast::BinOp::Gt, l, jsast::num(0)),
                     body,
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "clear post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             VecElemDrop::Unavailable => {
@@ -2192,12 +2381,17 @@ impl JsCx<'_> {
                         vec![
                             bd,
                             jsast::assign_stmt(
-                                jsast::AssignTarget::member(v, "length"),
+                                jsast::AssignTarget::member(v.clone(), "length"),
                                 jsast::num(0),
                             ),
                             jsast::expr_stmt(jsast::call(jsast::id(callee_name), vec![dropped])),
                         ],
                     ));
+                    if let Some(chk) =
+                        emit_native_vec_invariant_check(info, &v, "clear post-invariant violated")
+                    {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 if matches!(
@@ -2212,11 +2406,16 @@ impl JsCx<'_> {
                     let v_expr = self.expr_of(*v_v)?;
                     let v = self.bind_temp_if_needed(v_expr, &mut setup);
                     let Some(Lowered::Done(mut stmts)) =
-                        self.lower_packed_vec_clear_or_truncate_fallback(op, v, None)?
+                        self.lower_packed_vec_clear_or_truncate_fallback(op, v.clone(), None)?
                     else {
                         return Ok(None);
                     };
                     setup.append(&mut stmts);
+                    if let Some(chk) =
+                        emit_native_vec_invariant_check(info, &v, "clear post-invariant violated")
+                    {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 Ok(None)
@@ -2245,7 +2444,7 @@ impl JsCx<'_> {
                 let body = match info.storage {
                     NativeVecStorage::Zst | NativeVecStorage::TypedArray(_) => {
                         vec![jsast::assign_stmt(
-                            jsast::AssignTarget::member(v, "len"),
+                            jsast::AssignTarget::member(v.clone(), "len"),
                             n.clone(),
                         )]
                     }
@@ -2254,7 +2453,7 @@ impl JsCx<'_> {
                         bare: true,
                         ..
                     } => vec![jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "length"),
+                        jsast::AssignTarget::member(v.clone(), "length"),
                         n.clone(),
                     )],
                     NativeVecStorage::JsArray {
@@ -2266,19 +2465,27 @@ impl JsCx<'_> {
                             jsast::AssignTarget::member(jsast::member(v.clone(), "buf"), "length"),
                             n.clone(),
                         ),
-                        jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n.clone()),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::member(v.clone(), "len"),
+                            n.clone(),
+                        ),
                     ],
                     NativeVecStorage::JsArray { packed: false, .. } => {
                         // Preserve `v.buf.length === capacity()` and spare-capacity slot values;
                         // O(1) matches Rust `Vec::truncate` on drop-free elements.
                         vec![jsast::assign_stmt(
-                            jsast::AssignTarget::member(v, "len"),
+                            jsast::AssignTarget::member(v.clone(), "len"),
                             n.clone(),
                         )]
                     }
                     NativeVecStorage::Utf16Str => unreachable!("filtered above"),
                 };
                 setup.push(jsast::if_(jsast::binary(jsast::BinOp::Lt, n, l), body));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "truncate post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             VecElemDrop::Active(action) => {
@@ -2293,6 +2500,11 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 setup.push(jsast::if_(jsast::binary(jsast::BinOp::Lt, n, l), body));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "truncate post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             VecElemDrop::Unavailable => {
@@ -2322,13 +2534,20 @@ impl JsCx<'_> {
                         ),
                         vec![
                             bd,
-                            jsast::assign_stmt(jsast::AssignTarget::member(v, "length"), n),
+                            jsast::assign_stmt(jsast::AssignTarget::member(v.clone(), "length"), n),
                             jsast::expr_stmt(jsast::call(
                                 jsast::id(callee_name),
                                 vec![dropped, jsast::num(0)],
                             )),
                         ],
                     ));
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &v,
+                        "truncate post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 if matches!(
@@ -2345,11 +2564,18 @@ impl JsCx<'_> {
                     let n_expr = self.expr_of(*n_v)?;
                     let n = self.bind_atom(&mut setup, n_expr).into_expr();
                     let Some(Lowered::Done(mut stmts)) =
-                        self.lower_packed_vec_clear_or_truncate_fallback(op, v, Some(n))?
+                        self.lower_packed_vec_clear_or_truncate_fallback(op, v.clone(), Some(n))?
                     else {
                         return Ok(None);
                     };
                     setup.append(&mut stmts);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &v,
+                        "truncate post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 Ok(None)
@@ -2393,7 +2619,7 @@ impl JsCx<'_> {
         let res = match info.storage {
             NativeVecStorage::Zst => {
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 value::zero_value_for_heap(
@@ -2423,7 +2649,7 @@ impl JsCx<'_> {
                     ))],
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 elem
@@ -2454,7 +2680,7 @@ impl JsCx<'_> {
                     jsast::undefined(),
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 elem
@@ -2502,7 +2728,7 @@ impl JsCx<'_> {
                 }
                 if !bare {
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         nl,
                     ));
                 }
@@ -2510,6 +2736,11 @@ impl JsCx<'_> {
             }
             NativeVecStorage::Utf16Str => unreachable!("filtered above"),
         };
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "remove post-invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Value(setup, res)))
     }
 
@@ -2549,7 +2780,7 @@ impl JsCx<'_> {
         let res = match info.storage {
             NativeVecStorage::Zst => {
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 value::zero_value_for_heap(
@@ -2574,7 +2805,7 @@ impl JsCx<'_> {
                     )],
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 elem
@@ -2602,7 +2833,7 @@ impl JsCx<'_> {
                 ));
                 if !bare {
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         nl,
                     ));
                 }
@@ -2631,13 +2862,18 @@ impl JsCx<'_> {
                     jsast::undefined(),
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 elem
             }
             NativeVecStorage::Utf16Str => unreachable!("filtered above"),
         };
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "swap_remove post-invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Value(setup, res)))
     }
 
@@ -2831,7 +3067,7 @@ impl JsCx<'_> {
                     vec![cap_stmt],
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
                 ));
             }
@@ -2873,7 +3109,7 @@ impl JsCx<'_> {
                 ));
                 setup.push(jsast::assign_stmt(jsast::AssignTarget::index(b, idx), val));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
                 ));
             }
@@ -2972,7 +3208,7 @@ impl JsCx<'_> {
                 ));
                 if !bare {
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
                     ));
                 }
@@ -3029,11 +3265,16 @@ impl JsCx<'_> {
                 ));
                 setup.push(Self::write_arr_slot_stmt(b, idx, val, tracked));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
                 ));
             }
             NativeVecStorage::Utf16Str => unreachable!("filtered above"),
+        }
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "insert post-invariant violated")
+        {
+            setup.push(chk);
         }
         Ok(Some(Lowered::Done(setup)))
     }
@@ -3074,9 +3315,14 @@ impl JsCx<'_> {
         setup.push(btl);
         if matches!(info.storage, NativeVecStorage::Zst) {
             setup.push(jsast::assign_stmt(
-                jsast::AssignTarget::member(v, "len"),
+                jsast::AssignTarget::member(v.clone(), "len"),
                 at,
             ));
+            if let Some(chk) =
+                emit_native_vec_invariant_check(info, &v, "split_off post-invariant violated")
+            {
+                setup.push(chk);
+            }
             return Ok(Some(Lowered::Value(
                 setup,
                 jsast::object_of(vec![("buf", jsast::undefined()), ("len", tail_len)]),
@@ -3095,7 +3341,7 @@ impl JsCx<'_> {
                 ));
                 vec![
                     btail,
-                    jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), at),
+                    jsast::assign_stmt(jsast::AssignTarget::member(v.clone(), "len"), at),
                     jsast::assign_stmt(
                         jsast::AssignTarget::ident(res_name.clone()),
                         jsast::object_of(vec![("buf", tail), ("len", tail_len.clone())]),
@@ -3130,7 +3376,7 @@ impl JsCx<'_> {
                 ));
                 if !bare {
                     stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         at,
                     ));
                 }
@@ -3173,7 +3419,7 @@ impl JsCx<'_> {
                             )),
                         ],
                     ),
-                    jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), at),
+                    jsast::assign_stmt(jsast::AssignTarget::member(v.clone(), "len"), at),
                     jsast::assign_stmt(
                         jsast::AssignTarget::ident(res_name.clone()),
                         jsast::object_of(vec![("buf", tail), ("len", tail_len.clone())]),
@@ -3189,6 +3435,16 @@ impl JsCx<'_> {
             )],
             non_empty_body,
         ));
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "split_off post-invariant violated")
+        {
+            setup.push(chk);
+        }
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &res_id, "split_off tail invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Value(setup, res_id)))
     }
 
@@ -3572,7 +3828,7 @@ impl JsCx<'_> {
                 if !bare {
                     stmts.push(bnl);
                     stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         nl,
                     ));
                 }
@@ -3628,7 +3884,7 @@ impl JsCx<'_> {
                     bi,
                     jsast::while_(jsast::binary(jsast::BinOp::Lt, i, sl.clone()), loop_body),
                     bnl,
-                    jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), nl),
+                    jsast::assign_stmt(jsast::AssignTarget::member(v.clone(), "len"), nl),
                 ]
             }
             NativeVecStorage::TypedArray(kind) => {
@@ -3700,7 +3956,7 @@ impl JsCx<'_> {
                 }
                 stmts.push(bnl);
                 stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
                 stmts
@@ -3710,6 +3966,11 @@ impl JsCx<'_> {
             jsast::binary(jsast::BinOp::Gt, sl, jsast::num(0)),
             body,
         ));
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "extend_from_slice post-invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -3755,8 +4016,11 @@ impl JsCx<'_> {
                         ),
                         vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                     ),
-                    jsast::assign_stmt(jsast::AssignTarget::member(dst, "len"), nl),
-                    jsast::assign_stmt(jsast::AssignTarget::member(src, "len"), jsast::num(0)),
+                    jsast::assign_stmt(jsast::AssignTarget::member(dst.clone(), "len"), nl),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(src.clone(), "len"),
+                        jsast::num(0),
+                    ),
                 ]
             }
             NativeVecStorage::TypedArray(kind) => {
@@ -3799,18 +4063,31 @@ impl JsCx<'_> {
                         ],
                     )),
                     bnl,
-                    jsast::assign_stmt(jsast::AssignTarget::member(dst, "len"), nl),
-                    jsast::assign_stmt(jsast::AssignTarget::member(src, "len"), jsast::num(0)),
+                    jsast::assign_stmt(jsast::AssignTarget::member(dst.clone(), "len"), nl),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(src.clone(), "len"),
+                        jsast::num(0),
+                    ),
                 ]
             }
             NativeVecStorage::JsArray { .. } => {
-                self.lower_native_vec_append_js_array(info, dst, src, sl.clone())
+                self.lower_native_vec_append_js_array(info, dst.clone(), src.clone(), sl.clone())
             }
         };
         setup.push(jsast::if_(
             jsast::binary(jsast::BinOp::Gt, sl, jsast::num(0)),
             body,
         ));
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &dst, "append dst post-invariant violated")
+        {
+            setup.push(chk);
+        }
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &src, "append src post-invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -4869,6 +5146,7 @@ impl JsCx<'_> {
                     | OpKind::Unary { .. }
                     | OpKind::Binary { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::Call {
                         semantic: mires_object::jir::semantic::CallSemantic::Ordinary
                             | mires_object::jir::semantic::CallSemantic::Standard(_),
@@ -6273,7 +6551,7 @@ impl JsCx<'_> {
         let ptr = self.expr_of(*ptr_v)?;
         let len = self.expr_of(*len_v)?;
         let cap = self.expr_of(*cap_v)?;
-        match info.storage {
+        let (mut setup, res_expr) = match info.storage {
             NativeVecStorage::Zst => {
                 let mut setup = Vec::new();
                 if !jsast::is_droppable(&ptr) {
@@ -6282,24 +6560,42 @@ impl JsCx<'_> {
                 if !jsast::is_droppable(&cap) {
                     setup.push(jsast::expr_stmt(cap));
                 }
-                Ok(Some(Lowered::Value(
+                (
                     setup,
                     jsast::object_of(vec![("buf", jsast::undefined()), ("len", len)]),
-                )))
+                )
             }
-            NativeVecStorage::Utf16Str => Err(super::super::decline(
-                crate::jir::decline::OpClass::Call,
-                "Vec::from_raw_parts on Utf16Str Vec<u16>",
-            )),
-            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
-                ShimHelper::NvFromRawTa,
-                vec![ptr, len, cap, jsast::num(f64::from(kind.raw_tag()))],
-            )))),
-            NativeVecStorage::JsArray { .. } => Ok(Some(Lowered::value(call_rt(
-                ShimHelper::NvFromRawArr,
-                vec![ptr, len, cap, jsast::num(info.align as f64)],
-            )))),
+            NativeVecStorage::Utf16Str => {
+                return Err(super::super::decline(
+                    crate::jir::decline::OpClass::Call,
+                    "Vec::from_raw_parts on Utf16Str Vec<u16>",
+                ));
+            }
+            NativeVecStorage::TypedArray(kind) => (
+                Vec::new(),
+                call_rt(
+                    ShimHelper::NvFromRawTa,
+                    vec![ptr, len, cap, jsast::num(f64::from(kind.raw_tag()))],
+                ),
+            ),
+            NativeVecStorage::JsArray { .. } => (
+                Vec::new(),
+                call_rt(
+                    ShimHelper::NvFromRawArr,
+                    vec![ptr, len, cap, jsast::num(info.align as f64)],
+                ),
+            ),
+        };
+        if dynamic_witness::enabled() {
+            let v = self.bind_temp_if_needed(res_expr, &mut setup);
+            if let Some(chk) =
+                emit_native_vec_invariant_check(info, &v, "from_raw_parts post-invariant violated")
+            {
+                setup.push(chk);
+            }
+            return Ok(Some(Lowered::Value(setup, v)));
         }
+        Ok(Some(Lowered::Value(setup, res_expr)))
     }
 
     fn lower_native_vec_slice_access(
@@ -6313,62 +6609,118 @@ impl JsCx<'_> {
             return Ok(None);
         };
         if matches!(info.storage, NativeVecStorage::Utf16Str) {
-            return match operation {
-                StandardOperation::NativeVecAsSlice => {
-                    let v = self.expr_of(*v_v)?;
-                    Ok(Some(Lowered::value(jsast::member(v, "buf"))))
-                }
-                StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
-                    let v = self.expr_of(*v_v)?;
-                    Ok(Some(Lowered::value(ptr::slot(
-                        jsast::member(v, "buf"),
-                        jsast::num(0),
-                    ))))
-                }
-                StandardOperation::NativeVecCapacity => {
-                    let v = self.expr_of(*v_v)?;
-                    Ok(Some(Lowered::value(jsast::member(
-                        jsast::member(v, "buf"),
-                        "length",
-                    ))))
-                }
-                _ => Err(super::super::decline(
+            if !matches!(
+                operation,
+                StandardOperation::NativeVecAsSlice
+                    | StandardOperation::NativeVecAsPtr
+                    | StandardOperation::NativeVecAsMutPtr
+                    | StandardOperation::NativeVecCapacity
+            ) {
+                return Err(super::super::decline(
                     crate::jir::decline::OpClass::Call,
                     "forbidden capacity/raw/mut-slice op on Utf16Str Vec<u16>",
-                )),
+                ));
+            }
+            let v_expr = self.expr_of(*v_v)?;
+            let mut setup = Vec::new();
+            let v = if dynamic_witness::enabled() {
+                let bound = self.bind_temp_if_needed(v_expr, &mut setup);
+                if let Some(chk) = emit_native_vec_invariant_check(
+                    info,
+                    &bound,
+                    "slice_access pre-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
+                bound
+            } else {
+                v_expr
             };
+            let out = match operation {
+                StandardOperation::NativeVecAsSlice => jsast::member(v, "buf"),
+                StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
+                    ptr::slot(jsast::member(v, "buf"), jsast::num(0))
+                }
+                StandardOperation::NativeVecCapacity => {
+                    jsast::member(jsast::member(v, "buf"), "length")
+                }
+                _ => unreachable!("checked above"),
+            };
+            return Ok(Some(Lowered::Value(setup, out)));
         }
         let is_zst = matches!(info.storage, NativeVecStorage::Zst);
         match operation {
             StandardOperation::NativeVecCapacity => {
+                let ve = self.expr_of(*v_v)?;
+                let mut setup = Vec::new();
                 if is_zst {
-                    let ve = self.expr_of(*v_v)?;
-                    let mut setup = Vec::new();
-                    if !jsast::is_droppable(&ve) {
+                    if dynamic_witness::enabled() {
+                        let v = self.bind_temp_if_needed(ve, &mut setup);
+                        if let Some(chk) = emit_native_vec_invariant_check(
+                            info,
+                            &v,
+                            "slice_access pre-invariant violated",
+                        ) {
+                            setup.push(chk);
+                        }
+                    } else if !jsast::is_droppable(&ve) {
                         setup.push(jsast::expr_stmt(ve));
                     }
                     return Ok(Some(Lowered::Value(setup, jsast::num(4_294_967_295.0))));
                 }
-                let v = self.expr_of(*v_v)?;
-                Ok(Some(Lowered::value(jsast::member(
-                    info.buf_expr(v),
-                    "length",
-                ))))
+                let v = if dynamic_witness::enabled() {
+                    let bound = self.bind_temp_if_needed(ve, &mut setup);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &bound,
+                        "slice_access pre-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    bound
+                } else {
+                    ve
+                };
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::member(info.buf_expr(v), "length"),
+                )))
             }
             StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
+                let ve = self.expr_of(*v_v)?;
+                let mut setup = Vec::new();
                 if is_zst {
-                    let ve = self.expr_of(*v_v)?;
-                    let mut setup = Vec::new();
-                    if !jsast::is_droppable(&ve) {
+                    if dynamic_witness::enabled() {
+                        let v = self.bind_temp_if_needed(ve, &mut setup);
+                        if let Some(chk) = emit_native_vec_invariant_check(
+                            info,
+                            &v,
+                            "slice_access pre-invariant violated",
+                        ) {
+                            setup.push(chk);
+                        }
+                    } else if !jsast::is_droppable(&ve) {
                         setup.push(jsast::expr_stmt(ve));
                     }
                     return Ok(Some(Lowered::Value(setup, jsast::num(info.align as f64))));
                 }
-                let v = self.expr_of(*v_v)?;
-                Ok(Some(Lowered::value(ptr::slot(
-                    info.buf_expr(v),
-                    jsast::num(0),
-                ))))
+                let v = if dynamic_witness::enabled() {
+                    let bound = self.bind_temp_if_needed(ve, &mut setup);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &bound,
+                        "slice_access pre-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    bound
+                } else {
+                    ve
+                };
+                Ok(Some(Lowered::Value(
+                    setup,
+                    ptr::slot(info.buf_expr(v), jsast::num(0)),
+                )))
             }
             StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice => {
                 if operation == StandardOperation::NativeVecAsSlice
@@ -6384,6 +6736,13 @@ impl JsCx<'_> {
                     let mut setup = Vec::new();
                     let v_expr = self.expr_of(*v_v)?;
                     let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &v,
+                        "slice_access pre-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Value(
                         setup,
                         call_rt(
@@ -6399,6 +6758,11 @@ impl JsCx<'_> {
                 let mut setup = Vec::new();
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "slice_access pre-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 let buf = if is_zst {
                     jsast::num(info.align as f64)
                 } else {
@@ -6463,9 +6827,14 @@ impl JsCx<'_> {
                     info.max_elems as f64
                 };
                 let mut setup = Vec::new();
-                if !jsast::is_droppable(&v) {
-                    setup.push(jsast::expr_stmt(v));
-                }
+                let v_chk = if dynamic_witness::enabled() {
+                    Some(self.bind_temp_if_needed(v, &mut setup))
+                } else {
+                    if !jsast::is_droppable(&v) {
+                        setup.push(jsast::expr_stmt(v));
+                    }
+                    None
+                };
                 setup.push(jsast::if_(
                     jsast::binary(
                         jsast::BinOp::Gt,
@@ -6474,6 +6843,13 @@ impl JsCx<'_> {
                     ),
                     vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 ));
+                if let Some(ref vb) = v_chk {
+                    if let Some(chk) =
+                        emit_native_vec_invariant_check(info, vb, "reserve post-invariant violated")
+                    {
+                        setup.push(chk);
+                    }
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             NativeVecStorage::TypedArray(kind) => {
@@ -6496,10 +6872,15 @@ impl JsCx<'_> {
                     jsast::binary(
                         jsast::BinOp::Gt,
                         jsast::binary(jsast::BinOp::Add, used, add),
-                        jsast::member(jsast::member(v, "buf"), "length"),
+                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
                     ),
                     vec![jsast::expr_stmt(call)],
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "reserve post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             NativeVecStorage::JsArray { packed: false, .. } => {
@@ -6522,10 +6903,15 @@ impl JsCx<'_> {
                     jsast::binary(
                         jsast::BinOp::Gt,
                         jsast::binary(jsast::BinOp::Add, used, add),
-                        jsast::member(jsast::member(v, "buf"), "length"),
+                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
                     ),
                     vec![jsast::expr_stmt(call)],
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "reserve post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
         }
@@ -6553,7 +6939,16 @@ impl JsCx<'_> {
                     info.max_elems as f64
                 };
                 let mut setup = Vec::new();
-                if !jsast::is_droppable(&v) {
+                if dynamic_witness::enabled() {
+                    let vb = self.bind_temp_if_needed(v, &mut setup);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &vb,
+                        "try_reserve post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                } else if !jsast::is_droppable(&v) {
                     setup.push(jsast::expr_stmt(v));
                 }
                 Ok(Some(Lowered::Value(
@@ -6565,29 +6960,82 @@ impl JsCx<'_> {
                     ),
                 )))
             }
-            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
-                ShimHelper::NvTryReserveTa,
-                vec![
-                    v,
-                    used,
-                    add,
-                    jsast::num(info.min_cap as f64),
-                    Expr::Bool(exact),
-                    jsast::num(f64::from(kind.raw_tag())),
-                    jsast::num(info.max_elems as f64),
-                ],
-            )))),
-            NativeVecStorage::JsArray { packed: false, .. } => Ok(Some(Lowered::value(call_rt(
-                ShimHelper::NvTryReserveArr,
-                vec![
-                    v,
-                    used,
-                    add,
-                    jsast::num(info.min_cap as f64),
-                    Expr::Bool(exact),
-                    jsast::num(info.max_elems as f64),
-                ],
-            )))),
+            NativeVecStorage::TypedArray(kind) => {
+                if dynamic_witness::enabled() {
+                    let mut setup = Vec::new();
+                    let vb = self.bind_temp_if_needed(v, &mut setup);
+                    let (b_ok, ok) = self.temp(call_rt(
+                        ShimHelper::NvTryReserveTa,
+                        vec![
+                            vb.clone(),
+                            used,
+                            add,
+                            jsast::num(info.min_cap as f64),
+                            Expr::Bool(exact),
+                            jsast::num(f64::from(kind.raw_tag())),
+                            jsast::num(info.max_elems as f64),
+                        ],
+                    ));
+                    setup.push(b_ok);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &vb,
+                        "try_reserve post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    return Ok(Some(Lowered::Value(setup, ok)));
+                }
+                Ok(Some(Lowered::value(call_rt(
+                    ShimHelper::NvTryReserveTa,
+                    vec![
+                        v,
+                        used,
+                        add,
+                        jsast::num(info.min_cap as f64),
+                        Expr::Bool(exact),
+                        jsast::num(f64::from(kind.raw_tag())),
+                        jsast::num(info.max_elems as f64),
+                    ],
+                ))))
+            }
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                if dynamic_witness::enabled() {
+                    let mut setup = Vec::new();
+                    let vb = self.bind_temp_if_needed(v, &mut setup);
+                    let (b_ok, ok) = self.temp(call_rt(
+                        ShimHelper::NvTryReserveArr,
+                        vec![
+                            vb.clone(),
+                            used,
+                            add,
+                            jsast::num(info.min_cap as f64),
+                            Expr::Bool(exact),
+                            jsast::num(info.max_elems as f64),
+                        ],
+                    ));
+                    setup.push(b_ok);
+                    if let Some(chk) = emit_native_vec_invariant_check(
+                        info,
+                        &vb,
+                        "try_reserve post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    return Ok(Some(Lowered::Value(setup, ok)));
+                }
+                Ok(Some(Lowered::value(call_rt(
+                    ShimHelper::NvTryReserveArr,
+                    vec![
+                        v,
+                        used,
+                        add,
+                        jsast::num(info.min_cap as f64),
+                        Expr::Bool(exact),
+                        jsast::num(info.max_elems as f64),
+                    ],
+                ))))
+            }
         }
     }
 
@@ -6600,15 +7048,20 @@ impl JsCx<'_> {
         let [v_v, target_v] = args else {
             return Ok(None);
         };
-        let v = self.expr_of(*v_v)?;
+        let v_expr = self.expr_of(*v_v)?;
         let target = self.expr_of(*target_v)?;
         let mut setup = Vec::new();
+        let v = if dynamic_witness::enabled() {
+            self.bind_temp_if_needed(v_expr, &mut setup)
+        } else {
+            v_expr
+        };
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
             | NativeVecStorage::JsArray { packed: true, .. } => {
-                if !jsast::is_droppable(&v) {
-                    setup.push(jsast::expr_stmt(v));
+                if !dynamic_witness::enabled() && !jsast::is_droppable(&v) {
+                    setup.push(jsast::expr_stmt(v.clone()));
                 }
                 if !jsast::is_droppable(&target) {
                     setup.push(jsast::expr_stmt(target));
@@ -6617,15 +7070,20 @@ impl JsCx<'_> {
             NativeVecStorage::TypedArray(kind) => {
                 setup.push(jsast::expr_stmt(call_rt(
                     ShimHelper::NvShrinkTa,
-                    vec![v, target, jsast::num(f64::from(kind.raw_tag()))],
+                    vec![v.clone(), target, jsast::num(f64::from(kind.raw_tag()))],
                 )));
             }
             NativeVecStorage::JsArray { packed: false, .. } => {
                 setup.push(jsast::expr_stmt(call_rt(
                     ShimHelper::NvShrinkArr,
-                    vec![v, target, jsast::num(info.align as f64)],
+                    vec![v.clone(), target, jsast::num(info.align as f64)],
                 )));
             }
+        }
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "shrink post-invariant violated")
+        {
+            setup.push(chk);
         }
         if is_try {
             Ok(Some(Lowered::Value(setup, Expr::Bool(true))))
@@ -6642,7 +7100,13 @@ impl JsCx<'_> {
         let [v_v] = args else {
             return Ok(None);
         };
-        let v = self.expr_of(*v_v)?;
+        let v_expr = self.expr_of(*v_v)?;
+        let mut setup = Vec::new();
+        let v = if dynamic_witness::enabled() {
+            self.bind_temp_if_needed(v_expr, &mut setup)
+        } else {
+            v_expr
+        };
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
@@ -6652,32 +7116,42 @@ impl JsCx<'_> {
                 } else {
                     info.max_elems as f64
                 };
-                Ok(Some(Lowered::Done(vec![jsast::if_(
-                    jsast::binary(jsast::BinOp::Ge, info.len_expr(v), jsast::num(limit)),
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Ge,
+                        info.len_expr(v.clone()),
+                        jsast::num(limit),
+                    ),
                     vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
-                )])))
+                ));
             }
             NativeVecStorage::TypedArray(kind) => {
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(call_rt(
+                setup.push(jsast::expr_stmt(call_rt(
                     kind.grow_helper(),
                     vec![
-                        v,
+                        v.clone(),
                         jsast::num(info.min_cap as f64),
                         jsast::num(info.max_elems as f64),
                     ],
-                ))])))
+                )));
             }
             NativeVecStorage::JsArray { packed: false, .. } => {
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(call_rt(
+                setup.push(jsast::expr_stmt(call_rt(
                     ShimHelper::NvGrowOneArr,
                     vec![
-                        v,
+                        v.clone(),
                         jsast::num(info.min_cap as f64),
                         jsast::num(info.max_elems as f64),
                     ],
-                ))])))
+                )));
             }
         }
+        if let Some(chk) =
+            emit_native_vec_invariant_check(info, &v, "grow_one post-invariant violated")
+        {
+            setup.push(chk);
+        }
+        Ok(Some(Lowered::Done(setup)))
     }
 
     fn zst_push_overflow_stmt(&mut self, info: &NativeVecInfo) -> Option<Stmt> {
@@ -6746,9 +7220,14 @@ impl JsCx<'_> {
                     vec![overflow],
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 if is_mut {
                     Ok(Some(Lowered::Value(setup, jsast::num(info.align as f64))))
                 } else {
@@ -6797,12 +7276,17 @@ impl JsCx<'_> {
                             jsast::BinOp::BitOr,
                             jsast::binary(
                                 jsast::BinOp::Add,
-                                jsast::member(v, "len"),
+                                jsast::member(v.clone(), "len"),
                                 jsast::num(1),
                             ),
                             jsast::num(0),
                         ),
                     ));
+                    if let Some(chk) =
+                        emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                    {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 let unit_str = self
@@ -6819,10 +7303,19 @@ impl JsCx<'_> {
                     jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(
                         jsast::BinOp::BitOr,
-                        jsast::binary(jsast::BinOp::Add, jsast::member(v, "len"), jsast::num(1)),
+                        jsast::binary(
+                            jsast::BinOp::Add,
+                            jsast::member(v.clone(), "len"),
+                            jsast::num(1),
+                        ),
                         jsast::num(0),
                     ),
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             NativeVecStorage::JsArray {
@@ -6834,7 +7327,18 @@ impl JsCx<'_> {
                 let val = self.bind_atom(&mut setup, val_expr).into_expr();
                 if !is_mut && !tracked {
                     if bare {
-                        setup.push(jsast::expr_stmt(jsast::method_call(v, "push", vec![val])));
+                        setup.push(jsast::expr_stmt(jsast::method_call(
+                            v.clone(),
+                            "push",
+                            vec![val],
+                        )));
+                        if let Some(chk) = emit_native_vec_invariant_check(
+                            info,
+                            &v,
+                            "push post-invariant violated",
+                        ) {
+                            setup.push(chk);
+                        }
                         return Ok(Some(Lowered::Done(setup)));
                     }
                     let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
@@ -6845,9 +7349,14 @@ impl JsCx<'_> {
                         vec![val],
                     )));
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         jsast::member(b, "length"),
                     ));
+                    if let Some(chk) =
+                        emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                    {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 let b = if bare {
@@ -6876,9 +7385,14 @@ impl JsCx<'_> {
                 }
                 if !bare {
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
                     ));
+                }
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                {
+                    setup.push(chk);
                 }
                 if !is_mut {
                     return Ok(Some(Lowered::Done(setup)));
@@ -6921,6 +7435,11 @@ impl JsCx<'_> {
                     jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 if !is_mut {
                     return Ok(Some(Lowered::Done(setup)));
                 }
@@ -6973,6 +7492,11 @@ impl JsCx<'_> {
                     jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
                 ));
+                if let Some(chk) =
+                    emit_native_vec_invariant_check(info, &v, "push post-invariant violated")
+                {
+                    setup.push(chk);
+                }
                 if !is_mut {
                     return Ok(Some(Lowered::Done(setup)));
                 }
@@ -7065,9 +7589,14 @@ impl JsCx<'_> {
                         ),
                     ));
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "buf"),
+                        jsast::AssignTarget::member(v.clone(), "buf"),
                         jsast::id(pb_name),
                     ));
+                    if let Some(chk) =
+                        emit_native_vec_invariant_check(info, &v, "pop post-invariant violated")
+                    {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Value(setup, some_expr)));
                 }
             }
@@ -7159,13 +7688,21 @@ impl JsCx<'_> {
         ));
 
         setup.push(jsast::if_else(
-            jsast::binary(jsast::BinOp::StrictEq, info.len_expr(v), jsast::num(0)),
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                info.len_expr(v.clone()),
+                jsast::num(0),
+            ),
             vec![jsast::assign_stmt(
                 jsast::AssignTarget::ident(res_name),
                 none_expr,
             )],
             some_body,
         ));
+        if let Some(chk) = emit_native_vec_invariant_check(info, &v, "pop post-invariant violated")
+        {
+            setup.push(chk);
+        }
         Ok(Some(Lowered::Value(setup, res_id)))
     }
 
@@ -7351,7 +7888,16 @@ impl JsCx<'_> {
                 }
                 let v = self.expr_of(*v_v)?;
                 let mut setup = Vec::new();
-                if !jsast::is_droppable(&v) {
+                if dynamic_witness::enabled() {
+                    let vb = self.bind_temp_if_needed(v, &mut setup);
+                    if let Some(chk) = emit_native_vec_invariant_check_storage(
+                        NativeVecStorage::Utf16Str,
+                        &vb,
+                        "utf16 shrink_to_fit post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                } else if !jsast::is_droppable(&v) {
                     setup.push(jsast::expr_stmt(v));
                 }
                 Ok(Some(Lowered::Done(setup)))
@@ -7405,10 +7951,20 @@ impl JsCx<'_> {
                                         vec![jsast::num(0), n.clone()],
                                     ),
                                 ),
-                                jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::member(v.clone(), "len"),
+                                    n,
+                                ),
                             ],
                         )],
                     ));
+                    if let Some(chk) = emit_native_vec_invariant_check_storage(
+                        NativeVecStorage::Utf16Str,
+                        &v,
+                        "utf16 truncate post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 setup.push(jsast::if_(
@@ -7422,9 +7978,16 @@ impl JsCx<'_> {
                                 vec![jsast::num(0), n.clone()],
                             ),
                         ),
-                        jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n),
+                        jsast::assign_stmt(jsast::AssignTarget::member(v.clone(), "len"), n),
                     ],
                 ));
+                if let Some(chk) = emit_native_vec_invariant_check_storage(
+                    NativeVecStorage::Utf16Str,
+                    &v,
+                    "utf16 truncate post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::VecClear => {
@@ -7443,9 +8006,16 @@ impl JsCx<'_> {
                     jsast::string(""),
                 ));
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::num(0),
                 ));
+                if let Some(chk) = emit_native_vec_invariant_check_storage(
+                    NativeVecStorage::Utf16Str,
+                    &v,
+                    "utf16 clear post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::VecExtendFromSlice => {
@@ -7464,13 +8034,20 @@ impl JsCx<'_> {
                     setup.push(jsast::expr_stmt(call_rt(
                         ShimHelper::HstrExtendU16Vec,
                         vec![
-                            v,
+                            v.clone(),
                             s.clone(),
                             jsast::num(0),
                             jsast::member(s, "length"),
                             jsast::num(0),
                         ],
                     )));
+                    if let Some(chk) = emit_native_vec_invariant_check_storage(
+                        NativeVecStorage::TypedArray(TypedArrayKind::U16),
+                        &v,
+                        "utf16 extend_from_slice post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                     return Ok(Some(Lowered::Done(setup)));
                 }
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
@@ -7484,12 +8061,19 @@ impl JsCx<'_> {
                         jsast::BinOp::BitOr,
                         jsast::binary(
                             jsast::BinOp::Add,
-                            jsast::member(v, "len"),
+                            jsast::member(v.clone(), "len"),
                             jsast::member(s, "length"),
                         ),
                         jsast::num(0),
                     ),
                 ));
+                if let Some(chk) = emit_native_vec_invariant_check_storage(
+                    NativeVecStorage::Utf16Str,
+                    &v,
+                    "utf16 extend_from_slice post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::VecExtendFromVec => {
@@ -7519,12 +8103,19 @@ impl JsCx<'_> {
                         jsast::BinOp::BitOr,
                         jsast::binary(
                             jsast::BinOp::Add,
-                            jsast::member(v, "len"),
+                            jsast::member(v.clone(), "len"),
                             jsast::member(o, "len"),
                         ),
                         jsast::num(0),
                     ),
                 ));
+                if let Some(chk) = emit_native_vec_invariant_check_storage(
+                    NativeVecStorage::Utf16Str,
+                    &v,
+                    "utf16 extend_from_vec post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::VecClone => {
@@ -7658,7 +8249,7 @@ impl JsCx<'_> {
                                 vec![
                                     jsast::member(v.clone(), "buf"),
                                     jsast::num(0),
-                                    jsast::member(v, "len"),
+                                    jsast::member(v.clone(), "len"),
                                 ],
                             ),
                         ));
@@ -7681,7 +8272,7 @@ impl JsCx<'_> {
                             jsast::AssignTarget::member(v.clone(), "buf"),
                             call_rt(
                                 ShimHelper::UstrReverse,
-                                vec![jsast::member(v, "buf"), start_expr, end_expr],
+                                vec![jsast::member(v.clone(), "buf"), start_expr, end_expr],
                             ),
                         ));
                     }
@@ -7703,10 +8294,21 @@ impl JsCx<'_> {
                             jsast::AssignTarget::member(v.clone(), "buf"),
                             call_rt(
                                 ShimHelper::UstrReverse,
-                                vec![jsast::member(v, "buf"), jsast::num(from as f64), end_expr],
+                                vec![
+                                    jsast::member(v.clone(), "buf"),
+                                    jsast::num(from as f64),
+                                    end_expr,
+                                ],
                             ),
                         ));
                     }
+                }
+                if let Some(chk) = emit_native_vec_invariant_check_storage(
+                    NativeVecStorage::Utf16Str,
+                    &v,
+                    "utf16 reverse post-invariant violated",
+                ) {
+                    setup.push(chk);
                 }
                 Ok(Some(Lowered::Done(setup)))
             }

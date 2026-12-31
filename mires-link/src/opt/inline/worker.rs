@@ -6172,6 +6172,27 @@ fn callee_is_box_borrow_safe(
                         ..
                     }
                     | OpKind::Intrinsic { .. } => {}
+                    OpKind::NativeRc(rc) => {
+                        use mires_jir_ssa::repr::NativeRcAction as A;
+                        if !matches!(
+                            rc.action,
+                            A::New { .. }
+                                | A::Clone { .. }
+                                | A::Deref { .. }
+                                | A::StrongCount { .. }
+                                | A::WeakCount { .. }
+                                | A::IsUnique { .. }
+                                | A::PtrEq { .. }
+                                | A::AsPtr { .. }
+                                | A::FromStr { .. }
+                                | A::FromString { .. }
+                                | A::FromVec { .. }
+                                | A::FromSliceCopy { .. }
+                                | A::DowncastUnchecked { .. }
+                        ) {
+                            return false;
+                        }
+                    }
                     OpKind::Drop {
                         glue: DropGlue::Direct(d),
                         ..

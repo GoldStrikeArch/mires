@@ -28,7 +28,7 @@ use crate::lower::semantic_ops;
 use mires_runtime::rt_helper::EffectMask;
 
 use super::cfg::Cfg;
-use super::dynamic_witness::{self, ClonedHelper, LicmShadowSite, WitnessPass};
+use super::dynamic_witness::{self, ClonedHelper, LicmCheckMode, LicmShadowSite, WitnessPass};
 use super::gvn::{
     is_cse_result_ty, is_freeze_shared_read_place, is_move_to_copy_safe, is_pure_int_transmute,
     is_pure_str_to_bytes_cast, is_safe_ref_place, may_mutate_memory, normalize_place_path,
@@ -579,6 +579,163 @@ struct LoopHoistCtx<'a> {
     hoisted_sites: &'a BTreeSet<(RBlockId, usize)>,
 }
 
+const MAX_LICM_SHADOW_HELPERS: usize = 16;
+
+fn cloneable_licm_helper_kind(ctx: &LoopHoistCtx<'_>, op: &Op, val: ValueId) -> Option<OpKind> {
+    let val_def = ctx.func.values[val];
+    if val_def.carrier != Carrier::Baseline || ctx.table.is_zst(val_def.ty) {
+        return None;
+    }
+    match &op.kind {
+        OpKind::BorrowView { mutable: false, .. }
+        | OpKind::Deref(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SliceView { .. }
+        | OpKind::Copy(_)
+        | OpKind::Binary {
+            op: BinaryOp::Offset,
+            ..
+        }
+        | OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        } => Some(op.kind.clone()),
+        OpKind::Move(src) if is_move_to_copy_safe(ctx.table, ctx.func.values[*src]) => {
+            Some(OpKind::Copy(*src))
+        }
+        OpKind::Cast {
+            kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::Transmute,
+            ..
+        } => Some(op.kind.clone()),
+        OpKind::Intrinsic { .. }
+            if super::slice_forward::slice_view_parts(
+                ctx.table,
+                ctx.interns,
+                &op.kind,
+                val_def.ty,
+            )
+            .is_some() =>
+        {
+            Some(op.kind.clone())
+        }
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        } if args.len() == 1
+            && (StdReadOp::from_standard(*std_op).is_some()
+                || is_readonly_native_container_op(*std_op)) =>
+        {
+            Some(op.kind.clone())
+        }
+        OpKind::Call {
+            semantic: semantic @ CallSemantic::Host(_),
+            args,
+            ..
+        } if ctx
+            .interns
+            .and_then(|i| {
+                classify_pure_js_string_op(ctx.func, ctx.table, i, semantic, args, Some(val))
+            })
+            .is_some() =>
+        {
+            Some(op.kind.clone())
+        }
+        _ => None,
+    }
+}
+
+fn collect_licm_shadow_helpers(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    pending_consts: &[(RBlockId, usize, ValueId)],
+) -> Vec<ClonedHelper> {
+    fn visit(
+        ctx: &LoopHoistCtx<'_>,
+        pending_consts: &[(RBlockId, usize, ValueId)],
+        val: ValueId,
+        visited: &mut BTreeSet<ValueId>,
+        out: &mut Vec<ClonedHelper>,
+    ) {
+        if out.len() >= MAX_LICM_SHADOW_HELPERS || !visited.insert(val) {
+            return;
+        }
+        let loc = pending_consts
+            .iter()
+            .find(|&&(_, _, v)| v == val)
+            .map(|&(bb, idx, _)| (bb, idx))
+            .or_else(|| {
+                let (bb, idx_u32) = ctx.defs.get(val).copied().flatten()?;
+                let idx = idx_u32 as usize;
+                ctx.hoisted_sites.contains(&(bb, idx)).then_some((bb, idx))
+            });
+        let Some((h_bb, h_idx)) = loc else {
+            return;
+        };
+        let Some(h_op) = ctx.func.blocks[h_bb].plain_ops.get(h_idx) else {
+            return;
+        };
+        let Some(cloned_kind) = cloneable_licm_helper_kind(ctx, h_op, val) else {
+            return;
+        };
+        let mut deps = Vec::new();
+        h_op.kind.for_each_use(|dep| deps.push(dep));
+        for dep in deps {
+            visit(ctx, pending_consts, dep, visited, out);
+        }
+        if out.len() < MAX_LICM_SHADOW_HELPERS {
+            out.push(ClonedHelper {
+                orig_val: val,
+                kind: cloned_kind,
+                ty: ctx.func.values[val].ty,
+                origin: h_op.origin,
+            });
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut roots = Vec::new();
+    op.kind.for_each_use(|u| roots.push(u));
+    for u in roots {
+        visit(ctx, pending_consts, u, &mut visited, &mut out);
+    }
+    out
+}
+
+fn is_licm_slice_metadata_op(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    op: &Op,
+    res_ty: TypeId,
+) -> bool {
+    if !dynamic_witness::is_ptr_metadata_len_ty(table, res_ty) {
+        return false;
+    }
+    match &op.kind {
+        OpKind::SliceView { .. } => true,
+        OpKind::Intrinsic { .. } => {
+            super::slice_forward::slice_view_parts(table, interns, &op.kind, res_ty).is_some()
+        }
+        OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::VecAsSlice
+                    | StandardOperation::NativeVecAsSlice
+                    | StandardOperation::VecAsMutSlice
+                    | StandardOperation::NativeVecAsMutSlice
+                    | StandardOperation::StringAsStr
+                    | StandardOperation::NativeStrAsStr,
+                ),
+            args,
+            ..
+        } => args.len() == 1,
+        _ => false,
+    }
+}
+
 fn build_licm_shadow_site(
     ctx: &LoopHoistCtx<'_>,
     bb: RBlockId,
@@ -592,59 +749,28 @@ fn build_licm_shadow_site(
     let interns = ctx.interns;
     let pass = shadow_checked_licm_pass(func, table, interns, op)?;
     let res_def = func.values[res];
-    if res_def.carrier != Carrier::Baseline
-        || !dynamic_witness::is_checkable_scalar_ty(table, res_def.ty)
-    {
+    if res_def.carrier != Carrier::Baseline {
         return None;
     }
-    let helper = match &op.kind {
-        OpKind::Deref(ptr) => pending_consts
-            .iter()
-            .find(|&&(_, _, v)| v == *ptr)
-            .and_then(|&(b_bb, b_idx, b_val)| {
-                let b_op = &func.blocks[b_bb].plain_ops[b_idx];
-                matches!(b_op.kind, OpKind::BorrowView { .. }).then(|| ClonedHelper {
-                    orig_val: b_val,
-                    kind: b_op.kind.clone(),
-                    ty: func.values[b_val].ty,
-                    origin: b_op.origin,
-                })
-            }),
-        OpKind::Call { args, .. } if args.len() == 1 => pending_consts
-            .iter()
-            .find(|&&(_, _, v)| v == args[0])
-            .and_then(|&(b_bb, b_idx, b_val)| {
-                let b_op = &func.blocks[b_bb].plain_ops[b_idx];
-                matches!(b_op.kind, OpKind::BorrowView { .. }).then(|| ClonedHelper {
-                    orig_val: b_val,
-                    kind: b_op.kind.clone(),
-                    ty: func.values[b_val].ty,
-                    origin: b_op.origin,
-                })
-            }),
-        OpKind::Field { base, .. } | OpKind::Discriminant(base) => pending_consts
-            .iter()
-            .find(|&&(_, _, v)| v == *base)
-            .and_then(|&(d_bb, d_idx, d_val)| {
-                let d_op = &func.blocks[d_bb].plain_ops[d_idx];
-                matches!(d_op.kind, OpKind::Deref(_)).then(|| ClonedHelper {
-                    orig_val: d_val,
-                    kind: d_op.kind.clone(),
-                    ty: func.values[d_val].ty,
-                    origin: d_op.origin,
-                })
-            }),
-        _ => None,
+    let mode = if dynamic_witness::is_checkable_scalar_ty(table, res_def.ty) {
+        LicmCheckMode::Scalar
+    } else if is_licm_slice_metadata_op(table, interns, op, res_def.ty) {
+        let len_ty = dynamic_witness::find_u32_ty(table)?;
+        LicmCheckMode::SlicePtrMetadata { len_ty }
+    } else {
+        return None;
     };
+    let helpers = collect_licm_shadow_helpers(ctx, op, pending_consts);
     Some(LicmShadowSite {
         pass,
         block: bb,
         insert_at: 0,
         seq,
         hoisted_val: res,
-        helper,
+        helpers,
         read_kind: op.kind.clone(),
         ty: res_def.ty,
+        mode,
         origin: op.origin,
     })
 }
@@ -683,10 +809,19 @@ fn shadow_checked_licm_pass(
         | OpKind::CellLoad(_)
         | OpKind::Field { .. }
         | OpKind::Discriminant(_)
+        | OpKind::SliceView { .. }
         | OpKind::Unary {
             op: UnaryOp::PtrMetadata,
             ..
         } => Some(WitnessPass::Licm),
+        OpKind::Intrinsic { .. }
+            if op.result.is_some_and(|r| {
+                super::slice_forward::slice_view_parts(table, interns, &op.kind, func.values[r].ty)
+                    .is_some()
+            }) =>
+        {
+            Some(WitnessPass::Licm)
+        }
         OpKind::Call {
             semantic: CallSemantic::Standard(std_op),
             args,
@@ -1060,16 +1195,23 @@ fn compute_guaranteed_entry_ops(
     while visited.insert(cur) {
         let block = &func.blocks[cur];
         let mut limit = block.plain_ops.len();
+        let mut hit_barrier = false;
         for (idx, op) in block.plain_ops.iter().enumerate() {
-            if op_may_trap_or_diverge(op, func, table, interns, effects)
-                || licm_may_mutate_memory(op, func, table, interns, effects)
-            {
+            if licm_may_mutate_memory(op, func, table, interns, effects) {
                 limit = idx;
+                hit_barrier = true;
+                break;
+            }
+            if op_may_trap_or_diverge(op, func, table, interns, effects) {
+                // `op` itself is guaranteed to execute on loop entry before any prior trap,
+                // divergence, or memory mutation; no subsequent op may speculate past it.
+                limit = idx + 1;
+                hit_barrier = true;
                 break;
             }
         }
         out.insert(cur, limit);
-        if limit < block.plain_ops.len() {
+        if hit_barrier {
             break;
         }
         match &block.term {
@@ -1210,6 +1352,10 @@ fn operands_invariant_or_single_helper(
         {
             Some(args[0])
         }
+        OpKind::NativeRc(rc) => match rc.action {
+            mires_jir_ssa::repr::NativeRcAction::Deref { recv } => Some(recv),
+            _ => None,
+        },
         _ => None,
     };
     if let Some(ptr) = single_borrow_ptr {
@@ -1382,7 +1528,7 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
             }
         }
 
-        OpKind::Binary { op: bin, ty, .. } => {
+        OpKind::Binary { op: bin, l, ty, .. } => {
             if !is_cse_result_ty(table, res_def) {
                 return false;
             }
@@ -1411,8 +1557,8 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
                 | BinaryOp::MulUnchecked
                 | BinaryOp::ShlUnchecked
                 | BinaryOp::ShrUnchecked => is_guaranteed_exec,
-                BinaryOp::Offset
-                | BinaryOp::AddWithOverflow
+                BinaryOp::Offset => is_guaranteed_exec && !loop_fx.mutated_values.contains(l),
+                BinaryOp::AddWithOverflow
                 | BinaryOp::SubWithOverflow
                 | BinaryOp::MulWithOverflow => false,
             }
@@ -1550,6 +1696,7 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
                 _ => false,
             }
         }
+        OpKind::NativeRc(rc) => can_hoist_native_rc(ctx, op, rc, res, is_guaranteed_exec),
         OpKind::Call { .. } => can_hoist_call(ctx, op, res, is_guaranteed_exec),
 
         _ => false,
@@ -2395,6 +2542,112 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                 &rp,
             )
         }
+        _ => false,
+    }
+}
+
+fn can_hoist_native_rc(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    rc: &mires_jir_ssa::repr::NativeRcOp,
+    res: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    use mires_jir_ssa::repr::NativeRcAction as A;
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        effects,
+        field_effects,
+        cfg,
+        defs,
+        val_flags,
+        entry_params,
+        func_has_drop,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
+    let res_def = func.values[res];
+    if !is_cse_result_ty(table, res_def)
+        || licm_may_mutate_memory(op, func, table, interns, effects)
+    {
+        return false;
+    }
+    match rc.action {
+        A::Deref { recv } => {
+            let place = resolve_safe_deref_place(func, table, defs, recv);
+            if loop_fx.is_memory_clean() {
+                if is_guaranteed_exec {
+                    return true;
+                }
+                return place.is_some_and(|(rr, rp)| {
+                    if let PlaceRoot::Cell(cell) = rr {
+                        return cell_field_place_initialized_before(
+                            func, table, cfg, cell, &rp, dom_anchor,
+                        );
+                    }
+                    is_guaranteed_deref_place(
+                        func,
+                        table,
+                        cfg,
+                        defs,
+                        entry_params,
+                        func_has_drop,
+                        dom_anchor,
+                        rr,
+                        &rp,
+                    )
+                });
+            }
+            let Some((rr, rp)) = place else {
+                return false;
+            };
+            let freeze_recv_ty =
+                peeled_desc(table, func.values[recv].ty).and_then(|d| match d.kind {
+                    TypeKind::Reference {
+                        mutable: false,
+                        pointee,
+                    } => Some(pointee),
+                    _ => None,
+                });
+            if !place_readable_across_loop(
+                func,
+                table,
+                interns,
+                defs,
+                val_flags,
+                field_effects,
+                loop_fx,
+                rr,
+                &rp,
+                false,
+                freeze_recv_ty,
+            ) {
+                return false;
+            }
+            if is_guaranteed_exec {
+                return true;
+            }
+            if let PlaceRoot::Cell(cell) = rr {
+                return cell_field_place_initialized_before(
+                    func, table, cfg, cell, &rp, dom_anchor,
+                );
+            }
+            is_guaranteed_deref_place(
+                func,
+                table,
+                cfg,
+                defs,
+                entry_params,
+                func_has_drop,
+                dom_anchor,
+                rr,
+                &rp,
+            )
+        }
+        A::PtrEq { .. } | A::WeakPtrEq { .. } => is_guaranteed_exec && loop_fx.is_memory_clean(),
         _ => false,
     }
 }
@@ -8276,6 +8529,373 @@ mod tests {
                     .iter()
                     .any(|op| op.result == Some(loaded)),
                 "Deref of BlockParam with ConstTree::Unit incoming edge must NOT hoist speculatively"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers guaranteed-exec BinaryOp::Offset hoisting and conditional/post-barrier fail-closed cases"
+    )]
+    fn hoists_guaranteed_exec_invariant_offset_and_blocks_conditional_or_post_barrier_offset() {
+        let mut table = test_table();
+        let raw_u32 = TypeId(40);
+        let mut raw_js = JsFacts::plain(raw_u32);
+        raw_js.shape = JsShape::Pointer(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: raw_u32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: raw_js,
+        });
+
+        // 1. Positive: loop-invariant `Mul(row, stride)` + guaranteed-exec `BinaryOp::Offset`
+        //    in loop header (before any trapping/mutating op) cascade out to `entry`.
+        {
+            let mut b = builder(vec![raw_u32, U32, U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let base = b.param(raw_u32, ORIGIN);
+            let row = b.param(U32, ORIGIN);
+            let stride = b.param(U32, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                ORIGIN,
+            );
+            let hdr = b.block();
+            let i = b.block_param(hdr, U32, ORIGIN);
+            let acc = b.block_param(hdr, U32, ORIGIN);
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![zero, zero])));
+            let row_off = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Mul,
+                    l: row,
+                    r: stride,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let row_ptr = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base,
+                    r: row_off,
+                    ty: raw_u32,
+                },
+                raw_u32,
+                ORIGIN,
+            );
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let elem_ptr = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: row_ptr,
+                    r: i,
+                    ty: raw_u32,
+                },
+                raw_u32,
+                ORIGIN,
+            );
+            let v = b.op(body, OpKind::Deref(elem_ptr), U32, ORIGIN);
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: v,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(hdr, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(run(&mut func, &table, None, None));
+            func.verify(&table).expect("post-LICM verifies");
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(row_ptr)),
+                "guaranteed-exec loop-invariant BinaryOp::Offset must hoist to preheader"
+            );
+            assert!(
+                !func.blocks[hdr]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(row_ptr)),
+                "hoisted BinaryOp::Offset must be removed from header"
+            );
+        }
+
+        // 2. Negative: loop-invariant `BinaryOp::Offset` inside conditional `body` (0-trip loop)
+        //    must NOT hoist speculatively.
+        {
+            let mut b = builder(vec![raw_u32, U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let base = b.param(raw_u32, ORIGIN);
+            let k = b.param(U32, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                ORIGIN,
+            );
+            let hdr = b.block();
+            let i = b.block_param(hdr, U32, ORIGIN);
+            let acc = b.block_param(hdr, U32, ORIGIN);
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![zero, zero])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let cond_off = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base,
+                    r: k,
+                    ty: raw_u32,
+                },
+                raw_u32,
+                ORIGIN,
+            );
+            let v = b.op(body, OpKind::Deref(cond_off), U32, ORIGIN);
+            let next_acc = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: v,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(hdr, vec![next_i, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &table, None, None),
+                "conditional BinaryOp::Offset in 0-trip loop body must NOT hoist"
+            );
+            func.verify(&table).expect("post-LICM verifies");
+            assert!(func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(cond_off)));
+        }
+
+        // 3. Negative: loop-invariant `BinaryOp::Offset` AFTER a trapping `Div` barrier in the
+        //    header must NOT speculate past the barrier.
+        {
+            let mut b = builder(vec![raw_u32, U32, U32, U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let base = b.param(raw_u32, ORIGIN);
+            let k = b.param(U32, ORIGIN);
+            let denom = b.param(U32, ORIGIN);
+            let n = b.param(U32, ORIGIN);
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                ORIGIN,
+            );
+            let one = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                ORIGIN,
+            );
+            let hdr = b.block();
+            let i = b.block_param(hdr, U32, ORIGIN);
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![zero])));
+            let _q = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Div,
+                    l: i,
+                    r: denom,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            let after_div = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base,
+                    r: k,
+                    ty: raw_u32,
+                },
+                raw_u32,
+                ORIGIN,
+            );
+            let v = b.op(hdr, OpKind::Deref(after_div), U32, ORIGIN);
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                ORIGIN,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, body)],
+                    default: BlockTarget::bare(exit),
+                },
+            );
+            let next_i = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                ORIGIN,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+            b.terminate(exit, RTerm::Return(Some(v)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-LICM verifies");
+            assert!(
+                !run(&mut func, &table, None, None),
+                "BinaryOp::Offset after trapping Div barrier must NOT hoist past barrier"
+            );
+            func.verify(&table).expect("post-LICM verifies");
+            assert!(
+                func.blocks[hdr]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(after_div)),
+                "BinaryOp::Offset after trapping Div barrier must remain in header"
             );
         }
     }

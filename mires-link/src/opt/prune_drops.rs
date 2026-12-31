@@ -1375,7 +1375,7 @@ impl<'a> DropPruner<'a> {
         match kind {
             OpKind::CellAlloc(_) | OpKind::CellStore { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
-            OpKind::NativeMap(_) => false,
+            OpKind::NativeMap(_) | OpKind::NativeRc(_) => false,
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }
@@ -3423,7 +3423,7 @@ impl<'a> DropPruner<'a> {
     ) -> bool {
         match kind {
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
-            OpKind::NativeMap(_) => false,
+            OpKind::NativeMap(_) | OpKind::NativeRc(_) => false,
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }

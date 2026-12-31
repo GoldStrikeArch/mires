@@ -46,7 +46,9 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use crate::jir::decline::Decline;
-use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root};
+use mires_jir_ssa::repr::{
+    Func, NativeRcAction, NativeRcPointeeShape, OpKind, Proj, RCallee, Root,
+};
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::hash::Hasher128;
 use mires_object::jir::interns::Interns;
@@ -5953,6 +5955,17 @@ fn jir_callees_with_reached<'a>(
                 {
                     if let Some(s) = interns.str(d.link_name) {
                         out.push(s);
+                    }
+                }
+                OpKind::NativeRc(rc)
+                    if matches!(
+                        rc.action,
+                        NativeRcAction::Drop { .. } | NativeRcAction::DecStrong { .. }
+                    ) && !rc.meta.drop_is_noop =>
+                {
+                    skipped_rc_drops.push(rc.meta.pointee_ty);
+                    if let NativeRcPointeeShape::Slice { elem_ty } = rc.meta.pointee {
+                        skipped_rc_drops.push(elem_ty);
                     }
                 }
                 _ => {}

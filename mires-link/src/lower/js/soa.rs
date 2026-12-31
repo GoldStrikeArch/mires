@@ -12,6 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::jir::decline::OpClass;
+use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, OFF};
@@ -43,6 +44,68 @@ pub fn encode_bool(val: Expr) -> Expr {
         Expr::Bool(false) => jsast::num(0),
         other => jsast::cond(other, jsast::num(1), jsast::num(0)),
     }
+}
+
+/// Emits a dynamic shadow invariant check verifying SoA `Vec` length/capacity bounds,
+/// TypedArray column length agreement, and `JsRef` column array/length invariants.
+///
+/// Strictly returns `None` when `MIRES_DYNAMIC_WITNESS` is disabled. `v_expr` must be an
+/// already-bound local/ident so it is never evaluated with side effects multiple times.
+pub fn emit_soa_vec_invariant_check(
+    layout: &SoaLayout,
+    v_expr: &Expr,
+    exact_ref_len: bool,
+    detail: &str,
+) -> Option<Stmt> {
+    if !dynamic_witness::enabled() {
+        return None;
+    }
+    let cap_col = layout.cap_col_name();
+    let len_expr = jsast::member(v_expr.clone(), "len");
+    let buf_expr = jsast::member(v_expr.clone(), "buf");
+    let cap_expr = jsast::member(jsast::member(buf_expr.clone(), cap_col), "length");
+    let mut cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Ge, len_expr.clone(), jsast::num(0)),
+            jsast::binary(BinOp::Le, len_expr.clone(), cap_expr.clone()),
+        ),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::binary(BinOp::UShr, len_expr.clone(), jsast::num(0)),
+            len_expr.clone(),
+        ),
+    );
+    for f in &layout.fields {
+        let col = jsast::member(buf_expr.clone(), f.col_name.clone());
+        if f.scalar.is_js_ref() {
+            let col_len = jsast::member(col.clone(), "length");
+            let is_arr = jsast::method_call(jsast::id("Array"), "isArray", vec![col]);
+            let len_ok = if exact_ref_len {
+                jsast::binary(BinOp::StrictEq, col_len, len_expr.clone())
+            } else {
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Ge, col_len.clone(), len_expr.clone()),
+                    jsast::binary(BinOp::Le, col_len, cap_expr.clone()),
+                )
+            };
+            cond = jsast::binary(BinOp::And, cond, jsast::binary(BinOp::And, is_arr, len_ok));
+        } else if f.col_name.as_str() != cap_col {
+            let eq_cap = jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(col, "length"),
+                cap_expr.clone(),
+            );
+            cond = jsast::binary(BinOp::And, cond, eq_cap);
+        }
+    }
+    Some(dynamic_witness::js_shadow_abort_stmt(
+        WitnessPass::SoaVec,
+        detail,
+        cond,
+    ))
 }
 
 /// Decodes a `Uint8Array` element (`0` or `1`) back into a JS `boolean`.
@@ -1738,20 +1801,51 @@ impl<'a> JsCx<'a> {
                 jsast::binary(BinOp::Gt, nl.clone(), ol.clone()),
                 grow_body,
                 vec![jsast::if_(
-                    jsast::binary(BinOp::Lt, nl.clone(), ol),
+                    jsast::binary(BinOp::Lt, nl.clone(), ol.clone()),
                     shrink_inner,
                 )],
             ));
         } else {
             setup.push(jsast::if_(
-                jsast::binary(BinOp::Gt, nl.clone(), ol),
+                jsast::binary(BinOp::Gt, nl.clone(), ol.clone()),
                 grow_body,
             ));
         }
         setup.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(v, "len"),
-            nl,
+            jsast::AssignTarget::member(v.clone(), "len"),
+            nl.clone(),
         ));
+        if dynamic_witness::enabled() {
+            if layout.has_js_ref_cols() {
+                if let (Some(exact_chk), Some(loose_chk)) = (
+                    emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        true,
+                        "SoA Vec resize shrink post-invariant violated",
+                    ),
+                    emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        false,
+                        "SoA Vec resize post-invariant violated",
+                    ),
+                ) {
+                    setup.push(jsast::if_else(
+                        jsast::binary(BinOp::Lt, nl, ol),
+                        vec![exact_chk],
+                        vec![loose_chk],
+                    ));
+                }
+            } else if let Some(chk) = emit_soa_vec_invariant_check(
+                layout,
+                &v,
+                false,
+                "SoA Vec resize post-invariant violated",
+            ) {
+                setup.push(chk);
+            }
+        }
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -1810,15 +1904,43 @@ impl<'a> JsCx<'a> {
                         jsast::AssignTarget::member(v.clone(), "len"),
                         jsast::num(0),
                     ));
+                    if let Some(chk) = emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        true,
+                        "SoA Vec clear post-invariant violated",
+                    ) {
+                        body.push(chk);
+                    }
                     setup.push(jsast::if_(
-                        jsast::binary(BinOp::StrictNe, jsast::member(v, "len"), jsast::num(0)),
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(v.clone(), "len"),
+                            jsast::num(0),
+                        ),
                         body,
                     ));
+                    if let Some(chk) = emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        false,
+                        "SoA Vec clear post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                 } else {
                     setup.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(v, "len"),
+                        jsast::AssignTarget::member(v.clone(), "len"),
                         jsast::num(0),
                     ));
+                    if let Some(chk) = emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        true,
+                        "SoA Vec clear post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
                 }
                 Ok(Some(Lowered::Done(setup)))
             }
@@ -1855,10 +1977,26 @@ impl<'a> JsCx<'a> {
                     }
                 }
                 body.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     n.clone(),
                 ));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    true,
+                    "SoA Vec truncate post-invariant violated",
+                ) {
+                    body.push(chk);
+                }
                 setup.push(jsast::if_(jsast::binary(BinOp::Lt, n, l), body));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    false,
+                    "SoA Vec truncate post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::VecSwapRemove => {
@@ -1942,9 +2080,17 @@ impl<'a> JsCx<'a> {
                     }
                 }
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     nl,
                 ));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    true,
+                    "SoA Vec swap_remove post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Value(setup, elem)))
             }
             _ => unreachable!("filtered above"),
@@ -2370,6 +2516,34 @@ impl<'a> JsCx<'a> {
         layout: &SoaLayout,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
+        let Some(lowered) = self.lower_soa_vec_from_array_inner(layout, args)? else {
+            return Ok(None);
+        };
+        if !dynamic_witness::enabled() {
+            return Ok(Some(lowered));
+        }
+        match lowered {
+            Lowered::Value(mut setup, expr) => {
+                let v = self.bind_temp_if_needed(expr, &mut setup);
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    true,
+                    "SoA Vec from_array post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
+                Ok(Some(Lowered::Value(setup, v)))
+            }
+            other => Ok(Some(other)),
+        }
+    }
+
+    fn lower_soa_vec_from_array_inner(
+        &mut self,
+        layout: &SoaLayout,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         let [arr_v] = args else {
             return Ok(None);
         };
@@ -2495,17 +2669,49 @@ impl<'a> JsCx<'a> {
         };
         match operation {
             StandardOperation::NativeVecCapacity => {
-                let v = self.expr_of(*v_v)?;
+                let v_expr = self.expr_of(*v_v)?;
                 let cap_col = layout.cap_col_name();
+                if dynamic_witness::enabled() {
+                    let mut setup = Vec::new();
+                    let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    if let Some(chk) = emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        false,
+                        "SoA Vec capacity pre-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    return Ok(Some(Lowered::Value(
+                        setup,
+                        jsast::member(jsast::member(jsast::member(v, "buf"), cap_col), "length"),
+                    )));
+                }
                 Ok(Some(Lowered::value(jsast::member(
-                    jsast::member(jsast::member(v, "buf"), cap_col),
+                    jsast::member(jsast::member(v_expr, "buf"), cap_col),
                     "length",
                 ))))
             }
             StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
-                let v = self.expr_of(*v_v)?;
+                let v_expr = self.expr_of(*v_v)?;
+                if dynamic_witness::enabled() {
+                    let mut setup = Vec::new();
+                    let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    if let Some(chk) = emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        false,
+                        "SoA Vec as_ptr pre-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    return Ok(Some(Lowered::Value(
+                        setup,
+                        ptr::slot(jsast::member(v, "buf"), jsast::num(0)),
+                    )));
+                }
                 Ok(Some(Lowered::value(ptr::slot(
-                    jsast::member(v, "buf"),
+                    jsast::member(v_expr, "buf"),
                     jsast::num(0),
                 ))))
             }
@@ -2515,6 +2721,14 @@ impl<'a> JsCx<'a> {
                 let mut setup = Vec::new();
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    false,
+                    "SoA Vec as_slice pre-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 let slice = ptr::fat_slice(
                     jsast::member(v.clone(), "buf"),
                     jsast::num(0),
@@ -2557,9 +2771,22 @@ impl<'a> JsCx<'a> {
                     ),
                     vec![jsast::expr_stmt(jsast::call(
                         jsast::id(layout.reserve_name.as_str()),
-                        vec![v, used.into_expr(), add.into_expr(), Expr::Bool(exact)],
+                        vec![
+                            v.clone(),
+                            used.into_expr(),
+                            add.into_expr(),
+                            Expr::Bool(exact),
+                        ],
                     ))],
                 ));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    false,
+                    "SoA Vec reserve post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::NativeVecTryReserve
@@ -2568,12 +2795,30 @@ impl<'a> JsCx<'a> {
                     return Ok(None);
                 };
                 let exact = operation == StandardOperation::NativeVecTryReserveExact;
-                let v = self.expr_of(*v_v)?;
+                let v_expr = self.expr_of(*v_v)?;
                 let used = self.expr_of(*used_v)?;
                 let add = self.expr_of(*add_v)?;
+                if dynamic_witness::enabled() {
+                    let mut setup = Vec::new();
+                    let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                    let (b_ok, ok) = self.temp(jsast::call(
+                        jsast::id(layout.try_reserve_name.as_str()),
+                        vec![v.clone(), used, add, Expr::Bool(exact)],
+                    ));
+                    setup.push(b_ok);
+                    if let Some(chk) = emit_soa_vec_invariant_check(
+                        layout,
+                        &v,
+                        false,
+                        "SoA Vec try_reserve post-invariant violated",
+                    ) {
+                        setup.push(chk);
+                    }
+                    return Ok(Some(Lowered::Value(setup, ok)));
+                }
                 Ok(Some(Lowered::value(jsast::call(
                     jsast::id(layout.try_reserve_name.as_str()),
-                    vec![v, used, add, Expr::Bool(exact)],
+                    vec![v_expr, used, add, Expr::Bool(exact)],
                 ))))
             }
             StandardOperation::NativeVecShrinkTo | StandardOperation::NativeVecTryShrinkTo => {
@@ -2581,12 +2826,26 @@ impl<'a> JsCx<'a> {
                     return Ok(None);
                 };
                 let is_try = operation == StandardOperation::NativeVecTryShrinkTo;
-                let v = self.expr_of(*v_v)?;
+                let v_expr = self.expr_of(*v_v)?;
                 let target = self.expr_of(*target_v)?;
-                let setup = vec![jsast::expr_stmt(jsast::call(
+                let mut setup = Vec::new();
+                let v = if dynamic_witness::enabled() {
+                    self.bind_temp_if_needed(v_expr, &mut setup)
+                } else {
+                    v_expr
+                };
+                setup.push(jsast::expr_stmt(jsast::call(
                     jsast::id(layout.shrink_name.as_str()),
-                    vec![v, target],
-                ))];
+                    vec![v.clone(), target],
+                )));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    false,
+                    "SoA Vec shrink post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 if is_try {
                     Ok(Some(Lowered::Value(setup, Expr::Bool(true))))
                 } else {
@@ -2597,11 +2856,26 @@ impl<'a> JsCx<'a> {
                 let [v_v] = args else {
                     return Ok(None);
                 };
-                let v = self.expr_of(*v_v)?;
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::call(
+                let v_expr = self.expr_of(*v_v)?;
+                let mut setup = Vec::new();
+                let v = if dynamic_witness::enabled() {
+                    self.bind_temp_if_needed(v_expr, &mut setup)
+                } else {
+                    v_expr
+                };
+                setup.push(jsast::expr_stmt(jsast::call(
                     jsast::id(layout.grow_name.as_str()),
-                    vec![v],
-                ))])))
+                    vec![v.clone()],
+                )));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    false,
+                    "SoA Vec grow_one post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
+                Ok(Some(Lowered::Done(setup)))
             }
             _ => unreachable!("matched in lower_soa_vec_call"),
         }
@@ -2695,9 +2969,17 @@ impl<'a> JsCx<'a> {
                     }
                 }
                 setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
+                    jsast::AssignTarget::member(v.clone(), "len"),
                     jsast::binary(BinOp::Add, l.clone(), jsast::num(1)),
                 ));
+                if let Some(chk) = emit_soa_vec_invariant_check(
+                    layout,
+                    &v,
+                    false,
+                    "SoA Vec push post-invariant violated",
+                ) {
+                    setup.push(chk);
+                }
                 if !is_mut {
                     return Ok(Some(Lowered::Done(setup)));
                 }
@@ -2770,7 +3052,7 @@ impl<'a> JsCx<'a> {
             jsast::AssignTarget::member(v.clone(), "len"),
             l.clone(),
         ));
-        let (bb, b) = self.temp(jsast::member(v, "buf"));
+        let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
         some_body.push(bb);
         let elem_expr = self.soa_read_elem(layout, b.clone(), l.clone());
         let some_fields = match value::key_name(self.interns, some_key) {
@@ -2810,12 +3092,24 @@ impl<'a> JsCx<'a> {
             }
         }
 
+        if let Some(chk) =
+            emit_soa_vec_invariant_check(layout, &v, true, "SoA Vec pop post-invariant violated")
+        {
+            some_body.push(chk);
+        }
+
+        let mut empty_body = vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_name),
+            none_expr,
+        )];
+        if let Some(chk) =
+            emit_soa_vec_invariant_check(layout, &v, false, "SoA Vec empty pop invariant violated")
+        {
+            empty_body.push(chk);
+        }
         setup.push(jsast::if_else(
             jsast::binary(BinOp::StrictEq, ol, jsast::num(0)),
-            vec![jsast::assign_stmt(
-                jsast::AssignTarget::ident(res_name),
-                none_expr,
-            )],
+            empty_body,
             some_body,
         ));
         Ok(Some(Lowered::Value(setup, res_id)))

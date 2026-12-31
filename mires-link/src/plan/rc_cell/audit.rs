@@ -284,6 +284,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => None,
                 };
                 if let Some(target_str) = direct_name {
@@ -330,6 +331,29 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                         )
                     {
                         self.enqueue_live_non_dead_hook(drop_glue, seen, queue);
+                    }
+                }
+                if let OpKind::NativeRc(rc) = &op.kind {
+                    if !rc.meta.drop_is_noop
+                        && matches!(
+                            rc.action,
+                            mires_jir_ssa::repr::NativeRcAction::Drop { .. }
+                                | mires_jir_ssa::repr::NativeRcAction::DecStrong { .. }
+                        )
+                    {
+                        for ty in
+                            std::iter::once(rc.meta.pointee_ty).chain(rc.meta.pointee.elem_ty())
+                        {
+                            let peeled = interns.types.peeled(ty);
+                            if let Some(dg) = self
+                                .cx
+                                .drop_glue
+                                .get(&ty)
+                                .or_else(|| self.cx.drop_glue.get(&peeled))
+                            {
+                                self.enqueue_live_non_dead_hook(dg.as_str(), seen, queue);
+                            }
+                        }
                     }
                 }
             }
@@ -404,6 +428,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => {}
                     }
                 }
@@ -544,7 +569,8 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                     | OpKind::Assert { .. }
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
-                    | OpKind::NativeMap(_) => {}
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_) => {}
                 }
                 if let Some(res) = op.result {
                     if let Some(ty) = func.values.get(res).map(|v| interns.types.peeled(v.ty)) {
@@ -614,7 +640,8 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                         | OpKind::Assert { .. }
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
-                        | OpKind::NativeMap(_) => {}
+                        | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_) => {}
                     }
                     if let Some(res) = op.result {
                         if let Some(ty) = func.values.get(res).map(|v| interns.types.peeled(v.ty)) {
@@ -2420,6 +2447,7 @@ pub(super) fn func_calls_zeroed_alloc(func: &Func, interns: &Interns) -> bool {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -2999,6 +3027,7 @@ pub(super) fn u8_ptr_only_flows_to_dealloc(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -3415,6 +3444,7 @@ fn single_cell_store(func: &Func, cell: CellId) -> Option<ValueId> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -3534,6 +3564,7 @@ fn raw_ptr_originates_from_immut_ref(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -3684,6 +3715,7 @@ fn resolve_concrete_formatter_fn<'a>(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return None,
         }
     }
@@ -3890,6 +3922,7 @@ fn val_only_flows_to_audited_fmt_placeholder(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 },
             }
@@ -4832,6 +4865,28 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                                 collect_dyn_principals_in_ty(types, ty, &mut idx.opaque_principals);
                             }
                         }
+                        OpKind::NativeRc(rc) => {
+                            if matches!(
+                                rc.action,
+                                mires_jir_ssa::repr::NativeRcAction::FromRaw { .. }
+                                    | mires_jir_ssa::repr::NativeRcAction::WeakFromRaw { .. }
+                            ) {
+                                rc.for_each_type(|ty| {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        ty,
+                                        &mut idx.opaque_principals,
+                                    );
+                                });
+                                if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                                    collect_dyn_principals_in_ty(
+                                        types,
+                                        res_ty,
+                                        &mut idx.opaque_principals,
+                                    );
+                                }
+                            }
+                        }
                         OpKind::Copy(_)
                         | OpKind::Move(_)
                         | OpKind::Aggregate { .. }
@@ -5397,6 +5452,7 @@ pub(super) fn is_provenance_free_int(func: &Func, types: &TypeTable, root: Value
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -6795,6 +6851,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                         | OpKind::Drop { .. }
                         | OpKind::Assert { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => {}
                     }
                 }
@@ -7118,6 +7175,7 @@ fn resolve_local_const_fn_callee<'a>(
                             | OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
+                            | OpKind::NativeRc(_)
                             | OpKind::VtableEq { .. } => {}
                         }
                     }
@@ -7152,6 +7210,7 @@ fn resolve_local_const_fn_callee<'a>(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return None,
         }
     }
@@ -7598,6 +7657,7 @@ fn match_single_extern_wrapper(func: &Func, interns: &Interns) -> Option<(Descri
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -7866,6 +7926,7 @@ fn match_option_collection_init_fn(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return None,
                 }
             }
@@ -8356,6 +8417,7 @@ fn infer_func_collection_provs(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         if let Some(res) = op.result {
                             changed |= join_val(&mut vals, res, CollectionProv::Top);
@@ -8949,6 +9011,7 @@ pub(crate) fn live_blocks_with_const_switches(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -9115,6 +9178,7 @@ pub(crate) fn live_blocks_with_const_switches(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -10114,6 +10178,7 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                     is_pure_non_borrowing_intrinsic(iname)
                 }
             }
+            OpKind::NativeRc(_) => false,
             OpKind::Const(_)
             | OpKind::Copy(_)
             | OpKind::Move(_)
@@ -10638,6 +10703,14 @@ impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
                         );
                         is_opaque |= intr_opaque;
                         may_throw |= intr_throw;
+                    }
+                    OpKind::NativeRc(rc) => {
+                        if rc.effects().calls_unknown() {
+                            is_opaque = true;
+                        }
+                        if rc.may_unwind() {
+                            may_throw = true;
+                        }
                     }
                     // Local SSA ops cannot invoke arbitrary callees or acquire cell borrows.
                     OpKind::Const(_)
@@ -11795,6 +11868,7 @@ fn compute_builtin_collection_param_prov(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -12033,6 +12107,7 @@ fn match_zero_arg_ctor_forwarder(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -12225,6 +12300,7 @@ fn collect_local_ctor_provs(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -12368,6 +12444,7 @@ fn collect_local_ctor_provs(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -12586,6 +12663,7 @@ fn scan_func_collection_field_provs(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -12671,6 +12749,7 @@ fn classify_mut_field_borrow_writes(
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return false,
                     }
                 }
@@ -12777,6 +12856,7 @@ fn classify_mut_field_borrow_writes(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => CollectionProv::Top,
             };
             acc = acc.join(u_prov);
@@ -13219,6 +13299,7 @@ fn is_thin_rc_deref_forwarder(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -13423,6 +13504,7 @@ fn collect_non_drop_mut_addr_taken(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -13552,6 +13634,7 @@ fn func_always_returns_fresh_heap(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         if let Some(res) = op.result {
                             changed |= join_val(&mut vals, res, Freshness::NotFresh);
@@ -13913,6 +13996,35 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     self.disq_any_guard(self.val_guard(val));
                 }
             }
+            OpKind::NativeRc(rc) => {
+                // Fail closed: an `Rc`/`Arc` already committed to `OpKind::NativeRc` must never
+                // also be claimed by `rc_cell` Tier-0/Tier-1, and any guard operand escapes.
+                let mut used = Vec::new();
+                rc.for_each_use(|val| used.push(val));
+                let mut rc_tys = Vec::new();
+                rc.for_each_type(|ty| rc_tys.push(ty));
+                for val in used {
+                    self.disq_any_guard(self.val_guard(val));
+                    if let Some(ty) = self.func.ty(val) {
+                        rc_tys.push(ty);
+                        if let Some(pt) = self.types().pointee(ty) {
+                            rc_tys.push(pt);
+                        }
+                    }
+                }
+                if let Some(res_ty) = op.result.and_then(|r| self.func.ty(r)) {
+                    rc_tys.push(res_ty);
+                }
+                for ty in rc_tys {
+                    if self.cx.view.active_rc.contains(&ty) {
+                        self.disq.rc.insert(ty);
+                    }
+                    let peeled = self.types().peeled(ty);
+                    if self.cx.view.active_rc.contains(&peeled) {
+                        self.disq.rc.insert(peeled);
+                    }
+                }
+            }
             OpKind::CellStore { cell, v } => self.audit_cell_store(*cell, *v),
             OpKind::BorrowView {
                 root,
@@ -14041,6 +14153,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -14944,6 +15057,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -15824,6 +15938,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => {}
                     }
                 }
@@ -15936,6 +16051,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => false,
                 };
                 if !ok {
@@ -16031,6 +16147,7 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {
                 format!("op:{:?}", std::mem::discriminant(&op.kind))
             }
@@ -16520,6 +16637,7 @@ fn compute_borrow_cell_origins(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         if let Some(res) = op.result {
                             changed |= join_val(&mut vals, res, ValOrigin::Unknown);
@@ -16676,6 +16794,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -17258,6 +17377,17 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                 }
                 self.check_call_conflict(state, None, None, true, false);
             }
+            OpKind::NativeRc(rc) => {
+                if rc.effects().calls_unknown() || rc.may_unwind() {
+                    self.check_call_conflict(
+                        state,
+                        None,
+                        None,
+                        rc.effects().calls_unknown(),
+                        rc.may_unwind(),
+                    );
+                }
+            }
             // Local non-calling SSA ops cannot trigger re-entrant borrows or unwind-poisoning.
             OpKind::Const(_)
             | OpKind::Copy(_)
@@ -17828,6 +17958,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -17918,6 +18049,7 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {
                 format!("{:?}", std::mem::discriminant(&op.kind))
             }
@@ -18194,6 +18326,7 @@ fn collect_guard_option_discriminants(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -18360,6 +18493,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -18492,6 +18626,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -18980,6 +19115,7 @@ fn is_verified_rc_str_partial_eq_shortcut(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         }
     };
@@ -19397,6 +19533,7 @@ fn raw_cell_ptr_only_reborrows_shared(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -19628,6 +19765,7 @@ fn is_verified_rc_as_ptr_identity_only_use(
                                     | OpKind::SpillRead(_)
                                     | OpKind::SpillWrite { .. }
                                     | OpKind::NativeMap(_)
+                                    | OpKind::NativeRc(_)
                                     | OpKind::VtableEq { .. } => {}
                                 }
                             }
@@ -19707,6 +19845,7 @@ fn is_verified_rc_as_ptr_identity_only_use(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -19811,6 +19950,7 @@ fn collect_guard_result_discriminants(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }

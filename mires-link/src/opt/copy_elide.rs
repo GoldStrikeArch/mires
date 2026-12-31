@@ -143,6 +143,10 @@ pub(crate) fn is_pure_op_no_memory_write(op: &OpKind) -> bool {
             m.action,
             crate::jir::repr::NativeMapAction::SlotReadRef { mutable: true, .. }
         ),
+        OpKind::NativeRc(rc) => !matches!(
+            rc.action,
+            mires_jir_ssa::repr::NativeRcAction::GetMutUnchecked { .. }
+        ),
         _ => true,
     }
 }
@@ -1226,7 +1230,7 @@ fn is_pure_between_take_and_store(kind: &OpKind) -> bool {
     }
     !matches!(
         kind,
-        OpKind::Deref(_) | OpKind::CellLoad(_) | OpKind::NativeMap(_)
+        OpKind::Deref(_) | OpKind::CellLoad(_) | OpKind::NativeMap(_) | OpKind::NativeRc(_)
     )
 }
 

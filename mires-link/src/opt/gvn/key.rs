@@ -547,6 +547,17 @@ pub(super) enum LoadKey {
         field: mires_jir_ssa::repr::Tier1ArrayField,
         ty: TypeId,
     },
+    NativeRcPtrEq {
+        lhs: RecvKey,
+        rhs: RecvKey,
+        check_meta: bool,
+        ty: TypeId,
+    },
+    NativeRcWeakPtrEq {
+        lhs: RecvKey,
+        rhs: RecvKey,
+        ty: TypeId,
+    },
 }
 
 /// Canonical projection step inside a pure/read-only diamond-arm `BorrowView`.

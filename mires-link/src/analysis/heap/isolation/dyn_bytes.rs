@@ -367,6 +367,7 @@ fn propagate_erased_dyn_byte_vals(
                     | OpKind::Intrinsic { .. }
                     | OpKind::Host { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::SliceView { .. }
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. } => {}
@@ -514,6 +515,20 @@ fn has_erased_dyn_byte_use(
                         eprintln!("[heap.dyn_byte] SpillWrite in {:?}", func.item);
                     }
                     return true;
+                }
+                OpKind::NativeRc(rc) => {
+                    let mut uses_erased = false;
+                    rc.for_each_use(|u| {
+                        if is_erased(u) {
+                            uses_erased = true;
+                        }
+                    });
+                    if uses_erased {
+                        if debug_verbose() {
+                            eprintln!("[heap.dyn_byte] NativeRc in {:?}", func.item);
+                        }
+                        return true;
+                    }
                 }
                 OpKind::Const(_)
                 | OpKind::Copy(_)

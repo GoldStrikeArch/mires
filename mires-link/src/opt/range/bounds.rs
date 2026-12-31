@@ -2248,6 +2248,7 @@ impl Analysis {
                 glue: DropGlue::Direct(target),
                 ..
             } => is_read_only_callee(target.link_name),
+            OpKind::NativeRc(rc) => rc.is_read_only(),
             OpKind::Call {
                 callee,
                 semantic,

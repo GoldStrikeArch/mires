@@ -3302,6 +3302,16 @@ pub(super) fn collect_unowned_vec_consumers(
                         record_vecs(ty, out_types);
                     }
                 }
+                OpKind::NativeRc(rc) => {
+                    rc.for_each_use(|u| {
+                        if let Some(ty) = func.ty(u) {
+                            record_vecs(ty, out_types);
+                        }
+                    });
+                    if let Some(ty) = op.result.and_then(|r| func.ty(r)) {
+                        record_vecs(ty, out_types);
+                    }
+                }
                 OpKind::Call {
                     semantic:
                         CallSemantic::Standard(

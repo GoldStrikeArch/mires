@@ -186,6 +186,7 @@ fn mut_borrow_escapes(func: &Func, types: &TypeTable, du: &DefsAndUses, root_val
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return true,
             }
         }
@@ -268,6 +269,7 @@ fn collect_host_escape_info(func: &Func, types: &TypeTable) -> (HostEscapeInfo, 
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -687,6 +689,7 @@ impl HostProvenance {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => (false, false, 0, 0),
         }
     }
@@ -828,6 +831,7 @@ fn slice_fresh_return_sources(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return None,
                 }
             } else {
@@ -940,6 +944,7 @@ fn forward_close_tracked_host_aliases(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => false,
                 };
                 if alias {
@@ -1101,6 +1106,7 @@ fn tracked_host_op_does_not_escape(
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_)
         | OpKind::VtableEq { .. } => false,
     }
 }
@@ -1502,6 +1508,7 @@ impl LocalProvenance {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -1551,6 +1558,7 @@ impl LocalProvenance {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return,
         };
         let single_field_match = plain_field.is_some_and(|field| {
@@ -2234,7 +2242,8 @@ fn check_local_render_pure_with(
                 OpKind::Host { .. }
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_) => {
+                | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_) => {
                     return None;
                 }
                 OpKind::Drop { root, path, glue } => match glue {
@@ -2642,6 +2651,7 @@ pub(super) fn check_local_host_args_readonly(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::VtableEq { .. } => {}
+                OpKind::NativeRc(_) => return None,
             }
         }
     }
@@ -2781,6 +2791,7 @@ pub(super) fn func_only_formats_primitive_display(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         })
     });
@@ -2890,6 +2901,7 @@ pub(super) fn func_only_formats_primitive_display(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -3141,6 +3153,7 @@ fn peel_placeholder_value_ref(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return None,
         }
     }
@@ -3218,6 +3231,7 @@ fn is_verified_stdlib_display_formatter(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -3411,7 +3425,8 @@ fn check_local_clone_pure_with(
                 OpKind::Host { .. }
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_) => return None,
+                | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_) => return None,
                 OpKind::Drop { root, path, glue } => match glue {
                     DropGlue::None => {}
                     DropGlue::Dynamic => return None,
@@ -3763,6 +3778,7 @@ impl VecStrTaint {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -3829,7 +3845,8 @@ pub(super) fn is_identity_vec_or_str_clone_body(
                 OpKind::Host { .. }
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_) => return false,
+                | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_) => return false,
                 // Structural copies, memory transfers, assertions, drops, and audited calls do
                 // not apply value-mutating arithmetic to element values directly.
                 OpKind::Const(_)
@@ -4030,6 +4047,7 @@ pub(super) fn value_matches_root_path(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -4150,6 +4168,7 @@ impl CloneRootCtx<'_> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         }
     }

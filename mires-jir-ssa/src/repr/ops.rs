@@ -9,7 +9,7 @@ use mires_object::jir::semantic::{
     DropGlue, HostPayload, ItemId, TypeId, UnaryOp,
 };
 
-use super::{CellId, NativeMapOp, SpillSlot, ValueId};
+use super::{CellId, NativeMapOp, NativeRcOp, SpillSlot, ValueId};
 
 /// The call target of a JIR-R [`OpKind::Call`] (or [`ThrowingOpKind::Call`]).
 ///
@@ -1187,6 +1187,13 @@ pub enum OpKind {
     /// Checks whether a `dyn` fat pointer's vtable (`$m`) equals the vtable symbol `vtable`
     /// (`fat.$m === <vtable>`). Pure, non-throwing, produces `bool`.
     VtableEq { fat: ValueId, vtable: StrId },
+    /// First-class typed SSA operation on a committed native reference-counted handle (`Rc<T>`,
+    /// `Arc<T>`, or `Weak<T>`).
+    ///
+    /// Requires [`super::Carrier::NativeRc`] in the function's [`super::CarrierPolicy`] (handles
+    /// themselves remain `Carrier::Baseline`). Lowered to physical JS operations in Phase C
+    /// against final `HeapPlan` and `StrWireRepr`.
+    NativeRc(Box<NativeRcOp>),
 }
 
 impl OpKind {
@@ -1347,6 +1354,7 @@ impl OpKind {
             | Self::SpillWrite { .. } => false,
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => return None,
             Self::NativeMap(op) => return op.action.produces_value(),
+            Self::NativeRc(op) => return op.action.produces_value(),
         })
     }
 
@@ -1424,6 +1432,7 @@ impl OpKind {
                 msg.for_each_use(f);
             }
             Self::NativeMap(op) => op.action.for_each_use(f),
+            Self::NativeRc(op) => op.action.for_each_use(f),
         }
     }
 
@@ -1492,6 +1501,7 @@ impl OpKind {
                 msg.visit_values_mut(f);
             }
             Self::NativeMap(op) => op.action.visit_values_mut(f),
+            Self::NativeRc(op) => op.action.visit_values_mut(f),
         }
     }
 

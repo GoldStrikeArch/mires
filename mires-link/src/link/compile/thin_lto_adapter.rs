@@ -1175,7 +1175,8 @@ fn remap_op_interns(
         | OpKind::Cast { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
-        | OpKind::NativeMap(_) => {}
+        | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_) => {}
     }
     Some(())
 }
@@ -1628,6 +1629,7 @@ fn is_pure_noop_drop_op(
         | OpKind::Cast { .. }
         | OpKind::SpillRead(_)
         | OpKind::VtableEq { .. } => true,
+        OpKind::NativeRc(rc) => rc.effects().is_pure(),
         OpKind::Drop {
             glue: DropGlue::None,
             ..
@@ -2546,6 +2548,7 @@ fn is_authenticated_abort_only_panic_item(
                     DropGlue::Direct(d) => !std_idx.auth_core.contains(&d.item.definition.crate_id),
                     DropGlue::Dynamic => true,
                 },
+                OpKind::NativeRc(rc) => rc.effects().calls_unknown(),
                 _ => false,
             })
         });
@@ -2805,6 +2808,11 @@ fn compute_thin_lto_host_box_effects(
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::VtableEq { .. } => {}
+                    OpKind::NativeRc(rc) => {
+                        if rc.effects().calls_unknown() {
+                            eff = HostBoxEffects::OPAQUE;
+                        }
+                    }
                     OpKind::Host { .. } => {
                         eff = HostBoxEffects::OPAQUE;
                     }

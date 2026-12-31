@@ -2182,6 +2182,9 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                         push(v);
                     }
                 }
+                OpKind::NativeRc(op) => {
+                    op.for_each_type(&mut push);
+                }
                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                     return Err(InlineDecline::CarrierBoundary);
                 }
@@ -3003,7 +3006,8 @@ fn func_needs_delta_remap(body: &Func, m: &DeltaIdMapper<'_>) -> Res<bool> {
                 | OpKind::SliceView { .. }
                 | OpKind::Deref(_)
                 | OpKind::StoreThrough { .. }
-                | OpKind::NativeMap(_) => false,
+                | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_) => false,
             };
             if needs {
                 return Ok(true);
@@ -4273,6 +4277,9 @@ fn remap_func<M: IdRemapper>(m: &mut M, body: &mut Func) -> Res<()> {
                                 if let Some(v) = op.meta.val_ty() {
                                     m.need_type(v);
                                 }
+                            }
+                            OpKind::NativeRc(op) => {
+                                op.for_each_type(|ty| m.need_type(ty));
                             }
                             OpKind::SpillRead(_) | OpKind::SpillWrite { .. }
                                 if M::REJECT_DISALLOWED_OPS =>

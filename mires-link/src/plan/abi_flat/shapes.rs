@@ -2219,7 +2219,9 @@ pub(super) fn scalar_leaf_op(table: &TypeTable, func: &Func, op: &Op) -> bool {
             ..
         } if !semantic.is_host() => scalar_signature(args),
         OpKind::Intrinsic { args, .. } => scalar_signature(args),
-        OpKind::Call { .. } | OpKind::Host { .. } | OpKind::Drop { .. } => false,
+        OpKind::Call { .. } | OpKind::Host { .. } | OpKind::Drop { .. } | OpKind::NativeRc(_) => {
+            false
+        }
         _ => true,
     }
 }

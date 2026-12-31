@@ -666,7 +666,10 @@ fn resolve_dyn_write_string_target(
                         root: Root::Cell(c),
                         ..
                     } if *c == str_cell => init_store_idx = None,
-                    OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+                    OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::NativeRc(_)
                         if init_store_idx.is_some() =>
                     {
                         let mut aliases_str = false;

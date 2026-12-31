@@ -6,6 +6,7 @@ mod direct_rc;
 mod i128;
 mod i64;
 pub(super) mod native_map;
+mod native_rc;
 mod ops;
 pub(in crate::lower::js) mod places;
 mod sentinel;

@@ -278,6 +278,7 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => None,
                     };
                     if let Some(pt) = found {
@@ -386,6 +387,13 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                             .add_flag(self.uf.val(res), |f| f.set(ComponentFlags::HAS_W1_SOURCE));
                     }
                 }
+            }
+            OpKind::NativeRc(rc) => {
+                // NativeRc is a World-1 JS managed handle; fail closed on all pointer operands and
+                // results so no World-2 linear-memory pointer can flow across it.
+                let mut uses = Vec::new();
+                rc.for_each_use(|u| uses.push(u));
+                self.taint_call_opaque(&uses, op.result);
             }
             OpKind::SpillRead(_) => {
                 if let Some(res) = op.result {

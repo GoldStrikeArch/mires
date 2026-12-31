@@ -32,7 +32,9 @@ use crate::descriptor::{Descriptor, JsOp, MemberRoot, ObservationFact, ReturnKin
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, OpKind, Proj, RCallee, RTerm, Root, ValueId};
+use crate::jir::repr::{
+    CellId, Func, NativeRcAction, NativeRcOp, OpKind, Proj, RCallee, RTerm, Root, ValueId,
+};
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
     StandardOperation, TypeId,
@@ -625,6 +627,7 @@ pub(crate) fn extract_local_effects(
                         }
                     }
                 }
+                OpKind::NativeRc(rc) => apply_native_rc_effects(&mut summary, rc),
                 OpKind::Intrinsic { name, .. } => {
                     if !interns
                         .and_then(|i| i.str(*name))
@@ -1579,6 +1582,26 @@ fn compute_local_storage(
                             }
                         }
                         OpKind::NativeMap(op) if op.action.is_alloc() => LocalValState::DeepLocal,
+                        OpKind::NativeRc(rc) => match rc.action {
+                            NativeRcAction::NewCyclicAlloc | NativeRcAction::WeakNew => {
+                                LocalValState::DeepLocal
+                            }
+                            NativeRcAction::New { val } => {
+                                if matches!(
+                                    local_vals[val],
+                                    LocalValState::ShallowLocal | LocalValState::Escaping
+                                ) {
+                                    LocalValState::ShallowLocal
+                                } else {
+                                    LocalValState::DeepLocal
+                                }
+                            }
+                            NativeRcAction::FromVec { .. }
+                            | NativeRcAction::FromSliceCopy { .. }
+                            | NativeRcAction::FromStr { .. }
+                            | NativeRcAction::FromString { .. } => LocalValState::ShallowLocal,
+                            _ => LocalValState::Escaping,
+                        },
                         OpKind::Const(tree) => {
                             if const_has_static_global(tree) {
                                 LocalValState::Escaping
@@ -1673,6 +1696,28 @@ fn summarize(cx: &Cx<'_>, idx: FuncIdx, summaries: &IndexVec<FuncIdx, Option<Sum
     facts.summary
 }
 
+fn apply_native_rc_effects(summary: &mut Summary, rc: &NativeRcOp) {
+    let fx = rc.effects();
+    if fx.is_pure() {
+        return;
+    }
+    if fx.calls_unknown() || fx.host_visible() {
+        *summary = Summary::top();
+        return;
+    }
+    if fx.may_unwind() {
+        summary.may_unwind = true;
+    }
+    if fx.may_abort() {
+        summary.may_abort = true;
+    }
+    if fx.may_mutate_memory() {
+        summary.purity = summary.purity.max(Purity::Effect);
+    } else if fx.reads_mem() {
+        summary.purity = summary.purity.max(Purity::Read);
+    }
+}
+
 struct Facts {
     summary: Summary,
 }
@@ -1740,6 +1785,7 @@ impl Facts {
                     }
                 }
             }
+            OpKind::NativeRc(rc) => apply_native_rc_effects(&mut self.summary, rc),
             OpKind::Intrinsic { name, .. } => {
                 match scan.interns.and_then(|interns| interns.str(*name)) {
                     Some(n) if is_pure_scalar_intrinsic(n) => {}

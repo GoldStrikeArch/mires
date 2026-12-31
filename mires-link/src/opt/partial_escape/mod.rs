@@ -2263,16 +2263,20 @@ fn sweep_dead_pure_copies_and_views(func: &mut FuncMut<'_>) -> bool {
     let mut def_loc: IndexVec<ValueId, Option<(RBlockId, usize)>> =
         IndexVec::from_elem(None, n_vals);
     let is_seed_sweepable = |kind: &OpKind| -> bool {
-        matches!(
-            kind,
+        match kind {
             OpKind::Copy(_)
-                | OpKind::Call {
-                    semantic: CallSemantic::Standard(
-                        StandardOperation::RcDeref | StandardOperation::NativeRcDeref
+            | OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::RcDeref | StandardOperation::NativeRcDeref,
                     ),
-                    ..
-                }
-        )
+                ..
+            } => true,
+            OpKind::NativeRc(rc) => {
+                matches!(rc.action, mires_jir_ssa::repr::NativeRcAction::Deref { .. })
+            }
+            _ => false,
+        }
     };
     let is_cascade_sweepable = |kind: &OpKind| -> bool {
         is_seed_sweepable(kind)

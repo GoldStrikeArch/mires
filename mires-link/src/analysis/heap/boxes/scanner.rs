@@ -3,7 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use mires_jir_ssa::repr::{
-    Func, NativeMapAction, NativeMapKey, Op, OpKind, Proj, RBlock, RCallee, Root, ValueId,
+    Func, NativeMapAction, NativeMapKey, NativeRcAction, Op, OpKind, Proj, RBlock, RCallee, Root,
+    ValueId,
 };
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
@@ -301,6 +302,55 @@ impl<'a> BoxFuncScanner<'a> {
                 args,
                 ..
             } => self.scan_call(op.result, callee, semantic, args),
+            OpKind::NativeRc(rc) => {
+                let table = self.env.table;
+                rc.for_each_use(|arg| {
+                    if let Some(arg_ty) = self.env.func.ty(arg) {
+                        if let Some(
+                            TypeKind::Reference {
+                                pointee,
+                                mutable: true,
+                            }
+                            | TypeKind::RawPointer {
+                                pointee,
+                                mutable: true,
+                            },
+                        ) = table.get(table.peeled(arg_ty)).map(|d| &d.kind)
+                        {
+                            self.record_slot_mutated_inline(*pointee);
+                        }
+                    }
+                });
+                if matches!(
+                    rc.action,
+                    NativeRcAction::AsPtr { .. }
+                        | NativeRcAction::IntoRaw { .. }
+                        | NativeRcAction::FromRaw { .. }
+                        | NativeRcAction::WeakAsPtr { .. }
+                        | NativeRcAction::WeakIntoRaw { .. }
+                        | NativeRcAction::WeakFromRaw { .. }
+                ) {
+                    let peeled_pt = table.peeled(rc.meta.pointee_ty);
+                    if self.is_dyn_ty(peeled_pt) {
+                        self.acc.has_identity_only_raw_ptrs = true;
+                        self.record_dyn_unref(peeled_pt);
+                    } else if let Some(TypeKind::Slice(elem)) =
+                        table.get(peeled_pt).map(|d| &d.kind)
+                    {
+                        self.acc.has_identity_only_raw_ptrs = true;
+                        self.acc
+                            .boxed
+                            .boxed_array_elems
+                            .insert(crate::analysis::heap::non_adt_elem_key(table, *elem));
+                    } else if !table.is_zst(peeled_pt)
+                        && table.is_indirect(peeled_pt)
+                        && value::is_slot_pointee(table, peeled_pt)
+                    {
+                        self.acc.has_identity_only_raw_ptrs = true;
+                        self.mark(peeled_pt);
+                    }
+                }
+            }
             // Pure value, cell alloc/load, aggregate, deref, unary, drop, assert, spill,
             // native-map, and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`,
             // raw pointer address/identity observation, or in-place slot overwrites.
@@ -613,6 +663,21 @@ impl<'a> BoxFuncScanner<'a> {
                         {
                             saw_valid_sink = true;
                         }
+                        OpKind::NativeRc(rc)
+                            if matches!(rc.action, NativeRcAction::FromRaw { ptr } if ptr == cur)
+                                && uop.result.and_then(|r| func.ty(r)).is_some_and(|res_ty| {
+                                    table.get(table.peeled(res_ty)).is_some_and(|desc| {
+                                        matches!(
+                                            desc.candidate(),
+                                            RepresentationCandidate::Rc
+                                                | RepresentationCandidate::Arc
+                                        ) && desc.allocator() == AllocatorIdentity::Global
+                                            && table.peeled(rc.meta.pointee_ty) == target_peeled
+                                    })
+                                }) =>
+                        {
+                            saw_valid_sink = true;
+                        }
                         OpKind::Const(_)
                         | OpKind::Copy(_)
                         | OpKind::Move(_)
@@ -641,6 +706,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -730,6 +796,7 @@ impl<'a> BoxFuncScanner<'a> {
                             | OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
+                            | OpKind::NativeRc(_)
                             | OpKind::VtableEq { .. } => return None,
                         },
                     }
@@ -968,6 +1035,7 @@ impl<'a> BoxFuncScanner<'a> {
                                         | OpKind::SpillRead(_)
                                         | OpKind::SpillWrite { .. }
                                         | OpKind::NativeMap(_)
+                                        | OpKind::NativeRc(_)
                                         | OpKind::VtableEq { .. } => {}
                                     }
                                 }
@@ -1057,6 +1125,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return IdentityFromRefKind::None,
                     },
                 }
@@ -1203,6 +1272,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -1397,6 +1467,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -2228,6 +2299,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -3172,6 +3244,7 @@ fn has_concrete_formatter_fn(
                             | OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
+                            | OpKind::NativeRc(_)
                             | OpKind::VtableEq { .. } => {}
                         }
                     }
@@ -3232,6 +3305,7 @@ fn has_concrete_formatter_fn(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }

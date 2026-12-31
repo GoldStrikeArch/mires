@@ -861,6 +861,31 @@ pub(super) fn prepare_opt_func(
     interns: &crate::jir::Interns,
     opt_cx: &OptFuncCx<'_>,
 ) -> Result<(VerifiedFunc<AbiRewritten>, OptStats, Option<String>), Decline> {
+    prepare_opt_func_with_plans(name, func, interns, opt_cx, None)
+}
+
+fn prepare_opt_func_with_plans(
+    name: &JsName,
+    func: VerifiedFunc<AbiRewritten>,
+    interns: &crate::jir::Interns,
+    opt_cx: &OptFuncCx<'_>,
+    native_rc_plans: Option<(&WholeProgramPlans<'_>, bool)>,
+) -> Result<(VerifiedFunc<AbiRewritten>, OptStats, Option<String>), Decline> {
+    let func = if let Some((plans, is_fat_str)) = native_rc_plans {
+        if plans.heap.native_rc_enabled() {
+            crate::opt::native_rc_lower::lower_native_rc(
+                func,
+                &interns.types,
+                interns,
+                plans,
+                is_fat_str,
+            )?
+        } else {
+            func
+        }
+    } else {
+        func
+    };
     let mut stats = OptStats::default();
     let saved = crate::opt::witness::enabled().then(|| func.clone());
     let outcome = crate::opt::pipeline::optimize_verified_with_facts_and_effects_named(
@@ -910,13 +935,49 @@ pub(super) fn prepare_opt_func(
     }
 }
 
+fn build_opt_plans<'a>(
+    lcx: &LowerAllCx<'a>,
+    opt_cx: &OptFuncCx<'a>,
+    item: &LinkItem,
+) -> WholeProgramPlans<'a> {
+    let heap = lcx.ctx.heap;
+    let skip_soa = heap.skips_hook(Some(item));
+    WholeProgramPlans {
+        items: lcx.ctx.items,
+        drop_glue: lcx.ctx.drop_glue,
+        vec_oob_asserts: lcx.ctx.vec_oob_asserts,
+        vtables: lcx.str_region.vtables_for(false, lcx.ctx.vtables),
+        vtable_pics: lcx
+            .vtable_pics
+            .unwrap_or(&crate::lower::js::unsize::EMPTY_VTABLE_PICS),
+        byte_views: lcx.ctx.byte_views,
+        heap,
+        soa: (!skip_soa).then_some(lcx.soa),
+        pod_flat: Some(lcx.pod_flat),
+        flat_i64_array: Some(lcx.flat_i64_array),
+        flat_fields: Some(lcx.flat_fields),
+        repr: CommittedReprBundle::from_outcome(lcx.repr),
+        windowed_chunk_slice_params: Some(lcx.windowed_chunk_slice_params),
+        has_int_to_ptr: lcx.has_int_to_ptr,
+        readonly_callees: None,
+        bounds_facts: opt_cx.bounds_facts,
+        erased_cast_info: crate::lower::js::ErasedCastInfo::Conservative,
+        track_panic_unwind: lcx.ctx.track_panic_unwind,
+    }
+}
+
 pub(super) fn prepare_opt_funcs(
     lcx: &LowerAllCx<'_>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     opt_cx: &OptFuncCx<'_>,
     prepared_meta: &mut BTreeMap<JsName, (OptStats, Option<String>)>,
 ) {
-    let mut work: Vec<(JsName, VerifiedFunc<AbiRewritten>, &crate::jir::Interns)> = Vec::new();
+    let mut work: Vec<(
+        JsName,
+        &LinkItem,
+        VerifiedFunc<AbiRewritten>,
+        &crate::jir::Interns,
+    )> = Vec::new();
     for name in lcx.names {
         if lcx.repr.bodies.contains_key(name) || lcx.str_region.is_fat(name, Some(lcx.plan)) {
             continue;
@@ -934,16 +995,17 @@ pub(super) fn prepare_opt_funcs(
             continue;
         }
         if let Some(Ok(func)) = funcs.remove(name) {
-            work.push((name.clone(), func, interns));
+            work.push((name.clone(), item, func, interns));
         }
     }
-    work.sort_by(|(a_name, a_func, _), (b_name, b_func, _)| {
+    work.sort_by(|(a_name, _, a_func, _), (b_name, _, b_func, _)| {
         func_op_weight(b_func.as_func())
             .cmp(&func_op_weight(a_func.as_func()))
             .then_with(|| a_name.cmp(b_name))
     });
-    let prepared = crate::par::map_owned(work, |(name, func, interns)| {
-        let res = prepare_opt_func(&name, func, interns, opt_cx);
+    let prepared = crate::par::map_owned(work, |(name, item, func, interns)| {
+        let plans = build_opt_plans(lcx, opt_cx, item);
+        let res = prepare_opt_func_with_plans(&name, func, interns, opt_cx, Some((&plans, false)));
         (name, res)
     });
     for (name, res) in prepared {
@@ -1145,7 +1207,24 @@ pub(super) fn lower_one_item(
             Some(Err(decline)) => Err(decline),
             Some(Ok(func)) => {
                 let prepared = match prepared {
-                    Some((opt_stats, opt_alloc)) => Ok((func, opt_stats, opt_alloc)),
+                    Some((opt_stats, opt_alloc)) => {
+                        let func = if plans.heap.native_rc_enabled()
+                            && !func
+                                .carrier_policy()
+                                .allows(crate::jir::repr::Carrier::NativeRc)
+                        {
+                            crate::opt::native_rc_lower::lower_native_rc(
+                                func,
+                                input.table,
+                                input.interns,
+                                &plans,
+                                is_fat,
+                            )
+                        } else {
+                            Ok(func)
+                        };
+                        func.map(|f| (f, opt_stats, opt_alloc))
+                    }
                     None => {
                         if !skip_soa && !lcx.soa.is_empty() {
                             pre_opt_soa_touched = Some(lcx.soa.func_may_touch_soa(
@@ -1155,7 +1234,13 @@ pub(super) fn lower_one_item(
                                 input.interns,
                             ));
                         }
-                        prepare_opt_func(name, func, input.interns, opt_cx)
+                        prepare_opt_func_with_plans(
+                            name,
+                            func,
+                            input.interns,
+                            opt_cx,
+                            Some((&plans, is_fat)),
+                        )
                     }
                 };
                 match prepared {

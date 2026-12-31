@@ -25,7 +25,7 @@
 //! own, so a lowering that needs one there is either folded into a comma expression (when every
 //! statement is an assignment) or declined.
 
-pub(super) mod native_rc;
+pub(crate) mod native_rc;
 mod native_string;
 mod native_vec;
 mod slice_ops;
@@ -160,6 +160,7 @@ impl JsCx<'_> {
             OpKind::Host { .. } => host::lower_host(self, op).map(Lowered::value),
             OpKind::Drop { root, path, glue } => self.lower_drop(root, path, *glue),
             OpKind::NativeMap(_) => self.lower_native_map_op(op),
+            OpKind::NativeRc(rc) => self.lower_native_rc_op(op, rc),
             _ => Err(decline(OpClass::Call, "not a call")),
         }
     }

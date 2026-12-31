@@ -3515,6 +3515,15 @@ pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig_with_memo(
                 OpKind::NativeMap(m) if memo.carries_js_str(types, m.meta.map_ty) => {
                     return true;
                 }
+                OpKind::NativeRc(rc)
+                    if rc
+                        .meta
+                        .handle_ty
+                        .is_some_and(|ty| memo.carries_js_str(types, ty))
+                        || memo.carries_js_str(types, rc.meta.pointee_ty) =>
+                {
+                    return true;
+                }
                 OpKind::Call {
                     callee,
                     args,
@@ -10786,6 +10795,18 @@ impl FuncScanCx<'_> {
                     }
                     scan.str_repr_types.insert(m.meta.map_ty);
                 }
+            }
+            OpKind::NativeRc(rc) => {
+                rc.for_each_type(|ty| {
+                    if self.str_cache.carries(ty) {
+                        if self.str_cache.contains_real(ty) {
+                            scan.str_presence.mark_real();
+                        } else {
+                            scan.str_presence.mark_erased();
+                        }
+                        scan.str_repr_types.insert(ty);
+                    }
+                });
             }
             OpKind::Call {
                 callee,

@@ -130,6 +130,7 @@ impl<'a> JsCx<'a> {
                 | OpKind::Host { .. }
                 | OpKind::Drop { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
         ) && !self.is_byte_view_intrinsic(op)
         {
             return self.emit_call_like_op_stmts_into(op, out);
@@ -314,6 +315,8 @@ impl<'a> JsCx<'a> {
                     | OpKind::BorrowView { .. }
                     | OpKind::RawView { .. }
                     | OpKind::SliceView { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
             );
         if zst {
             // The operands are values, so reading them has no effect to preserve.
@@ -650,6 +653,13 @@ impl<'a> JsCx<'a> {
                     "inline NativeMap op unexpectedly required prelude statements",
                 )),
             },
+            OpKind::NativeRc(rc) => match self.lower_native_rc_op(op, rc)? {
+                Lowered::Value(prelude, value) if prelude.is_empty() => Ok(value),
+                _ => Err(decline(
+                    OpClass::Statement,
+                    "inline NativeRc op unexpectedly required prelude statements",
+                )),
+            },
             // A spill register: a module-scope `let` the flat direct-call ABI writes on the way
             // out of a callee and the caller reads back (`mires_link::plan::abi_flat`).
             OpKind::SpillRead(index) => Ok(jsast::id(spill_name_of(self.spills(), index.get()))),
@@ -680,9 +690,9 @@ impl<'a> JsCx<'a> {
         // A committed carrier is cloned at its own shape: the baseline field-wise clone reads a
         // structure the value no longer has.
         match self.func.values[v].carrier {
-            mires_jir_ssa::repr::Carrier::FmtKernel | mires_jir_ssa::repr::Carrier::NativeMap => {
-                Ok(value)
-            }
+            mires_jir_ssa::repr::Carrier::FmtKernel
+            | mires_jir_ssa::repr::Carrier::NativeMap
+            | mires_jir_ssa::repr::Carrier::NativeRc => Ok(value),
             _ => Ok(if self.table.needs_clone(ty) {
                 if self.opts.is_optimized() && self.can_elide_dead_source_copy(v, result) {
                     value
@@ -5034,30 +5044,42 @@ impl<'a> JsCx<'a> {
         None
     }
 
-    /// Direct unboxed lowering for `StandardOperation::NativeRcDeref` on sized indirect `NativeRc`
-    /// payloads (`{ $rc, $wc, $v }`) when the `&Rc<T>` receiver is either:
+    /// Direct unboxed lowering for `StandardOperation::NativeRcDeref` and
+    /// `OpKind::NativeRc(NativeRcAction::Deref { .. })` on sized indirect `NativeRc` payloads
+    /// (`{ $rc, $wc, $v }`, intrusive `{ $rc, $wc, ...fields }`, or `CountFree`) when the `&Rc<T>`
+    /// receiver is either:
     /// 1. An immutable `BorrowView(Value(val), path)` with an identity path (`[]`, transparent
     ///    field, or `NullNiche`/`SentinelNiche` `[Downcast(Some), Field(0)]`), emitting `val.$v`
-    ///    with zero `[val]` cell box or `{ $b, $o }` slot allocation; or
+    ///    (or `val` for intrusive/`CountFree`) with zero `[val]` cell box or `{ $b, $o }` slot
+    ///    allocation; or
     /// 2. An inline single-use World-1 `Slot` `Offset(base_ptr, idx)` (optionally wrapped in
     ///    `[Proj::Deref, ...identity]`), emitting `base_ptr.$b[base_ptr.$o + idx].$v` without
     ///    allocating `{ $b, $o }`.
     fn try_emit_direct_native_rc_deref(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<bool> {
-        use mires_jir_ssa::repr::Proj;
+        use mires_jir_ssa::repr::{NativeRcAction, NativeRcTier, Proj};
         use mires_object::jir::semantic::{CallSemantic, CastKind, StandardOperation};
         use mires_object::jir::types::PointerForm;
 
-        let OpKind::Call {
-            semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
-            args,
-            ..
-        } = &op.kind
-        else {
-            return Ok(false);
-        };
-        let [recv] = args.as_slice() else {
-            return Ok(false);
-        };
+        let (recv, committed_tier_and_pointee): (ValueId, Option<(NativeRcTier, TypeId)>) =
+            match &op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDeref),
+                    args,
+                    ..
+                } => {
+                    let [recv] = args.as_slice() else {
+                        return Ok(false);
+                    };
+                    (*recv, None)
+                }
+                OpKind::NativeRc(rc) => {
+                    let NativeRcAction::Deref { recv } = rc.action else {
+                        return Ok(false);
+                    };
+                    (recv, Some((rc.meta.tier, rc.meta.pointee_ty)))
+                }
+                _ => return Ok(false),
+            };
         let Some(result) = op.result else {
             return Ok(false);
         };
@@ -5070,31 +5092,38 @@ impl<'a> JsCx<'a> {
         {
             return Ok(false);
         }
-        let recv_ty = self.ty_of(*recv)?;
+        let recv_ty = self.ty_of(recv)?;
         let Some(rc_ty) = value::pointee_of(self.table, recv_ty) else {
             return Ok(false);
         };
-        if self.table.is_indirect(rc_ty)
-            || !self.heap().is_native_rc_ty(self.table, rc_ty)
-            || self.plans.repr.rc_cell_ops.is_some_and(|ops| {
-                if let OpKind::Call {
-                    callee: mires_jir_ssa::repr::RCallee::Direct { link_name, .. },
-                    ..
-                } = &op.kind
-                {
-                    self.interns
-                        .str(*link_name)
-                        .and_then(|s| ops.get(s))
-                        .is_some()
-                } else {
-                    false
-                }
-            })
-        {
+        if self.table.is_indirect(rc_ty) {
             return Ok(false);
         }
-        let Some(pointee_ty) = self.heap().native_rc_or_weak_pointee(self.table, rc_ty) else {
-            return Ok(false);
+        let pointee_ty = if let Some((_, pt)) = committed_tier_and_pointee {
+            pt
+        } else {
+            if !self.heap().is_native_rc_ty(self.table, rc_ty)
+                || self.plans.repr.rc_cell_ops.is_some_and(|ops| {
+                    if let OpKind::Call {
+                        callee: mires_jir_ssa::repr::RCallee::Direct { link_name, .. },
+                        ..
+                    } = &op.kind
+                    {
+                        self.interns
+                            .str(*link_name)
+                            .and_then(|s| ops.get(s))
+                            .is_some()
+                    } else {
+                        false
+                    }
+                })
+            {
+                return Ok(false);
+            }
+            let Some(pt) = self.heap().native_rc_or_weak_pointee(self.table, rc_ty) else {
+                return Ok(false);
+            };
+            pt
         };
         let peeled_pt = self.table.peeled(pointee_ty);
         let Some(pt_desc) = self.table.get(peeled_pt) else {
@@ -5109,9 +5138,9 @@ impl<'a> JsCx<'a> {
             return Ok(false);
         }
 
-        // Peel `Copy`/`Move`/`Subtype`/`BorrowView(Value, [Deref], false)` on `*recv`.
-        let mut cur = *recv;
-        let mut all_inline = self.is_inline(*recv);
+        // Peel `Copy`/`Move`/`Subtype`/`BorrowView(Value, [Deref], false)` on `recv`.
+        let mut cur = recv;
+        let mut all_inline = self.is_inline(recv);
         for _ in 0..6 {
             let Some(def) = self.def_of(cur) else {
                 break;
@@ -5168,7 +5197,7 @@ impl<'a> JsCx<'a> {
                     root: Root::Value(src_ptr),
                     path,
                     mutable: false,
-                } if self.is_inline(*recv)
+                } if self.is_inline(recv)
                     && all_inline
                     && matches!(path.first(), Some(Proj::Deref)) =>
                 {
@@ -5189,7 +5218,7 @@ impl<'a> JsCx<'a> {
                 | OpKind::Cast {
                     kind: CastKind::Transmute | CastKind::PtrToPtr,
                     ..
-                } if self.is_inline(*recv)
+                } if self.is_inline(recv)
                     && all_inline
                     && self.table.pointer_form(self.table.peeled(recv_ty))
                         == Some(PointerForm::Slot) =>
@@ -5205,17 +5234,22 @@ impl<'a> JsCx<'a> {
         let Some(carrier) = carrier_expr else {
             return Ok(false);
         };
-        let is_intrusive = self.heap().is_intrusive_native_rc(self.table, rc_ty)
-            && super::super::call::native_rc::is_intrusive_native_rc_pointee_in_plans(
-                self.table, self.plans, pointee_ty,
-            )
-            && crate::analysis::heap::native_rc::extract_intrusive_struct_field_keys(
-                self.table,
-                self.interns,
-                pointee_ty,
-            )
-            .is_some();
-        let val = if is_intrusive {
+        let elide_v_wrapper = match committed_tier_and_pointee {
+            Some((tier, _)) => tier.is_intrusive() || tier.is_count_free(),
+            None => {
+                self.heap().is_intrusive_native_rc(self.table, rc_ty)
+                    && super::super::call::native_rc::is_intrusive_native_rc_pointee_in_plans(
+                        self.table, self.plans, pointee_ty,
+                    )
+                    && crate::analysis::heap::native_rc::extract_intrusive_struct_field_keys(
+                        self.table,
+                        self.interns,
+                        pointee_ty,
+                    )
+                    .is_some()
+            }
+        };
+        let val = if elide_v_wrapper {
             carrier
         } else {
             jsast::member(carrier, "$v")

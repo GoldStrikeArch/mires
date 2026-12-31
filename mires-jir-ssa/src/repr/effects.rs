@@ -1,9 +1,10 @@
 //! Centralized, exhaustive effect classification for JIR-R SSA operations.
 //!
 //! [`OpEffects`] is the single source of truth for the context-free observable effects of every
-//! [`OpKind`] and [`NativeMapOp`]. Every match in this module is exhaustive with no wildcard arm
-//! so adding a new IR op, binary/unary op, cast kind, drop glue, callee, call semantic, or native
-//! map action forces an explicit effect classification at compile time.
+//! [`OpKind`], [`NativeMapOp`], and [`NativeRcOp`]. Every match in this module is exhaustive with
+//! no wildcard arm so adding a new IR op, binary/unary op, cast kind, drop glue, callee, call
+//! semantic, native map action, or native Rc action forces an explicit effect classification at
+//! compile time.
 //!
 //! [`Purity`] is the unified three-level reordering and observability lattice (`Const < Read <
 //! Effect`) shared by interprocedural effect summaries (`mires-link::analysis::effects`) and
@@ -13,7 +14,10 @@ use std::ops::{BitOr, BitOrAssign};
 
 use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, UnaryOp};
 
-use super::{InvokeOp, NativeMapAction, NativeMapOp, Op, OpKind, RCallee};
+use super::{
+    InvokeOp, NativeMapAction, NativeMapOp, NativeRcAction, NativeRcOp, NativeRcPointeeShape, Op,
+    OpKind, RCallee,
+};
 
 /// Coarse observability and reordering purity lattice (`Const < Read < Effect`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -436,6 +440,118 @@ impl NativeMapOp {
     }
 }
 
+impl NativeRcOp {
+    /// Conservative, context-free observable effects of this native reference-counted operation.
+    #[inline]
+    #[must_use]
+    pub const fn effects(&self) -> OpEffects {
+        match &self.action {
+            NativeRcAction::New { .. }
+            | NativeRcAction::NewCyclicAlloc
+            | NativeRcAction::WeakNew => OpEffects::ALLOCATES,
+            NativeRcAction::FromVec { .. }
+            | NativeRcAction::FromSliceCopy { .. }
+            | NativeRcAction::FromStr { .. }
+            | NativeRcAction::FromString { .. } => OpEffects::READS_MEM.union(OpEffects::ALLOCATES),
+            NativeRcAction::Deref { .. }
+            | NativeRcAction::GetMutUnchecked { .. }
+            | NativeRcAction::StrongCount { .. }
+            | NativeRcAction::WeakCount { .. }
+            | NativeRcAction::IsUnique { .. }
+            | NativeRcAction::PtrEq { .. }
+            | NativeRcAction::WeakStrongCount { .. }
+            | NativeRcAction::WeakWeakCount { .. }
+            | NativeRcAction::WeakPtrEq { .. }
+            | NativeRcAction::DowncastUnchecked { .. } => OpEffects::READS_MEM,
+            NativeRcAction::AsPtr { .. }
+            | NativeRcAction::IntoRaw { .. }
+            | NativeRcAction::WeakAsPtr { .. }
+            | NativeRcAction::WeakIntoRaw { .. } => {
+                if self.meta.tier.needs_raw_map() {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                } else if matches!(
+                    self.meta.pointee,
+                    NativeRcPointeeShape::Str | NativeRcPointeeShape::Dyn
+                ) {
+                    OpEffects::READS_MEM.union(OpEffects::WRITES_MEM)
+                } else {
+                    OpEffects::READS_MEM
+                }
+            }
+            NativeRcAction::Clone { .. } => {
+                if self.meta.tier.is_count_free() {
+                    OpEffects::READS_MEM
+                } else {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                }
+            }
+            NativeRcAction::WeakClone { .. }
+            | NativeRcAction::WeakUpgrade { .. }
+            | NativeRcAction::TryTake { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeRcAction::Downgrade { .. } => {
+                if self.meta.ephemeral_weak {
+                    OpEffects::READS_MEM
+                } else {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                }
+            }
+            NativeRcAction::WeakDrop { .. } => {
+                if self.meta.ephemeral_weak {
+                    OpEffects::NONE
+                } else {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                }
+            }
+            NativeRcAction::NewCyclicInit { .. } | NativeRcAction::DetachWeak { .. } => {
+                OpEffects::READS_MEM
+                    .union(OpEffects::WRITES_MEM)
+                    .union(OpEffects::ALLOCATES)
+                    .union(OpEffects::REQUIRED_WHEN_UNUSED)
+            }
+            NativeRcAction::FromRaw { .. } | NativeRcAction::WeakFromRaw { .. } => {
+                OpEffects::READS_MEM
+                    .union(OpEffects::MAY_ABORT)
+                    .union(OpEffects::REQUIRED_WHEN_UNUSED)
+            }
+            NativeRcAction::IncStrong { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeRcAction::Drop { .. } => {
+                if self.meta.tier.is_count_free() {
+                    OpEffects::NONE
+                } else if self.meta.drop_is_noop {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                } else {
+                    OpEffects::OPAQUE_CALL
+                }
+            }
+            NativeRcAction::DecStrong { .. } => {
+                if self.meta.drop_is_noop {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::MAY_ABORT)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                } else {
+                    OpEffects::OPAQUE_CALL
+                }
+            }
+        }
+    }
+}
+
 impl OpKind {
     /// Conservative, context-free observable effects of this operation kind.
     #[inline]
@@ -478,6 +594,7 @@ impl OpKind {
                 OpEffects::WRITES_SPILL.union(OpEffects::REQUIRED_WHEN_UNUSED)
             }
             Self::NativeMap(op) => op.effects(),
+            Self::NativeRc(op) => op.effects(),
         }
     }
 }

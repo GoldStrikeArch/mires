@@ -1233,6 +1233,7 @@ fn is_trivial_clone_one_body(func: &Func, interns: &Interns, payload_ty: TypeId)
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -2281,6 +2282,7 @@ fn match_pure_rc_forwarding_wrapper(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -5645,6 +5647,27 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                                     return fail_closed();
                                 }
                             }
+                            OpKind::NativeRc(rc) => {
+                                if matches!(
+                                    rc.action,
+                                    mires_jir_ssa::repr::NativeRcAction::FromRaw { .. }
+                                        | mires_jir_ssa::repr::NativeRcAction::WeakFromRaw { .. }
+                                ) {
+                                    let mut tys = Vec::new();
+                                    rc.for_each_type(|ty| tys.push(ty));
+                                    if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                                        tys.push(res_ty);
+                                    }
+                                    if !collect_dyn_principals_strict(
+                                        types,
+                                        interns,
+                                        tys,
+                                        &mut graph.disqualified_principals,
+                                    ) {
+                                        return fail_closed();
+                                    }
+                                }
+                            }
                             OpKind::Copy(_)
                             | OpKind::Move(_)
                             | OpKind::Aggregate { .. }
@@ -6258,6 +6281,7 @@ fn is_pure_ephemeral_dyn_rc_ptr_eq_fn(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -6565,6 +6589,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => None,
                 };
                 if let Some((c, is_store, is_raw)) = cell_access {
@@ -6652,6 +6677,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -6815,6 +6841,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if !touches_val_or_ref && !touches_cell {
@@ -6979,6 +7006,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => {
                             valid = false;
                             break;
@@ -7077,7 +7105,8 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                         | OpKind::Intrinsic { .. }
                         | OpKind::Host { .. }
                         | OpKind::Assert { .. }
-                        | OpKind::NativeMap(_) => false,
+                        | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_) => false,
                     }
                 });
                 if !window_ok {
@@ -7707,6 +7736,37 @@ pub(super) fn compute_constructed_weaks<F: Borrow<Func>>(
                                     },
                                 );
                             }
+                            OpKind::NativeRc(rc) => {
+                                if let mires_jir_ssa::repr::NativeRcAction::DowncastUnchecked {
+                                    target_rc_ty,
+                                    ..
+                                } = rc.action
+                                {
+                                    if let Some((tpt, _)) =
+                                        crate::analysis::heap::native_rc::global_rc_or_weak_pointee_and_inner(
+                                            types,
+                                            target_rc_ty,
+                                            std_crate_ids,
+                                        )
+                                    {
+                                        equiv_edges.insert((
+                                            types.peeled(rc.meta.pointee_ty),
+                                            types.peeled(tpt),
+                                        ));
+                                    }
+                                }
+                                if rc.is_weak_action()
+                                    || matches!(
+                                        rc.action,
+                                        mires_jir_ssa::repr::NativeRcAction::Downgrade { .. }
+                                            | mires_jir_ssa::repr::NativeRcAction::NewCyclicAlloc
+                                            | mires_jir_ssa::repr::NativeRcAction::NewCyclicInit { .. }
+                                    )
+                                {
+                                    pointees.insert(rc.meta.pointee_ty);
+                                    pointees.insert(types.peeled(rc.meta.pointee_ty));
+                                }
+                            }
                             OpKind::Copy(_)
                             | OpKind::Move(_)
                             | OpKind::Repeat { .. }
@@ -8056,6 +8116,7 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                     | OpKind::SpillRead(_)
                                     | OpKind::SpillWrite { .. }
                                     | OpKind::NativeMap(_)
+                                    | OpKind::NativeRc(_)
                                     | OpKind::VtableEq { .. } => {}
                                 }
                             }
@@ -9052,6 +9113,41 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                         }
                                     },
                                 );
+                            }
+                            OpKind::NativeRc(rc) => {
+                                use mires_jir_ssa::repr::NativeRcAction as A;
+                                if let A::DowncastUnchecked { target_rc_ty, .. } = rc.action {
+                                    if let Some(h) = rc.meta.handle_ty {
+                                        equiv_edges.insert((h, target_rc_ty));
+                                    }
+                                }
+                                if !rc.action.allowed_in_count_free()
+                                    || matches!(rc.action, A::IntoRaw { .. })
+                                {
+                                    if let Some(h) = rc.meta.handle_ty {
+                                        obs_handles.insert(h);
+                                    }
+                                    let peeled_pt = types.peeled(rc.meta.pointee_ty);
+                                    obs_pointees.insert(rc.meta.pointee_ty);
+                                    obs_pointees.insert(peeled_pt);
+                                    if matches!(
+                                        rc.action,
+                                        A::FromRaw { .. }
+                                            | A::WeakFromRaw { .. }
+                                            | A::IncStrong { .. }
+                                            | A::DecStrong { .. }
+                                    ) {
+                                        if matches!(
+                                            types.get(peeled_pt).map(|d| &d.kind),
+                                            Some(TypeKind::Dynamic { .. })
+                                        ) {
+                                            saturated_all = true;
+                                        } else {
+                                            raw_pointees.insert(rc.meta.pointee_ty);
+                                            raw_pointees.insert(peeled_pt);
+                                        }
+                                    }
+                                }
                             }
                             OpKind::Copy(_)
                             | OpKind::Move(_)

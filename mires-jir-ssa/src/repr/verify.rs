@@ -6,14 +6,15 @@ use std::ops::{Deref, DerefMut};
 
 use mires_object::jir::semantic::{BinaryOp, TypeId};
 use mires_object::jir::types::{
-    AdtKind, FieldIdx, SigAbi, SigTable, TransparentField, TypeDescriptor, TypeKind, TypeTable,
-    VariantIdx,
+    AdtKind, FieldIdx, IntWidth, SigAbi, SigTable, TransparentField, TypeDescriptor, TypeKind,
+    TypeTable, VariantIdx,
 };
 use mires_object::jir::verify::{VerifyError, VerifyErrorKind};
 
 use super::{
-    Carrier, CarrierPolicy, CellDef, CellId, Func, NativeMapAction, Op, OpKind, Proj, RBlock,
-    RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
+    Carrier, CarrierPolicy, CellDef, CellId, Func, NativeMapAction, NativeRcAction, NativeRcOp,
+    NativeRcPointeeShape, NativeRcTier, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root,
+    ValueDef, ValueId,
 };
 
 const TY_CACHE_LEN: usize = 64;
@@ -1255,6 +1256,15 @@ impl<'a> Verifier<'a> {
                         op_name(&op.kind)
                     )));
                 }
+                if !self.carriers.allows(Carrier::NativeRc)
+                    && matches!(op.kind, OpKind::NativeRc(_))
+                {
+                    return Err(Self::err(format!(
+                        "op {position} of b{} ({}) requires Carrier::NativeRc, which no committed plan allows here",
+                        block_id.0,
+                        op_name(&op.kind)
+                    )));
+                }
                 check_produces(block_id, position, op)?;
                 if let Some(result) = op.result {
                     define(result, DefSite::op(block_id, position), &mut defs)?;
@@ -1777,8 +1787,202 @@ impl<'a> Verifier<'a> {
                     _ => {}
                 }
             }
+            OpKind::NativeRc(rc) => {
+                self.check_native_rc(block, position, rc, result)?;
+            }
             OpKind::Const(_) | OpKind::Host { .. } | OpKind::Assert { .. } => {}
         }
+        Ok(())
+    }
+
+    fn check_native_rc(
+        &mut self,
+        block: RBlockId,
+        position: usize,
+        rc: &NativeRcOp,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        let name = rc.op_name();
+        if !self.carriers.allows(Carrier::NativeRc) {
+            return Err(Self::err(format!(
+                "op {position} of b{} ({name}) requires Carrier::NativeRc, which no committed plan allows here",
+                block.0
+            )));
+        }
+
+        let mut missing_ty = None;
+        rc.for_each_type(|ty| {
+            if missing_ty.is_none() {
+                if let Err(err) = self.ty(ty, name) {
+                    missing_ty = Some(err);
+                }
+            }
+        });
+        if let Some(err) = missing_ty {
+            return Err(err);
+        }
+
+        match rc.action {
+            NativeRcAction::IncStrong { ptr } | NativeRcAction::DecStrong { ptr } => {
+                let ptr_ty = self.func.values[ptr].ty;
+                let ptr_peeled = self.peeled(ptr_ty);
+                if !matches!(
+                    self.get_type(ptr_peeled).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { .. })
+                ) {
+                    return Err(Self::err(format!(
+                        "{name}: pointer operand v{} has non-raw-pointer type {:032x}",
+                        ptr.0, ptr_ty.0
+                    )));
+                }
+            }
+            _ => {
+                if rc.meta.handle_ty.is_none() {
+                    return Err(Self::err(format!(
+                        "{name} requires meta.handle_ty to be Some"
+                    )));
+                }
+            }
+        }
+
+        match rc.meta.tier {
+            NativeRcTier::CountFree => {
+                if !rc.action.allowed_in_count_free() {
+                    return Err(Self::err(format!(
+                        "{name} is forbidden under NativeRcTier::CountFree"
+                    )));
+                }
+                if !rc.meta.drop_is_noop {
+                    return Err(Self::err(format!(
+                        "{name}: NativeRcTier::CountFree requires meta.drop_is_noop == true"
+                    )));
+                }
+                if rc.meta.ephemeral_weak {
+                    return Err(Self::err(format!(
+                        "{name}: NativeRcTier::CountFree requires meta.ephemeral_weak == false"
+                    )));
+                }
+            }
+            NativeRcTier::Intrusive { .. } => {
+                if !matches!(rc.meta.pointee, NativeRcPointeeShape::Sized) {
+                    return Err(Self::err(format!(
+                        "{name}: NativeRcTier::Intrusive requires NativeRcPointeeShape::Sized, got {:?}",
+                        rc.meta.pointee
+                    )));
+                }
+                if matches!(
+                    rc.action,
+                    NativeRcAction::GetMutUnchecked { .. }
+                        | NativeRcAction::DetachWeak { .. }
+                        | NativeRcAction::DowncastUnchecked { .. }
+                ) {
+                    return Err(Self::err(format!(
+                        "{name} is forbidden under NativeRcTier::Intrusive"
+                    )));
+                }
+            }
+            NativeRcTier::Counted { .. } => {}
+        }
+
+        match rc.action {
+            NativeRcAction::New { .. }
+            | NativeRcAction::TryTake { .. }
+            | NativeRcAction::NewCyclicAlloc
+            | NativeRcAction::NewCyclicInit { .. } => {
+                if !matches!(rc.meta.pointee, NativeRcPointeeShape::Sized) {
+                    return Err(Self::err(format!(
+                        "{name} requires NativeRcPointeeShape::Sized, got {:?}",
+                        rc.meta.pointee
+                    )));
+                }
+            }
+            NativeRcAction::FromVec { .. } | NativeRcAction::FromSliceCopy { .. } => {
+                if !matches!(rc.meta.pointee, NativeRcPointeeShape::Slice { .. }) {
+                    return Err(Self::err(format!(
+                        "{name} requires NativeRcPointeeShape::Slice, got {:?}",
+                        rc.meta.pointee
+                    )));
+                }
+            }
+            NativeRcAction::FromStr { .. } | NativeRcAction::FromString { .. } => {
+                if !matches!(rc.meta.pointee, NativeRcPointeeShape::Str) {
+                    return Err(Self::err(format!(
+                        "{name} requires NativeRcPointeeShape::Str, got {:?}",
+                        rc.meta.pointee
+                    )));
+                }
+            }
+            NativeRcAction::DowncastUnchecked { .. } => {
+                if !matches!(rc.meta.pointee, NativeRcPointeeShape::Dyn) {
+                    return Err(Self::err(format!(
+                        "{name} requires NativeRcPointeeShape::Dyn, got {:?}",
+                        rc.meta.pointee
+                    )));
+                }
+            }
+            NativeRcAction::WeakNew => {
+                if matches!(rc.meta.pointee, NativeRcPointeeShape::Dyn) {
+                    return Err(Self::err(format!(
+                        "{name} forbids NativeRcPointeeShape::Dyn"
+                    )));
+                }
+            }
+            _ => {}
+        }
+
+        if rc.meta.ephemeral_weak
+            && !matches!(
+                rc.action,
+                NativeRcAction::Downgrade { .. } | NativeRcAction::WeakDrop { .. }
+            )
+        {
+            return Err(Self::err(format!(
+                "{name}: meta.ephemeral_weak is only allowed on Downgrade and WeakDrop"
+            )));
+        }
+
+        match rc.action {
+            NativeRcAction::IsUnique { .. }
+            | NativeRcAction::PtrEq { .. }
+            | NativeRcAction::WeakPtrEq { .. } => {
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    ) {
+                        return Err(Self::err(format!(
+                            "{name}: result v{} has non-bool type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
+            NativeRcAction::StrongCount { .. }
+            | NativeRcAction::WeakCount { .. }
+            | NativeRcAction::WeakStrongCount { .. }
+            | NativeRcAction::WeakWeakCount { .. } => {
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Integer {
+                            signed: false,
+                            width: IntWidth::W32,
+                        })
+                    ) {
+                        return Err(Self::err(format!(
+                            "{name}: result v{} has non-usize (unsigned W32) type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+
         Ok(())
     }
 
@@ -2452,5 +2656,6 @@ fn op_name(kind: &OpKind) -> &'static str {
         OpKind::SpillWrite { .. } => "SpillWrite",
         OpKind::NativeMap(_) => "NativeMap",
         OpKind::VtableEq { .. } => "VtableEq",
+        OpKind::NativeRc(op) => op.op_name(),
     }
 }

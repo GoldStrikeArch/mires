@@ -111,7 +111,8 @@ pub(super) fn elide_redundant_copies_with(
                             active_field: None, ..
                         }
                         | OpKind::Call { .. }
-                        | OpKind::NativeMap(_) => {
+                        | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_) => {
                             flags[res] |= FLAG_MAY_FRESH;
                         }
                         _ => {}

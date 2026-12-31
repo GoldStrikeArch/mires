@@ -6099,7 +6099,11 @@ pub(crate) fn hash_roots(hasher: &mut Hasher128, roots: &[String]) {
 pub(crate) fn hash_carrier_policy(hasher: &mut Hasher128, policy: CarrierPolicy) {
     let bit = |c: Carrier| {
         match c {
-            Carrier::Baseline | Carrier::FmtKernel | Carrier::NativeBox | Carrier::NativeMap => {}
+            Carrier::Baseline
+            | Carrier::FmtKernel
+            | Carrier::NativeBox
+            | Carrier::NativeMap
+            | Carrier::NativeRc => {}
         }
         u8::from(policy.allows(c))
     };
@@ -6108,6 +6112,7 @@ pub(crate) fn hash_carrier_policy(hasher: &mut Hasher128, policy: CarrierPolicy)
         bit(Carrier::FmtKernel),
         bit(Carrier::NativeBox),
         bit(Carrier::NativeMap),
+        bit(Carrier::NativeRc),
     ]);
 }
 
@@ -9088,6 +9093,7 @@ fn is_safe_ptr_offset_op(func: &Func, interns: &Interns, op: &Op) -> bool {
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_)
         | OpKind::VtableEq { .. } => return false,
     };
     let types = &interns.types;
@@ -9325,6 +9331,7 @@ fn op_has_react_memo_marker(func: &Func, op: &Op, interns: &Interns) -> bool {
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_)
         | OpKind::VtableEq { .. } => false,
     }
 }
@@ -9672,7 +9679,8 @@ fn hash_op_raw_ids(raw: &mut Hasher128, op: &Op) {
         | OpKind::Cast { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
-        | OpKind::NativeMap(_) => {}
+        | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_) => {}
     }
 }
 
@@ -10259,6 +10267,13 @@ fn hash_op(
             hasher.write(&fat.0.to_le_bytes());
             hash_str_id(hasher, *vtable, interns, include_raw);
         }
+        OpKind::NativeRc(op) => {
+            hasher.write(&[29]);
+            hash_std(hasher, op.as_ref());
+            if let Some(ctx) = dual {
+                op.for_each_type(|ty| ctx.root_tys.push(ty));
+            }
+        }
     }
 }
 
@@ -10812,6 +10827,7 @@ impl BackwardDepGraph {
                             | OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
+                            | OpKind::NativeRc(_)
                             | OpKind::VtableEq { .. } => {
                                 op.kind.for_each_use(|u| sdeps.push(u));
                             }
@@ -10902,6 +10918,11 @@ impl BackwardDepGraph {
                         OpKind::Const(_) => {
                             if let Some(slot) = val_is_const.get_mut(ri) {
                                 *slot = true;
+                            }
+                        }
+                        OpKind::NativeRc(rc) => {
+                            if let Some(parents) = val_ptr_parents.get_mut(ri) {
+                                rc.for_each_use(|u| parents.push(u));
                             }
                         }
                         OpKind::SetField { .. }
@@ -11001,6 +11022,7 @@ impl BackwardDepGraph {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -11116,6 +11138,13 @@ impl BackwardDepGraph {
                         }
                         OpKind::NativeMap(m) => {
                             m.action.for_each_use(|u| {
+                                cell_escape_seeds.push(u);
+                                alloc_escape_seeds.push(u);
+                                ptr_escape_seeds.push(u);
+                            });
+                        }
+                        OpKind::NativeRc(rc) => {
+                            rc.for_each_use(|u| {
                                 cell_escape_seeds.push(u);
                                 alloc_escape_seeds.push(u);
                                 ptr_escape_seeds.push(u);
@@ -11872,6 +11901,28 @@ fn compute_static_ptr_taint(func: &Func, interns: &Interns) -> Vec<bool> {
                             }
                         }
                     }
+                    OpKind::NativeRc(rc) => {
+                        if let Some(res) = op.result {
+                            let res_is_prim = func
+                                .values
+                                .get(res)
+                                .is_some_and(|vd| is_pure_prim_scalar_ty(interns, vd.ty));
+                            let mut any_tainted = false;
+                            rc.for_each_use(|u| {
+                                if is_tainted(&val_taint, u) {
+                                    any_tainted = true;
+                                }
+                            });
+                            if !res_is_prim && any_tainted {
+                                if let Some(slot) = val_taint.get_mut(res.0 as usize) {
+                                    if !*slot {
+                                        *slot = true;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     OpKind::Const(_)
                     | OpKind::Discriminant(_)
                     | OpKind::SetDiscriminant { .. }
@@ -11950,6 +12001,7 @@ fn is_pure_const_0arg_candidate(func: &Func, interns: &Interns) -> bool {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         })
     })
@@ -12329,6 +12381,12 @@ fn compute_non_react_equiv_hash_inner(
                 }
                 OpKind::NativeMap(m) => {
                     m.action.for_each_use(|u| {
+                        marks.mark_scalar_and_ptr(u);
+                        marks.mark_str(u);
+                    });
+                }
+                OpKind::NativeRc(rc) => {
+                    rc.for_each_use(|u| {
                         marks.mark_scalar_and_ptr(u);
                         marks.mark_str(u);
                     });
@@ -12716,6 +12774,9 @@ pub(crate) fn compute_react_equiv_hash(
                 OpKind::NativeMap(m) => {
                     m.action.for_each_use(&mut mark_str);
                 }
+                OpKind::NativeRc(rc) => {
+                    rc.for_each_use(&mut mark_str);
+                }
                 OpKind::Assert { cond, .. } => mark_str(*cond),
                 OpKind::Const(_)
                 | OpKind::Copy(_)
@@ -12801,6 +12862,7 @@ pub(crate) fn compute_react_equiv_hash(
                     | OpKind::Intrinsic { .. }
                     | OpKind::Host { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::Drop { .. }
                     | OpKind::Assert { .. }
                     | OpKind::SpillRead(_)
@@ -13503,9 +13565,10 @@ mod tests {
         let base = hash_one(CarrierPolicy::BASELINE);
         let with_box = hash_one(CarrierPolicy::BASELINE.with(Carrier::NativeBox));
         let with_map = hash_one(CarrierPolicy::BASELINE.with(Carrier::NativeMap));
+        let with_rc = hash_one(CarrierPolicy::BASELINE.with(Carrier::NativeRc));
         let with_fmt = hash_one(CarrierPolicy::BASELINE.with(Carrier::FmtKernel));
-        let unique = BTreeSet::from([base, with_box, with_map, with_fmt]);
-        assert_eq!(unique.len(), 4);
+        let unique = BTreeSet::from([base, with_box, with_map, with_rc, with_fmt]);
+        assert_eq!(unique.len(), 5);
     }
 
     fn mk_item_with_semantic(

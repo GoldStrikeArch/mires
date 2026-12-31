@@ -962,6 +962,11 @@ pub(crate) fn func_referenced_types(func: &Func) -> BTreeSet<TypeId> {
                 OpKind::Intrinsic { types, .. } => {
                     out.extend(types.iter().copied());
                 }
+                OpKind::NativeRc(rc) => {
+                    rc.for_each_type(|ty| {
+                        out.insert(ty);
+                    });
+                }
                 _ => {}
             }
         }

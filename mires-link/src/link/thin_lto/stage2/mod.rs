@@ -2843,6 +2843,11 @@ fn hash_op<T: TypeCollector>(
             hasher.write(&fat.0.to_le_bytes());
             hash_resolved_str_mode(hasher, *vtable, mode);
         }
+        OpKind::NativeRc(op) => {
+            hasher.write(&[29]);
+            hash_std(hasher, op.as_ref());
+            op.for_each_type(|ty| tys.record(ty));
+        }
     }
 }
 

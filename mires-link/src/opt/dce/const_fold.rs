@@ -6781,6 +6781,7 @@ fn op_is_absent_map_barrier(op: &Op, ctx: &AbsentMapBarrierCtx<'_>) -> bool {
                 | NativeMapAction::SlotReadRef { mutable: false, .. }
                 | NativeMapAction::Tier1Field { .. }
         ),
+        OpKind::NativeRc(rc) => rc.effects().may_mutate_memory(),
         OpKind::CellAlloc(_) => false,
         OpKind::CellStore { cell, .. } => {
             if matches!(recv_id, MapRecvIdentity::CellDeref(c) if c == *cell) {

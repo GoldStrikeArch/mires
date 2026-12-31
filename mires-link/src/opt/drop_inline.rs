@@ -2012,6 +2012,9 @@ fn collect_op_direct_types(kind: &OpKind, push: &mut impl FnMut(TypeId)) {
                 push(v);
             }
         }
+        OpKind::NativeRc(op) => {
+            op.for_each_type(push);
+        }
         _ => {}
     }
 }
@@ -2383,6 +2386,9 @@ impl<'s, 't> DropRemap<'s, 't> {
                                     if let Some(v) = op.meta.val_ty() {
                                         self.need_type(v);
                                     }
+                                }
+                                OpKind::NativeRc(op) => {
+                                    op.for_each_type(|ty| self.need_type(ty));
                                 }
                                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => return None,
                                 OpKind::Copy(_)
@@ -3651,6 +3657,9 @@ fn op_is_safe_intervening_for_clone(
             glue: DropGlue::None,
             ..
         } => true,
+        OpKind::NativeRc(rc) => {
+            matches!(rc.action, mires_jir_ssa::repr::NativeRcAction::Deref { .. })
+        }
         OpKind::Call { args, .. } => match effective_call_std_op(op, ctx.interns, ctx.table) {
             Some(
                 StandardOperation::RcDeref

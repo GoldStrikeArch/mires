@@ -3462,6 +3462,12 @@ fn collect_sink_facts(func: &Func, table: &TypeTable) -> SinkFacts {
                     has_alloc_candidate = true;
                     op.kind.for_each_use(|v| mark(&mut escaped_for_view, v));
                 }
+                OpKind::NativeRc(rc)
+                    if matches!(rc.action, mires_jir_ssa::repr::NativeRcAction::New { .. }) =>
+                {
+                    has_alloc_candidate = true;
+                    op.kind.for_each_use(|v| mark(&mut escaped_for_view, v));
+                }
                 OpKind::SetField { base, v, .. } => {
                     mark(&mut mutated_or_stored, *base);
                     mark(&mut mutated_or_stored, *v);
@@ -3557,6 +3563,25 @@ fn collect_sink_facts(func: &Func, table: &TypeTable) -> SinkFacts {
                                         && !mutated_or_stored.contains(arg)));
                             if arg_ok {
                                 local_pure_alloc.insert(res);
+                            }
+                        }
+                    }
+                    OpKind::NativeRc(rc)
+                        if matches!(rc.action, mires_jir_ssa::repr::NativeRcAction::New { .. }) =>
+                    {
+                        if let mires_jir_ssa::repr::NativeRcAction::New { val: arg } = rc.action {
+                            if let Some(arg_def) = func.values.get(arg) {
+                                let arg_ok = arg_def.carrier == Carrier::Baseline
+                                    && (table.is_zst(arg_def.ty)
+                                        || (!table.needs_clone(arg_def.ty)
+                                            && !table
+                                                .get(arg_def.ty)
+                                                .is_some_and(|d| d.layout.needs_drop())
+                                            && !moved.contains(arg)
+                                            && !mutated_or_stored.contains(arg)));
+                                if arg_ok {
+                                    local_pure_alloc.insert(res);
+                                }
                             }
                         }
                     }
@@ -5039,27 +5064,28 @@ fn is_readonly_rc_or_native_rc_deref(
     ptr_val: ValueId,
     ptr_pointee: TypeId,
 ) -> bool {
-    let OpKind::Call {
-        semantic:
-            CallSemantic::Standard(
-                std_op @ (StandardOperation::RcDeref | StandardOperation::NativeRcDeref),
-            ),
-        args,
-        ..
-    } = &op.kind
-    else {
-        return false;
+    let is_legacy_rc_deref = match &op.kind {
+        OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    std_op @ (StandardOperation::RcDeref | StandardOperation::NativeRcDeref),
+                ),
+            args,
+            ..
+        } if args.as_slice() == [ptr_val] => *std_op == StandardOperation::RcDeref,
+        OpKind::NativeRc(rc) => match rc.action {
+            mires_jir_ssa::repr::NativeRcAction::Deref { recv } if recv == ptr_val => false,
+            _ => return false,
+        },
+        _ => return false,
     };
-    if args.as_slice() != [ptr_val] {
-        return false;
-    }
     let Some(pt_desc) = peeled_desc(table, ptr_pointee) else {
         return false;
     };
     // Legacy `RcDeref` only lowers zero-overhead when the `Rc`/`Arc` pointee is direct (`rcfree`).
     // Indirect non-rcfree `Rc` must fail closed here; Tier-2 `NativeRcDeref` handles indirect
     // `{ $rc, $wc, $v }` cells natively.
-    if *std_op == StandardOperation::RcDeref && pt_desc.js.is_indirect {
+    if is_legacy_rc_deref && pt_desc.js.is_indirect {
         return false;
     }
     if !pt_desc.layout.is_sized()
@@ -9798,6 +9824,19 @@ fn rematerialize_non_escaping_slot_offsets(
                             ..
                         } if args.as_slice() == [old_ptr] => {
                             args[0] = cur_ptr;
+                        }
+                        OpKind::NativeRc(rc)
+                            if matches!(
+                                rc.action,
+                                mires_jir_ssa::repr::NativeRcAction::Deref { recv }
+                                    if recv == old_ptr
+                            ) =>
+                        {
+                            if let mires_jir_ssa::repr::NativeRcAction::Deref { recv } =
+                                &mut rc.action
+                            {
+                                *recv = cur_ptr;
+                            }
                         }
                         OpKind::StoreThrough { ptr, .. } if *ptr == old_ptr => {
                             *ptr = cur_ptr;

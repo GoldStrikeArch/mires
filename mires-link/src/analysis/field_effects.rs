@@ -20,7 +20,8 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    CellId, Func, NativeMapAction, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    CellId, Func, NativeMapAction, NativeRcAction, NativeRcOp, NativeRcPointeeShape, Op, OpKind,
+    Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
@@ -476,6 +477,15 @@ impl FieldEffects {
                 ..
             } => self.intrinsic_effect_summary(func, table, interns, *name, args, fallback),
             OpKind::Host { .. } => FnEffectSummary::default(),
+            OpKind::NativeRc(rc) => {
+                if rc.effects().calls_unknown() || rc.effects().host_visible() {
+                    return FnEffectSummary::default();
+                }
+                if let NativeRcAction::FromVec { vec } = rc.action {
+                    collect_by_value_vec_tys(table, func.values[vec].ty, &mut summary.vec_resize);
+                }
+                summary
+            }
             OpKind::NativeMap(_)
             | OpKind::Const(_)
             | OpKind::Copy(_)
@@ -1855,6 +1865,13 @@ fn scan_op_for_fn_effects(
         }
         OpKind::Host { .. } => {
             *summary = FnEffectSummary::default();
+        }
+        OpKind::NativeRc(rc) => {
+            if rc.effects().calls_unknown() || rc.effects().host_visible() {
+                *summary = FnEffectSummary::default();
+            } else if let NativeRcAction::FromVec { vec } = rc.action {
+                collect_by_value_vec_tys(table, func.values[vec].ty, &mut summary.vec_resize);
+            }
         }
         OpKind::NativeMap(_)
         | OpKind::Const(_)
@@ -4343,7 +4360,99 @@ fn scan_op_for_immut_fields(
             }
             _ => {}
         },
+        OpKind::NativeRc(rc) => {
+            if !scan_native_rc_for_immut_fields(
+                func,
+                types,
+                rc,
+                type_overwritten_via_ref,
+                type_mutated_internally,
+            ) {
+                return false;
+            }
+        }
         _ => {}
+    }
+    true
+}
+
+fn scan_native_rc_for_immut_fields(
+    func: &Func,
+    types: &TypeTable,
+    rc: &NativeRcOp,
+    type_overwritten_via_ref: &mut BTreeSet<TypeId>,
+    type_mutated_internally: &mut BTreeSet<TypeId>,
+) -> bool {
+    if rc.effects().calls_unknown() || rc.effects().host_visible() {
+        return false;
+    }
+    let mark_pointee_overwritten = |set: &mut BTreeSet<TypeId>| {
+        set.insert(types.peeled(rc.meta.pointee_ty));
+        if let NativeRcPointeeShape::Slice { elem_ty } = rc.meta.pointee {
+            set.insert(types.peeled(elem_ty));
+        }
+    };
+    let mark_handle_mutated = |set: &mut BTreeSet<TypeId>| {
+        if let Some(hty) = rc.meta.handle_ty {
+            set.insert(types.peeled(hty));
+        }
+    };
+    match &rc.action {
+        NativeRcAction::GetMutUnchecked { .. }
+        | NativeRcAction::TryTake { .. }
+        | NativeRcAction::AsPtr { .. }
+        | NativeRcAction::IntoRaw { .. }
+        | NativeRcAction::WeakAsPtr { .. }
+        | NativeRcAction::WeakIntoRaw { .. } => {
+            mark_pointee_overwritten(type_overwritten_via_ref);
+            mark_handle_mutated(type_mutated_internally);
+        }
+        NativeRcAction::DetachWeak { .. } => {
+            mark_pointee_overwritten(type_overwritten_via_ref);
+            mark_handle_mutated(type_mutated_internally);
+            if let Some(hty) = rc.meta.handle_ty {
+                type_overwritten_via_ref.insert(types.peeled(hty));
+            }
+        }
+        NativeRcAction::NewCyclicInit { val, .. } => {
+            mark_pointee_overwritten(type_overwritten_via_ref);
+            type_overwritten_via_ref.insert(types.peeled(func.values[*val].ty));
+            mark_handle_mutated(type_mutated_internally);
+        }
+        NativeRcAction::FromVec { vec } => {
+            type_mutated_internally.insert(types.peeled(func.values[*vec].ty));
+        }
+        NativeRcAction::FromString { s } => {
+            type_mutated_internally.insert(types.peeled(func.values[*s].ty));
+        }
+        NativeRcAction::Clone { .. }
+        | NativeRcAction::Drop { .. }
+        | NativeRcAction::Downgrade { .. }
+        | NativeRcAction::WeakClone { .. }
+        | NativeRcAction::WeakDrop { .. }
+        | NativeRcAction::WeakUpgrade { .. }
+        | NativeRcAction::IncStrong { .. }
+        | NativeRcAction::DecStrong { .. } => {
+            if !rc.effects().is_pure() {
+                mark_handle_mutated(type_mutated_internally);
+            }
+        }
+        NativeRcAction::New { .. }
+        | NativeRcAction::FromSliceCopy { .. }
+        | NativeRcAction::FromStr { .. }
+        | NativeRcAction::NewCyclicAlloc
+        | NativeRcAction::WeakNew
+        | NativeRcAction::DowncastUnchecked { .. }
+        | NativeRcAction::Deref { .. }
+        | NativeRcAction::StrongCount { .. }
+        | NativeRcAction::WeakCount { .. }
+        | NativeRcAction::IsUnique { .. }
+        | NativeRcAction::PtrEq { .. }
+        | NativeRcAction::WeakStrongCount { .. }
+        | NativeRcAction::WeakWeakCount { .. }
+        | NativeRcAction::WeakPtrEq { .. }
+        | NativeRcAction::FromRaw { .. }
+        | NativeRcAction::WeakFromRaw { .. } => {}
     }
     true
 }

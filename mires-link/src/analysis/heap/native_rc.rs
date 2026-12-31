@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 
-use mires_jir_ssa::repr::{CellId, Func, OpKind, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Func, NativeRcAction, NativeRcOp, OpKind, RCallee, Root, ValueId,
+};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, HostPayload, Signature,
@@ -2528,11 +2530,14 @@ pub(crate) fn find_ephemeral_ptr_eq_weak_ops(
     for (bi, block) in func.blocks.iter().enumerate() {
         if block.plain_ops.iter().any(|op| {
             matches!(
-                op.kind,
+                &op.kind,
                 OpKind::Call {
                     semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
                     ..
                 }
+            ) || matches!(
+                &op.kind,
+                OpKind::NativeRc(rc) if matches!(rc.action, NativeRcAction::WeakPtrEq { .. })
             )
         }) {
             blocks_with_ptr_eq.push(bi);
@@ -2668,15 +2673,16 @@ pub(crate) fn find_ephemeral_ptr_eq_weak_ops(
         let mut cands: Vec<EphemeralCand> = Vec::new();
 
         for (start_idx, op) in ops.iter().enumerate() {
-            let OpKind::Call {
-                semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
-                args,
-                ..
-            } = &op.kind
-            else {
-                continue;
+            let is_downgrade = match &op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeRcDowngrade),
+                    args,
+                    ..
+                } => args.len() == 1,
+                OpKind::NativeRc(rc) => matches!(rc.action, NativeRcAction::Downgrade { .. }),
+                _ => false,
             };
-            let (Some(w), true) = (op.result, args.len() == 1) else {
+            let (Some(w), true) = (op.result, is_downgrade) else {
                 continue;
             };
             if !func.ty(w).is_some_and(|t| is_global_weak_ty(table, t))
@@ -2824,6 +2830,17 @@ pub(crate) fn find_ephemeral_ptr_eq_weak_ops(
                         {
                             saw_ptr_eq = true;
                         }
+                        OpKind::NativeRc(rc)
+                            if matches!(
+                                rc.action,
+                                NativeRcAction::WeakPtrEq { lhs, rhs }
+                                    if !weak_vals.contains(&lhs)
+                                        && !weak_vals.contains(&rhs)
+                                        && (weak_refs.contains(&lhs) || weak_refs.contains(&rhs))
+                            ) =>
+                        {
+                            saw_ptr_eq = true;
+                        }
                         OpKind::Call {
                             semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
                             args: call_args,
@@ -2832,6 +2849,18 @@ pub(crate) fn find_ephemeral_ptr_eq_weak_ops(
                             saw_drop = true;
                             drop_args.push(call_args[0]);
                             drop_op_indices.push(idx);
+                        }
+                        OpKind::NativeRc(rc)
+                            if matches!(
+                                rc.action,
+                                NativeRcAction::WeakDrop { recv } if weak_refs.contains(&recv)
+                            ) =>
+                        {
+                            if let NativeRcAction::WeakDrop { recv } = rc.action {
+                                saw_drop = true;
+                                drop_args.push(recv);
+                                drop_op_indices.push(idx);
+                            }
                         }
                         OpKind::Drop {
                             root: Root::Value(rv),
@@ -2935,11 +2964,24 @@ pub(crate) fn find_ephemeral_ptr_eq_weak_ops(
                             ),
                         ..
                     } => true,
+                    OpKind::NativeRc(rc)
+                        if matches!(
+                            rc.action,
+                            NativeRcAction::Downgrade { .. } | NativeRcAction::WeakPtrEq { .. }
+                        ) =>
+                    {
+                        true
+                    }
                     OpKind::Call {
                         semantic: CallSemantic::Standard(StandardOperation::NativeWeakDrop),
                         ..
                     }
                     | OpKind::Drop { .. } => allowed_drop_ops.contains(&k),
+                    OpKind::NativeRc(rc)
+                        if matches!(rc.action, NativeRcAction::WeakDrop { .. }) =>
+                    {
+                        allowed_drop_ops.contains(&k)
+                    }
                     _ => false,
                 });
                 if !window_ok {
@@ -2971,23 +3013,192 @@ pub(crate) fn find_ephemeral_ptr_eq_weak_ops(
         // Only mark `NativeWeakPtrEq(a, b)` as count-unobserved when BOTH operands come from
         // accepted ephemeral downgrades in this block.
         for (idx, op) in ops.iter().enumerate() {
-            if let OpKind::Call {
-                semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
-                args,
-                ..
-            } = &op.kind
-            {
-                if args.len() == 2
+            match &op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeWeakPtrEq),
+                    args,
+                    ..
+                } if args.len() == 2
                     && accepted_weak_refs.contains(&args[0])
-                    && accepted_weak_refs.contains(&args[1])
+                    && accepted_weak_refs.contains(&args[1]) =>
                 {
                     out.elided_ops.insert((bi_usize, idx));
                 }
+                OpKind::NativeRc(rc)
+                    if matches!(
+                        rc.action,
+                        NativeRcAction::WeakPtrEq { lhs, rhs }
+                            if accepted_weak_refs.contains(&lhs)
+                                && accepted_weak_refs.contains(&rhs)
+                    ) =>
+                {
+                    out.elided_ops.insert((bi_usize, idx));
+                }
+                _ => {}
             }
         }
     }
 
     out
+}
+
+fn native_rc_action_to_std_op(action: &NativeRcAction) -> StandardOperation {
+    match action {
+        NativeRcAction::New { .. } => StandardOperation::NativeRcNew,
+        NativeRcAction::FromVec { .. } => StandardOperation::NativeRcFromVec,
+        NativeRcAction::FromSliceCopy { .. } => StandardOperation::NativeRcFromSliceCopy,
+        NativeRcAction::FromStr { .. } => StandardOperation::NativeRcFromStr,
+        NativeRcAction::FromString { .. } => StandardOperation::NativeRcFromString,
+        NativeRcAction::NewCyclicAlloc => StandardOperation::NativeRcNewCyclicAlloc,
+        NativeRcAction::NewCyclicInit { .. } => StandardOperation::NativeRcNewCyclicInit,
+        NativeRcAction::WeakNew => StandardOperation::NativeWeakNew,
+        NativeRcAction::Clone { .. } => StandardOperation::NativeRcClone,
+        NativeRcAction::Drop { .. } => StandardOperation::NativeRcDrop,
+        NativeRcAction::Downgrade { .. } => StandardOperation::NativeRcDowngrade,
+        NativeRcAction::DetachWeak { .. } => StandardOperation::NativeRcDetachWeak,
+        NativeRcAction::TryTake { .. } => StandardOperation::NativeRcTryTake,
+        NativeRcAction::DowncastUnchecked { .. } => StandardOperation::NativeRcDowncastUnchecked,
+        NativeRcAction::WeakClone { .. } => StandardOperation::NativeWeakClone,
+        NativeRcAction::WeakDrop { .. } => StandardOperation::NativeWeakDrop,
+        NativeRcAction::WeakUpgrade { .. } => StandardOperation::NativeWeakUpgrade,
+        NativeRcAction::Deref { .. } => StandardOperation::NativeRcDeref,
+        NativeRcAction::GetMutUnchecked { .. } => StandardOperation::NativeRcGetMutUnchecked,
+        NativeRcAction::StrongCount { .. } => StandardOperation::NativeRcStrongCount,
+        NativeRcAction::WeakCount { .. } => StandardOperation::NativeRcWeakCount,
+        NativeRcAction::IsUnique { .. } => StandardOperation::NativeRcIsUnique,
+        NativeRcAction::PtrEq {
+            check_meta: false, ..
+        } => StandardOperation::RcPtrEq,
+        NativeRcAction::PtrEq {
+            check_meta: true, ..
+        } => StandardOperation::RcSameAlloc,
+        NativeRcAction::WeakStrongCount { .. } => StandardOperation::NativeWeakStrongCount,
+        NativeRcAction::WeakWeakCount { .. } => StandardOperation::NativeWeakWeakCount,
+        NativeRcAction::WeakPtrEq { .. } => StandardOperation::NativeWeakPtrEq,
+        NativeRcAction::AsPtr { .. } => StandardOperation::NativeRcAsPtr,
+        NativeRcAction::IntoRaw { .. } => StandardOperation::NativeRcIntoRaw,
+        NativeRcAction::FromRaw { .. } => StandardOperation::NativeRcFromRaw,
+        NativeRcAction::IncStrong { .. } => StandardOperation::NativeRcIncStrong,
+        NativeRcAction::DecStrong { .. } => StandardOperation::NativeRcDecStrong,
+        NativeRcAction::WeakAsPtr { .. } => StandardOperation::NativeWeakAsPtr,
+        NativeRcAction::WeakIntoRaw { .. } => StandardOperation::NativeWeakIntoRaw,
+        NativeRcAction::WeakFromRaw { .. } => StandardOperation::NativeWeakFromRaw,
+    }
+}
+
+fn scan_call_or_native_rc_for_audit(
+    ctx: DisqCtx<'_>,
+    func: &Func,
+    link_table: &BTreeMap<JsName, LinkItem>,
+    container_modes: Option<(bool, bool, &BTreeSet<TypeId>)>,
+    op: &mires_jir_ssa::repr::Op,
+    skip_count: bool,
+    acc: &mut NativeRcAuditAcc,
+) {
+    match &op.kind {
+        OpKind::Call { .. } => {
+            scan_call_for_native_rc(ctx, func, link_table, container_modes, op, skip_count, acc);
+        }
+        OpKind::NativeRc(rc) => {
+            scan_native_rc_op_for_audit(ctx, func, container_modes, op, rc, skip_count, acc);
+        }
+        _ => {}
+    }
+}
+
+fn scan_native_rc_op_for_audit(
+    ctx: DisqCtx<'_>,
+    func: &Func,
+    container_modes: Option<(bool, bool, &BTreeSet<TypeId>)>,
+    op: &mires_jir_ssa::repr::Op,
+    rc: &NativeRcOp,
+    skip_count_observed: bool,
+    acc: &mut NativeRcAuditAcc,
+) {
+    let DisqCtx {
+        table,
+        item_name,
+        interns,
+        ..
+    } = ctx;
+    let std_op = native_rc_action_to_std_op(&rc.action);
+    let target = Some(match rc.meta.handle_ty {
+        Some(handle_ty) => NativeRcHookTarget::Handle(handle_ty),
+        None => NativeRcHookTarget::Pointee(rc.meta.pointee_ty),
+    });
+    if !skip_count_observed
+        && !rc.meta.ephemeral_weak
+        && (std_op_needs_rc_raw_map(std_op) || std_op_observes_rc_count(std_op))
+    {
+        acc.record_rc_op_target(Some(table), std_op, target);
+    }
+    if std_op_disqualifies_intrusive_rc(std_op) || std_op_produces_rc_raw_ptr(std_op) {
+        acc.record_intrusive_rc_op_target(Some(table), ctx.std_crate_ids, std_op, target);
+    }
+    match rc.action {
+        NativeRcAction::FromVec { vec } => {
+            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                let arg0_peeled = func.ty(vec).map(|vt| table.peeled(vt));
+                match container_modes {
+                    Some((native_vec_enabled, _, disqualified_vecs)) => {
+                        let vec_ok = native_vec_enabled
+                            && arg0_peeled.is_some_and(|vt| !disqualified_vecs.contains(&vt));
+                        if !vec_ok {
+                            log_native_rc_disq(
+                                item_name,
+                                "from_vec_disqualified_vec",
+                                res_ty,
+                                table,
+                                interns,
+                            );
+                            acc.disqualified_handles.insert(res_ty);
+                        }
+                    }
+                    None => {
+                        acc.from_vec_deps.insert((arg0_peeled, res_ty));
+                    }
+                }
+            }
+        }
+        NativeRcAction::DowncastUnchecked { rc: src, .. } => {
+            if let (Some(src_ty), Some(res_ty)) = (func.ty(src), op.result.and_then(|r| func.ty(r)))
+            {
+                acc.intrusive_disq_handles.insert(src_ty);
+                acc.intrusive_disq_handles.insert(res_ty);
+                if global_rc_or_weak_pointee_and_inner(table, src_ty, ctx.std_crate_ids).is_some()
+                    && global_rc_or_weak_pointee_and_inner(table, res_ty, ctx.std_crate_ids)
+                        .is_some()
+                {
+                    acc.equiv_edges.insert((src_ty, res_ty));
+                } else {
+                    acc.disqualified_handles.insert(src_ty);
+                    acc.disqualified_handles.insert(res_ty);
+                }
+            }
+        }
+        NativeRcAction::FromString { .. } => {
+            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                match container_modes {
+                    Some((_, native_string_enabled, _)) => {
+                        if !native_string_enabled {
+                            log_native_rc_disq(
+                                item_name,
+                                "from_string_no_native_string",
+                                res_ty,
+                                table,
+                                interns,
+                            );
+                            acc.disqualified_handles.insert(res_ty);
+                        }
+                    }
+                    None => {
+                        acc.from_string_deps.insert(res_ty);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn scan_call_for_native_rc(
@@ -3475,11 +3686,11 @@ pub(super) fn scan_func_for_native_rc_core(
                         );
                     }
                 }
-                OpKind::Call { .. } => {
+                OpKind::Call { .. } | OpKind::NativeRc(_) => {
                     let skip_count = ephemeral_ptr_eq
                         .elided_ops
                         .contains(&(b_id.0 as usize, op_idx));
-                    scan_call_for_native_rc(
+                    scan_call_or_native_rc_for_audit(
                         ctx,
                         func,
                         link_table,

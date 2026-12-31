@@ -2799,3 +2799,1604 @@ fn native_map_key_visitors_and_verifier_checks() {
     });
     assert!(bad_map_insert.verify(&table).is_err());
 }
+
+fn native_rc_test_type_table() -> TypeTable {
+    use std::num::NonZeroU64;
+
+    use mires_object::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+    };
+
+    let make = |id: u128, kind: TypeKind, is_indirect: bool, shape: JsShape| TypeDescriptor {
+        id: TypeId(id),
+        name: None,
+        kind,
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect,
+            needs_clone: is_indirect,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: TypeId(id),
+            byte_element: false,
+            shape,
+            is_freeze: false,
+        },
+    };
+
+    let mut table = TypeTable::new();
+    // 1: i32, 2: bool, 3: usize (unsigned W32)
+    table.insert(make(
+        1,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        false,
+        JsShape::Int(IntFacts {
+            signed: true,
+            width: IntWidth::W32,
+        }),
+    ));
+    table.insert(make(2, TypeKind::Bool, false, JsShape::Plain));
+    table.insert(make(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        false,
+        JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        }),
+    ));
+    // 4: indirect struct Pair { a: i32, b: bool }
+    let pair_fields = IndexVec::from(vec![
+        FieldDescriptor {
+            key: FieldKey::Name(StrId(0)),
+            ty: TypeId(1),
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(StrId(1)),
+            ty: TypeId(2),
+            offset: 4,
+        },
+    ]);
+    table.insert(make(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 20,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(2),
+                fields: pair_fields,
+                meta: StructMeta::default(),
+            },
+        },
+        true,
+        JsShape::Plain,
+    ));
+    // 5: *const i32, 6: &i32
+    table.insert(make(
+        5,
+        TypeKind::RawPointer {
+            pointee: TypeId(1),
+            mutable: false,
+        },
+        false,
+        JsShape::Pointer(PointerForm::Slot),
+    ));
+    table.insert(make(
+        6,
+        TypeKind::Reference {
+            pointee: TypeId(1),
+            mutable: false,
+        },
+        false,
+        JsShape::Pointer(PointerForm::Slot),
+    ));
+    // 7: [i32], 8: str, 9: dyn Trait
+    table.insert(make(7, TypeKind::Slice(TypeId(1)), true, JsShape::Plain));
+    table.insert(make(8, TypeKind::Str, true, JsShape::Plain));
+    table.insert(make(
+        9,
+        TypeKind::Dynamic {
+            principal: None,
+            auto: Vec::new(),
+        },
+        true,
+        JsShape::Plain,
+    ));
+    // 10: handle Rc<T>, 11: handle Weak<T>, 12: () (ZST)
+    table.insert(make(10, TypeKind::Opaque, false, JsShape::Plain));
+    table.insert(make(11, TypeKind::Opaque, false, JsShape::Plain));
+    table.insert(TypeDescriptor {
+        id: TypeId(12),
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(TypeId(12)),
+    });
+    table
+}
+
+fn rc_meta(
+    handle_ty: Option<TypeId>,
+    pointee_ty: TypeId,
+    tier: NativeRcTier,
+    pointee: NativeRcPointeeShape,
+    drop_is_noop: bool,
+    ephemeral_weak: bool,
+) -> NativeRcMeta {
+    NativeRcMeta {
+        handle_ty,
+        pointee_ty,
+        tier,
+        pointee,
+        drop_is_noop,
+        ephemeral_weak,
+    }
+}
+
+#[test]
+fn native_rc_tier_meta_and_visitors() {
+    let free = NativeRcTier::CountFree;
+    assert!(free.is_count_free());
+    assert!(!free.is_intrusive());
+    assert!(!free.count_observed());
+    assert!(!free.needs_raw_map());
+
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+    assert!(!counted.is_count_free());
+    assert!(!counted.is_intrusive());
+    assert!(counted.count_observed());
+    assert!(!counted.needs_raw_map());
+
+    let intrusive = NativeRcTier::Intrusive {
+        count_observed: false,
+        needs_raw_map: true,
+    };
+    assert!(!intrusive.is_count_free());
+    assert!(intrusive.is_intrusive());
+    assert!(!intrusive.count_observed());
+    assert!(intrusive.needs_raw_map());
+
+    // Type visitors cover handle_ty, pointee_ty, Slice::elem_ty, and DowncastUnchecked::target_rc_ty.
+    let mut slice_meta = rc_meta(
+        Some(TypeId(10)),
+        TypeId(7),
+        counted,
+        NativeRcPointeeShape::Slice { elem_ty: TypeId(1) },
+        true,
+        false,
+    );
+    assert_eq!(slice_meta.pointee.elem_ty(), Some(TypeId(1)));
+    assert_eq!(NativeRcPointeeShape::Sized.elem_ty(), None);
+    let mut seen_tys = Vec::new();
+    slice_meta.for_each_type(|ty| seen_tys.push(ty));
+    assert_eq!(seen_tys, vec![TypeId(10), TypeId(7), TypeId(1)]);
+    slice_meta.visit_types_mut(|ty| ty.0 += 100);
+    assert_eq!(slice_meta.handle_ty, Some(TypeId(110)));
+    assert_eq!(slice_meta.pointee_ty, TypeId(107));
+    assert_eq!(
+        slice_meta.pointee,
+        NativeRcPointeeShape::Slice {
+            elem_ty: TypeId(101)
+        }
+    );
+
+    let mut downcast = NativeRcOp {
+        meta: rc_meta(
+            Some(TypeId(10)),
+            TypeId(9),
+            counted,
+            NativeRcPointeeShape::Dyn,
+            false,
+            false,
+        ),
+        action: NativeRcAction::DowncastUnchecked {
+            rc: ValueId(1),
+            target_rc_ty: TypeId(4),
+        },
+    };
+    seen_tys.clear();
+    downcast.for_each_type(|ty| seen_tys.push(ty));
+    assert_eq!(seen_tys, vec![TypeId(10), TypeId(9), TypeId(4)]);
+    downcast.visit_types_mut(|ty| ty.0 += 10);
+    assert_eq!(downcast.meta.handle_ty, Some(TypeId(20)));
+    assert_eq!(downcast.meta.pointee_ty, TypeId(19));
+    assert_eq!(
+        downcast.action,
+        NativeRcAction::DowncastUnchecked {
+            rc: ValueId(1),
+            target_rc_ty: TypeId(14),
+        }
+    );
+
+    // Value visitors across 0-arg, 1-arg, and 2-arg actions.
+    let mut cyclic_alloc = NativeRcAction::NewCyclicAlloc;
+    let mut uses = Vec::new();
+    cyclic_alloc.for_each_use(|v| uses.push(v));
+    assert!(uses.is_empty());
+    cyclic_alloc.visit_values_mut(|v| v.0 += 1);
+    assert_eq!(cyclic_alloc, NativeRcAction::NewCyclicAlloc);
+
+    let mut init = NativeRcOp {
+        meta: rc_meta(
+            Some(TypeId(10)),
+            TypeId(1),
+            counted,
+            NativeRcPointeeShape::Sized,
+            true,
+            false,
+        ),
+        action: NativeRcAction::NewCyclicInit {
+            weak: ValueId(2),
+            val: ValueId(5),
+        },
+    };
+    init.for_each_use(|v| uses.push(v));
+    assert_eq!(uses, vec![ValueId(2), ValueId(5)]);
+    init.visit_values_mut(|v| v.0 += 10);
+    assert_eq!(
+        init.action,
+        NativeRcAction::NewCyclicInit {
+            weak: ValueId(12),
+            val: ValueId(15),
+        }
+    );
+
+    let mut ptr_eq = NativeRcAction::PtrEq {
+        lhs: ValueId(3),
+        rhs: ValueId(4),
+        check_meta: true,
+    };
+    uses.clear();
+    ptr_eq.for_each_use(|v| uses.push(v));
+    assert_eq!(uses, vec![ValueId(3), ValueId(4)]);
+    ptr_eq.visit_values_mut(|v| v.0 += 20);
+    assert_eq!(
+        ptr_eq,
+        NativeRcAction::PtrEq {
+            lhs: ValueId(23),
+            rhs: ValueId(24),
+            check_meta: true,
+        }
+    );
+
+    // Effect-only vs value-producing actions and weak/alloc classification.
+    let v0 = ValueId(0);
+    let v1 = ValueId(1);
+    for effect_action in [
+        NativeRcAction::Drop { recv: v0 },
+        NativeRcAction::DetachWeak { recv: v0 },
+        NativeRcAction::IncStrong { ptr: v0 },
+        NativeRcAction::DecStrong { ptr: v0 },
+        NativeRcAction::WeakDrop { recv: v0 },
+    ] {
+        assert_eq!(effect_action.produces_value(), Some(false));
+        assert!(effect_action.op_name().starts_with("NativeRc::"));
+    }
+    for weak_action in [
+        NativeRcAction::WeakNew,
+        NativeRcAction::WeakClone { recv: v0 },
+        NativeRcAction::WeakDrop { recv: v0 },
+        NativeRcAction::WeakUpgrade { recv: v0 },
+        NativeRcAction::WeakStrongCount { recv: v0 },
+        NativeRcAction::WeakWeakCount { recv: v0 },
+        NativeRcAction::WeakPtrEq { lhs: v0, rhs: v1 },
+        NativeRcAction::WeakAsPtr { recv: v0 },
+        NativeRcAction::WeakIntoRaw { weak: v0 },
+        NativeRcAction::WeakFromRaw { ptr: v0 },
+    ] {
+        assert!(weak_action.is_weak_action());
+    }
+    assert!(!NativeRcAction::Downgrade { recv: v0 }.is_weak_action());
+    assert!(!NativeRcAction::DetachWeak { recv: v0 }.is_weak_action());
+    assert!(!NativeRcAction::WeakCount { recv: v0 }.is_weak_action());
+
+    for alloc_action in [
+        NativeRcAction::New { val: v0 },
+        NativeRcAction::FromVec { vec: v0 },
+        NativeRcAction::FromSliceCopy { slice: v0 },
+        NativeRcAction::FromStr { s: v0 },
+        NativeRcAction::FromString { s: v0 },
+        NativeRcAction::NewCyclicAlloc,
+        NativeRcAction::WeakNew,
+    ] {
+        assert!(alloc_action.is_alloc());
+        assert_eq!(alloc_action.produces_value(), Some(true));
+    }
+    assert!(!NativeRcAction::NewCyclicInit { weak: v0, val: v1 }.is_alloc());
+    assert!(!NativeRcAction::DetachWeak { recv: v0 }.is_alloc());
+}
+
+#[test]
+fn native_rc_effects_alloc_read_and_raw_ptr() {
+    let v0 = ValueId(0);
+    let v1 = ValueId(1);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+    let counted_raw = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: true,
+    };
+    let mk = |tier, pointee, drop_is_noop, ephemeral_weak, action| NativeRcOp {
+        meta: rc_meta(
+            Some(TypeId(10)),
+            TypeId(1),
+            tier,
+            pointee,
+            drop_is_noop,
+            ephemeral_weak,
+        ),
+        action,
+    };
+
+    // Pure allocs (`ALLOCATES`, `Purity::Read`).
+    for action in [
+        NativeRcAction::New { val: v0 },
+        NativeRcAction::NewCyclicAlloc,
+        NativeRcAction::WeakNew,
+    ] {
+        let op = mk(counted, NativeRcPointeeShape::Sized, true, false, action);
+        assert_eq!(op.effects(), OpEffects::ALLOCATES);
+        assert_eq!(
+            OpKind::NativeRc(Box::new(op.clone())).effects(),
+            op.effects()
+        );
+        assert_eq!(op.effects().purity(), Purity::Read);
+        assert!(!op.is_read_only());
+        assert!(!op.may_panic_or_abort());
+    }
+
+    // Memory-reading allocs (`READS_MEM | ALLOCATES`).
+    for (shape, action) in [
+        (
+            NativeRcPointeeShape::Slice { elem_ty: TypeId(1) },
+            NativeRcAction::FromVec { vec: v0 },
+        ),
+        (
+            NativeRcPointeeShape::Slice { elem_ty: TypeId(1) },
+            NativeRcAction::FromSliceCopy { slice: v0 },
+        ),
+        (NativeRcPointeeShape::Str, NativeRcAction::FromStr { s: v0 }),
+        (
+            NativeRcPointeeShape::Str,
+            NativeRcAction::FromString { s: v0 },
+        ),
+    ] {
+        let op = mk(counted, shape, true, false, action);
+        assert_eq!(op.effects(), OpEffects::READS_MEM | OpEffects::ALLOCATES);
+        assert_eq!(op.effects().purity(), Purity::Read);
+        assert!(!op.is_read_only());
+    }
+
+    // Unconditionally read-only borrows & queries (`READS_MEM`).
+    for action in [
+        NativeRcAction::Deref { recv: v0 },
+        NativeRcAction::GetMutUnchecked { recv: v0 },
+        NativeRcAction::StrongCount { recv: v0 },
+        NativeRcAction::WeakCount { recv: v0 },
+        NativeRcAction::IsUnique { recv: v0 },
+        NativeRcAction::PtrEq {
+            lhs: v0,
+            rhs: v1,
+            check_meta: false,
+        },
+        NativeRcAction::WeakStrongCount { recv: v0 },
+        NativeRcAction::WeakWeakCount { recv: v0 },
+        NativeRcAction::WeakPtrEq { lhs: v0, rhs: v1 },
+        NativeRcAction::DowncastUnchecked {
+            rc: v0,
+            target_rc_ty: TypeId(10),
+        },
+    ] {
+        assert!(action.is_read_only());
+        let op = mk(counted, NativeRcPointeeShape::Sized, false, false, action);
+        assert_eq!(op.effects(), OpEffects::READS_MEM);
+        assert!(op.is_read_only());
+        assert!(!op.may_panic_or_abort());
+    }
+
+    // AsPtr / IntoRaw / WeakAsPtr / WeakIntoRaw vary by needs_raw_map and Str/Dyn.
+    for action in [
+        NativeRcAction::AsPtr { recv: v0 },
+        NativeRcAction::IntoRaw { rc: v0 },
+        NativeRcAction::WeakAsPtr { recv: v0 },
+        NativeRcAction::WeakIntoRaw { weak: v0 },
+    ] {
+        let plain = mk(
+            counted,
+            NativeRcPointeeShape::Sized,
+            true,
+            false,
+            action.clone(),
+        );
+        assert_eq!(plain.effects(), OpEffects::READS_MEM);
+        assert!(plain.is_read_only());
+
+        let str_op = mk(
+            counted,
+            NativeRcPointeeShape::Str,
+            true,
+            false,
+            action.clone(),
+        );
+        assert_eq!(
+            str_op.effects(),
+            OpEffects::READS_MEM | OpEffects::WRITES_MEM
+        );
+        assert!(!str_op.effects().required_when_unused());
+        assert!(!str_op.is_read_only());
+
+        let dyn_op = mk(
+            counted,
+            NativeRcPointeeShape::Dyn,
+            true,
+            false,
+            action.clone(),
+        );
+        assert_eq!(
+            dyn_op.effects(),
+            OpEffects::READS_MEM | OpEffects::WRITES_MEM
+        );
+        assert!(!dyn_op.effects().required_when_unused());
+
+        let raw_map = mk(
+            counted_raw,
+            NativeRcPointeeShape::Sized,
+            true,
+            false,
+            action,
+        );
+        assert_eq!(
+            raw_map.effects(),
+            OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::REQUIRED_WHEN_UNUSED
+        );
+    }
+}
+
+#[test]
+fn native_rc_effects_retain_drop_ephemeral_and_abort() {
+    let v0 = ValueId(0);
+    let v1 = ValueId(1);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+    let mk = |tier, drop_is_noop, ephemeral_weak, action| NativeRcOp {
+        meta: rc_meta(
+            Some(TypeId(10)),
+            TypeId(1),
+            tier,
+            NativeRcPointeeShape::Sized,
+            drop_is_noop,
+            ephemeral_weak,
+        ),
+        action,
+    };
+
+    // CountFree Clone/Drop vs Counted Clone/Drop (noop vs unwinding).
+    let free_clone = mk(
+        NativeRcTier::CountFree,
+        true,
+        false,
+        NativeRcAction::Clone { recv: v0 },
+    );
+    assert_eq!(free_clone.effects(), OpEffects::READS_MEM);
+    assert!(free_clone.is_read_only());
+
+    let counted_clone = mk(counted, true, false, NativeRcAction::Clone { recv: v0 });
+    assert_eq!(
+        counted_clone.effects(),
+        OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::REQUIRED_WHEN_UNUSED
+    );
+    assert!(!counted_clone.is_read_only());
+
+    let free_drop = mk(
+        NativeRcTier::CountFree,
+        true,
+        false,
+        NativeRcAction::Drop { recv: v0 },
+    );
+    assert_eq!(free_drop.effects(), OpEffects::NONE);
+    assert!(free_drop.is_read_only());
+    assert!(!free_drop.may_panic_or_abort());
+
+    let noop_drop = mk(counted, true, false, NativeRcAction::Drop { recv: v0 });
+    assert_eq!(
+        noop_drop.effects(),
+        OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::REQUIRED_WHEN_UNUSED
+    );
+    assert!(!noop_drop.may_unwind());
+    assert!(!noop_drop.may_abort());
+
+    let unwind_drop = mk(counted, false, false, NativeRcAction::Drop { recv: v0 });
+    assert_eq!(unwind_drop.effects(), OpEffects::OPAQUE_CALL);
+    assert!(unwind_drop.may_unwind());
+    assert!(unwind_drop.may_abort());
+    assert!(unwind_drop.may_panic_or_abort());
+
+    // Ephemeral weak vs normal Downgrade / WeakDrop.
+    let eph_down = mk(counted, true, true, NativeRcAction::Downgrade { recv: v0 });
+    assert_eq!(eph_down.effects(), OpEffects::READS_MEM);
+    assert!(eph_down.is_read_only());
+
+    let norm_down = mk(counted, true, false, NativeRcAction::Downgrade { recv: v0 });
+    assert_eq!(
+        norm_down.effects(),
+        OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::REQUIRED_WHEN_UNUSED
+    );
+
+    let eph_wdrop = mk(counted, true, true, NativeRcAction::WeakDrop { recv: v0 });
+    assert_eq!(eph_wdrop.effects(), OpEffects::NONE);
+    assert!(eph_wdrop.is_read_only());
+
+    let norm_wdrop = mk(counted, true, false, NativeRcAction::WeakDrop { recv: v0 });
+    assert_eq!(
+        norm_wdrop.effects(),
+        OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::REQUIRED_WHEN_UNUSED
+    );
+
+    // Mutating retain/transition ops.
+    for action in [
+        NativeRcAction::WeakClone { recv: v0 },
+        NativeRcAction::WeakUpgrade { recv: v0 },
+        NativeRcAction::TryTake { rc: v0 },
+    ] {
+        let op = mk(counted, true, false, action);
+        assert_eq!(
+            op.effects(),
+            OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::REQUIRED_WHEN_UNUSED
+        );
+    }
+    for action in [
+        NativeRcAction::NewCyclicInit { weak: v0, val: v1 },
+        NativeRcAction::DetachWeak { recv: v0 },
+    ] {
+        let op = mk(counted, true, false, action);
+        assert_eq!(
+            op.effects(),
+            OpEffects::READS_MEM
+                | OpEffects::WRITES_MEM
+                | OpEffects::ALLOCATES
+                | OpEffects::REQUIRED_WHEN_UNUSED
+        );
+    }
+
+    // Raw pointer aborting ops (`FromRaw`, `WeakFromRaw`, `IncStrong`, `DecStrong`).
+    for action in [
+        NativeRcAction::FromRaw { ptr: v0 },
+        NativeRcAction::WeakFromRaw { ptr: v0 },
+    ] {
+        let op = mk(counted, true, false, action);
+        assert_eq!(
+            op.effects(),
+            OpEffects::READS_MEM | OpEffects::MAY_ABORT | OpEffects::REQUIRED_WHEN_UNUSED
+        );
+        assert!(!op.effects().may_mutate_memory());
+        assert!(!op.may_unwind());
+        assert!(op.may_abort());
+        assert!(op.may_panic_or_abort());
+    }
+    let inc = mk(counted, true, false, NativeRcAction::IncStrong { ptr: v0 });
+    assert_eq!(
+        inc.effects(),
+        OpEffects::READS_MEM
+            | OpEffects::WRITES_MEM
+            | OpEffects::MAY_ABORT
+            | OpEffects::REQUIRED_WHEN_UNUSED
+    );
+    assert!(!inc.may_unwind());
+    assert!(inc.may_abort());
+
+    let dec_noop = mk(counted, true, false, NativeRcAction::DecStrong { ptr: v0 });
+    assert_eq!(
+        dec_noop.effects(),
+        OpEffects::READS_MEM
+            | OpEffects::WRITES_MEM
+            | OpEffects::MAY_ABORT
+            | OpEffects::REQUIRED_WHEN_UNUSED
+    );
+    assert!(!dec_noop.may_unwind());
+    assert!(dec_noop.may_abort());
+
+    let dec_unwind = mk(counted, false, false, NativeRcAction::DecStrong { ptr: v0 });
+    assert_eq!(dec_unwind.effects(), OpEffects::OPAQUE_CALL);
+    assert!(dec_unwind.may_unwind());
+    assert!(dec_unwind.may_abort());
+}
+
+#[test]
+fn native_rc_verifier_accepts_counted_and_intrusive_ops() {
+    let table = native_rc_test_type_table();
+    const I32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const USIZE: TypeId = TypeId(3);
+    const PAIR: TypeId = TypeId(4);
+    const RAW_PTR: TypeId = TypeId(5);
+    const REF_I32: TypeId = TypeId(6);
+    const RC_TY: TypeId = TypeId(10);
+    const WEAK_TY: TypeId = TypeId(11);
+
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: true,
+    };
+    let intrusive = NativeRcTier::Intrusive {
+        count_observed: false,
+        needs_raw_map: false,
+    };
+
+    // 1. Valid Counted lifecycle: New, Clone, Deref, StrongCount, WeakCount, IsUnique, PtrEq,
+    //    Downgrade (ephemeral_weak), WeakDrop (ephemeral_weak), WeakUpgrade, IncStrong/DecStrong
+    //    with handle_ty: None, and Drop.
+    let counted_func = verify_single_block_func(vec![I32, RAW_PTR], BOOL, |b, p| {
+        let meta = rc_meta(
+            Some(RC_TY),
+            I32,
+            counted,
+            NativeRcPointeeShape::Sized,
+            false,
+            false,
+        );
+        let rc = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        let rc2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::Clone { recv: rc },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        let _deref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::Deref { recv: rc },
+            })),
+            REF_I32,
+            OriginId(0),
+        );
+        let _sc = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::StrongCount { recv: rc },
+            })),
+            USIZE,
+            OriginId(0),
+        );
+        let _wc = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::WeakCount { recv: rc },
+            })),
+            USIZE,
+            OriginId(0),
+        );
+        let _uniq = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::IsUnique { recv: rc },
+            })),
+            BOOL,
+            OriginId(0),
+        );
+        let eq = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::PtrEq {
+                    lhs: rc,
+                    rhs: rc2,
+                    check_meta: false,
+                },
+            })),
+            BOOL,
+            OriginId(0),
+        );
+        let eph_meta = NativeRcMeta {
+            ephemeral_weak: true,
+            ..meta
+        };
+        let weak = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: eph_meta,
+                action: NativeRcAction::Downgrade { recv: rc },
+            })),
+            WEAK_TY,
+            OriginId(0),
+        );
+        let _up = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    handle_ty: Some(WEAK_TY),
+                    ..meta
+                },
+                action: NativeRcAction::WeakUpgrade { recv: weak },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    handle_ty: Some(WEAK_TY),
+                    ephemeral_weak: true,
+                    ..meta
+                },
+                action: NativeRcAction::WeakDrop { recv: weak },
+            })),
+            OriginId(0),
+        );
+        let raw_meta = NativeRcMeta {
+            handle_ty: None,
+            ..meta
+        };
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: raw_meta,
+                action: NativeRcAction::IncStrong { ptr: p[1] },
+            })),
+            OriginId(0),
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: raw_meta,
+                action: NativeRcAction::DecStrong { ptr: p[1] },
+            })),
+            OriginId(0),
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::Drop { recv: rc },
+            })),
+            OriginId(0),
+        );
+        eq
+    });
+    counted_func
+        .verify_carriers(&table, rc_policy)
+        .expect("valid Counted NativeRc ops verify");
+
+    // 2. Valid Intrusive ops (New, Deref, Drop) on Sized struct.
+    let intrusive_func = verify_single_block_func(vec![PAIR], REF_I32, |b, p| {
+        let meta = rc_meta(
+            Some(RC_TY),
+            PAIR,
+            intrusive,
+            NativeRcPointeeShape::Sized,
+            true,
+            false,
+        );
+        let rc = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        let d = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::Deref { recv: rc },
+            })),
+            REF_I32,
+            OriginId(0),
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta,
+                action: NativeRcAction::Drop { recv: rc },
+            })),
+            OriginId(0),
+        );
+        d
+    });
+    intrusive_func
+        .verify_carriers(&table, rc_policy)
+        .expect("valid Intrusive NativeRc ops verify");
+}
+
+#[test]
+fn native_rc_verifier_accepts_count_free_and_unsized_ops() {
+    let table = native_rc_test_type_table();
+    const I32: TypeId = TypeId(1);
+    const REF_I32: TypeId = TypeId(6);
+    const SLICE: TypeId = TypeId(7);
+    const STR_TY: TypeId = TypeId(8);
+    const DYN_TY: TypeId = TypeId(9);
+    const RC_TY: TypeId = TypeId(10);
+    const WEAK_TY: TypeId = TypeId(11);
+
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: true,
+    };
+
+    // 1. Valid CountFree ops (New, Clone, Deref, Drop with drop_is_noop: true) committed via
+    //    `VerifiedFunc::try_commit_carriers(CarrierCommit::allowing(Carrier::NativeRc))`.
+    let baseline = verify_single_block_func(vec![I32], I32, |_, p| p[0]);
+    let vf = baseline
+        .into_verified::<PreAbi>(&table)
+        .expect("baseline func verifies");
+    let (vf, (), dirty) = vf
+        .try_commit_carriers(&table, CarrierCommit::allowing(Carrier::NativeRc), |fm| {
+            let meta = rc_meta(
+                Some(RC_TY),
+                I32,
+                NativeRcTier::CountFree,
+                NativeRcPointeeShape::Sized,
+                true,
+                false,
+            );
+            let rc = fm.push_value(RC_TY, Carrier::Baseline, OriginId(0));
+            let rc2 = fm.push_value(RC_TY, Carrier::Baseline, OriginId(0));
+            let deref = fm.push_value(REF_I32, Carrier::Baseline, OriginId(0));
+            let ops = fm.plain_ops_mut(FuncBuilder::ENTRY);
+            ops.push(Op::value(
+                rc,
+                OriginId(0),
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta,
+                    action: NativeRcAction::New { val: ValueId(0) },
+                })),
+            ));
+            ops.push(Op::value(
+                rc2,
+                OriginId(0),
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta,
+                    action: NativeRcAction::Clone { recv: rc },
+                })),
+            ));
+            ops.push(Op::value(
+                deref,
+                OriginId(0),
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta,
+                    action: NativeRcAction::Deref { recv: rc2 },
+                })),
+            ));
+            ops.push(Op::effect(
+                OriginId(0),
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta,
+                    action: NativeRcAction::Drop { recv: rc },
+                })),
+            ));
+        })
+        .expect("valid CountFree ops commit under CarrierCommit::allowing(Carrier::NativeRc)");
+    assert!(dirty);
+    assert!(vf.carrier_policy().allows(Carrier::NativeRc));
+
+    // 2. Valid Slice, Str, and Dyn ops (plus WeakNew on Slice/Str).
+    let unsized_func = verify_single_block_func(vec![RC_TY], RC_TY, |b, p| {
+        let slice_meta = rc_meta(
+            Some(RC_TY),
+            SLICE,
+            counted,
+            NativeRcPointeeShape::Slice { elem_ty: I32 },
+            true,
+            false,
+        );
+        let str_meta = rc_meta(
+            Some(RC_TY),
+            STR_TY,
+            counted,
+            NativeRcPointeeShape::Str,
+            true,
+            false,
+        );
+        let dyn_meta = rc_meta(
+            Some(RC_TY),
+            DYN_TY,
+            counted,
+            NativeRcPointeeShape::Dyn,
+            false,
+            false,
+        );
+        let _s1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: slice_meta,
+                action: NativeRcAction::FromVec { vec: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        let _s2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: slice_meta,
+                action: NativeRcAction::FromSliceCopy { slice: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        let _st1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: str_meta,
+                action: NativeRcAction::FromStr { s: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        let _st2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: str_meta,
+                action: NativeRcAction::FromString { s: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        for wn_meta in [slice_meta, str_meta] {
+            let _w = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta: wn_meta,
+                    action: NativeRcAction::WeakNew,
+                })),
+                WEAK_TY,
+                OriginId(0),
+            );
+        }
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: dyn_meta,
+                action: NativeRcAction::DowncastUnchecked {
+                    rc: p[0],
+                    target_rc_ty: RC_TY,
+                },
+            })),
+            RC_TY,
+            OriginId(0),
+        )
+    });
+    unsized_func
+        .verify_carriers(&table, rc_policy)
+        .expect("valid Slice/Str/Dyn NativeRc ops verify");
+}
+
+#[test]
+fn native_rc_verifier_rejects_baseline_policy_and_count_free_violations() {
+    let table = native_rc_test_type_table();
+    const I32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const USIZE: TypeId = TypeId(3);
+    const RAW_PTR: TypeId = TypeId(5);
+    const RC_TY: TypeId = TypeId(10);
+    const WEAK_TY: TypeId = TypeId(11);
+
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+
+    // 1. OpKind::NativeRc rejected under CarrierPolicy::BASELINE (reachable and unreachable).
+    let base_meta = rc_meta(
+        Some(RC_TY),
+        I32,
+        counted,
+        NativeRcPointeeShape::Sized,
+        true,
+        false,
+    );
+    let reachable_rc = verify_single_block_func(vec![I32], RC_TY, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: base_meta,
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        )
+    });
+    let err = reachable_rc
+        .verify(&table)
+        .expect_err("NativeRc must fail under CarrierPolicy::BASELINE");
+    assert!(err.message.contains("Carrier::NativeRc"), "{err}");
+    reachable_rc
+        .verify_carriers(&table, rc_policy)
+        .expect("same func passes with Carrier::NativeRc");
+
+    {
+        let sig = Signature {
+            arguments: vec![I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 505,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(item, sig);
+        let p0 = b.param(I32, OriginId(0));
+        let dead = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p0)));
+        let _dead_rc = b.op(
+            dead,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: base_meta,
+                action: NativeRcAction::New { val: p0 },
+            })),
+            RC_TY,
+            OriginId(0),
+        );
+        b.terminate(dead, RTerm::Return(Some(p0)));
+        let err = b
+            .finish()
+            .verify(&table)
+            .expect_err("unreachable NativeRc must also fail under CarrierPolicy::BASELINE");
+        assert!(err.message.contains("Carrier::NativeRc"), "{err}");
+    }
+
+    // 2. CountFree rejects forbidden actions, drop_is_noop: false, and ephemeral_weak: true.
+    let free_meta = rc_meta(
+        Some(RC_TY),
+        I32,
+        NativeRcTier::CountFree,
+        NativeRcPointeeShape::Sized,
+        true,
+        false,
+    );
+    let check_free_rejected = |action: NativeRcAction, res_ty: Option<TypeId>| {
+        let f = verify_single_block_func(vec![RC_TY, RAW_PTR, I32], I32, |b, p| {
+            let op_kind = OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: free_meta,
+                action,
+            }));
+            if let Some(ty) = res_ty {
+                let _ = b.op(FuncBuilder::ENTRY, op_kind, ty, OriginId(0));
+            } else {
+                b.effect(FuncBuilder::ENTRY, op_kind, OriginId(0));
+            }
+            p[2]
+        });
+        let err = f
+            .verify_carriers(&table, rc_policy)
+            .expect_err("forbidden CountFree action must fail");
+        assert!(err.message.contains("CountFree"), "{err}");
+    };
+    let v_rc = ValueId(0);
+    let v_ptr = ValueId(1);
+    let v_i32 = ValueId(2);
+    check_free_rejected(NativeRcAction::StrongCount { recv: v_rc }, Some(USIZE));
+    check_free_rejected(NativeRcAction::WeakCount { recv: v_rc }, Some(USIZE));
+    check_free_rejected(NativeRcAction::IsUnique { recv: v_rc }, Some(BOOL));
+    check_free_rejected(NativeRcAction::Downgrade { recv: v_rc }, Some(WEAK_TY));
+    check_free_rejected(NativeRcAction::DetachWeak { recv: v_rc }, None);
+    check_free_rejected(NativeRcAction::GetMutUnchecked { recv: v_rc }, Some(RC_TY));
+    check_free_rejected(NativeRcAction::TryTake { rc: v_rc }, Some(RC_TY));
+    check_free_rejected(NativeRcAction::FromRaw { ptr: v_ptr }, Some(RC_TY));
+    check_free_rejected(NativeRcAction::IncStrong { ptr: v_ptr }, None);
+    check_free_rejected(NativeRcAction::DecStrong { ptr: v_ptr }, None);
+    check_free_rejected(NativeRcAction::NewCyclicAlloc, Some(WEAK_TY));
+    check_free_rejected(
+        NativeRcAction::NewCyclicInit {
+            weak: v_rc,
+            val: v_i32,
+        },
+        Some(RC_TY),
+    );
+    check_free_rejected(NativeRcAction::WeakNew, Some(WEAK_TY));
+    check_free_rejected(NativeRcAction::WeakClone { recv: v_rc }, Some(WEAK_TY));
+    check_free_rejected(NativeRcAction::WeakDrop { recv: v_rc }, None);
+    check_free_rejected(NativeRcAction::WeakUpgrade { recv: v_rc }, Some(RC_TY));
+    check_free_rejected(NativeRcAction::WeakStrongCount { recv: v_rc }, Some(USIZE));
+    check_free_rejected(NativeRcAction::WeakWeakCount { recv: v_rc }, Some(USIZE));
+    check_free_rejected(
+        NativeRcAction::WeakPtrEq {
+            lhs: v_rc,
+            rhs: v_rc,
+        },
+        Some(BOOL),
+    );
+    check_free_rejected(NativeRcAction::WeakAsPtr { recv: v_rc }, Some(RAW_PTR));
+    check_free_rejected(NativeRcAction::WeakIntoRaw { weak: v_rc }, Some(RAW_PTR));
+    check_free_rejected(NativeRcAction::WeakFromRaw { ptr: v_ptr }, Some(WEAK_TY));
+
+    let free_non_noop = verify_single_block_func(vec![I32], RC_TY, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    drop_is_noop: false,
+                    ..free_meta
+                },
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        )
+    });
+    assert!(free_non_noop
+        .verify_carriers(&table, rc_policy)
+        .expect_err("CountFree with drop_is_noop: false must fail")
+        .message
+        .contains("drop_is_noop"));
+
+    let free_eph = verify_single_block_func(vec![I32], RC_TY, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    ephemeral_weak: true,
+                    ..free_meta
+                },
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        )
+    });
+    assert!(free_eph
+        .verify_carriers(&table, rc_policy)
+        .expect_err("CountFree with ephemeral_weak: true must fail")
+        .message
+        .contains("ephemeral_weak"));
+}
+
+#[test]
+fn native_rc_verifier_rejects_intrusive_and_ephemeral_violations() {
+    let table = native_rc_test_type_table();
+    const I32: TypeId = TypeId(1);
+    const SLICE: TypeId = TypeId(7);
+    const STR_TY: TypeId = TypeId(8);
+    const DYN_TY: TypeId = TypeId(9);
+    const RC_TY: TypeId = TypeId(10);
+
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+    let intrusive = NativeRcTier::Intrusive {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+    let v_rc = ValueId(0);
+
+    // 1. Intrusive rejects GetMutUnchecked, DetachWeak, DowncastUnchecked, and non-Sized pointees.
+    let intr_meta = rc_meta(
+        Some(RC_TY),
+        I32,
+        intrusive,
+        NativeRcPointeeShape::Sized,
+        true,
+        false,
+    );
+    for (action, res_ty) in [
+        (NativeRcAction::GetMutUnchecked { recv: v_rc }, Some(RC_TY)),
+        (NativeRcAction::DetachWeak { recv: v_rc }, None),
+        (
+            NativeRcAction::DowncastUnchecked {
+                rc: v_rc,
+                target_rc_ty: RC_TY,
+            },
+            Some(RC_TY),
+        ),
+    ] {
+        let f = verify_single_block_func(vec![RC_TY], RC_TY, |b, p| {
+            let op_kind = OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: intr_meta,
+                action,
+            }));
+            if let Some(ty) = res_ty {
+                let _ = b.op(FuncBuilder::ENTRY, op_kind, ty, OriginId(0));
+            } else {
+                b.effect(FuncBuilder::ENTRY, op_kind, OriginId(0));
+            }
+            p[0]
+        });
+        assert!(f
+            .verify_carriers(&table, rc_policy)
+            .expect_err("forbidden Intrusive action must fail")
+            .message
+            .contains("Intrusive"));
+    }
+    for (pointee_ty, shape) in [
+        (SLICE, NativeRcPointeeShape::Slice { elem_ty: I32 }),
+        (STR_TY, NativeRcPointeeShape::Str),
+        (DYN_TY, NativeRcPointeeShape::Dyn),
+    ] {
+        let f = verify_single_block_func(vec![RC_TY], RC_TY, |b, p| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta: rc_meta(Some(RC_TY), pointee_ty, intrusive, shape, true, false),
+                    action: NativeRcAction::Clone { recv: p[0] },
+                })),
+                RC_TY,
+                OriginId(0),
+            )
+        });
+        assert!(f
+            .verify_carriers(&table, rc_policy)
+            .expect_err("Intrusive with non-Sized pointee must fail")
+            .message
+            .contains("Intrusive"));
+    }
+
+    // 2. ephemeral_weak: true rejected on New, Clone, WeakUpgrade.
+    let eph_meta = rc_meta(
+        Some(RC_TY),
+        I32,
+        counted,
+        NativeRcPointeeShape::Sized,
+        true,
+        true,
+    );
+    for action in [
+        NativeRcAction::New { val: ValueId(0) },
+        NativeRcAction::Clone { recv: ValueId(0) },
+        NativeRcAction::WeakUpgrade { recv: ValueId(0) },
+    ] {
+        let f = verify_single_block_func(vec![RC_TY], RC_TY, |b, _| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta: eph_meta,
+                    action,
+                })),
+                RC_TY,
+                OriginId(0),
+            )
+        });
+        assert!(f
+            .verify_carriers(&table, rc_policy)
+            .expect_err("ephemeral_weak on non-Downgrade/WeakDrop must fail")
+            .message
+            .contains("ephemeral_weak"));
+    }
+}
+
+#[test]
+fn native_rc_verifier_rejects_pointee_shape_and_missing_type_violations() {
+    let table = native_rc_test_type_table();
+    const I32: TypeId = TypeId(1);
+    const SLICE: TypeId = TypeId(7);
+    const STR_TY: TypeId = TypeId(8);
+    const DYN_TY: TypeId = TypeId(9);
+    const RC_TY: TypeId = TypeId(10);
+    const WEAK_TY: TypeId = TypeId(11);
+
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+
+    // 1. Pointee shape mismatches rejected.
+    let shape_cases = [
+        (
+            NativeRcPointeeShape::Sized,
+            I32,
+            NativeRcAction::FromStr { s: ValueId(0) },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Sized,
+            I32,
+            NativeRcAction::FromString { s: ValueId(0) },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Sized,
+            I32,
+            NativeRcAction::FromVec { vec: ValueId(0) },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Sized,
+            I32,
+            NativeRcAction::FromSliceCopy { slice: ValueId(0) },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Str,
+            STR_TY,
+            NativeRcAction::New { val: ValueId(0) },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Slice { elem_ty: I32 },
+            SLICE,
+            NativeRcAction::TryTake { rc: ValueId(0) },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Dyn,
+            DYN_TY,
+            NativeRcAction::NewCyclicAlloc,
+            WEAK_TY,
+        ),
+        (
+            NativeRcPointeeShape::Sized,
+            I32,
+            NativeRcAction::DowncastUnchecked {
+                rc: ValueId(0),
+                target_rc_ty: RC_TY,
+            },
+            RC_TY,
+        ),
+        (
+            NativeRcPointeeShape::Dyn,
+            DYN_TY,
+            NativeRcAction::WeakNew,
+            WEAK_TY,
+        ),
+    ];
+    for (shape, pointee_ty, action, res_ty) in shape_cases {
+        let f = verify_single_block_func(vec![RC_TY], res_ty, |b, _| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta: rc_meta(Some(RC_TY), pointee_ty, counted, shape, true, false),
+                    action,
+                })),
+                res_ty,
+                OriginId(0),
+            )
+        });
+        assert!(
+            f.verify_carriers(&table, rc_policy).is_err(),
+            "pointee shape mismatch must fail"
+        );
+    }
+
+    // 2. Missing embedded TypeIds (handle_ty, pointee_ty, elem_ty, target_rc_ty) rejected.
+    for op in [
+        NativeRcOp {
+            meta: rc_meta(
+                Some(TypeId(999)),
+                I32,
+                counted,
+                NativeRcPointeeShape::Sized,
+                true,
+                false,
+            ),
+            action: NativeRcAction::New { val: ValueId(0) },
+        },
+        NativeRcOp {
+            meta: rc_meta(
+                Some(RC_TY),
+                TypeId(999),
+                counted,
+                NativeRcPointeeShape::Sized,
+                true,
+                false,
+            ),
+            action: NativeRcAction::New { val: ValueId(0) },
+        },
+        NativeRcOp {
+            meta: rc_meta(
+                Some(RC_TY),
+                SLICE,
+                counted,
+                NativeRcPointeeShape::Slice {
+                    elem_ty: TypeId(999),
+                },
+                true,
+                false,
+            ),
+            action: NativeRcAction::FromVec { vec: ValueId(0) },
+        },
+        NativeRcOp {
+            meta: rc_meta(
+                Some(RC_TY),
+                DYN_TY,
+                counted,
+                NativeRcPointeeShape::Dyn,
+                false,
+                false,
+            ),
+            action: NativeRcAction::DowncastUnchecked {
+                rc: ValueId(0),
+                target_rc_ty: TypeId(999),
+            },
+        },
+    ] {
+        let f = verify_single_block_func(vec![RC_TY], RC_TY, |b, _| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(op)),
+                RC_TY,
+                OriginId(0),
+            )
+        });
+        assert!(f.verify_carriers(&table, rc_policy).is_err());
+    }
+}
+
+#[test]
+fn native_rc_verifier_rejects_handle_raw_ptr_arity_and_result_type_violations() {
+    let table = native_rc_test_type_table();
+    const I32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const USIZE: TypeId = TypeId(3);
+    const REF_I32: TypeId = TypeId(6);
+    const RC_TY: TypeId = TypeId(10);
+
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+
+    // 1. Missing handle_ty on non-IncStrong/DecStrong action rejected, and non-raw-ptr operand
+    //    on IncStrong/DecStrong rejected.
+    let missing_handle = verify_single_block_func(vec![I32], RC_TY, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: rc_meta(None, I32, counted, NativeRcPointeeShape::Sized, true, false),
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        )
+    });
+    assert!(missing_handle
+        .verify_carriers(&table, rc_policy)
+        .expect_err("New with handle_ty: None must fail")
+        .message
+        .contains("handle_ty"));
+
+    for bad_ptr_ty in [I32, REF_I32] {
+        for make_action in [
+            |ptr| NativeRcAction::IncStrong { ptr },
+            |ptr| NativeRcAction::DecStrong { ptr },
+        ] {
+            let f = verify_single_block_func(vec![bad_ptr_ty], bad_ptr_ty, |b, p| {
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::NativeRc(Box::new(NativeRcOp {
+                        meta: rc_meta(None, I32, counted, NativeRcPointeeShape::Sized, true, false),
+                        action: make_action(p[0]),
+                    })),
+                    OriginId(0),
+                );
+                p[0]
+            });
+            assert!(f
+                .verify_carriers(&table, rc_policy)
+                .expect_err("IncStrong/DecStrong with non-raw-ptr operand must fail")
+                .message
+                .contains("non-raw-pointer"));
+        }
+    }
+
+    // 2. Result arity mismatches rejected (Drop with Some(res), New with None).
+    let sized_meta = rc_meta(
+        Some(RC_TY),
+        I32,
+        counted,
+        NativeRcPointeeShape::Sized,
+        true,
+        false,
+    );
+    let drop_with_result = verify_single_block_func(vec![RC_TY], RC_TY, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: sized_meta,
+                action: NativeRcAction::Drop { recv: p[0] },
+            })),
+            RC_TY,
+            OriginId(0),
+        )
+    });
+    assert!(drop_with_result
+        .verify_carriers(&table, rc_policy)
+        .expect_err("Drop with result must fail")
+        .message
+        .contains("cannot define a value"));
+
+    let new_without_result = verify_single_block_func(vec![I32], I32, |b, p| {
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: sized_meta,
+                action: NativeRcAction::New { val: p[0] },
+            })),
+            OriginId(0),
+        );
+        p[0]
+    });
+    assert!(new_without_result
+        .verify_carriers(&table, rc_policy)
+        .expect_err("New without result must fail")
+        .message
+        .contains("must define a value"));
+
+    // 3. Result type mismatches rejected (StrongCount with Bool/I32; IsUnique/PtrEq with U32).
+    for (action, bad_ty) in [
+        (NativeRcAction::StrongCount { recv: ValueId(0) }, BOOL),
+        (NativeRcAction::StrongCount { recv: ValueId(0) }, I32),
+        (NativeRcAction::WeakCount { recv: ValueId(0) }, BOOL),
+        (NativeRcAction::WeakStrongCount { recv: ValueId(0) }, I32),
+        (NativeRcAction::WeakWeakCount { recv: ValueId(0) }, BOOL),
+        (NativeRcAction::IsUnique { recv: ValueId(0) }, USIZE),
+        (
+            NativeRcAction::PtrEq {
+                lhs: ValueId(0),
+                rhs: ValueId(0),
+                check_meta: false,
+            },
+            USIZE,
+        ),
+        (
+            NativeRcAction::WeakPtrEq {
+                lhs: ValueId(0),
+                rhs: ValueId(0),
+            },
+            USIZE,
+        ),
+    ] {
+        let f = verify_single_block_func(vec![RC_TY], bad_ty, |b, _| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta: sized_meta,
+                    action,
+                })),
+                bad_ty,
+                OriginId(0),
+            )
+        });
+        assert!(
+            f.verify_carriers(&table, rc_policy).is_err(),
+            "wrong result type must fail"
+        );
+    }
+}

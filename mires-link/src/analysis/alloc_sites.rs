@@ -54,7 +54,7 @@ use std::num::NonZeroU32;
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::graph;
-use crate::jir::repr::{Carrier, Dominators, Func, Op, OpKind, RBlockId, ValueId};
+use crate::jir::repr::{Carrier, Dominators, Func, NativeRcAction, Op, OpKind, RBlockId, ValueId};
 use crate::jir::semantic::{BinaryOp, CallSemantic};
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::{Interns, TypeId, TypeTable};
@@ -180,12 +180,15 @@ impl AllocSites {
     }
 }
 
-/// Whether `value` travels in a non-baseline native carrier (`HostString` / `NativeMap`) whose
-/// operations do not materialize or clone canonical aggregate/record objects.
+/// Whether `value` travels in a non-baseline native carrier (`HostString` / `NativeMap` /
+/// `NativeRc`) whose operations do not materialize or clone canonical aggregate/record objects.
 fn has_non_allocating_carrier(func: &Func, value: ValueId) -> bool {
-    func.values
-        .get(value)
-        .is_some_and(|def| matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap))
+    func.values.get(value).is_some_and(|def| {
+        matches!(
+            def.carrier,
+            Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+        )
+    })
 }
 
 /// What one op allocates, with the type it allocates it at.
@@ -269,6 +272,45 @@ pub(crate) fn classify(
             matches!(table.get(ty)?.kind, TypeKind::Array { length: 0, .. })
                 .then_some((AllocKind::Materialize, Some(ty)))
         }
+        OpKind::NativeRc(rc) => match rc.action {
+            NativeRcAction::New { .. }
+            | NativeRcAction::FromVec { .. }
+            | NativeRcAction::FromSliceCopy { .. }
+            | NativeRcAction::FromStr { .. }
+            | NativeRcAction::FromString { .. }
+            | NativeRcAction::NewCyclicAlloc
+            | NativeRcAction::DetachWeak { .. } => Some((
+                AllocKind::Alloc,
+                rc.meta.handle_ty.or(Some(rc.meta.pointee_ty)),
+            )),
+            NativeRcAction::NewCyclicInit { .. }
+            | NativeRcAction::WeakNew
+            | NativeRcAction::Clone { .. }
+            | NativeRcAction::Drop { .. }
+            | NativeRcAction::Downgrade { .. }
+            | NativeRcAction::TryTake { .. }
+            | NativeRcAction::DowncastUnchecked { .. }
+            | NativeRcAction::WeakClone { .. }
+            | NativeRcAction::WeakDrop { .. }
+            | NativeRcAction::WeakUpgrade { .. }
+            | NativeRcAction::Deref { .. }
+            | NativeRcAction::GetMutUnchecked { .. }
+            | NativeRcAction::StrongCount { .. }
+            | NativeRcAction::WeakCount { .. }
+            | NativeRcAction::IsUnique { .. }
+            | NativeRcAction::PtrEq { .. }
+            | NativeRcAction::WeakStrongCount { .. }
+            | NativeRcAction::WeakWeakCount { .. }
+            | NativeRcAction::WeakPtrEq { .. }
+            | NativeRcAction::AsPtr { .. }
+            | NativeRcAction::IntoRaw { .. }
+            | NativeRcAction::FromRaw { .. }
+            | NativeRcAction::IncStrong { .. }
+            | NativeRcAction::DecStrong { .. }
+            | NativeRcAction::WeakAsPtr { .. }
+            | NativeRcAction::WeakIntoRaw { .. }
+            | NativeRcAction::WeakFromRaw { .. } => None,
+        },
         _ => None,
     }
 }

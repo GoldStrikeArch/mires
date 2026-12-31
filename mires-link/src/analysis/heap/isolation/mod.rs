@@ -1061,6 +1061,7 @@ pub(super) fn collect_func_rc_retyped_types(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }

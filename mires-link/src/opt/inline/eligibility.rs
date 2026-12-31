@@ -1096,14 +1096,15 @@ pub(super) fn is_pure_inline_lowered_std_op(op: crate::jir::semantic::StandardOp
 }
 
 fn is_non_leaf_call(op: &Op) -> bool {
-    matches!(op.kind, OpKind::Call { .. })
-        && !matches!(
-            op.kind,
-            OpKind::Call {
-                semantic: CallSemantic::Standard(std_op),
-                ..
-            } if is_inline_lowered_std_op(std_op)
-        )
+    match &op.kind {
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            ..
+        } => !is_inline_lowered_std_op(*std_op),
+        OpKind::Call { .. } => true,
+        OpKind::NativeRc(rc) => rc.may_unwind(),
+        _ => false,
+    }
 }
 
 /// Total JIR op count across all basic blocks of `callee`.
@@ -2364,6 +2365,8 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
                 // A checked native map op cannot itself carry an Invoke edge. Keep its
                 // enclosing call so a capacity panic still reaches the caller's cleanup.
                 OpKind::NativeMap(map) => !map.may_panic(),
+                // NativeRc ops cannot carry an Invoke edge; fail closed if unwinding or aborting.
+                OpKind::NativeRc(rc) => !rc.may_panic_or_abort(),
                 OpKind::Drop {
                     glue: crate::jir::semantic::DropGlue::None,
                     ..

@@ -952,6 +952,17 @@ pub(super) fn extract_post_dce_fn_scan(
                         });
                     }
                 }
+                OpKind::NativeRc(rc) if has_pi || has_tw => {
+                    rc.for_each_use(|a| {
+                        let ty = func.values[a].ty;
+                        if has_pi && type_matches_or_ptr(types, ty, &meta.pi_set) {
+                            pi_aborts_unconditionally = true;
+                        }
+                        if has_tw && type_matches_or_ptr(types, ty, &meta.tw_set) {
+                            tw_aborts_unconditionally = true;
+                        }
+                    });
+                }
                 _ => {}
             }
         }

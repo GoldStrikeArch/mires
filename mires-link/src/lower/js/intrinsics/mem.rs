@@ -3569,6 +3569,44 @@ fn resolve_dyn_any_meta_expr(
                 };
                 return Ok(Some(jsast::member(carrier, ptr::META)));
             }
+            OpKind::NativeRc(rc) => {
+                let mires_jir_ssa::repr::NativeRcAction::Deref { recv } = rc.action else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    rc.meta.pointee,
+                    mires_jir_ssa::repr::NativeRcPointeeShape::Dyn
+                ) {
+                    return Ok(None);
+                }
+                let Some(rc_ref) = resolve_non_inline_baseline_val(cx, recv) else {
+                    return Ok(None);
+                };
+                let Some(rc_ty) =
+                    value::pointee_of(cx.table, cx.table.peeled(cx.func.values[rc_ref].ty))
+                else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    value::kind(cx.table, cx.table.peeled(rc.meta.pointee_ty)),
+                    Some(TypeKind::Dynamic {
+                        principal: Some(p),
+                        ..
+                    }) if p.def == principal
+                ) {
+                    return Ok(None);
+                }
+                let rc_ref_expr = cx.expr_of(rc_ref)?;
+                let carrier = if !cx.table.is_indirect(rc_ty) {
+                    super::super::ptr::slot_element_read(cx, rc_ref_expr)
+                } else {
+                    let field = super::super::call::native_rc::rc_ptr_field_name(
+                        cx.table, cx.interns, rc_ty,
+                    );
+                    jsast::member(rc_ref_expr, field)
+                };
+                return Ok(Some(jsast::member(carrier, ptr::META)));
+            }
             _ => return Ok(None),
         }
     }

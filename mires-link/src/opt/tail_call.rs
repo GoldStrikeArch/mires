@@ -2962,6 +2962,9 @@ fn remap_drop_wrapper_into_interns(func: &Func, src: &Interns, dst: &mut Interns
                                 }
                             }
                         }
+                        OpKind::NativeRc(rc) => {
+                            rc.for_each_type(|ty| needed_types.push(ty));
+                        }
                         _ => {}
                     }
                 }

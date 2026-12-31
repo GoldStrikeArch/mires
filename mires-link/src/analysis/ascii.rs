@@ -12,7 +12,9 @@ use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::refs::{self, RefScan};
 use crate::analysis::std_index::{is_core_std_op, StdCrateIndex};
 use crate::item::{JsName, LinkItem};
-use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
+use crate::jir::repr::{
+    Carrier, CellId, Func, NativeRcAction, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId,
+};
 use crate::jir::semantic::{
     BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId,
     StandardOperation, StaticStep, TypeId,
@@ -1611,6 +1613,42 @@ impl<'a> AsciiFuncCx<'a> {
                     } if !semantic.is_host() && !matches!(callee, RCallee::Indirect { .. }) => {
                         self.classify_call_result(r_ty, semantic, callee, args)
                     }
+                    OpKind::NativeRc(rc) => match rc.action {
+                        NativeRcAction::FromStr { s }
+                            if *r_ty == AsciiType::RcStr
+                                && self.val_types[s] == AsciiType::SharedStr =>
+                        {
+                            Some(LocalAsciiRule::Single(s))
+                        }
+                        NativeRcAction::FromString { s }
+                            if *r_ty == AsciiType::RcStr
+                                && matches!(
+                                    self.val_types[s],
+                                    AsciiType::OwnedString | AsciiType::HostString
+                                ) =>
+                        {
+                            Some(LocalAsciiRule::Single(s))
+                        }
+                        NativeRcAction::Clone { recv } if *r_ty == AsciiType::RcStr => {
+                            peel_shared_rc_str_borrow(
+                                self.defs.as_slice(),
+                                self.val_types.as_slice(),
+                                &self.disqualified,
+                                recv,
+                            )
+                            .map(LocalAsciiRule::Single)
+                        }
+                        NativeRcAction::Deref { recv } if *r_ty == AsciiType::SharedStr => {
+                            peel_shared_rc_str_borrow(
+                                self.defs.as_slice(),
+                                self.val_types.as_slice(),
+                                &self.disqualified,
+                                recv,
+                            )
+                            .map(LocalAsciiRule::Single)
+                        }
+                        _ => None,
+                    },
                     _ => None,
                 };
                 if *r_ty == AsciiType::OwnedString {

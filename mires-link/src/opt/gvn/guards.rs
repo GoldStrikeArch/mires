@@ -13,6 +13,7 @@ use crate::jir::semantic::{BinaryOp, ConstTree, TypeId, UnaryOp};
 use crate::jir::types::{AdtKind, TypeKind};
 
 use crate::opt::cfg::{mask, Cfg};
+use crate::opt::dynamic_witness::{ActualSource, GvnShadowSite, WitnessPass};
 use crate::opt::witness::{ClosedWitness, IntBytes};
 
 use super::key::{
@@ -1134,6 +1135,18 @@ impl GvnState<'_> {
                         && func.values[target].carrier == param_def.carrier
                     {
                         self.record_subst(func, param, target);
+                        if self.can_emit_gvn_shadow(func, param, target) {
+                            self.changed = true;
+                            self.shadow_checks.push(GvnShadowSite {
+                                pass: WitnessPass::Gvn,
+                                block: bb,
+                                anchor_val: param,
+                                actual: ActualSource::Existing(param),
+                                expected: target,
+                                ty: param_def.ty,
+                                origin: param_def.origin,
+                            });
+                        }
                     }
                 } else {
                     self.diamond_loads.insert(key, (param, cells_read));

@@ -1385,7 +1385,7 @@ fn bigint_native_op_consumer_ok(
                 && !is_split_i64_view_ptr(func, table, cx.defs, cx.split_i64_fields, *ptr)
         }
         OpKind::SpillWrite { v, .. } => *v == u,
-        OpKind::NativeMap(_) => true,
+        OpKind::NativeMap(_) | OpKind::NativeRc(_) => true,
         OpKind::BorrowView {
             root: Root::Value(r),
             path,

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use mires_jir_ssa::repr::{
-    CellId, NativeMapAction, NativeMapKey, Op, OpKind, Proj, RCallee, Root, ValueId,
+    CellId, NativeMapAction, NativeMapKey, NativeRcAction, Op, OpKind, Proj, RCallee, Root, ValueId,
 };
 use mires_object::jir::interns::StrId;
 use mires_object::jir::semantic::{
@@ -574,6 +574,7 @@ impl<'env, 'a> AddrObserveAudit<'env, 'a> {
             }
             OpKind::Call { .. } => self.check_call(op, cur, AddrTrackState::DirectRef),
             OpKind::NativeMap(nm) => visit_direct_ref_native_map(cur, &nm.action),
+            OpKind::NativeRc(rc) => visit_direct_ref_native_rc(cur, &rc.action),
             _ => false,
         }
     }
@@ -1077,6 +1078,56 @@ fn visit_direct_ref_native_map(cur: ValueId, action: &NativeMapAction) -> bool {
             (used_as_map || used_as_key)
                 && (!used_as_key || native_map_key_is_addr_free_lookup(key, cur))
         }
+    }
+}
+
+/// Exhaustive address-observation check for `OpKind::NativeRc` when `cur` is a `DirectRef`,
+/// matching `analysis::heap::addr_free::std_op::std_op_addr_free_arg_mode`:
+/// - Handle receiver operations (`Clone`, `Deref`, `Drop`, `StrongCount`, `WeakCount`,
+///   `Downgrade`, `GetMutUnchecked`, `IsUnique`, `WeakClone`, `WeakDrop`, `WeakUpgrade`,
+///   `WeakStrongCount`, `WeakWeakCount`), `FromStr` (`&str` copy), and handle identity comparisons
+///   (`PtrEq`, `WeakPtrEq`) read the inner handle without observing the outer reference's slot
+///   address or storing/returning `cur`.
+/// - Raw-pointer conversions (`AsPtr`, `IntoRaw`, `FromRaw`, `IncStrong`, `DecStrong`,
+///   `WeakAsPtr`, `WeakIntoRaw`, `WeakFromRaw`), handle-mutating `DetachWeak`, and value-storing
+///   constructors/transitions fail closed (`false`).
+fn visit_direct_ref_native_rc(cur: ValueId, action: &NativeRcAction) -> bool {
+    match action {
+        NativeRcAction::Clone { recv }
+        | NativeRcAction::Deref { recv }
+        | NativeRcAction::Drop { recv }
+        | NativeRcAction::StrongCount { recv }
+        | NativeRcAction::WeakCount { recv }
+        | NativeRcAction::Downgrade { recv }
+        | NativeRcAction::GetMutUnchecked { recv }
+        | NativeRcAction::IsUnique { recv }
+        | NativeRcAction::WeakClone { recv }
+        | NativeRcAction::WeakDrop { recv }
+        | NativeRcAction::WeakUpgrade { recv }
+        | NativeRcAction::WeakStrongCount { recv }
+        | NativeRcAction::WeakWeakCount { recv } => *recv == cur,
+        NativeRcAction::FromStr { s } => *s == cur,
+        NativeRcAction::PtrEq { lhs, rhs, .. } | NativeRcAction::WeakPtrEq { lhs, rhs } => {
+            *lhs == cur || *rhs == cur
+        }
+        NativeRcAction::New { .. }
+        | NativeRcAction::FromVec { .. }
+        | NativeRcAction::FromSliceCopy { .. }
+        | NativeRcAction::FromString { .. }
+        | NativeRcAction::NewCyclicAlloc
+        | NativeRcAction::NewCyclicInit { .. }
+        | NativeRcAction::WeakNew
+        | NativeRcAction::DetachWeak { .. }
+        | NativeRcAction::TryTake { .. }
+        | NativeRcAction::DowncastUnchecked { .. }
+        | NativeRcAction::AsPtr { .. }
+        | NativeRcAction::IntoRaw { .. }
+        | NativeRcAction::FromRaw { .. }
+        | NativeRcAction::IncStrong { .. }
+        | NativeRcAction::DecStrong { .. }
+        | NativeRcAction::WeakAsPtr { .. }
+        | NativeRcAction::WeakIntoRaw { .. }
+        | NativeRcAction::WeakFromRaw { .. } => false,
     }
 }
 

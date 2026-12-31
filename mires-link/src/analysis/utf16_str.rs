@@ -14,7 +14,9 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Func, NativeRcOp, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, ItemId, Signature,
@@ -842,6 +844,7 @@ fn op_cell_id(kind: &OpKind) -> Option<CellId> {
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
+        | OpKind::NativeRc(_)
         | OpKind::VtableEq { .. } => None,
     }
 }
@@ -2359,6 +2362,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -2526,6 +2530,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => break,
             }
         }
@@ -3126,6 +3131,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -3290,6 +3296,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -3393,6 +3400,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -3945,6 +3953,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4025,6 +4034,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4224,6 +4234,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4380,6 +4391,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4479,6 +4491,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4612,6 +4625,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4724,6 +4738,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4859,6 +4874,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -5100,6 +5116,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -5158,6 +5175,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -5362,6 +5380,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -5717,6 +5736,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 semantic,
                 ..
             } => return self.audit_call(is_invoke, op, callee, args, semantic),
+            OpKind::NativeRc(rc) => return self.audit_native_rc(op, rc),
             // Value forwarding, cells (types audited above), read-only `SliceView` (handled by
             // `emit_slice_view_op`), reads, unary/discriminant/drop/assert/spill/vtable ops,
             // and `NativeMap` (whose lowering handles `utf16_str_enabled`) are compatible with
@@ -5738,6 +5758,36 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::VtableEq { .. } => {}
+        }
+        true
+    }
+
+    fn audit_native_rc(&mut self, op: &Op, rc: &NativeRcOp) -> bool {
+        let mut touches_u16 = false;
+        rc.for_each_type(|ty| {
+            if ty_contains_u16_container(self.table, ty)
+                || ty_contains_encode_utf16(self.table, self.interns, ty)
+            {
+                touches_u16 = true;
+            }
+        });
+        rc.for_each_use(|a| {
+            let aty = self.func.values[a].ty;
+            if ty_contains_u16_container(self.table, aty)
+                || ty_contains_encode_utf16(self.table, self.interns, aty)
+            {
+                touches_u16 = true;
+            }
+        });
+        if op.result.is_some_and(|r| {
+            let rty = self.func.values[r].ty;
+            ty_contains_u16_container(self.table, rty)
+                || ty_contains_encode_utf16(self.table, self.interns, rty)
+        }) {
+            touches_u16 = true;
+        }
+        if touches_u16 {
+            return self.fail("NativeRc op crosses u16 container");
         }
         true
     }
@@ -5852,6 +5902,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -5919,6 +5970,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => break,
                     }
                 }
@@ -6212,6 +6264,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                                 | OpKind::SpillRead(_)
                                 | OpKind::SpillWrite { .. }
                                 | OpKind::NativeMap(_)
+                                | OpKind::NativeRc(_)
                                 | OpKind::VtableEq { .. } => break,
                             }
                         }
@@ -6308,6 +6361,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         cell_splittable = false;
                         break;
@@ -6579,6 +6633,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -6683,6 +6738,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         disqualified[ci] = true;
                     }
@@ -6775,6 +6831,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if !def_ok {
@@ -6903,6 +6960,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         disqualified[vn] = true;
                     }
@@ -7098,6 +7156,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -7167,6 +7226,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => return None,
                 }
             }
@@ -7222,6 +7282,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -7321,6 +7382,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => {
                         cell_safe = false;
                         break;
@@ -7439,6 +7501,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => {
                             cell_safe = false;
                             break;
@@ -7793,6 +7856,7 @@ fn trace_u16_ptr_origin(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return Some(U16PtrOrigin::Value(cur)),
         }
     }
@@ -7850,6 +7914,7 @@ fn trace_iter_container(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return Some(U16PtrOrigin::Value(v)),
         }
     }
@@ -7948,6 +8013,7 @@ fn steps_from_param(
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -8393,6 +8459,22 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         )
     }
 
+    fn scan_native_rc_op(
+        &mut self,
+        func: &Func,
+        types: &TypeTable,
+        interns: &Interns,
+        rc: &NativeRcOp,
+    ) -> Result<(), &'static str> {
+        let mut uses = Vec::new();
+        rc.for_each_use(|u| uses.push(u));
+        self.enqueue_call_arg_callables(func, types, interns, &uses, false);
+        if rc.effects().calls_unknown() {
+            return Err("NativeRc non-noop drop glue not indexed in utf16 reachability");
+        }
+        Ok(())
+    }
+
     fn scan_func_ops(
         &mut self,
         func: &Func,
@@ -8502,6 +8584,7 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                             self.win_signal.upgrade(Utf16WinSignal::Strong);
                         }
                     }
+                    OpKind::NativeRc(rc) => self.scan_native_rc_op(func, types, interns, rc)?,
                     OpKind::Drop { glue, .. } => {
                         if let DropGlue::Direct(target) = glue {
                             if let Some(s) = interns.str(target.link_name) {
@@ -9403,6 +9486,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             }
@@ -9508,6 +9592,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -9684,7 +9769,8 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::Assert { .. }
-                    | OpKind::NativeMap(_) => return None,
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_) => return None,
                     OpKind::Drop { glue, .. } => {
                         if !matches!(glue, DropGlue::None) {
                             return None;
@@ -9837,6 +9923,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => None,
         };
         let (idx_root, idx_path) = idx_slot?;
@@ -10242,6 +10329,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => false,
                     }
                 })
@@ -10558,6 +10646,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -10642,6 +10731,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -10721,6 +10811,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => false,
         };
         if !is_lt_len || cases.len() != 1 {

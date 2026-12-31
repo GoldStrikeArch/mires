@@ -1668,6 +1668,20 @@ fn hash_op_skeleton(
             h.write(&fat.0.to_le_bytes());
             hash_resolved_str_skeleton(h, *vtable, interns);
         }
+        OpKind::NativeRc(rc) => {
+            struct StdH<'a>(&'a mut Hasher128);
+            impl std::hash::Hasher for StdH<'_> {
+                fn finish(&self) -> u64 {
+                    0
+                }
+                fn write(&mut self, bytes: &[u8]) {
+                    self.0.write(bytes);
+                }
+            }
+            h.write(&[29]);
+            std::hash::Hash::hash(rc.as_ref(), &mut StdH(h));
+            rc.for_each_type(|ty| tys.push(ty));
+        }
     }
 }
 

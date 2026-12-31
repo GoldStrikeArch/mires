@@ -189,6 +189,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return Some("other_op"),
                     },
                 }
@@ -485,6 +486,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -556,6 +558,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -665,6 +668,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return None,
                     },
                 }
@@ -912,6 +916,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return Some("other_op"),
                     },
                 }
@@ -1128,6 +1133,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
+                        | OpKind::NativeRc(_)
                         | OpKind::VtableEq { .. } => return true,
                     },
                 }

@@ -499,7 +499,8 @@ fn collect_func_region_refs<'a, 'n>(
                     | OpKind::Assert { .. }
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
-                    | OpKind::NativeMap(_) => {}
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_) => {}
                 }
             }
         }

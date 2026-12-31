@@ -594,6 +594,9 @@ fn scan_dead_ops_inputs(
                         glue: DropGlue::None,
                         ..
                     } => initial_dead.push((block_id, op_idx)),
+                    OpKind::NativeRc(rc) if !rc.effects().required_when_unused() => {
+                        initial_dead.push((block_id, op_idx));
+                    }
                     OpKind::Call {
                         semantic: semantic @ CallSemantic::Host(_),
                         args,

@@ -215,6 +215,7 @@ fn hash_carrier(hasher: &mut Hasher128, carrier: Carrier) {
         Carrier::FmtKernel => 1,
         Carrier::NativeBox => 2,
         Carrier::NativeMap => 3,
+        Carrier::NativeRc => 4,
     };
     hasher.write(&[tag]);
 }

@@ -422,6 +422,7 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => Ok(()),
         }
     }

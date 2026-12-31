@@ -6276,7 +6276,8 @@ fn bstr_out_unconditional_exec_loc(
             | OpKind::Unary { .. }
             | OpKind::Binary { .. }
             | OpKind::Assert { .. }
-            | OpKind::NativeMap(_) => true,
+            | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_) => true,
             OpKind::Field { .. } | OpKind::BorrowView { .. } => {
                 !cand.result.is_some_and(|r| cx.is_zst_value(r))
             }

@@ -53,6 +53,7 @@ mod builder;
 mod effects;
 mod loc;
 mod native_map;
+mod native_rc;
 mod ops;
 #[cfg(test)]
 mod tests;
@@ -67,6 +68,7 @@ pub use native_map::{
     NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage,
     Tier1ArrayField, Tier1KeyKind, Tier1Layout, Tier1ValKind, TypedArrayKind,
 };
+pub use native_rc::{NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape, NativeRcTier};
 pub use ops::{
     CallLikeThrowingOpKind, InvokeOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root,
     ThrowingOpKind, ThrowingOpMut, ThrowingOpRef,
@@ -234,15 +236,19 @@ pub enum Carrier {
     NativeBox,
     /// An order-unobserved default-allocator `BTreeMap<K, V>` backed by a native JavaScript `Map`.
     NativeMap,
+    /// A default-allocator `Rc<T>`/`Arc<T>`/`Weak<T>` lowered to explicit [`OpKind::NativeRc`]
+    /// operations (handles remain `Carrier::Baseline`; this carrier policy bit gates op legality).
+    NativeRc,
 }
 
 impl Carrier {
     /// Every carrier variant in discriminant order.
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Baseline,
         Self::FmtKernel,
         Self::NativeBox,
         Self::NativeMap,
+        Self::NativeRc,
     ];
 
     /// This carrier's bit in a [`CarrierPolicy`].
@@ -264,6 +270,7 @@ impl Carrier {
             Self::FmtKernel => const { checked_bit(Self::FmtKernel) },
             Self::NativeBox => const { checked_bit(Self::NativeBox) },
             Self::NativeMap => const { checked_bit(Self::NativeMap) },
+            Self::NativeRc => const { checked_bit(Self::NativeRc) },
         }
     }
 }

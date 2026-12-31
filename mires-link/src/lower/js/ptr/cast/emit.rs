@@ -2192,6 +2192,50 @@ impl<'a> JsCx<'a> {
             }
         }
 
+        const fn is_readonly_identity_free_native_rc(
+            action: &mires_jir_ssa::repr::NativeRcAction,
+            v: ValueId,
+        ) -> bool {
+            use mires_jir_ssa::repr::NativeRcAction as A;
+            match *action {
+                A::Deref { recv }
+                | A::Clone { recv }
+                | A::StrongCount { recv }
+                | A::WeakCount { recv }
+                | A::Downgrade { recv }
+                | A::IsUnique { recv }
+                | A::WeakClone { recv }
+                | A::WeakUpgrade { recv }
+                | A::WeakStrongCount { recv }
+                | A::WeakWeakCount { recv } => recv.0 == v.0,
+                A::PtrEq { lhs, rhs, .. } | A::WeakPtrEq { lhs, rhs } => {
+                    lhs.0 == v.0 || rhs.0 == v.0
+                }
+                A::New { .. }
+                | A::FromVec { .. }
+                | A::FromSliceCopy { .. }
+                | A::FromStr { .. }
+                | A::FromString { .. }
+                | A::NewCyclicAlloc
+                | A::NewCyclicInit { .. }
+                | A::WeakNew
+                | A::Drop { .. }
+                | A::DetachWeak { .. }
+                | A::TryTake { .. }
+                | A::DowncastUnchecked { .. }
+                | A::WeakDrop { .. }
+                | A::GetMutUnchecked { .. }
+                | A::AsPtr { .. }
+                | A::IntoRaw { .. }
+                | A::FromRaw { .. }
+                | A::IncStrong { .. }
+                | A::DecStrong { .. }
+                | A::WeakAsPtr { .. }
+                | A::WeakIntoRaw { .. }
+                | A::WeakFromRaw { .. } => false,
+            }
+        }
+
         const MAX_WORKLIST_STEPS: usize = 256;
 
         if seeds.is_empty() {
@@ -2398,6 +2442,8 @@ impl<'a> JsCx<'a> {
                                     semantic,
                                     ..
                                 } if call_is_readonly_identity_free(callee, semantic, args, v) => {}
+                                OpKind::NativeRc(rc)
+                                    if is_readonly_identity_free_native_rc(&rc.action, v) => {}
                                 _ => return false,
                             },
                             LocalRefKind::Elem => match &op.kind {
@@ -2486,6 +2532,8 @@ impl<'a> JsCx<'a> {
                                     semantic,
                                     ..
                                 } if call_is_readonly_identity_free(callee, semantic, args, v) => {}
+                                OpKind::NativeRc(rc)
+                                    if is_readonly_identity_free_native_rc(&rc.action, v) => {}
                                 _ => return false,
                             },
                             LocalRefKind::RefToArray => match &op.kind {

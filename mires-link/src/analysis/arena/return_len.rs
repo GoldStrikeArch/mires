@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
+    CellId, Dominators, Func, NativeRcAction, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
+    SwitchCase, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
@@ -23,6 +24,15 @@ use super::{
     propagate_cell_borrows, width_max, LiveProgram, ProgramBoundsFacts, ReturnVecElemBound,
     ReturnVecLen,
 };
+
+fn native_rc_preserves_slice_source(action: &NativeRcAction) -> Option<ValueId> {
+    match *action {
+        NativeRcAction::FromSliceCopy { slice: s }
+        | NativeRcAction::FromVec { vec: s }
+        | NativeRcAction::Deref { recv: s } => Some(s),
+        _ => None,
+    }
+}
 
 pub(super) fn analyze_return_vec_lens(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
     if let Some(locals) = &program.local_facts {
@@ -1412,6 +1422,11 @@ pub(crate) fn adt_slice_field_of_slice<'a>(
             } if !args.is_empty() => {
                 v = args[0];
             }
+            OpKind::NativeRc(rc) if matches!(rc.action, NativeRcAction::Deref { .. }) => {
+                if let NativeRcAction::Deref { recv } = rc.action {
+                    v = recv;
+                }
+            }
             _ => return None,
         }
     }
@@ -1695,6 +1710,9 @@ fn compute_preserves_param_slice_len(program: &LiveProgram<'_>) -> BTreeMap<Item
                                     } => cur = *s,
                                     _ => return None,
                                 }
+                            }
+                            OpKind::NativeRc(rc) => {
+                                cur = native_rc_preserves_slice_source(&rc.action)?;
                             }
                             OpKind::Call {
                                 callee,
@@ -2118,6 +2136,10 @@ impl<'a> NonEmptyFuncCx<'a> {
                         ),
                     ..
                 } => true,
+                OpKind::NativeRc(rc) => {
+                    rc.is_read_only()
+                        && !matches!(rc.action, NativeRcAction::GetMutUnchecked { .. })
+                }
                 _ => false,
             }
         };
@@ -2805,6 +2827,8 @@ impl<'a> NonEmptyFuncCx<'a> {
             {
                 self.is_proven_nonzero_uint(at_block, at_op, args[1], env, depth + 1)
             }
+            Some(OpKind::NativeRc(rc)) => native_rc_preserves_slice_source(&rc.action)
+                .is_some_and(|s| self.is_proven_nonempty_slice(at_block, at_op, s, env, depth + 1)),
             Some(OpKind::Call {
                 callee,
                 semantic,
@@ -3660,6 +3684,9 @@ pub(super) fn analyze_nonempty_adt_slice_fields(
                                 args,
                                 ..
                             } if args.first() == Some(&u) && !args[1..].contains(&u) => true,
+                            OpKind::NativeRc(rc) if matches!(rc.action, NativeRcAction::Deref { recv } if recv == u) => {
+                                true
+                            }
                             _ => false,
                         };
                         if !safe {
