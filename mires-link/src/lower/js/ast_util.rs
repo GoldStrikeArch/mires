@@ -444,6 +444,7 @@ pub fn expr_reads_ident(expr: &Expr, target: &str) -> bool {
 }
 
 /// Whether `stmts` reads `target` (excluding plain assignment LHS `target = ...`).
+#[cfg(test)]
 pub fn stmts_read_ident(stmts: &[Stmt], target: &str) -> bool {
     count_ident_reads_stmts(stmts, target) > 0
 }
@@ -1472,6 +1473,7 @@ pub fn count_ident_reads_expr(expr: &Expr, target: &str) -> usize {
 }
 
 /// Counts reads of `target` in `stmts` (excluding plain assignment LHS `target = ...`).
+#[cfg(test)]
 pub fn count_ident_reads_stmts(stmts: &[Stmt], target: &str) -> usize {
     let mut count = 0usize;
     IdentReadVisitor(|id: &str| count += usize::from(id == target)).visit_stmts(stmts);

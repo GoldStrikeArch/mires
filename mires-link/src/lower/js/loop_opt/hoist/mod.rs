@@ -12,12 +12,12 @@ mod window;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mires_jsast::jsast::{self, AssignTarget, Expr, Stmt, Visit};
+use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, Expr, Stmt, Visit};
 
 use crate::item::JsName;
 use crate::lower::js::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmts_with, stmts_definitely_diverge,
-    WriteScanMode,
+    collect_written_idents_expr, collect_written_idents_stmts_with, scan_local_rw_usage,
+    stmts_definitely_diverge, LocalRwSummary, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
     collect_any_prop_name_writes_stmts, stmts_have_loop, stmts_have_mutating_nested_fn,
@@ -238,6 +238,271 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props_with_facts(
     )
 }
 
+/// Compact bitmask of pre-computed subtree properties in [`LoopTree`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct LoopTreeFlags(u8);
+
+impl LoopTreeFlags {
+    pub(super) const HAS_LOOP: u8 = 1 << 0;
+    pub(super) const HAS_WHILE: u8 = 1 << 1;
+    pub(super) const HAS_BULK_SET: u8 = 1 << 2;
+
+    #[inline]
+    pub(super) const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    const fn with(self, bit: u8) -> Self {
+        Self(self.0 | bit)
+    }
+
+    #[inline]
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+pub(super) enum StmtTreeChildren {
+    None,
+    One(usize),
+    Two(usize, usize),
+    Many(Vec<usize>),
+}
+
+pub(super) struct StmtTreeNode {
+    pub(super) flags: LoopTreeFlags,
+    pub(super) children: StmtTreeChildren,
+}
+
+pub(super) struct BlockTreeNode {
+    pub(super) flags: LoopTreeFlags,
+    pub(super) stmts: Vec<StmtTreeNode>,
+}
+
+/// Pre-computed O(N) loop-presence (and optional TypedArray bulk-set) summary over all blocks
+/// of a statement list, eliminating repeated O(D^2) `stmts_have_loop` scans on chained `if`/`else`.
+pub(super) struct LoopTree {
+    blocks: Vec<BlockTreeNode>,
+}
+
+fn expr_has_subarray_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(callee, _) => {
+            matches!(callee.as_ref(), Expr::Member(_, prop) if prop == "subarray")
+        }
+        Expr::Cond(_, t, e) => expr_has_subarray_call(t) || expr_has_subarray_call(e),
+        _ => false,
+    }
+}
+
+fn expr_has_typed_array_bulk_set(expr: &Expr) -> bool {
+    struct Scan {
+        hit: bool,
+    }
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.hit && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, args) = expr {
+                if matches!(callee.as_ref(), Expr::Member(_, prop) if prop == "set")
+                    && (1..=2).contains(&args.len())
+                    && matches!(args.first(), Some(ArgOrElem::Value(v)) if expr_has_subarray_call(v))
+                {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut s = Scan { hit: false };
+    s.visit_expr(expr);
+    s.hit
+}
+
+fn leaf_stmt_has_bulk_set(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => expr_has_typed_array_bulk_set(e),
+        Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => expr_has_typed_array_bulk_set(e),
+        Stmt::Lets(decls) => decls
+            .iter()
+            .any(|(_, init)| init.as_ref().is_some_and(expr_has_typed_array_bulk_set)),
+        _ => false,
+    }
+}
+
+impl LoopTree {
+    pub(super) fn build(stmts: &[Stmt], scan_bulk_set: bool) -> (Self, usize) {
+        let mut tree = Self { blocks: Vec::new() };
+        let root = tree.build_block(stmts, scan_bulk_set);
+        (tree, root)
+    }
+
+    fn build_block(&mut self, stmts: &[Stmt], scan_bulk_set: bool) -> usize {
+        let mut block_flags = LoopTreeFlags::default();
+        let mut nodes = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            let node = match stmt {
+                Stmt::FunctionDecl { .. } => StmtTreeNode {
+                    flags: LoopTreeFlags::default(),
+                    children: StmtTreeChildren::None,
+                },
+                Stmt::Block(b) => {
+                    let id = self.build_block(b, scan_bulk_set);
+                    StmtTreeNode {
+                        flags: self.blocks[id].flags,
+                        children: StmtTreeChildren::One(id),
+                    }
+                }
+                Stmt::LoopForever(b) => {
+                    let id = self.build_block(b, scan_bulk_set);
+                    StmtTreeNode {
+                        flags: self.blocks[id].flags.with(LoopTreeFlags::HAS_LOOP),
+                        children: StmtTreeChildren::One(id),
+                    }
+                }
+                Stmt::While(c, b) => {
+                    let id = self.build_block(b, scan_bulk_set);
+                    let mut f = self.blocks[id]
+                        .flags
+                        .with(LoopTreeFlags::HAS_LOOP)
+                        .with(LoopTreeFlags::HAS_WHILE);
+                    if scan_bulk_set
+                        && !f.has(LoopTreeFlags::HAS_BULK_SET)
+                        && expr_has_typed_array_bulk_set(c)
+                    {
+                        f = f.with(LoopTreeFlags::HAS_BULK_SET);
+                    }
+                    StmtTreeNode {
+                        flags: f,
+                        children: StmtTreeChildren::One(id),
+                    }
+                }
+                Stmt::If(c, tb, eb) => {
+                    let t_id = self.build_block(tb, scan_bulk_set);
+                    let mut f = self.blocks[t_id].flags;
+                    let children = if let Some(e) = eb {
+                        let e_id = self.build_block(e, scan_bulk_set);
+                        f = f.union(self.blocks[e_id].flags);
+                        StmtTreeChildren::Two(t_id, e_id)
+                    } else {
+                        StmtTreeChildren::One(t_id)
+                    };
+                    if scan_bulk_set
+                        && !f.has(LoopTreeFlags::HAS_BULK_SET)
+                        && expr_has_typed_array_bulk_set(c)
+                    {
+                        f = f.with(LoopTreeFlags::HAS_BULK_SET);
+                    }
+                    StmtTreeNode { flags: f, children }
+                }
+                Stmt::Labeled(_, inner) => {
+                    let id = self.build_block(std::slice::from_ref(inner.as_ref()), scan_bulk_set);
+                    StmtTreeNode {
+                        flags: self.blocks[id].flags,
+                        children: StmtTreeChildren::One(id),
+                    }
+                }
+                Stmt::Switch(d, cases) => {
+                    let mut f = LoopTreeFlags::default();
+                    let mut case_ids = Vec::with_capacity(cases.len());
+                    for case in cases {
+                        let cid = self.build_block(case.body(), scan_bulk_set);
+                        f = f.union(self.blocks[cid].flags);
+                        if scan_bulk_set
+                            && !f.has(LoopTreeFlags::HAS_BULK_SET)
+                            && case.tests().any(expr_has_typed_array_bulk_set)
+                        {
+                            f = f.with(LoopTreeFlags::HAS_BULK_SET);
+                        }
+                        case_ids.push(cid);
+                    }
+                    if scan_bulk_set
+                        && !f.has(LoopTreeFlags::HAS_BULK_SET)
+                        && expr_has_typed_array_bulk_set(d)
+                    {
+                        f = f.with(LoopTreeFlags::HAS_BULK_SET);
+                    }
+                    StmtTreeNode {
+                        flags: f,
+                        children: StmtTreeChildren::Many(case_ids),
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    let b_id = self.build_block(body, scan_bulk_set);
+                    let h_id = self.build_block(handler, scan_bulk_set);
+                    StmtTreeNode {
+                        flags: self.blocks[b_id].flags.union(self.blocks[h_id].flags),
+                        children: StmtTreeChildren::Two(b_id, h_id),
+                    }
+                }
+                other => {
+                    let f = if scan_bulk_set && leaf_stmt_has_bulk_set(other) {
+                        LoopTreeFlags::default().with(LoopTreeFlags::HAS_BULK_SET)
+                    } else {
+                        LoopTreeFlags::default()
+                    };
+                    StmtTreeNode {
+                        flags: f,
+                        children: StmtTreeChildren::None,
+                    }
+                }
+            };
+            block_flags = block_flags.union(node.flags);
+            nodes.push(node);
+        }
+        let id = self.blocks.len();
+        self.blocks.push(BlockTreeNode {
+            flags: block_flags,
+            stmts: nodes,
+        });
+        id
+    }
+
+    #[inline]
+    pub(super) fn block(&self, block_id: usize) -> &BlockTreeNode {
+        &self.blocks[block_id]
+    }
+
+    #[inline]
+    pub(super) fn block_has(&self, block_id: usize, flag: u8) -> bool {
+        self.blocks[block_id].flags.has(flag)
+    }
+
+    #[inline]
+    pub(super) fn last_stmt_with(&self, block_id: usize, flag: u8) -> Option<usize> {
+        self.blocks[block_id]
+            .stmts
+            .iter()
+            .rposition(|n| n.flags.has(flag))
+    }
+}
+
+pub(super) fn get_or_scan_rw<'a>(
+    cache: &'a mut Option<LocalRwSummary>,
+    stmts: &[Stmt],
+    local_names: &HashSet<String>,
+) -> &'a LocalRwSummary {
+    cache.get_or_insert_with(|| scan_local_rw_usage(stmts, Some(local_names)))
+}
+
+pub(in crate::lower::js) fn prune_redundant_bracketed_counter_spills(
+    stmts: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+) -> bool {
+    if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
+        return false;
+    }
+    props::prune_redundant_bracketed_counter_spills(stmts, local_names)
+}
+
 fn hoist_loop_invariant_props_inner(
     stmts: &mut Vec<Stmt>,
     local_names: &mut HashSet<String>,
@@ -250,7 +515,8 @@ fn hoist_loop_invariant_props_inner(
     if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return false;
     }
-    let sink_changed = sink_speculative_loop_stmts(stmts, local_names);
+    let mut cached_rw: Option<LocalRwSummary> = None;
+    let sink_changed = sink_speculative_loop_stmts(stmts, local_names, &mut cached_rw);
     let mut escaped_locals: HashSet<String> = HashSet::new();
     collect_escaped_idents_stmts(stmts, local_names, &mut escaped_locals);
     let (fn_ident_reads, fn_has_raw) = count_all_ident_reads_in_fn(stmts);
@@ -267,17 +533,47 @@ fn hoist_loop_invariant_props_inner(
         fn_ident_reads,
         fn_has_raw,
         in_soa_fallback: false,
-        changed: sink_changed,
+        changed: false,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
+    if cx.changed {
+        cached_rw = None;
+    }
     let norm_changed = iv_norm::normalize_counted_loops_in_block(stmts);
+    if norm_changed {
+        cached_rw = None;
+    }
     let counter_changed =
-        props::promote_loop_scalar_counters(stmts, cx.local_names, cx.extra_decls);
+        props::promote_loop_scalar_counters(stmts, cx.local_names, cx.extra_decls, &mut cached_rw);
+    if counter_changed {
+        cached_rw = None;
+    }
     let unswitch_changed = copy_opt::unswitch_invariant_loop_guards(stmts, cx.local_names);
-    let copy_changed =
-        copy_opt::optimize_typed_array_copy_loops(stmts, cx.local_names, cx.extra_decls);
-    let iv_changed = iv_norm::strength_reduce_loop_iv_muls(stmts, cx.local_names, cx.extra_decls);
-    cx.changed || norm_changed || counter_changed || unswitch_changed || copy_changed || iv_changed
+    if unswitch_changed {
+        cached_rw = None;
+    }
+    let copy_changed = copy_opt::optimize_typed_array_copy_loops(
+        stmts,
+        cx.local_names,
+        cx.extra_decls,
+        &mut cached_rw,
+    );
+    if copy_changed {
+        cached_rw = None;
+    }
+    let iv_changed = iv_norm::strength_reduce_loop_iv_muls(
+        stmts,
+        cx.local_names,
+        cx.extra_decls,
+        &mut cached_rw,
+    );
+    sink_changed
+        || cx.changed
+        || norm_changed
+        || counter_changed
+        || unswitch_changed
+        || copy_changed
+        || iv_changed
 }
 
 pub(super) fn hoist_props_in_block(
@@ -285,22 +581,40 @@ pub(super) fn hoist_props_in_block(
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
 ) {
-    let Some(mut last_loop) = stmts
-        .iter()
-        .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
-    else {
+    let (tree, root) = LoopTree::build(stmts, false);
+    hoist_props_in_block_with_tree(stmts, &tree, root, cx, state, false);
+}
+
+fn hoist_props_in_block_with_tree(
+    stmts: &mut Vec<Stmt>,
+    tree: &LoopTree,
+    block_id: usize,
+    cx: &mut HoistPropsCx<'_>,
+    state: &mut LicmState,
+    need_state_after: bool,
+) {
+    let Some(last_loop_orig) = tree.last_stmt_with(block_id, LoopTreeFlags::HAS_LOOP) else {
+        if need_state_after {
+            update_licm_state_stmts(stmts, state, cx.local_names, cx.readonly_callees);
+        }
         return;
     };
-    let mut i = 0;
-    while i <= last_loop {
+    let mut i = 0usize;
+    let mut orig_idx = 0usize;
+    while orig_idx <= last_loop_orig {
+        let need_after_i = orig_idx < last_loop_orig || need_state_after;
         if stmts[i].as_loop().is_some() {
             let spliced = hoist_loop_props(stmts, i, cx, state);
-            last_loop += spliced;
             i += spliced + 1;
         } else {
-            hoist_props_in_stmt(&mut stmts[i], cx, state);
+            let node = &tree.block(block_id).stmts[orig_idx];
+            hoist_props_in_stmt_with_tree(&mut stmts[i], tree, node, cx, state, need_after_i);
             i += 1;
         }
+        orig_idx += 1;
+    }
+    if need_state_after && i < stmts.len() {
+        update_licm_state_stmts(&stmts[i..], state, cx.local_names, cx.readonly_callees);
     }
 }
 
@@ -538,57 +852,61 @@ fn update_licm_state_stmts(
     }
 }
 
-fn hoist_props_if(
+fn hoist_props_if_with_tree(
     cond: &Expr,
-    a: &mut Vec<Stmt>,
-    b: &mut Option<Vec<Stmt>>,
+    branches: (&mut Vec<Stmt>, &mut Option<Vec<Stmt>>),
+    tree: &LoopTree,
+    children: &StmtTreeChildren,
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
+    need_state_after: bool,
 ) {
+    let (a, b) = branches;
+    let (a_id, b_id) = match children {
+        StmtTreeChildren::One(aid) => (*aid, None),
+        StmtTreeChildren::Two(aid, bid) => (*aid, Some(*bid)),
+        _ => unreachable!(),
+    };
+    let a_has_loop = tree.block_has(a_id, LoopTreeFlags::HAS_LOOP);
+    let b_has_loop = b_id.is_some_and(|id| tree.block_has(id, LoopTreeFlags::HAS_LOOP));
+
+    if !need_state_after {
+        if !a_has_loop && !b_has_loop {
+            return;
+        }
+        state.record_unconditional_expr(cond, cx.local_names, cx.readonly_callees);
+        if a_has_loop && b_has_loop {
+            let mut a_st = state.clone();
+            hoist_props_in_block_with_tree(a, tree, a_id, cx, &mut a_st, false);
+            if let (Some(eb), Some(eb_id)) = (b.as_mut(), b_id) {
+                let prev_soa_fallback = cx.in_soa_fallback;
+                if props::is_soa_hoist_guard_cond(cond) {
+                    cx.in_soa_fallback = true;
+                }
+                hoist_props_in_block_with_tree(eb, tree, eb_id, cx, state, false);
+                cx.in_soa_fallback = prev_soa_fallback;
+            }
+        } else if a_has_loop {
+            hoist_props_in_block_with_tree(a, tree, a_id, cx, state, false);
+        } else if let (Some(eb), Some(eb_id)) = (b.as_mut(), b_id) {
+            hoist_props_in_block_with_tree(eb, tree, eb_id, cx, state, false);
+        }
+        return;
+    }
+
     state.record_unconditional_expr(cond, cx.local_names, cx.readonly_callees);
     let mut a_st = state.clone();
-    if stmts_have_loop(a) {
-        hoist_props_in_block(a, cx, &mut a_st);
-        // Step any trailing loop-free statements after the last loop in `a`.
-        if let Some(last_lp) = a
-            .iter()
-            .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
-        {
-            update_licm_state_stmts(
-                &a[last_lp + 1..],
-                &mut a_st,
-                cx.local_names,
-                cx.readonly_callees,
-            );
-        }
-    } else {
-        update_licm_state_stmts(a, &mut a_st, cx.local_names, cx.readonly_callees);
-    }
+    hoist_props_in_block_with_tree(a, tree, a_id, cx, &mut a_st, true);
     let a_div = stmts_definitely_diverge(a);
 
-    if let Some(eb) = b {
+    if let (Some(eb), Some(eb_id)) = (b.as_mut(), b_id) {
         let mut b_st = state.clone();
-        if stmts_have_loop(eb) {
-            let prev_soa_fallback = cx.in_soa_fallback;
-            if props::is_soa_hoist_guard_cond(cond) && stmts_have_loop(a) {
-                cx.in_soa_fallback = true;
-            }
-            hoist_props_in_block(eb, cx, &mut b_st);
-            cx.in_soa_fallback = prev_soa_fallback;
-            if let Some(last_lp) = eb
-                .iter()
-                .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
-            {
-                update_licm_state_stmts(
-                    &eb[last_lp + 1..],
-                    &mut b_st,
-                    cx.local_names,
-                    cx.readonly_callees,
-                );
-            }
-        } else {
-            update_licm_state_stmts(eb, &mut b_st, cx.local_names, cx.readonly_callees);
+        let prev_soa_fallback = cx.in_soa_fallback;
+        if b_has_loop && props::is_soa_hoist_guard_cond(cond) && a_has_loop {
+            cx.in_soa_fallback = true;
         }
+        hoist_props_in_block_with_tree(eb, tree, eb_id, cx, &mut b_st, true);
+        cx.in_soa_fallback = prev_soa_fallback;
         let b_div = stmts_definitely_diverge(eb);
         if b_div && !a_div {
             *state = a_st;
@@ -602,21 +920,34 @@ fn hoist_props_if(
     }
 }
 
-fn hoist_props_switch(
+fn hoist_props_switch_with_tree(
     disc: &Expr,
     cases: &mut [jsast::SwitchCase],
+    tree: &LoopTree,
+    case_ids: &[usize],
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
+    need_state_after: bool,
 ) {
-    state.record_unconditional_expr(disc, cx.local_names, cx.readonly_callees);
+    let any_case_has_loop = case_ids
+        .iter()
+        .any(|&id| tree.block_has(id, LoopTreeFlags::HAS_LOOP));
+    if any_case_has_loop || need_state_after {
+        state.record_unconditional_expr(disc, cx.local_names, cx.readonly_callees);
+    }
+    for (c, &case_id) in cases.iter_mut().zip(case_ids) {
+        if tree.block_has(case_id, LoopTreeFlags::HAS_LOOP) {
+            let mut c_st = state.clone();
+            hoist_props_in_block_with_tree(c.body_mut(), tree, case_id, cx, &mut c_st, false);
+        }
+    }
+    if !need_state_after {
+        return;
+    }
     let mut written = HashSet::new();
     let mut prop_w = HashSet::new();
     let mut has_call = false;
-    for c in cases.iter_mut() {
-        if stmts_have_loop(c.body()) {
-            let mut c_st = state.clone();
-            hoist_props_in_block(c.body_mut(), cx, &mut c_st);
-        }
+    for c in cases.iter() {
         collect_written_idents_stmts_with(c.body(), &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(c.body(), &mut prop_w);
         has_call |= stmts_have_mutating_call(c.body(), cx.local_names, cx.readonly_callees, false);
@@ -631,83 +962,167 @@ fn hoist_props_switch(
     }
 }
 
-fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut LicmState) {
+fn hoist_props_in_stmt_with_tree(
+    stmt: &mut Stmt,
+    tree: &LoopTree,
+    node: &StmtTreeNode,
+    cx: &mut HoistPropsCx<'_>,
+    state: &mut LicmState,
+    need_state_after: bool,
+) {
     match stmt {
-        Stmt::If(cond, a, b) => hoist_props_if(cond, a, b, cx, state),
-        Stmt::Switch(disc, cases) => hoist_props_switch(disc, cases, cx, state),
-        Stmt::Block(b) => hoist_props_in_block(b, cx, state),
-        Stmt::TryCatch { body, handler, .. } => {
-            if stmts_have_loop(body) {
-                let mut b_st = state.clone();
-                hoist_props_in_block(body, cx, &mut b_st);
-            }
-            let mut written = HashSet::new();
-            collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
-            state.invalidate_effects(written, std::iter::empty(), true);
-            prune_escaped_fresh_stmts(
-                body,
-                &mut state.fresh_unaliased_objs,
-                &mut state.fresh_unaliased_bufs,
-            );
-            if stmts_have_loop(handler) {
-                let mut h_st = state.clone();
-                hoist_props_in_block(handler, cx, &mut h_st);
-            }
-            let mut h_written = HashSet::new();
-            collect_written_idents_stmts_with(handler, &mut h_written, WriteScanMode::ALL);
-            state.invalidate_effects(h_written, std::iter::empty(), true);
-            prune_escaped_fresh_stmts(
-                handler,
-                &mut state.fresh_unaliased_objs,
-                &mut state.fresh_unaliased_bufs,
+        Stmt::If(cond, a, b) => {
+            hoist_props_if_with_tree(
+                cond,
+                (a, b),
+                tree,
+                &node.children,
+                cx,
+                state,
+                need_state_after,
             );
         }
-        Stmt::Labeled(_, inner) => match inner.as_mut() {
-            Stmt::Block(b) => {
-                let mut written = HashSet::new();
-                let mut prop_w = HashSet::new();
-                collect_written_idents_stmts_with(b, &mut written, WriteScanMode::ALL);
-                collect_any_prop_name_writes_stmts(b, &mut prop_w);
-                let has_call =
-                    stmts_have_mutating_call(b, cx.local_names, cx.readonly_callees, false);
-                if stmts_have_loop(b) {
+        Stmt::Switch(disc, cases) => {
+            let StmtTreeChildren::Many(case_ids) = &node.children else {
+                unreachable!()
+            };
+            hoist_props_switch_with_tree(disc, cases, tree, case_ids, cx, state, need_state_after);
+        }
+        Stmt::Block(b) => {
+            let StmtTreeChildren::One(b_id) = node.children else {
+                unreachable!()
+            };
+            hoist_props_in_block_with_tree(b, tree, b_id, cx, state, need_state_after);
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            let StmtTreeChildren::Two(b_id, h_id) = node.children else {
+                unreachable!()
+            };
+            let b_has_loop = tree.block_has(b_id, LoopTreeFlags::HAS_LOOP);
+            let h_has_loop = tree.block_has(h_id, LoopTreeFlags::HAS_LOOP);
+            if b_has_loop {
+                if !h_has_loop && !need_state_after {
+                    hoist_props_in_block_with_tree(body, tree, b_id, cx, state, false);
+                } else {
                     let mut b_st = state.clone();
-                    hoist_props_in_block(b, cx, &mut b_st);
+                    hoist_props_in_block_with_tree(body, tree, b_id, cx, &mut b_st, false);
                 }
-                state.invalidate_effects(written, prop_w, has_call);
-                prune_escaped_fresh_stmts(
-                    b,
-                    &mut state.fresh_unaliased_objs,
-                    &mut state.fresh_unaliased_bufs,
-                );
             }
-            Stmt::Switch(disc, cases) => hoist_props_switch(disc, cases, cx, state),
-            Stmt::If(cond, a, b) => hoist_props_if(cond, a, b, cx, state),
-            _ => {
+            if h_has_loop || need_state_after {
                 let mut written = HashSet::new();
-                collect_written_idents_stmts_with(
-                    std::slice::from_ref(inner.as_ref()),
-                    &mut written,
-                    WriteScanMode::NON_DIVERGING,
-                );
+                collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
                 state.invalidate_effects(written, std::iter::empty(), true);
                 prune_escaped_fresh_stmts(
-                    std::slice::from_ref(inner.as_ref()),
+                    body,
                     &mut state.fresh_unaliased_objs,
                     &mut state.fresh_unaliased_bufs,
                 );
             }
-        },
-        Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+            if h_has_loop {
+                if !need_state_after {
+                    hoist_props_in_block_with_tree(handler, tree, h_id, cx, state, false);
+                } else {
+                    let mut h_st = state.clone();
+                    hoist_props_in_block_with_tree(handler, tree, h_id, cx, &mut h_st, false);
+                }
+            }
+            if need_state_after {
+                let mut h_written = HashSet::new();
+                collect_written_idents_stmts_with(handler, &mut h_written, WriteScanMode::ALL);
+                state.invalidate_effects(h_written, std::iter::empty(), true);
+                prune_escaped_fresh_stmts(
+                    handler,
+                    &mut state.fresh_unaliased_objs,
+                    &mut state.fresh_unaliased_bufs,
+                );
+            }
+        }
+        Stmt::Labeled(_, inner) => {
+            let StmtTreeChildren::One(inner_block_id) = node.children else {
+                unreachable!()
+            };
+            let inner_node = &tree.block(inner_block_id).stmts[0];
+            match inner.as_mut() {
+                Stmt::Block(b) => {
+                    let StmtTreeChildren::One(b_id) = inner_node.children else {
+                        unreachable!()
+                    };
+                    if tree.block_has(b_id, LoopTreeFlags::HAS_LOOP) {
+                        if !need_state_after {
+                            hoist_props_in_block_with_tree(b, tree, b_id, cx, state, false);
+                        } else {
+                            let mut b_st = state.clone();
+                            hoist_props_in_block_with_tree(b, tree, b_id, cx, &mut b_st, false);
+                        }
+                    }
+                    if need_state_after {
+                        let mut written = HashSet::new();
+                        let mut prop_w = HashSet::new();
+                        collect_written_idents_stmts_with(b, &mut written, WriteScanMode::ALL);
+                        collect_any_prop_name_writes_stmts(b, &mut prop_w);
+                        let has_call =
+                            stmts_have_mutating_call(b, cx.local_names, cx.readonly_callees, false);
+                        state.invalidate_effects(written, prop_w, has_call);
+                        prune_escaped_fresh_stmts(
+                            b,
+                            &mut state.fresh_unaliased_objs,
+                            &mut state.fresh_unaliased_bufs,
+                        );
+                    }
+                }
+                Stmt::Switch(disc, cases) => {
+                    let StmtTreeChildren::Many(case_ids) = &inner_node.children else {
+                        unreachable!()
+                    };
+                    hoist_props_switch_with_tree(
+                        disc,
+                        cases,
+                        tree,
+                        case_ids,
+                        cx,
+                        state,
+                        need_state_after,
+                    );
+                }
+                Stmt::If(cond, a, b) => {
+                    hoist_props_if_with_tree(
+                        cond,
+                        (a, b),
+                        tree,
+                        &inner_node.children,
+                        cx,
+                        state,
+                        need_state_after,
+                    );
+                }
+                _ => {
+                    if need_state_after {
+                        let mut written = HashSet::new();
+                        collect_written_idents_stmts_with(
+                            std::slice::from_ref(inner.as_ref()),
+                            &mut written,
+                            WriteScanMode::NON_DIVERGING,
+                        );
+                        state.invalidate_effects(written, std::iter::empty(), true);
+                        prune_escaped_fresh_stmts(
+                            std::slice::from_ref(inner.as_ref()),
+                            &mut state.fresh_unaliased_objs,
+                            &mut state.fresh_unaliased_bufs,
+                        );
+                    }
+                }
+            }
+        }
+        Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) if need_state_after => {
             step_expr_licm_state(e, state, cx.local_names, cx.readonly_callees);
         }
-        Stmt::Let(n, init) => {
+        Stmt::Let(n, init) if need_state_after => {
             record_binding_init(n, init.as_ref(), state, cx.local_names, cx.readonly_callees);
         }
-        Stmt::Const(n, rhs) => {
+        Stmt::Const(n, rhs) if need_state_after => {
             record_binding_init(n, Some(rhs), state, cx.local_names, cx.readonly_callees);
         }
-        Stmt::Lets(decls) => {
+        Stmt::Lets(decls) if need_state_after => {
             for (n, init) in decls {
                 record_binding_init(n, init.as_ref(), state, cx.local_names, cx.readonly_callees);
             }

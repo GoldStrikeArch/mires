@@ -1762,7 +1762,12 @@ pub(super) fn finish(
             sentinel_err: sentinel_err.map(JsName::as_str),
             known_globals,
         };
-        if let Err(errors) = super::verify_ast::verify_decl(&decl, &cfg) {
+        let hoisted_cfg = super::verify_ast::HoistedVerifyConfig {
+            immutable_slices: Some(&slice_facts.descriptors),
+            readonly_callees: readonly_callees.map(std::sync::Arc::as_ref),
+        };
+        if let Err(errors) = super::verify_ast::verify_decl_with_hoisted(&decl, &cfg, &hoisted_cfg)
+        {
             return Err(decline(
                 OpClass::Other,
                 format!(

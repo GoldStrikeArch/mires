@@ -9,8 +9,11 @@ use mires_jsast::jsast::{
 
 use crate::lower::js::ast_util::{
     alloc_fresh_local, exact_i32, expr_has_call, expr_has_side_effect, expr_reads_ident,
-    math_member, negate_bool_expr, num_expr_i32, scan_local_rw_usage, visit_local_writes_stmts,
+    math_member, negate_bool_expr, num_expr_i32, visit_local_writes_expr_with,
+    visit_local_writes_stmts, LocalRwSummary, WriteScanMode,
 };
+
+use super::{get_or_scan_rw, LoopTree, LoopTreeFlags, StmtTreeChildren};
 
 // =================================================================================================
 // Pass 1: Canonical `for (;;)` -> `while (cond)` normalization
@@ -836,6 +839,7 @@ fn is_smi_wrap_free(init: i32, cmp: IvCmp, bound: &Expr, step: i32, stride: i32)
 }
 
 struct IvReduceCx<'a> {
+    tree: &'a LoopTree,
     local_names: &'a mut HashSet<String>,
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     closure_or_shadowed: &'a HashSet<String>,
@@ -844,9 +848,73 @@ struct IvReduceCx<'a> {
     changed: bool,
 }
 
-fn update_const_inits_for_stmt(
+fn stmts_have_math_imul_in_while(stmts: &[Stmt]) -> bool {
+    struct Scan {
+        in_while: bool,
+        hit: bool,
+    }
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.hit || matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            if let Stmt::While(_, b) = stmt {
+                let prev = self.in_while;
+                self.in_while = true;
+                self.visit_stmts(b);
+                self.in_while = prev;
+                return;
+            }
+            if self.in_while {
+                jsast::walk_stmt(self, stmt);
+            } else {
+                match stmt {
+                    Stmt::Block(b) | Stmt::LoopForever(b) => self.visit_stmts(b),
+                    Stmt::If(_, tb, eb) => {
+                        self.visit_stmts(tb);
+                        if let Some(e) = eb {
+                            self.visit_stmts(e);
+                        }
+                    }
+                    Stmt::Labeled(_, inner) => self.visit_stmt(inner),
+                    Stmt::Switch(_, cases) => {
+                        for c in cases {
+                            self.visit_stmts(c.body());
+                        }
+                    }
+                    Stmt::TryCatch { body, handler, .. } => {
+                        self.visit_stmts(body);
+                        self.visit_stmts(handler);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || !self.in_while || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, _) = expr {
+                if math_member(callee) == Some("imul") {
+                    self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut s = Scan {
+        in_while: false,
+        hit: false,
+    };
+    s.visit_stmts(stmts);
+    s.hit
+}
+
+fn update_const_inits_and_writes(
     stmt: &Stmt,
-    consts: &mut HashMap<String, i32>,
+    mut consts: Option<&mut HashMap<String, i32>>,
+    written_out: &mut Option<&mut HashSet<String>>,
     local_names: &HashSet<String>,
     closure_or_shadowed: &HashSet<String>,
 ) {
@@ -854,20 +922,37 @@ fn update_const_inits_for_stmt(
         Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs))
             if local_names.contains(dst) && !closure_or_shadowed.contains(dst) =>
         {
+            if let Some(out) = written_out.as_deref_mut() {
+                out.insert(dst.clone());
+            }
             if !expr_has_call(rhs) && !expr_has_side_effect(rhs) {
                 if let Some(val) = exact_i32(rhs) {
-                    consts.insert(dst.clone(), val);
+                    if let Some(c) = consts {
+                        c.insert(dst.clone(), val);
+                    }
                     return;
                 }
+                if let Some(c) = consts {
+                    c.remove(dst);
+                }
+                return;
             }
-            consts.remove(dst);
-            if expr_has_call(rhs) || expr_has_side_effect(rhs) {
-                visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
-                    consts.remove(ident);
-                });
+            if let Some(c) = consts.as_deref_mut() {
+                c.remove(dst);
             }
+            visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |ident, _, _| {
+                if let Some(c) = consts.as_deref_mut() {
+                    c.remove(ident);
+                }
+                if let Some(out) = written_out.as_deref_mut() {
+                    out.insert(ident.to_owned());
+                }
+            });
         }
         Stmt::Let(dst, init) => {
+            if let Some(out) = written_out.as_deref_mut() {
+                out.insert(dst.clone());
+            }
             if let Some(rhs) = init {
                 if local_names.contains(dst)
                     && !closure_or_shadowed.contains(dst)
@@ -875,18 +960,34 @@ fn update_const_inits_for_stmt(
                     && !expr_has_side_effect(rhs)
                 {
                     if let Some(val) = exact_i32(rhs) {
-                        consts.insert(dst.clone(), val);
+                        if let Some(c) = consts {
+                            c.insert(dst.clone(), val);
+                        }
                         return;
                     }
                 }
+                if let Some(c) = consts.as_deref_mut() {
+                    c.remove(dst);
+                }
+                visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |ident, _, _| {
+                    if let Some(c) = consts.as_deref_mut() {
+                        c.remove(ident);
+                    }
+                    if let Some(out) = written_out.as_deref_mut() {
+                        out.insert(ident.to_owned());
+                    }
+                });
+                return;
             }
-            consts.remove(dst);
-            visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
-                consts.remove(ident);
-            });
+            if let Some(c) = consts {
+                c.remove(dst);
+            }
         }
         Stmt::Lets(decls) => {
             for (dst, init) in decls {
+                if let Some(out) = written_out.as_deref_mut() {
+                    out.insert(dst.clone());
+                }
                 if let Some(rhs) = init {
                     if local_names.contains(dst)
                         && !closure_or_shadowed.contains(dst)
@@ -894,113 +995,218 @@ fn update_const_inits_for_stmt(
                         && !expr_has_side_effect(rhs)
                     {
                         if let Some(val) = exact_i32(rhs) {
-                            consts.insert(dst.clone(), val);
+                            if let Some(c) = consts.as_deref_mut() {
+                                c.insert(dst.clone(), val);
+                            }
                             continue;
                         }
                     }
+                    if let Some(c) = consts.as_deref_mut() {
+                        c.remove(dst);
+                    }
+                    visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |ident, _, _| {
+                        if let Some(c) = consts.as_deref_mut() {
+                            if !decls.iter().any(|(d, _)| d == ident) {
+                                c.remove(ident);
+                            }
+                        }
+                        if let Some(out) = written_out.as_deref_mut() {
+                            out.insert(ident.to_owned());
+                        }
+                    });
+                } else if let Some(c) = consts.as_deref_mut() {
+                    c.remove(dst);
                 }
-                consts.remove(dst);
             }
-            visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
-                if !decls.iter().any(|(d, _)| d == ident) {
-                    consts.remove(ident);
-                }
-            });
         }
         _ => {
+            if consts.is_none() && written_out.is_none() {
+                return;
+            }
             visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
-                consts.remove(ident);
+                if let Some(c) = consts.as_deref_mut() {
+                    c.remove(ident);
+                }
+                if let Some(out) = written_out.as_deref_mut() {
+                    out.insert(ident.to_owned());
+                }
             });
         }
     }
 }
 
 impl IvReduceCx<'_> {
-    fn reduce_block(&mut self, stmts: &mut Vec<Stmt>, outer_consts: &HashMap<String, i32>) {
-        if self.local_names.contains("Math") {
+    fn reduce_block(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        block_id: usize,
+        outer_consts: &HashMap<String, i32>,
+        mut written_out: Option<&mut HashSet<String>>,
+    ) {
+        let tree = self.tree;
+        let Some(last_while_orig) = tree.last_stmt_with(block_id, LoopTreeFlags::HAS_WHILE) else {
+            if let Some(out) = written_out {
+                visit_local_writes_stmts(stmts, |ident, _, _| {
+                    out.insert(ident.to_owned());
+                });
+            }
             return;
-        }
+        };
         let mut cur_consts = outer_consts.clone();
         let mut i = 0usize;
-        while i < stmts.len() {
-            // Recurse into children first.
-            match &mut stmts[i] {
-                Stmt::FunctionDecl { .. } => {}
-                Stmt::Block(b) => self.reduce_block(b, &cur_consts),
-                Stmt::LoopForever(b) | Stmt::While(_, b) => {
-                    let empty = HashMap::new();
-                    self.reduce_block(b, &empty);
-                }
-                Stmt::If(cond, tb, eb) => {
-                    let arm_consts = if expr_has_call(cond) || expr_has_side_effect(cond) {
-                        HashMap::new()
-                    } else {
-                        cur_consts.clone()
-                    };
-                    self.reduce_block(tb, &arm_consts);
-                    if let Some(e) = eb {
-                        self.reduce_block(e, &arm_consts);
-                    }
-                }
-                Stmt::Labeled(_, inner) => self.reduce_stmt(inner, &cur_consts),
-                Stmt::Switch(_, cases) => {
-                    let empty = HashMap::new();
-                    for c in cases {
-                        self.reduce_block(c.body_mut(), &empty);
-                    }
-                }
-                Stmt::TryCatch { body, handler, .. } => {
-                    let empty = HashMap::new();
-                    self.reduce_block(body, &empty);
-                    self.reduce_block(handler, &empty);
-                }
-                _ => {}
+        let mut orig_idx = 0usize;
+        while orig_idx <= last_while_orig {
+            let need_after_i = orig_idx < last_while_orig;
+            let node = &tree.block(block_id).stmts[orig_idx];
+            if !node.flags.has(LoopTreeFlags::HAS_WHILE) {
+                update_const_inits_and_writes(
+                    &stmts[i],
+                    need_after_i.then_some(&mut cur_consts),
+                    &mut written_out,
+                    self.local_names,
+                    self.closure_or_shadowed,
+                );
+                i += 1;
+                orig_idx += 1;
+                continue;
+            }
+
+            let mut local_written = need_after_i.then(HashSet::new);
+            {
+                let w_opt = local_written.as_mut().or(written_out.as_deref_mut());
+                self.reduce_stmt_children(&mut stmts[i], &node.children, &cur_consts, w_opt);
             }
 
             let inserted_before = self.try_reduce_while_at(stmts, i, &cur_consts);
             i += inserted_before;
-            update_const_inits_for_stmt(
-                &stmts[i],
-                &mut cur_consts,
-                self.local_names,
-                self.closure_or_shadowed,
-            );
+
+            if let Some(lw) = local_written {
+                for id in &lw {
+                    cur_consts.remove(id);
+                }
+                if let Some(out) = written_out.as_deref_mut() {
+                    out.extend(lw);
+                }
+            }
             i += 1;
+            orig_idx += 1;
+        }
+        if i < stmts.len() {
+            if let Some(out) = written_out {
+                visit_local_writes_stmts(&stmts[i..], |ident, _, _| {
+                    out.insert(ident.to_owned());
+                });
+            }
         }
     }
 
-    fn reduce_stmt(&mut self, stmt: &mut Stmt, outer_consts: &HashMap<String, i32>) {
+    fn reduce_stmt_children(
+        &mut self,
+        stmt: &mut Stmt,
+        children: &StmtTreeChildren,
+        outer_consts: &HashMap<String, i32>,
+        mut written_out: Option<&mut HashSet<String>>,
+    ) {
         match stmt {
             Stmt::FunctionDecl { .. } => {}
-            Stmt::Block(b) => self.reduce_block(b, outer_consts),
-            Stmt::LoopForever(b) | Stmt::While(_, b) => {
+            Stmt::Block(b) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
+                self.reduce_block(b, b_id, outer_consts, written_out);
+            }
+            Stmt::LoopForever(b) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
                 let empty = HashMap::new();
-                self.reduce_block(b, &empty);
+                self.reduce_block(b, b_id, &empty, written_out);
+            }
+            Stmt::While(cond, b) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
+                if let Some(w) = written_out.as_deref_mut() {
+                    visit_local_writes_expr_with(cond, WriteScanMode::ALL, |ident, _, _| {
+                        w.insert(ident.to_owned());
+                    });
+                }
+                let empty = HashMap::new();
+                self.reduce_block(b, b_id, &empty, written_out);
             }
             Stmt::If(cond, tb, eb) => {
-                let arm_consts = if expr_has_call(cond) || expr_has_side_effect(cond) {
-                    HashMap::new()
-                } else {
-                    outer_consts.clone()
+                let (t_id, e_id_opt) = match *children {
+                    StmtTreeChildren::One(tid) => (tid, None),
+                    StmtTreeChildren::Two(tid, eid) => (tid, Some(eid)),
+                    _ => unreachable!(),
                 };
-                self.reduce_block(tb, &arm_consts);
-                if let Some(e) = eb {
-                    self.reduce_block(e, &arm_consts);
+                if let Some(w) = written_out.as_deref_mut() {
+                    visit_local_writes_expr_with(cond, WriteScanMode::ALL, |ident, _, _| {
+                        w.insert(ident.to_owned());
+                    });
+                }
+                let empty = HashMap::new();
+                let arm_consts = if expr_has_call(cond) || expr_has_side_effect(cond) {
+                    &empty
+                } else {
+                    outer_consts
+                };
+                self.reduce_block(tb, t_id, arm_consts, written_out.as_deref_mut());
+                if let (Some(e), Some(e_id)) = (eb.as_mut(), e_id_opt) {
+                    self.reduce_block(e, e_id, arm_consts, written_out);
                 }
             }
-            Stmt::Labeled(_, inner) => self.reduce_stmt(inner, outer_consts),
-            Stmt::Switch(_, cases) => {
+            Stmt::Labeled(_, inner) => {
+                let tree = self.tree;
+                let StmtTreeChildren::One(inner_block_id) = *children else {
+                    unreachable!()
+                };
+                let inner_node = &tree.block(inner_block_id).stmts[0];
+                self.reduce_stmt_children(inner, &inner_node.children, outer_consts, written_out);
+            }
+            Stmt::Switch(disc, cases) => {
+                let StmtTreeChildren::Many(case_ids) = children else {
+                    unreachable!()
+                };
+                if let Some(w) = written_out.as_deref_mut() {
+                    visit_local_writes_expr_with(disc, WriteScanMode::ALL, |ident, _, _| {
+                        w.insert(ident.to_owned());
+                    });
+                }
                 let empty = HashMap::new();
-                for c in cases {
-                    self.reduce_block(c.body_mut(), &empty);
+                for (c, &cid) in cases.iter_mut().zip(case_ids) {
+                    if let Some(w) = written_out.as_deref_mut() {
+                        for t in c.tests() {
+                            visit_local_writes_expr_with(t, WriteScanMode::ALL, |ident, _, _| {
+                                w.insert(ident.to_owned());
+                            });
+                        }
+                    }
+                    self.reduce_block(c.body_mut(), cid, &empty, written_out.as_deref_mut());
                 }
             }
-            Stmt::TryCatch { body, handler, .. } => {
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                let StmtTreeChildren::Two(b_id, h_id) = *children else {
+                    unreachable!()
+                };
+                if let Some(w) = written_out.as_deref_mut() {
+                    w.insert(binding.clone());
+                }
                 let empty = HashMap::new();
-                self.reduce_block(body, &empty);
-                self.reduce_block(handler, &empty);
+                self.reduce_block(body, b_id, &empty, written_out.as_deref_mut());
+                self.reduce_block(handler, h_id, &empty, written_out);
             }
-            _ => {}
+            _ => {
+                if let Some(w) = written_out {
+                    visit_local_writes_stmts(std::slice::from_ref(stmt), |ident, _, _| {
+                        w.insert(ident.to_owned());
+                    });
+                }
+            }
         }
     }
 
@@ -1242,21 +1448,27 @@ pub(super) fn strength_reduce_loop_iv_muls(
     stmts: &mut Vec<Stmt>,
     local_names: &mut HashSet<String>,
     extra_decls: &mut Vec<(String, Option<Expr>)>,
+    cached_rw: &mut Option<LocalRwSummary>,
 ) -> bool {
-    let rw = scan_local_rw_usage(stmts, Some(local_names));
+    if local_names.contains("Math") || !stmts_have_math_imul_in_while(stmts) {
+        return false;
+    }
+    let rw = get_or_scan_rw(cached_rw, stmts, local_names);
     if rw.has_raw {
         return false;
     }
     let mut closure_or_shadowed: HashSet<String> = HashSet::new();
     let mut fn_reads: HashMap<String, usize> = HashMap::with_capacity(rw.usage.len());
-    for (name, u) in rw.usage {
+    for (name, u) in &rw.usage {
         if u.in_closure || u.shadowed {
             closure_or_shadowed.insert(name.clone());
         }
-        fn_reads.insert(name, u.reads);
+        fn_reads.insert(name.clone(), u.reads);
     }
     let safe_bases = collect_safe_int32_bases(stmts, local_names, &closure_or_shadowed);
+    let (tree, root) = LoopTree::build(stmts, false);
     let mut cx = IvReduceCx {
+        tree: &tree,
         local_names,
         extra_decls,
         closure_or_shadowed: &closure_or_shadowed,
@@ -1265,7 +1477,7 @@ pub(super) fn strength_reduce_loop_iv_muls(
         changed: false,
     };
     let empty_consts = HashMap::new();
-    cx.reduce_block(stmts, &empty_consts);
+    cx.reduce_block(stmts, root, &empty_consts, None);
     cx.changed
 }
 

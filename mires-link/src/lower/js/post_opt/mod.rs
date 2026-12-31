@@ -374,8 +374,8 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
             dce_copy::propagate_straight_line_copy_chains(body, &local_names)
         });
         // Post-LICM nullable slot elision can remove the only unsafe dynamic index (`g.$b[g.$o]`)
-        // that forced a mid-loop scalar-counter spill (`f.pos = $lp_0;`). Re-run `hoist_props`
-        // once so bracketed counter spill pruning can drop those now-redundant mid-loop stores.
+        // that forced a mid-loop scalar-counter spill (`f.pos = $lp_0;`). Run only the targeted
+        // bracketed counter spill pruner instead of repeating the full `hoist_props` pipeline.
         if hoisted
             && speed_first
             && features.has(PostOptFeatures::LOOP)
@@ -384,18 +384,8 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
             && crate::opt::bisect::enabled("loop_opt", name.as_str())
         {
             changed |= crate::profile::time("post_opt.hoist_props_post_slot", || {
-                loop_opt::hoist_loop_invariant_props_with_facts(
-                    body,
-                    &mut local_names,
-                    &mut extra_decls,
-                    slice_facts,
-                    readonly_callees,
-                )
+                loop_opt::prune_redundant_bracketed_counter_spills(body, &local_names)
             });
-            if !extra_decls.is_empty() {
-                prepend_decls(body, std::mem::take(&mut extra_decls));
-                changed = true;
-            }
         }
     }
     if (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {

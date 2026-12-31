@@ -306,6 +306,7 @@ impl Visit for AnyPropNameWriteCollector<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn collect_any_prop_name_writes_expr(expr: &Expr, out: &mut HashSet<String>) {
     AnyPropNameWriteCollector(out).visit_expr(expr);
 }

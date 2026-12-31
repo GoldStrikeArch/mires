@@ -17,6 +17,7 @@
 //!      that bails out to the untouched original loop at the exact iteration `iv` whenever the
 //!      rare condition triggers.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use mires_jsast::jsast::{
@@ -25,9 +26,12 @@ use mires_jsast::jsast::{
 
 use crate::lower::js::ast_util::{
     alloc_fresh_local, exact_i32, expr_has_call, expr_has_side_effect, expr_reads_ident,
-    is_panic_callee, math_member, num_expr_i32, scan_local_rw_usage, visit_local_writes_stmts,
+    is_panic_callee, math_member, num_expr_i32, visit_local_writes_expr_with,
+    visit_local_writes_stmts, LocalRwSummary, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::stmts_have_loop;
+
+use super::{get_or_scan_rw, LoopTree, LoopTreeFlags, StmtTreeChildren};
 
 /// Maximum statement count of a loop eligible for symmetric invariant-guard unswitching (and
 /// maximum statement count of the duplicated fast path for one-sided slow-arm unswitching).
@@ -71,6 +75,54 @@ fn count_stmts(stmts: &[Stmt]) -> usize {
         }
     }
     n
+}
+
+fn count_stmts_at_most(stmts: &[Stmt], limit: usize) -> bool {
+    fn walk(stmts: &[Stmt], rem: &mut usize) -> bool {
+        for s in stmts {
+            if *rem == 0 {
+                return false;
+            }
+            *rem -= 1;
+            let ok = match s {
+                Stmt::If(_, a, b) => walk(a, rem) && b.as_deref().is_none_or(|eb| walk(eb, rem)),
+                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => walk(b, rem),
+                Stmt::Labeled(_, inner) => walk(std::slice::from_ref(inner.as_ref()), rem),
+                Stmt::Switch(_, cases) => cases.iter().all(|c| walk(c.body(), rem)),
+                Stmt::TryCatch { body, handler, .. } => walk(body, rem) && walk(handler, rem),
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    let mut rem = limit;
+    walk(stmts, &mut rem)
+}
+
+fn stmts_have_while(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        let hit = match stmt {
+            Stmt::FunctionDecl { .. } => false,
+            Stmt::While(..) => true,
+            Stmt::Block(b) | Stmt::LoopForever(b) => stmts_have_while(b),
+            Stmt::If(_, tb, eb) => {
+                stmts_have_while(tb) || eb.as_deref().is_some_and(stmts_have_while)
+            }
+            Stmt::Labeled(_, inner) => stmts_have_while(std::slice::from_ref(inner.as_ref())),
+            Stmt::Switch(_, cases) => cases.iter().any(|c| stmts_have_while(c.body())),
+            Stmt::TryCatch { body, handler, .. } => {
+                stmts_have_while(body) || stmts_have_while(handler)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 fn stmts_have_try_or_fn_decl(stmts: &[Stmt]) -> bool {
@@ -217,45 +269,45 @@ fn count_writes_of_ident(stmts: &[Stmt], target: &str) -> usize {
     n
 }
 
-fn collect_read_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
-    struct Reader<'a> {
-        out: &'a mut HashSet<String>,
-    }
-    impl Visit for Reader<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                jsast::walk_stmt(self, stmt);
-            }
+struct ReadIdentCollector<'a> {
+    out: &'a mut HashSet<String>,
+}
+
+impl Visit for ReadIdentCollector<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            jsast::walk_stmt(self, stmt);
         }
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Arrow(..) => {}
-                Expr::Ident(id) => {
+    }
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Arrow(..) => {}
+            Expr::Ident(id) => {
+                self.out.insert(id.clone());
+            }
+            Expr::Assign(lhs, rhs) => {
+                jsast::walk_assign_target(self, lhs);
+                self.visit_expr(rhs);
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                if let AssignTarget::Ident(id) = lhs {
                     self.out.insert(id.clone());
-                }
-                Expr::Assign(lhs, rhs) => {
+                } else {
                     jsast::walk_assign_target(self, lhs);
-                    self.visit_expr(rhs);
                 }
-                Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let AssignTarget::Ident(id) = lhs {
-                        self.out.insert(id.clone());
-                    } else {
-                        jsast::walk_assign_target(self, lhs);
-                    }
-                    self.visit_expr(rhs);
-                }
-                _ => jsast::walk_expr(self, expr),
+                self.visit_expr(rhs);
             }
+            _ => jsast::walk_expr(self, expr),
         }
     }
-    let mut r = Reader { out };
-    r.visit_stmts(stmts);
+}
+
+fn collect_read_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+    ReadIdentCollector { out }.visit_stmts(stmts);
 }
 
 fn collect_read_idents_expr(expr: &Expr, out: &mut HashSet<String>) {
-    let stmt = Stmt::ExprStmt(expr.clone());
-    collect_read_idents_stmts(std::slice::from_ref(&stmt), out);
+    ReadIdentCollector { out }.visit_expr(expr);
 }
 
 /// Computes a conservative upward-exposed live-in identifier set for `stmts` given `live_after`
@@ -314,37 +366,24 @@ fn collect_upward_exposed_reads_stmts(
                 collect_read_idents_expr(cond, &mut live);
             }
             Stmt::While(cond, b) => {
-                let mut loop_in = live.clone();
-                collect_read_idents_expr(cond, &mut loop_in);
-                loop {
-                    let mut exit_and_reenter = escape_live.clone();
-                    exit_and_reenter.extend(live.iter().cloned());
-                    exit_and_reenter.extend(loop_in.iter().cloned());
-                    let mut next_in =
-                        collect_upward_exposed_reads_stmts(b, &loop_in, &exit_and_reenter);
-                    next_in.extend(live.iter().cloned());
-                    collect_read_idents_expr(cond, &mut next_in);
-                    if next_in == loop_in {
-                        break;
-                    }
-                    loop_in = next_in;
-                }
-                live = loop_in;
+                // Every statement transfer here is an affine gen/kill/escape map
+                // `F(L, E) = G ∪ (L ∩ P) ∪ (E ∩ Q)` independent of other identifiers.
+                // Starting at `X0 = live ∪ reads(cond)`, one pass
+                // `X1 = F(X0, E ∪ X0) ∪ X0 = G ∪ (E ∩ Q) ∪ X0` satisfies
+                // `F(X1, E ∪ X1) ∪ X0 == X1` identically, so a single pass is the exact fixpoint.
+                collect_read_idents_expr(cond, &mut live);
+                let mut exit_and_reenter = escape_live.clone();
+                exit_and_reenter.extend(live.iter().cloned());
+                let mut next_in = collect_upward_exposed_reads_stmts(b, &live, &exit_and_reenter);
+                next_in.extend(live);
+                live = next_in;
             }
             Stmt::LoopForever(b) => {
-                let mut loop_in = live.clone();
-                loop {
-                    let mut exit_and_reenter = escape_live.clone();
-                    exit_and_reenter.extend(live.iter().cloned());
-                    exit_and_reenter.extend(loop_in.iter().cloned());
-                    let next_in =
-                        collect_upward_exposed_reads_stmts(b, &loop_in, &exit_and_reenter);
-                    if next_in == loop_in {
-                        break;
-                    }
-                    loop_in = next_in;
-                }
-                live = loop_in;
+                // By the same pointwise affine identity, `X1 = F(L, E ∪ L) = G ∪ (L ∩ (P ∪ Q)) ∪ (E ∩ Q)`
+                // satisfies `F(X1, E ∪ L ∪ X1) == X1` identically in a single pass.
+                let mut exit_and_reenter = escape_live.clone();
+                exit_and_reenter.extend(live.iter().cloned());
+                live = collect_upward_exposed_reads_stmts(b, &live, &exit_and_reenter);
             }
             Stmt::Labeled(_, inner) => {
                 let mut lbl_escape = escape_live.clone();
@@ -1154,6 +1193,7 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
     }
 
     let loop_has_index_or_imul = stmts_have_imul_or_index(body);
+    let mut non_pure_info: Option<(usize, Vec<bool>)> = None;
     let mut chosen: Option<(usize, InvariantGuard)> = None;
     for (idx, s) in body.iter().enumerate() {
         let Stmt::If(guard, then_arm, else_opt) = s else {
@@ -1168,8 +1208,10 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
         let is_one_sided = then_arm.is_empty() ^ else_arm.is_empty();
         if is_one_sided {
             // One-sided unswitching never duplicates the cold arm; bound only the duplicated
-            // surrounding fast-path statements.
-            if count_stmts(&body[..idx]) + count_stmts(&body[idx + 1..]) > MAX_UNSWITCH_BODY_STMTS {
+            // surrounding fast-path statements (`total_stmts - count_stmts(s)`).
+            if total_stmts.saturating_sub(count_stmts(std::slice::from_ref(s)))
+                > MAX_UNSWITCH_BODY_STMTS
+            {
                 continue;
             }
         } else if total_stmts > MAX_UNSWITCH_BODY_STMTS {
@@ -1207,8 +1249,22 @@ fn try_unswitch_loop_stmt(stmt: &Stmt, local_names: &HashSet<String>) -> Option<
                 (matches!(guard_kind, InvariantGuard::MapSizeFastPath { .. })
                     || stmts_have_loop(slow_arm)
                     || stmts_have_any_non_math_call(slow_arm))
-                    && !stmts_have_non_pure_fast_loop_op(&body[..idx], local_names)
-                    && !stmts_have_non_pure_fast_loop_op(&body[idx + 1..], local_names)
+                    && {
+                        let (total_np, flags) = non_pure_info.get_or_insert_with(|| {
+                            let mut flags = Vec::with_capacity(body.len());
+                            let mut total = 0usize;
+                            for st in body {
+                                let np = stmts_have_non_pure_fast_loop_op(
+                                    std::slice::from_ref(st),
+                                    local_names,
+                                );
+                                total += usize::from(np);
+                                flags.push(np);
+                            }
+                            (total, flags)
+                        });
+                        *total_np == usize::from(flags[idx])
+                    }
             };
         if asymmetric_inner_loop || tiny_index_dispatch || asymmetric_slow_call_arm {
             chosen = Some((idx, guard_kind));
@@ -1432,47 +1488,6 @@ struct PreLoopFacts {
     skip_tier1_k1: bool,
 }
 
-fn expr_has_subarray_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call(callee, _) => {
-            matches!(callee.as_ref(), Expr::Member(_, prop) if prop == "subarray")
-        }
-        Expr::Cond(_, t, e) => expr_has_subarray_call(t) || expr_has_subarray_call(e),
-        _ => false,
-    }
-}
-
-fn stmts_have_typed_array_bulk_set(stmts: &[Stmt]) -> bool {
-    struct Scan {
-        hit: bool,
-    }
-    impl Visit for Scan {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !self.hit && !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                jsast::walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.hit || matches!(expr, Expr::Arrow(..)) {
-                return;
-            }
-            if let Expr::Call(callee, args) = expr {
-                if matches!(callee.as_ref(), Expr::Member(_, prop) if prop == "set")
-                    && (1..=2).contains(&args.len())
-                    && matches!(args.first(), Some(ArgOrElem::Value(v)) if expr_has_subarray_call(v))
-                {
-                    self.hit = true;
-                    return;
-                }
-            }
-            jsast::walk_expr(self, expr);
-        }
-    }
-    let mut s = Scan { hit: false };
-    s.visit_stmts(stmts);
-    s.hit
-}
-
 fn cond_has_bulk_copy_guard(expr: &Expr) -> bool {
     match expr {
         Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
@@ -1605,41 +1620,85 @@ impl PreLoopFacts {
             }
         }
     }
+}
 
-    fn apply_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs))
-                if !expr_has_call(rhs) && !expr_has_side_effect(rhs) =>
-            {
-                self.record_assign(dst, rhs);
+fn record_stmt_writes(
+    stmt: &Stmt,
+    mut facts: Option<&mut PreLoopFacts>,
+    written_out: &mut Option<&mut HashSet<String>>,
+) {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs))
+            if !expr_has_call(rhs) && !expr_has_side_effect(rhs) =>
+        {
+            if let Some(f) = facts {
+                f.record_assign(dst, rhs);
             }
-            Stmt::Let(dst, Some(rhs)) | Stmt::Const(dst, rhs)
-                if !expr_has_call(rhs) && !expr_has_side_effect(rhs) =>
-            {
-                self.record_assign(dst, rhs);
+            if let Some(out) = written_out.as_deref_mut() {
+                out.insert(dst.clone());
             }
-            Stmt::Lets(decls) => {
-                for (dst, init) in decls {
+        }
+        Stmt::Let(dst, Some(rhs)) | Stmt::Const(dst, rhs)
+            if !expr_has_call(rhs) && !expr_has_side_effect(rhs) =>
+        {
+            if let Some(f) = facts {
+                f.record_assign(dst, rhs);
+            }
+            if let Some(out) = written_out.as_deref_mut() {
+                out.insert(dst.clone());
+            }
+        }
+        Stmt::Lets(decls) => {
+            for (dst, init) in decls {
+                if let Some(f) = facts.as_deref_mut() {
                     if let Some(rhs) = init {
                         if !expr_has_call(rhs) && !expr_has_side_effect(rhs) {
-                            self.record_assign(dst, rhs);
+                            f.record_assign(dst, rhs);
                         } else {
-                            self.invalidate_ident(dst);
+                            f.invalidate_ident(dst);
                         }
                     } else {
-                        self.invalidate_ident(dst);
+                        f.invalidate_ident(dst);
+                    }
+                }
+                if let Some(out) = written_out.as_deref_mut() {
+                    out.insert(dst.clone());
+                    if let Some(rhs) = init {
+                        if expr_has_call(rhs) || expr_has_side_effect(rhs) {
+                            visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |id, _, _| {
+                                out.insert(id.to_owned());
+                            });
+                        }
                     }
                 }
             }
-            _ => {
-                let mut written: HashSet<String> = HashSet::new();
-                visit_local_writes_stmts(std::slice::from_ref(stmt), |id, _, _| {
-                    written.insert(id.to_owned());
-                });
-                for id in written {
-                    self.invalidate_ident(&id);
-                }
+        }
+        _ => {
+            if facts.is_none() && written_out.is_none() {
+                return;
             }
+            visit_local_writes_stmts(std::slice::from_ref(stmt), |id, _, _| {
+                if let Some(f) = facts.as_deref_mut() {
+                    f.invalidate_ident(id);
+                }
+                if let Some(out) = written_out.as_deref_mut() {
+                    out.insert(id.to_owned());
+                }
+            });
+        }
+    }
+}
+
+fn step_loop_free_stmts(
+    stmts: &[Stmt],
+    facts: &mut PreLoopFacts,
+    written_out: &mut Option<&mut HashSet<String>>,
+) {
+    for stmt in stmts {
+        if let Stmt::Block(b) = stmt {
+            step_loop_free_stmts(b, facts, written_out);
+        } else {
+            record_stmt_writes(stmt, Some(&mut *facts), written_out);
         }
     }
 }
@@ -2817,7 +2876,7 @@ fn resolve_scanned_copy_accesses(
 fn analyze_copy_loop(
     loop_stmt: &Stmt,
     pre_facts: &PreLoopFacts,
-    live_after: &HashSet<String>,
+    live_after: &LiveAfterChain<'_>,
     local_names: &HashSet<String>,
     closure_or_shadowed: &HashSet<String>,
 ) -> Option<CopyLoopPlan> {
@@ -2983,12 +3042,22 @@ fn analyze_copy_loop(
         return None;
     }
 
+    let mut need_live_check = false;
     for w in &assigned_in_loop {
         if w == &iv {
             continue;
         }
-        if closure_or_shadowed.contains(w) || live_after.contains(w) {
+        if closure_or_shadowed.contains(w) {
             return None;
+        }
+        need_live_check = true;
+    }
+    if need_live_check {
+        let live_set = live_after.get();
+        for w in &assigned_in_loop {
+            if w != &iv && live_set.contains(w) {
+                return None;
+            }
         }
     }
 
@@ -3531,7 +3600,60 @@ fn build_copy_replacement(
     }
 }
 
+/// Lazy chain of enclosing block suffixes and outer loop reads so upward-exposed `live_after`
+/// is computed ONLY when a `while` loop actually passes every structural copy-loop check.
+enum LiveAfterChain<'a> {
+    Empty(HashSet<String>),
+    Suffix {
+        stmts: &'a [Stmt],
+        parent: &'a LiveAfterChain<'a>,
+        cache: OnceCell<HashSet<String>>,
+    },
+    LoopSelf {
+        self_reads: HashSet<String>,
+        parent: &'a LiveAfterChain<'a>,
+        cache: OnceCell<HashSet<String>>,
+    },
+}
+
+impl LiveAfterChain<'_> {
+    fn get(&self) -> &HashSet<String> {
+        match self {
+            Self::Empty(empty) => empty,
+            Self::Suffix {
+                stmts,
+                parent,
+                cache,
+            } => cache.get_or_init(|| {
+                let outer = parent.get();
+                if stmts.is_empty() {
+                    outer.clone()
+                } else {
+                    collect_upward_exposed_reads_stmts(stmts, outer, outer)
+                }
+            }),
+            Self::LoopSelf {
+                self_reads,
+                parent,
+                cache,
+            } => cache.get_or_init(|| {
+                let mut out = parent.get().clone();
+                out.extend(self_reads.iter().cloned());
+                out
+            }),
+        }
+    }
+}
+
+struct CopyFlow<'a, 'b> {
+    facts: &'a mut PreLoopFacts,
+    live_after: &'a LiveAfterChain<'b>,
+    written_out: Option<&'a mut HashSet<String>>,
+    need_facts_after: bool,
+}
+
 struct CopyOptCx<'a> {
+    tree: &'a LoopTree,
     local_names: &'a mut HashSet<String>,
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     closure_or_shadowed: &'a HashSet<String>,
@@ -3539,125 +3661,588 @@ struct CopyOptCx<'a> {
 }
 
 impl CopyOptCx<'_> {
-    fn visit_block(
+    fn visit_if_stmt(
         &mut self,
-        stmts: &mut Vec<Stmt>,
-        facts: &mut PreLoopFacts,
-        outer_live_after: &HashSet<String>,
+        cond: &Expr,
+        tb: &mut Vec<Stmt>,
+        eb: &mut Option<Vec<Stmt>>,
+        children: &StmtTreeChildren,
+        mut flow: CopyFlow<'_, '_>,
     ) {
-        let mut i = 0usize;
-        while i < stmts.len() {
-            // Compute conservative upward-exposed live-in set strictly after `stmts[i]`.
-            let live_after = if i + 1 < stmts.len() {
-                collect_upward_exposed_reads_stmts(
-                    &stmts[i + 1..],
-                    outer_live_after,
-                    outer_live_after,
-                )
-            } else {
-                outer_live_after.clone()
-            };
+        let tree = self.tree;
+        let (t_id, e_id_opt) = match children {
+            StmtTreeChildren::One(tid) => (*tid, None),
+            StmtTreeChildren::Two(tid, eid) => (*tid, Some(*eid)),
+            _ => unreachable!(),
+        };
+        let t_has_while = tree.block_has(t_id, LoopTreeFlags::HAS_WHILE);
+        let e_has_while = e_id_opt.is_some_and(|eid| tree.block_has(eid, LoopTreeFlags::HAS_WHILE));
+        let guard_is_bulk = if (t_has_while || e_has_while) && !flow.facts.skip_tier1_k1 {
+            cond_has_bulk_copy_guard(cond)
+        } else {
+            false
+        };
+        let then_is_bulk = e_has_while
+            && !flow.facts.skip_tier1_k1
+            && tree.block_has(t_id, LoopTreeFlags::HAS_BULK_SET)
+            && (guard_is_bulk || count_stmts_at_most(tb, 16));
+        let else_is_bulk = t_has_while
+            && !flow.facts.skip_tier1_k1
+            && e_id_opt.is_some_and(|eid| tree.block_has(eid, LoopTreeFlags::HAS_BULK_SET))
+            && eb
+                .as_deref()
+                .is_some_and(|e| guard_is_bulk || count_stmts_at_most(e, 16));
 
-            let is_while = matches!(
-                &stmts[i],
-                Stmt::While(..) | Stmt::Labeled(_, _) if stmts[i].as_loop().is_some()
+        let mut local_written = flow.need_facts_after.then(HashSet::new);
+        {
+            let mut w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
+            if let Some(w) = w_opt.as_deref_mut() {
+                visit_local_writes_expr_with(cond, WriteScanMode::ALL, |id, _, _| {
+                    w.insert(id.to_owned());
+                });
+            }
+            if t_has_while {
+                let populate_then = |target: &mut PreLoopFacts, local_names: &HashSet<String>| {
+                    if !local_names.contains("Array") {
+                        collect_and_guarded_plain_arrays(cond, &mut target.known_plain_arrays);
+                    }
+                    collect_and_guarded_small_counts(cond, &mut target.small_counts);
+                    if else_is_bulk {
+                        target.skip_tier1_k1 = true;
+                    }
+                };
+                if e_has_while || flow.need_facts_after {
+                    let mut then_facts = flow.facts.clone();
+                    populate_then(&mut then_facts, self.local_names);
+                    self.visit_block(
+                        tb,
+                        t_id,
+                        CopyFlow {
+                            facts: &mut then_facts,
+                            live_after: flow.live_after,
+                            written_out: w_opt.as_deref_mut(),
+                            need_facts_after: false,
+                        },
+                    );
+                } else {
+                    populate_then(flow.facts, self.local_names);
+                    self.visit_block(
+                        tb,
+                        t_id,
+                        CopyFlow {
+                            facts: &mut *flow.facts,
+                            live_after: flow.live_after,
+                            written_out: w_opt.as_deref_mut(),
+                            need_facts_after: false,
+                        },
+                    );
+                }
+            } else if let Some(w) = w_opt.as_deref_mut() {
+                visit_local_writes_stmts(tb, |id, _, _| {
+                    w.insert(id.to_owned());
+                });
+            }
+
+            if let (Some(e), Some(e_id)) = (eb.as_mut(), e_id_opt) {
+                if e_has_while {
+                    if flow.need_facts_after {
+                        let mut else_facts = flow.facts.clone();
+                        collect_else_small_count(cond, &mut else_facts.small_counts);
+                        if then_is_bulk {
+                            else_facts.skip_tier1_k1 = true;
+                        }
+                        self.visit_block(
+                            e,
+                            e_id,
+                            CopyFlow {
+                                facts: &mut else_facts,
+                                live_after: flow.live_after,
+                                written_out: w_opt.as_deref_mut(),
+                                need_facts_after: false,
+                            },
+                        );
+                    } else {
+                        collect_else_small_count(cond, &mut flow.facts.small_counts);
+                        if then_is_bulk {
+                            flow.facts.skip_tier1_k1 = true;
+                        }
+                        self.visit_block(
+                            e,
+                            e_id,
+                            CopyFlow {
+                                facts: &mut *flow.facts,
+                                live_after: flow.live_after,
+                                written_out: w_opt.as_deref_mut(),
+                                need_facts_after: false,
+                            },
+                        );
+                    }
+                } else if let Some(w) = w_opt {
+                    visit_local_writes_stmts(e, |id, _, _| {
+                        w.insert(id.to_owned());
+                    });
+                }
+            }
+        }
+        if let Some(lw) = local_written {
+            for id in &lw {
+                flow.facts.invalidate_ident(id);
+            }
+            if let Some(out) = flow.written_out {
+                out.extend(lw);
+            }
+        }
+    }
+
+    fn visit_nested_loop_body(
+        &mut self,
+        cond: Option<&Expr>,
+        body: &mut Vec<Stmt>,
+        body_id: usize,
+        self_reads: HashSet<String>,
+        mut flow: CopyFlow<'_, '_>,
+    ) {
+        let loop_live = LiveAfterChain::LoopSelf {
+            self_reads,
+            parent: flow.live_after,
+            cache: OnceCell::new(),
+        };
+        let mut local_written = flow.need_facts_after.then(HashSet::new);
+        {
+            let mut w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
+            if let Some(c) = cond {
+                if let Some(w) = w_opt.as_deref_mut() {
+                    visit_local_writes_expr_with(c, WriteScanMode::ALL, |id, _, _| {
+                        w.insert(id.to_owned());
+                    });
+                }
+            }
+            let mut body_facts = PreLoopFacts::default();
+            self.visit_block(
+                body,
+                body_id,
+                CopyFlow {
+                    facts: &mut body_facts,
+                    live_after: &loop_live,
+                    written_out: w_opt,
+                    need_facts_after: false,
+                },
             );
-            if is_while {
+        }
+        if let Some(lw) = local_written {
+            for id in &lw {
+                flow.facts.invalidate_ident(id);
+            }
+            if let Some(out) = flow.written_out {
+                out.extend(lw);
+            }
+        }
+    }
+
+    fn visit_switch_stmt(
+        &mut self,
+        disc: &Expr,
+        cases: &mut [jsast::SwitchCase],
+        case_ids: &[usize],
+        mut flow: CopyFlow<'_, '_>,
+    ) {
+        let tree = self.tree;
+        let mut local_written = flow.need_facts_after.then(HashSet::new);
+        {
+            let mut w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
+            if let Some(w) = w_opt.as_deref_mut() {
+                visit_local_writes_expr_with(disc, WriteScanMode::ALL, |id, _, _| {
+                    w.insert(id.to_owned());
+                });
+            }
+            for (c, &cid) in cases.iter_mut().zip(case_ids) {
+                if let Some(w) = w_opt.as_deref_mut() {
+                    for t in c.tests() {
+                        visit_local_writes_expr_with(t, WriteScanMode::ALL, |id, _, _| {
+                            w.insert(id.to_owned());
+                        });
+                    }
+                }
+                if tree.block_has(cid, LoopTreeFlags::HAS_WHILE) {
+                    let mut case_facts = flow.facts.clone();
+                    self.visit_block(
+                        c.body_mut(),
+                        cid,
+                        CopyFlow {
+                            facts: &mut case_facts,
+                            live_after: flow.live_after,
+                            written_out: w_opt.as_deref_mut(),
+                            need_facts_after: false,
+                        },
+                    );
+                } else if let Some(w) = w_opt.as_deref_mut() {
+                    visit_local_writes_stmts(c.body(), |id, _, _| {
+                        w.insert(id.to_owned());
+                    });
+                }
+            }
+        }
+        if let Some(lw) = local_written {
+            for id in &lw {
+                flow.facts.invalidate_ident(id);
+            }
+            if let Some(out) = flow.written_out {
+                out.extend(lw);
+            }
+        }
+    }
+
+    fn visit_try_catch_stmt(
+        &mut self,
+        body: &mut Vec<Stmt>,
+        binding: &str,
+        handler: &mut Vec<Stmt>,
+        children: (usize, usize),
+        mut flow: CopyFlow<'_, '_>,
+    ) {
+        let tree = self.tree;
+        let (b_id, h_id) = children;
+        let mut local_written = flow.need_facts_after.then(HashSet::new);
+        {
+            let mut w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
+            if let Some(w) = w_opt.as_deref_mut() {
+                w.insert(binding.to_owned());
+            }
+            if tree.block_has(b_id, LoopTreeFlags::HAS_WHILE) {
+                let mut b_facts = flow.facts.clone();
+                self.visit_block(
+                    body,
+                    b_id,
+                    CopyFlow {
+                        facts: &mut b_facts,
+                        live_after: flow.live_after,
+                        written_out: w_opt.as_deref_mut(),
+                        need_facts_after: false,
+                    },
+                );
+            } else if let Some(w) = w_opt.as_deref_mut() {
+                visit_local_writes_stmts(body, |id, _, _| {
+                    w.insert(id.to_owned());
+                });
+            }
+            if tree.block_has(h_id, LoopTreeFlags::HAS_WHILE) {
+                let mut h_facts = PreLoopFacts::default();
+                self.visit_block(
+                    handler,
+                    h_id,
+                    CopyFlow {
+                        facts: &mut h_facts,
+                        live_after: flow.live_after,
+                        written_out: w_opt.as_deref_mut(),
+                        need_facts_after: false,
+                    },
+                );
+            } else if let Some(w) = w_opt {
+                visit_local_writes_stmts(handler, |id, _, _| {
+                    w.insert(id.to_owned());
+                });
+            }
+        }
+        if let Some(lw) = local_written {
+            for id in &lw {
+                flow.facts.invalidate_ident(id);
+            }
+            if let Some(out) = flow.written_out {
+                out.extend(lw);
+            }
+        }
+    }
+
+    fn visit_compound_stmt(
+        &mut self,
+        cur_stmt: &mut Stmt,
+        children: &StmtTreeChildren,
+        mut flow: CopyFlow<'_, '_>,
+    ) {
+        let tree = self.tree;
+        // Compute outer loop reads before mutably borrowing the loop body, ONLY when a nested
+        // `while` exists inside the loop body.
+        let nested_loop_reads: Option<HashSet<String>> = match &*cur_stmt {
+            Stmt::While(..) | Stmt::LoopForever(..) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
+                if tree.block_has(b_id, LoopTreeFlags::HAS_WHILE) {
+                    let mut reads = HashSet::new();
+                    collect_read_idents_stmts(std::slice::from_ref(&*cur_stmt), &mut reads);
+                    Some(reads)
+                } else {
+                    None
+                }
+            }
+            Stmt::Labeled(_, inner) if inner.as_loop().is_some() => {
+                let StmtTreeChildren::One(inner_block_id) = *children else {
+                    unreachable!()
+                };
+                let StmtTreeChildren::One(b_id) = tree.block(inner_block_id).stmts[0].children
+                else {
+                    unreachable!()
+                };
+                if tree.block_has(b_id, LoopTreeFlags::HAS_WHILE) {
+                    let mut reads = HashSet::new();
+                    collect_read_idents_stmts(std::slice::from_ref(&*cur_stmt), &mut reads);
+                    Some(reads)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        match cur_stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::Block(b) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
+                self.visit_block(b, b_id, flow);
+            }
+            Stmt::If(cond, tb, eb) => {
+                self.visit_if_stmt(cond, tb, eb, children, flow);
+            }
+            Stmt::While(cond, b) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
+                if let Some(self_reads) = nested_loop_reads {
+                    self.visit_nested_loop_body(Some(&*cond), b, b_id, self_reads, flow);
+                } else {
+                    record_stmt_writes(
+                        cur_stmt,
+                        flow.need_facts_after.then_some(&mut *flow.facts),
+                        &mut flow.written_out,
+                    );
+                }
+            }
+            Stmt::LoopForever(b) => {
+                let StmtTreeChildren::One(b_id) = *children else {
+                    unreachable!()
+                };
+                if let Some(self_reads) = nested_loop_reads {
+                    self.visit_nested_loop_body(None, b, b_id, self_reads, flow);
+                } else {
+                    record_stmt_writes(
+                        cur_stmt,
+                        flow.need_facts_after.then_some(&mut *flow.facts),
+                        &mut flow.written_out,
+                    );
+                }
+            }
+            Stmt::Labeled(_, inner) => {
+                let StmtTreeChildren::One(inner_block_id) = *children else {
+                    unreachable!()
+                };
+                let inner_node = &tree.block(inner_block_id).stmts[0];
+                if inner.as_loop().is_some() {
+                    if let Some(self_reads) = nested_loop_reads {
+                        let StmtTreeChildren::One(b_id) = inner_node.children else {
+                            unreachable!()
+                        };
+                        match inner.as_mut() {
+                            Stmt::While(c, b) => {
+                                self.visit_nested_loop_body(Some(&*c), b, b_id, self_reads, flow);
+                            }
+                            Stmt::LoopForever(b) => {
+                                self.visit_nested_loop_body(None, b, b_id, self_reads, flow);
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        record_stmt_writes(
+                            inner,
+                            flow.need_facts_after.then_some(&mut *flow.facts),
+                            &mut flow.written_out,
+                        );
+                    }
+                } else if let Stmt::Block(b) = inner.as_mut() {
+                    let StmtTreeChildren::One(b_id) = inner_node.children else {
+                        unreachable!()
+                    };
+                    let mut local_written = flow.need_facts_after.then(HashSet::new);
+                    {
+                        let w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
+                        if flow.need_facts_after {
+                            let mut b_facts = flow.facts.clone();
+                            self.visit_block(
+                                b,
+                                b_id,
+                                CopyFlow {
+                                    facts: &mut b_facts,
+                                    live_after: flow.live_after,
+                                    written_out: w_opt,
+                                    need_facts_after: false,
+                                },
+                            );
+                        } else {
+                            self.visit_block(
+                                b,
+                                b_id,
+                                CopyFlow {
+                                    facts: &mut *flow.facts,
+                                    live_after: flow.live_after,
+                                    written_out: w_opt,
+                                    need_facts_after: false,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(lw) = local_written {
+                        for id in &lw {
+                            flow.facts.invalidate_ident(id);
+                        }
+                        if let Some(out) = flow.written_out {
+                            out.extend(lw);
+                        }
+                    }
+                } else {
+                    record_stmt_writes(
+                        inner,
+                        flow.need_facts_after.then_some(&mut *flow.facts),
+                        &mut flow.written_out,
+                    );
+                }
+            }
+            Stmt::Switch(disc, cases) => {
+                let StmtTreeChildren::Many(case_ids) = children else {
+                    unreachable!()
+                };
+                self.visit_switch_stmt(disc, cases, case_ids, flow);
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                let StmtTreeChildren::Two(b_id, h_id) = *children else {
+                    unreachable!()
+                };
+                self.visit_try_catch_stmt(body, binding, handler, (b_id, h_id), flow);
+            }
+            _ => {
+                record_stmt_writes(
+                    cur_stmt,
+                    flow.need_facts_after.then_some(&mut *flow.facts),
+                    &mut flow.written_out,
+                );
+            }
+        }
+    }
+
+    fn visit_block(&mut self, stmts: &mut Vec<Stmt>, block_id: usize, mut flow: CopyFlow<'_, '_>) {
+        let tree = self.tree;
+        let Some(last_while_orig) = tree.last_stmt_with(block_id, LoopTreeFlags::HAS_WHILE) else {
+            if flow.need_facts_after {
+                step_loop_free_stmts(stmts, flow.facts, &mut flow.written_out);
+            } else if let Some(out) = flow.written_out {
+                visit_local_writes_stmts(stmts, |id, _, _| {
+                    out.insert(id.to_owned());
+                });
+            }
+            return;
+        };
+
+        let mut i = 0usize;
+        let mut orig_idx = 0usize;
+        while orig_idx <= last_while_orig {
+            let need_after_i = orig_idx < last_while_orig || flow.need_facts_after;
+            let node = &tree.block(block_id).stmts[orig_idx];
+            if !node.flags.has(LoopTreeFlags::HAS_WHILE) {
+                if let Stmt::Block(b) = &stmts[i] {
+                    if need_after_i {
+                        step_loop_free_stmts(b, flow.facts, &mut flow.written_out);
+                    } else if let Some(out) = flow.written_out.as_deref_mut() {
+                        visit_local_writes_stmts(b, |id, _, _| {
+                            out.insert(id.to_owned());
+                        });
+                    }
+                } else {
+                    record_stmt_writes(
+                        &stmts[i],
+                        need_after_i.then_some(&mut *flow.facts),
+                        &mut flow.written_out,
+                    );
+                }
+                i += 1;
+                orig_idx += 1;
+                continue;
+            }
+
+            let is_while_stmt = matches!(&stmts[i], Stmt::While(..))
+                || matches!(&stmts[i], Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::While(..)));
+            if is_while_stmt {
+                let suffix_chain = LiveAfterChain::Suffix {
+                    stmts: &stmts[i + 1..],
+                    parent: flow.live_after,
+                    cache: OnceCell::new(),
+                };
+                let live_ref = if i + 1 < stmts.len() {
+                    &suffix_chain
+                } else {
+                    flow.live_after
+                };
                 if let Some(plan) = analyze_copy_loop(
                     &stmts[i],
-                    facts,
-                    &live_after,
+                    flow.facts,
+                    live_ref,
                     self.local_names,
                     self.closure_or_shadowed,
                 ) {
-                    let orig = stmts[i].clone();
-                    facts.apply_stmt(&orig);
+                    let orig = std::mem::replace(&mut stmts[i], Stmt::Block(Vec::new()));
+                    record_stmt_writes(
+                        &orig,
+                        need_after_i.then_some(&mut *flow.facts),
+                        &mut flow.written_out,
+                    );
                     let repl =
                         build_copy_replacement(&plan, orig, self.local_names, self.extra_decls);
                     let inserted = repl.len();
                     stmts.splice(i..=i, repl);
                     self.changed = true;
                     i += inserted;
+                    orig_idx += 1;
                     continue;
                 }
             }
 
-            let mut self_reads: Option<HashSet<String>> = None;
-            if matches!(&stmts[i], Stmt::While(..) | Stmt::LoopForever(..))
-                || matches!(&stmts[i], Stmt::Labeled(_, inner) if inner.as_loop().is_some())
-            {
-                let mut loop_live = live_after.clone();
-                collect_read_idents_stmts(std::slice::from_ref(&stmts[i]), &mut loop_live);
-                self_reads = Some(loop_live);
-            }
-
-            match &mut stmts[i] {
-                Stmt::FunctionDecl { .. } => {}
-                Stmt::Block(b) => {
-                    self.visit_block(b, facts, &live_after);
-                }
-                Stmt::If(cond, tb, eb) => {
-                    let guard_is_bulk = cond_has_bulk_copy_guard(cond);
-                    let then_is_bulk = stmts_have_typed_array_bulk_set(tb)
-                        && (count_stmts(tb) <= 16 || guard_is_bulk);
-                    let else_is_bulk = eb.as_deref().is_some_and(|e| {
-                        stmts_have_typed_array_bulk_set(e)
-                            && (count_stmts(e) <= 16 || guard_is_bulk)
-                    });
-                    let mut then_facts = facts.clone();
-                    if !self.local_names.contains("Array") {
-                        collect_and_guarded_plain_arrays(cond, &mut then_facts.known_plain_arrays);
-                    }
-                    collect_and_guarded_small_counts(cond, &mut then_facts.small_counts);
-                    if else_is_bulk {
-                        then_facts.skip_tier1_k1 = true;
-                    }
-                    self.visit_block(tb, &mut then_facts, &live_after);
-                    if let Some(e) = eb {
-                        let mut else_facts = facts.clone();
-                        collect_else_small_count(cond, &mut else_facts.small_counts);
-                        if then_is_bulk {
-                            else_facts.skip_tier1_k1 = true;
-                        }
-                        self.visit_block(e, &mut else_facts, &live_after);
-                    }
-                    facts.apply_stmt(&stmts[i]);
-                }
-                Stmt::While(_, b) | Stmt::LoopForever(b) => {
-                    let loop_live = self_reads.as_ref().unwrap_or(&live_after);
-                    let mut body_facts = PreLoopFacts::default();
-                    self.visit_block(b, &mut body_facts, loop_live);
-                    facts.apply_stmt(&stmts[i]);
-                }
-                Stmt::Labeled(_, inner) => {
-                    if let Some(lp) = inner.as_loop_mut() {
-                        let inner_live = self_reads.as_ref().unwrap_or(&live_after);
-                        let mut body_facts = PreLoopFacts::default();
-                        self.visit_block(lp.body, &mut body_facts, inner_live);
-                    } else if let Stmt::Block(b) = inner.as_mut() {
-                        self.visit_block(b, facts, &live_after);
-                    }
-                    facts.apply_stmt(&stmts[i]);
-                }
-                Stmt::Switch(_, cases) => {
-                    for c in cases {
-                        let mut case_facts = facts.clone();
-                        self.visit_block(c.body_mut(), &mut case_facts, &live_after);
-                    }
-                    facts.apply_stmt(&stmts[i]);
-                }
-                Stmt::TryCatch { body, handler, .. } => {
-                    let mut b_facts = facts.clone();
-                    self.visit_block(body, &mut b_facts, &live_after);
-                    let mut h_facts = PreLoopFacts::default();
-                    self.visit_block(handler, &mut h_facts, &live_after);
-                    facts.apply_stmt(&stmts[i]);
-                }
-                _ => {
-                    facts.apply_stmt(&stmts[i]);
-                }
-            }
+            let (head, tail) = stmts.split_at_mut(i + 1);
+            let cur_stmt = &mut head[i];
+            let suffix_chain = LiveAfterChain::Suffix {
+                stmts: tail,
+                parent: flow.live_after,
+                cache: OnceCell::new(),
+            };
+            let child_live = if tail.is_empty() {
+                flow.live_after
+            } else {
+                &suffix_chain
+            };
+            self.visit_compound_stmt(
+                cur_stmt,
+                &node.children,
+                CopyFlow {
+                    facts: &mut *flow.facts,
+                    live_after: child_live,
+                    written_out: flow.written_out.as_deref_mut(),
+                    need_facts_after: need_after_i,
+                },
+            );
             i += 1;
+            orig_idx += 1;
+        }
+
+        if i < stmts.len() {
+            if flow.need_facts_after {
+                step_loop_free_stmts(&stmts[i..], flow.facts, &mut flow.written_out);
+            } else if let Some(out) = flow.written_out {
+                visit_local_writes_stmts(&stmts[i..], |id, _, _| {
+                    out.insert(id.to_owned());
+                });
+            }
         }
     }
 }
@@ -3666,26 +4251,41 @@ pub(super) fn optimize_typed_array_copy_loops(
     stmts: &mut Vec<Stmt>,
     local_names: &mut HashSet<String>,
     extra_decls: &mut Vec<(String, Option<Expr>)>,
+    cached_rw: &mut Option<LocalRwSummary>,
 ) -> bool {
-    let rw = scan_local_rw_usage(stmts, Some(local_names));
+    if !stmts_have_while(stmts) {
+        return false;
+    }
+    let rw = get_or_scan_rw(cached_rw, stmts, local_names);
     if rw.has_raw {
         return false;
     }
     let mut closure_or_shadowed: HashSet<String> = HashSet::new();
-    for (name, u) in rw.usage {
+    for (name, u) in &rw.usage {
         if u.in_closure || u.shadowed {
-            closure_or_shadowed.insert(name);
+            closure_or_shadowed.insert(name.clone());
         }
     }
+    let (tree, root) = LoopTree::build(stmts, true);
     let mut cx = CopyOptCx {
+        tree: &tree,
         local_names,
         extra_decls,
         closure_or_shadowed: &closure_or_shadowed,
         changed: false,
     };
     let mut facts = PreLoopFacts::default();
-    let empty_live = HashSet::new();
-    cx.visit_block(stmts, &mut facts, &empty_live);
+    let empty_live = LiveAfterChain::Empty(HashSet::new());
+    cx.visit_block(
+        stmts,
+        root,
+        CopyFlow {
+            facts: &mut facts,
+            live_after: &empty_live,
+            written_out: None,
+            need_facts_after: false,
+        },
+    );
     cx.changed
 }
 

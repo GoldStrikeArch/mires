@@ -1440,7 +1440,7 @@ fn coalesce_disjoint_locals_inner(
         return false;
     };
     let n = cands.candidates.len();
-    let rename = if n >= min_coalesce && n <= 8192 {
+    let mut rename = if n >= min_coalesce && n <= 8192 {
         if let Some((live_at_entry, graph)) =
             LivenessScan::analyze(&cands.cand_idx, n, &body[cands.prefix_end..])
         {
@@ -1466,6 +1466,23 @@ fn coalesce_disjoint_locals_inner(
     } else {
         HashMap::new()
     };
+    if !rename.is_empty() && (crate::opt::witness::enabled() || cfg!(test)) {
+        if let Err(errors) = crate::lower::js::verify_ast::verify_coalesce_renames(
+            &body[cands.prefix_end..],
+            params,
+            &rename,
+        ) {
+            if crate::opt::witness::strict_zero_failures() || cfg!(test) {
+                panic!(
+                    "local coalescing witness verification failed: {}",
+                    crate::lower::js::verify_ast::format_errors(&errors)
+                );
+            }
+            // Fail closed in non-strict witness mode: decline the unsound rename map rather
+            // than applying an interfering coalescing assignment.
+            rename.clear();
+        }
+    }
     let mut changed = false;
     if !rename.is_empty() || !cands.unused_decls.is_empty() {
         apply_renames_and_prune(body, cands.prefix_end, &rename, &cands.unused_decls);
@@ -1475,4 +1492,79 @@ fn coalesce_disjoint_locals_inner(
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::js::verify_ast::{verify_coalesce_renames, AstVerifyError};
+
+    #[test]
+    fn coalesce_passes_regalloc2_verifier_on_disjoint_cfg_and_rejects_injected_interference() {
+        let params = vec!["arr".to_owned(), "flag".to_owned(), "tag".to_owned()];
+        let body = vec![
+            jsast::lets(vec![
+                ("t0".to_owned(), None),
+                ("t1".to_owned(), None),
+                ("t2".to_owned(), None),
+            ]),
+            // Disjoint sequential uses of `t0` then `t1`, with `t2` live across a `try/catch`.
+            jsast::assign_stmt(AssignTarget::ident("t0"), jsast::num(1.0)),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("arr"), jsast::num(0.0)),
+                jsast::id("t0"),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("t1"), jsast::num(2.0)),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("arr"), jsast::num(1.0)),
+                jsast::id("t1"),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("t2"), jsast::num(3.0)),
+            Stmt::TryCatch {
+                body: vec![jsast::if_(
+                    jsast::id("flag"),
+                    vec![jsast::expr_stmt(jsast::call(
+                        jsast::id("may_throw"),
+                        vec![jsast::id("tag")],
+                    ))],
+                )],
+                binding: "err".to_owned(),
+                handler: vec![jsast::ret(jsast::id("t2"))],
+            },
+            jsast::ret(jsast::id("t2")),
+        ];
+
+        // Real coalescing runs `verify_coalesce_renames` under `cfg!(test)` and must succeed
+        // (merging `t0`/`t1`, while keeping `t2` disjoint if live across `try/catch`).
+        let mut coalesced = body.clone();
+        assert!(coalesce_disjoint_locals_inner(
+            &params,
+            &mut coalesced,
+            2,
+            2,
+            false
+        ));
+
+        // Injecting an interfering rename that aliases `t1` onto `t2` across a `try` write must
+        // be caught by `verify_coalesce_renames`.
+        let bad_body = vec![
+            jsast::assign_stmt(AssignTarget::ident("t2"), jsast::num(3.0)),
+            Stmt::TryCatch {
+                body: vec![
+                    jsast::assign_stmt(AssignTarget::ident("t1"), jsast::num(9.0)),
+                    jsast::expr_stmt(jsast::call(jsast::id("may_throw"), vec![])),
+                ],
+                binding: "err".to_owned(),
+                handler: vec![jsast::ret(jsast::id("t2"))],
+            },
+            jsast::ret(jsast::id("t2")),
+        ];
+        let bad_rename = HashMap::from([("t1".to_owned(), "t2".to_owned())]);
+        let errs = verify_coalesce_renames(&bad_body, &params, &bad_rename)
+            .expect_err("injected try/catch interference must be rejected");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CoalesceInterference { orig, slot, .. } if orig == "t2" && slot == "t2"
+        )));
+    }
 }

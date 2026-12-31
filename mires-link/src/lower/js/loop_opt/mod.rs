@@ -13,4 +13,7 @@ mod tests;
 
 #[cfg(test)]
 pub(super) use hoist::hoist_loop_invariant_props;
-pub(super) use hoist::{hoist_loop_invariant_props_with_facts, ImmutableSliceFacts};
+pub(super) use hoist::{
+    hoist_loop_invariant_props_with_facts, prune_redundant_bracketed_counter_spills,
+    ImmutableSliceFacts,
+};

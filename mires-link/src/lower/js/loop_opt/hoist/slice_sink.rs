@@ -1,19 +1,19 @@
 //! Single-arm speculative loop statement sinking.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
-use mires_jsast::jsast::{self, AssignTarget, Expr, Stmt, Visit, VisitMut};
+use mires_jsast::jsast::{self, AssignTarget, Expr, Stmt, TryVisit, Visit, VisitMut};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::js::ast_util::{
     any_local_expr_in_stmts, collect_written_idents_expr, collect_written_idents_stmts_with,
-    count_ident_reads_stmts, expr_has_call, expr_mentions_any_local_ident, expr_reads_ident,
-    rt_shim_call, scan_local_rw_usage, stmts_read_ident, WriteScanMode,
+    expr_has_call, expr_mentions_any_local_ident, rt_shim_call, LocalRwSummary, LocalRwUsage,
+    WriteScanMode,
 };
-use crate::lower::js::loop_opt::util::{
-    collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts, expr_has_non_panic_call,
-    stmts_have_non_panic_call,
-};
+use crate::lower::js::loop_opt::util::{expr_has_non_panic_call, stmts_have_non_panic_call};
+
+use super::get_or_scan_rw;
 
 // =================================================================================================
 // Single-Arm Loop Statement Sinking
@@ -188,79 +188,387 @@ pub(super) fn expr_reads_non_local_ident(expr: &Expr, local_names: &HashSet<Stri
     hit
 }
 
-pub(super) fn stmts_have_any_call(stmts: &[Stmt]) -> bool {
+fn stmts_have_any_call(stmts: &[Stmt]) -> bool {
     any_local_expr_in_stmts(stmts, |e| {
         matches!(e, Expr::Call(..) | Expr::New(..) | Expr::Raw(_))
     })
 }
 
-/// Checks whether a speculative `__rt.slice_from_parts`/`__rt.sfp`/`__rt.byte_slice_ref` call is
-/// dominated in side-effects by another call of the same kind in `between` on the same buffer.
-pub(super) fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -> bool {
-    let Some((helper, args)) = rt_shim_call(rhs) else {
+struct PropWriteScan;
+
+impl TryVisit for PropWriteScan {
+    type Break = ();
+    fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+        if matches!(stmt, Stmt::FunctionDecl { .. }) {
+            return ControlFlow::Continue(());
+        }
+        jsast::try_walk_stmt(self, stmt)
+    }
+    fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Arrow(..)) {
+            return ControlFlow::Continue(());
+        }
+        if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
+            if !matches!(lhs, AssignTarget::Ident(_)) {
+                return ControlFlow::Break(());
+            }
+        }
+        jsast::try_walk_expr(self, expr)
+    }
+}
+
+fn expr_has_any_prop_write(expr: &Expr) -> bool {
+    PropWriteScan.visit_expr(expr).is_break()
+}
+
+fn stmt_has_any_prop_write(stmt: &Stmt) -> bool {
+    PropWriteScan.visit_stmt(stmt).is_break()
+}
+
+#[derive(Clone, Copy, Default)]
+struct LoopSinkFeatures(u8);
+
+impl LoopSinkFeatures {
+    const SEQ: u8 = 1 << 0;
+    const IF_ELSE: u8 = 1 << 1;
+    const PURE_ASSIGN: u8 = 1 << 2;
+    const ALL: u8 = Self::SEQ | Self::IF_ELSE | Self::PURE_ASSIGN;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    #[inline]
+    const fn all_set(self) -> bool {
+        self.0 == Self::ALL
+    }
+}
+
+fn scan_loop_sink_features(stmts: &[Stmt], local_names: &HashSet<String>) -> LoopSinkFeatures {
+    struct Scanner<'a> {
+        local_names: &'a HashSet<String>,
+        in_loop: bool,
+        out: LoopSinkFeatures,
+    }
+    impl Visit for Scanner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.out.all_set() || matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            if !self.in_loop {
+                if let Some(lp) = stmt.as_loop() {
+                    self.in_loop = true;
+                    self.visit_stmts(lp.body);
+                    self.in_loop = false;
+                    return;
+                }
+                jsast::walk_stmt(self, stmt);
+                return;
+            }
+            match stmt {
+                Stmt::ExprStmt(Expr::Seq(_)) => {
+                    self.out.set(LoopSinkFeatures::SEQ);
+                }
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => {
+                    if !self.out.has(LoopSinkFeatures::PURE_ASSIGN)
+                        && self.local_names.contains(dst)
+                        && is_sinkable_pure_rhs(rhs)
+                        && !expr_reads_any_member_or_index(rhs)
+                    {
+                        self.out.set(LoopSinkFeatures::PURE_ASSIGN);
+                    }
+                }
+                Stmt::If(_, a, b) => {
+                    if b.is_some() {
+                        self.out.set(LoopSinkFeatures::IF_ELSE);
+                    }
+                    self.visit_stmts(a);
+                    if let Some(eb) = b {
+                        self.visit_stmts(eb);
+                    }
+                }
+                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
+                    self.visit_stmts(b);
+                }
+                Stmt::Labeled(_, inner) => {
+                    self.visit_stmt(inner);
+                }
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        self.visit_stmts(c.body());
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                _ => {}
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+    let mut scanner = Scanner {
+        local_names,
+        in_loop: false,
+        out: LoopSinkFeatures::default(),
+    };
+    scanner.visit_stmts(stmts);
+    scanner.out
+}
+
+/// Tallies local identifier reads in `stmts` (matching [`ast_util::count_ident_reads_stmts`]),
+/// borrowing keys directly from `local_names` to avoid `String` allocations.
+fn tally_local_reads_stmts<'a>(
+    stmts: &[Stmt],
+    local_names: &'a HashSet<String>,
+    out: &mut HashMap<&'a str, usize>,
+) {
+    struct Tally<'a, 'b> {
+        local_names: &'a HashSet<String>,
+        out: &'b mut HashMap<&'a str, usize>,
+    }
+    impl Visit for Tally<'_, '_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(id) => {
+                    if let Some(key) = self.local_names.get(id.as_str()) {
+                        *self.out.entry(key.as_str()).or_insert(0) += 1;
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    jsast::walk_assign_target(self, lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        if let Some(key) = self.local_names.get(id.as_str()) {
+                            *self.out.entry(key.as_str()).or_insert(0) += 1;
+                        }
+                    } else {
+                        jsast::walk_assign_target(self, lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    Tally { local_names, out }.visit_stmts(stmts);
+}
+
+struct LocalReadCollector<'a, 'b> {
+    local_names: &'a HashSet<String>,
+    out: &'b mut HashSet<&'a str>,
+}
+
+impl Visit for LocalReadCollector<'_, '_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(id) => {
+                if let Some(key) = self.local_names.get(id.as_str()) {
+                    self.out.insert(key.as_str());
+                }
+            }
+            Expr::Assign(lhs, rhs) => {
+                jsast::walk_assign_target(self, lhs);
+                self.visit_expr(rhs);
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                if let AssignTarget::Ident(id) = lhs {
+                    if let Some(key) = self.local_names.get(id.as_str()) {
+                        self.out.insert(key.as_str());
+                    }
+                } else {
+                    jsast::walk_assign_target(self, lhs);
+                }
+                self.visit_expr(rhs);
+            }
+            _ => jsast::walk_expr(self, expr),
+        }
+    }
+}
+
+fn collect_local_reads_expr<'a>(
+    expr: &Expr,
+    local_names: &'a HashSet<String>,
+    out: &mut HashSet<&'a str>,
+) {
+    LocalReadCollector { local_names, out }.visit_expr(expr);
+}
+
+fn collect_local_reads_stmt<'a>(
+    stmt: &Stmt,
+    local_names: &'a HashSet<String>,
+    out: &mut HashSet<&'a str>,
+) {
+    LocalReadCollector { local_names, out }.visit_stmt(stmt);
+}
+
+#[derive(Clone, Copy, Default)]
+struct BetweenFlags(u8);
+
+impl BetweenFlags {
+    const HAS_ANY_CALL: u8 = 1 << 0;
+    const HAS_NON_PANIC_CALL: u8 = 1 << 1;
+    const HAS_PROP_WRITE: u8 = 1 << 2;
+    const HAS_SLICE_SFP: u8 = 1 << 3;
+    const HAS_BYTE_SLICE_REF: u8 = 1 << 4;
+    const HAS_OTHER_SLICE_CALL: u8 = 1 << 5;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+/// Incrementally maintained summary of `cond` plus all kept statements strictly between candidate
+/// `k` and the target `if`/`else` statement `i`, replacing O(B) per-candidate cloning and rescans.
+struct BetweenState<'a> {
+    reads: HashSet<&'a str>,
+    written: HashSet<String>,
+    flags: BetweenFlags,
+}
+
+impl<'a> BetweenState<'a> {
+    fn from_cond(cond: &Expr, local_names: &'a HashSet<String>) -> Self {
+        let mut reads = HashSet::new();
+        collect_local_reads_expr(cond, local_names, &mut reads);
+        let mut written = HashSet::new();
+        collect_written_idents_expr(cond, &mut written);
+        let mut flags = BetweenFlags::default();
+        if expr_has_call(cond) {
+            flags.set(BetweenFlags::HAS_ANY_CALL);
+        }
+        if expr_has_non_panic_call(cond) {
+            flags.set(BetweenFlags::HAS_NON_PANIC_CALL);
+        }
+        if expr_has_any_prop_write(cond) {
+            flags.set(BetweenFlags::HAS_PROP_WRITE);
+        }
+        Self {
+            reads,
+            written,
+            flags,
+        }
+    }
+
+    fn record_kept_stmt(&mut self, stmt: &Stmt, local_names: &'a HashSet<String>) {
+        collect_local_reads_stmt(stmt, local_names, &mut self.reads);
+        collect_written_idents_stmts_with(
+            std::slice::from_ref(stmt),
+            &mut self.written,
+            WriteScanMode::ALL,
+        );
+        if !self.flags.has(BetweenFlags::HAS_ANY_CALL)
+            && stmts_have_any_call(std::slice::from_ref(stmt))
+        {
+            self.flags.set(BetweenFlags::HAS_ANY_CALL);
+        }
+        if !self.flags.has(BetweenFlags::HAS_NON_PANIC_CALL)
+            && stmts_have_non_panic_call(std::slice::from_ref(stmt))
+        {
+            self.flags.set(BetweenFlags::HAS_NON_PANIC_CALL);
+        }
+        if !self.flags.has(BetweenFlags::HAS_PROP_WRITE) && stmt_has_any_prop_write(stmt) {
+            self.flags.set(BetweenFlags::HAS_PROP_WRITE);
+        }
+        // Track slice-helper call domination (skipped once a non-slice call already poisoned it).
+        if !self.flags.has(BetweenFlags::HAS_OTHER_SLICE_CALL) {
+            struct SliceCallScan<'b>(&'b mut BetweenFlags);
+            impl Visit for SliceCallScan<'_> {
+                fn visit_stmt(&mut self, stmt: &Stmt) {
+                    if !self.0.has(BetweenFlags::HAS_OTHER_SLICE_CALL)
+                        && !matches!(stmt, Stmt::FunctionDecl { .. })
+                    {
+                        jsast::walk_stmt(self, stmt);
+                    }
+                }
+                fn visit_expr(&mut self, expr: &Expr) {
+                    if self.0.has(BetweenFlags::HAS_OTHER_SLICE_CALL)
+                        || matches!(expr, Expr::Arrow(..))
+                    {
+                        return;
+                    }
+                    if let Expr::Call(..) = expr {
+                        match rt_shim_call(expr) {
+                            Some((ShimHelper::SliceFromParts | ShimHelper::Sfp, _)) => {
+                                self.0.set(BetweenFlags::HAS_SLICE_SFP);
+                            }
+                            Some((ShimHelper::ByteSliceRef, _)) => {
+                                self.0.set(BetweenFlags::HAS_BYTE_SLICE_REF);
+                            }
+                            _ => {
+                                self.0.set(BetweenFlags::HAS_OTHER_SLICE_CALL);
+                                return;
+                            }
+                        }
+                    }
+                    jsast::walk_expr(self, expr);
+                }
+            }
+            SliceCallScan(&mut self.flags).visit_stmt(stmt);
+        }
+    }
+
+    /// Checks whether a speculative `__rt.slice_from_parts`/`__rt.sfp`/`__rt.byte_slice_ref` call
+    /// is dominated in side-effects by another call of the same kind in kept statements between
+    /// `k` and `i`.
+    fn dominates_speculative_slice_call(&self, rhs: &Expr) -> bool {
+        if self.flags.has(BetweenFlags::HAS_OTHER_SLICE_CALL) {
+            return false;
+        }
+        let Some((helper, args)) = rt_shim_call(rhs) else {
+            return false;
+        };
+        let has_matching = match helper {
+            ShimHelper::SliceFromParts | ShimHelper::Sfp => {
+                self.flags.has(BetweenFlags::HAS_SLICE_SFP)
+            }
+            ShimHelper::ByteSliceRef => self.flags.has(BetweenFlags::HAS_BYTE_SLICE_REF),
+            _ => return false,
+        };
+        has_matching
+            && args
+                .iter()
+                .all(|a| a.as_value().is_some_and(is_sinkable_pure_rhs))
+    }
+}
+
+fn is_candidate_sink_assign(
+    stmt: &Stmt,
+    local_names: &HashSet<String>,
+    usage: &HashMap<String, LocalRwUsage>,
+) -> bool {
+    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = stmt else {
         return false;
     };
-    if !matches!(
-        helper,
-        ShimHelper::SliceFromParts | ShimHelper::Sfp | ShimHelper::ByteSliceRef
-    ) {
-        return false;
-    }
-    if !args
-        .iter()
-        .all(|a| a.as_value().is_some_and(is_sinkable_pure_rhs))
+    if !local_names.contains(dst)
+        || !usage
+            .get(dst)
+            .is_some_and(|u| u.reads > 0 && !u.in_closure && !u.shadowed)
     {
         return false;
     }
-    // Check that `between` contains another `slice_from_parts`/`sfp`/`byte_slice_ref` call
-    // (which validates any `$s` / `_blk_get` / `_view_sym` invariant on the buffer) without any
-    // non-slice side-effecting call.
-    let mut has_matching_call = false;
-    let mut has_other_call = false;
-    struct CallScan<'a> {
-        want_helper: ShimHelper,
-        has_matching: &'a mut bool,
-        has_other: &'a mut bool,
-    }
-    impl Visit for CallScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                jsast::walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if matches!(expr, Expr::Arrow(..)) {
-                return;
-            }
-            if let Expr::Call(..) = expr {
-                if let Some((h, _)) = rt_shim_call(expr) {
-                    if h == self.want_helper
-                        || (matches!(
-                            self.want_helper,
-                            ShimHelper::SliceFromParts | ShimHelper::Sfp
-                        ) && matches!(h, ShimHelper::SliceFromParts | ShimHelper::Sfp))
-                    {
-                        *self.has_matching = true;
-                    } else if !matches!(
-                        h,
-                        ShimHelper::SliceFromParts | ShimHelper::Sfp | ShimHelper::ByteSliceRef
-                    ) {
-                        *self.has_other = true;
-                    }
-                } else {
-                    *self.has_other = true;
-                }
-            }
-            jsast::walk_expr(self, expr);
-        }
-    }
-    CallScan {
-        want_helper: helper,
-        has_matching: &mut has_matching_call,
-        has_other: &mut has_other_call,
-    }
-    .visit_stmts(between);
-    has_matching_call && !has_other_call
+    is_sinkable_pure_rhs(rhs)
+        || matches!(
+            rt_shim_call(rhs),
+            Some((
+                ShimHelper::SliceFromParts | ShimHelper::Sfp | ShimHelper::ByteSliceRef,
+                _
+            ))
+        )
 }
 
 /// Sinks dead-on-hot-path speculative pure definitions and slice wrapper allocations (`split_at`,
@@ -269,70 +577,83 @@ pub(super) fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -
 pub(super) fn sink_speculative_loop_stmts(
     stmts: &mut [Stmt],
     local_names: &HashSet<String>,
+    cached_rw: &mut Option<LocalRwSummary>,
 ) -> bool {
+    let features = scan_loop_sink_features(stmts, local_names);
+    if features.is_empty() {
+        return false;
+    }
+
     // First ensure `Expr::Seq` statements inside loops are split so `A = ..., B = ...;` can sink
     // `A` independently of `B`.
     let mut seq_changed = false;
-    struct SeqSplit<'a>(&'a mut bool);
-    impl VisitMut for SeqSplit<'_> {
-        fn visit_stmt_mut(&mut self, s: &mut Stmt) {
-            if matches!(s, Stmt::FunctionDecl { .. }) {
-                return;
+    if features.has(LoopSinkFeatures::SEQ) {
+        struct SeqSplit<'a>(&'a mut bool);
+        impl VisitMut for SeqSplit<'_> {
+            fn visit_stmt_mut(&mut self, s: &mut Stmt) {
+                if matches!(s, Stmt::FunctionDecl { .. }) {
+                    return;
+                }
+                if let Some(lp) = s.as_loop_mut() {
+                    *self.0 |= split_seq_stmts_in_block(lp.body);
+                    return;
+                }
+                jsast::walk_stmt_mut(self, s);
             }
-            if let Some(lp) = s.as_loop_mut() {
-                *self.0 |= split_seq_stmts_in_block(lp.body);
-                return;
-            }
-            jsast::walk_stmt_mut(self, s);
+            fn visit_expr_mut(&mut self, _: &mut Expr) {}
         }
-        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+        SeqSplit(&mut seq_changed).visit_stmts_mut(stmts);
+        if seq_changed {
+            *cached_rw = None;
+        }
     }
-    SeqSplit(&mut seq_changed).visit_stmts_mut(stmts);
 
-    let rw = scan_local_rw_usage(stmts, Some(local_names));
+    let rw = get_or_scan_rw(cached_rw, stmts, local_names);
     if rw.has_raw {
         return seq_changed;
     }
 
     let mut sunk_any = false;
-    struct LoopSinker<'a> {
-        local_names: &'a HashSet<String>,
-        usage: &'a HashMap<String, crate::lower::js::ast_util::LocalRwUsage>,
-        sunk_any: &'a mut bool,
-    }
-    impl VisitMut for LoopSinker<'_> {
-        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-            if matches!(stmt, Stmt::FunctionDecl { .. }) {
-                return;
-            }
-            if let Some(lp) = stmt.as_loop_mut() {
-                *self.sunk_any |= sink_in_loop_block(lp.body, self.local_names, self.usage);
-                return;
-            }
-            jsast::walk_stmt_mut(self, stmt);
+    if features.has(LoopSinkFeatures::IF_ELSE) {
+        struct LoopSinker<'a> {
+            local_names: &'a HashSet<String>,
+            usage: &'a HashMap<String, LocalRwUsage>,
+            sunk_any: &'a mut bool,
         }
-        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+        impl VisitMut for LoopSinker<'_> {
+            fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+                if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                    return;
+                }
+                if let Some(lp) = stmt.as_loop_mut() {
+                    *self.sunk_any |= sink_in_loop_block(lp.body, self.local_names, self.usage);
+                    return;
+                }
+                jsast::walk_stmt_mut(self, stmt);
+            }
+            fn visit_expr_mut(&mut self, _: &mut Expr) {}
+        }
+        LoopSinker {
+            local_names,
+            usage: &rw.usage,
+            sunk_any: &mut sunk_any,
+        }
+        .visit_stmts_mut(stmts);
+        if sunk_any {
+            *cached_rw = None;
+        }
     }
-    LoopSinker {
-        local_names,
-        usage: &rw.usage,
-        sunk_any: &mut sunk_any,
-    }
-    .visit_stmts_mut(stmts);
 
     // Final dead-pure-local sweep inside loops (cleaning up object literals like `h`, `v`, `B`
     // whose field reads were scalarized above and now have 0 remaining reads).
-    // Reuse `rw.usage` when `LoopSinker` made no changes, avoiding a second full-function scan.
-    let rescan;
-    let final_usage = if sunk_any {
-        rescan = scan_local_rw_usage(stmts, Some(local_names));
-        if rescan.has_raw {
-            return true;
-        }
-        &rescan.usage
-    } else {
-        &rw.usage
-    };
+    if !sunk_any && !seq_changed && !features.has(LoopSinkFeatures::PURE_ASSIGN) {
+        return false;
+    }
+    let final_rw = get_or_scan_rw(cached_rw, stmts, local_names);
+    if final_rw.has_raw {
+        return seq_changed || sunk_any;
+    }
+    let final_usage = &final_rw.usage;
 
     let has_dead_local = final_usage
         .iter()
@@ -344,7 +665,7 @@ pub(super) fn sink_speculative_loop_stmts(
     let mut pruned_any = false;
     struct DeadPureSweep<'a> {
         local_names: &'a HashSet<String>,
-        usage: &'a HashMap<String, crate::lower::js::ast_util::LocalRwUsage>,
+        usage: &'a HashMap<String, LocalRwUsage>,
         pruned_any: &'a mut bool,
     }
     impl DeadPureSweep<'_> {
@@ -409,156 +730,173 @@ pub(super) fn sink_speculative_loop_stmts(
         pruned_any: &mut pruned_any,
     }
     .visit_stmts_mut(stmts);
+    if pruned_any {
+        *cached_rw = None;
+    }
     seq_changed || sunk_any || pruned_any
+}
+
+/// Computes which statements in `prefix = &block[..i]` can sink into `then` or `else` of
+/// `block[i] = Stmt::If(cond, then_b, Some(else_b))`, returning `(sunk_then_rev, sunk_else_rev,
+/// removed_indices_desc)` without cloning any AST nodes.
+fn plan_sinks_before_if_else(
+    prefix: &[Stmt],
+    first_cand: usize,
+    cond_ref: &Expr,
+    then_ref: &[Stmt],
+    else_ref: &[Stmt],
+    local_names: &HashSet<String>,
+    usage: &HashMap<String, LocalRwUsage>,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut then_reads: HashMap<&str, usize> = HashMap::new();
+    let mut else_reads: HashMap<&str, usize> = HashMap::new();
+    tally_local_reads_stmts(then_ref, local_names, &mut then_reads);
+    tally_local_reads_stmts(else_ref, local_names, &mut else_reads);
+
+    let mut between = BetweenState::from_cond(cond_ref, local_names);
+    let mut sunk_then_rev: Vec<usize> = Vec::new();
+    let mut sunk_else_rev: Vec<usize> = Vec::new();
+    let mut removed_indices: Vec<usize> = Vec::new();
+
+    let mut k = prefix.len();
+    while k > first_cand {
+        k -= 1;
+        let sink_decision = (|| -> Option<bool> {
+            let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = &prefix[k] else {
+                return None;
+            };
+            if !local_names.contains(dst) {
+                return None;
+            }
+            let u = usage.get(dst)?;
+            if u.in_closure || u.shadowed || u.reads == 0 {
+                return None;
+            }
+            // Every read of `dst` across the entire function must sit strictly inside ONE
+            // arm (`then` OR `else`) and NOT in `cond` or `kept_between`.
+            let reads_then = then_reads.get(dst.as_str()).copied().unwrap_or(0);
+            let reads_else = else_reads.get(dst.as_str()).copied().unwrap_or(0);
+            let target_is_then = if reads_then == u.reads && reads_else == 0 {
+                true
+            } else if reads_else == u.reads && reads_then == 0 {
+                false
+            } else {
+                return None;
+            };
+            if between.reads.contains(dst.as_str()) {
+                return None;
+            }
+            let pure = is_sinkable_pure_rhs(rhs);
+            let dom_slice = !pure && between.dominates_speculative_slice_call(rhs);
+            if !pure && !dom_slice {
+                return None;
+            }
+            // Ensure neither `dst` itself (WAW hazard: e.g. `had_errors = false` sunk past
+            // an inner loop setting `had_errors = true`) nor any operand read by `rhs` is
+            // overwritten in `between` or `cond`.
+            if between.written.contains(dst) || expr_mentions_any_local_ident(rhs, &between.written)
+            {
+                return None;
+            }
+            if expr_reads_non_local_ident(rhs, local_names)
+                && between.flags.has(BetweenFlags::HAS_ANY_CALL)
+            {
+                return None;
+            }
+            if expr_reads_any_member_or_index(rhs)
+                && (between.flags.has(BetweenFlags::HAS_PROP_WRITE)
+                    || between.flags.has(BetweenFlags::HAS_NON_PANIC_CALL))
+            {
+                return None;
+            }
+            Some(target_is_then)
+        })();
+
+        if let Some(target_is_then) = sink_decision {
+            if target_is_then {
+                tally_local_reads_stmts(
+                    std::slice::from_ref(&prefix[k]),
+                    local_names,
+                    &mut then_reads,
+                );
+                sunk_then_rev.push(k);
+            } else {
+                tally_local_reads_stmts(
+                    std::slice::from_ref(&prefix[k]),
+                    local_names,
+                    &mut else_reads,
+                );
+                sunk_else_rev.push(k);
+            }
+            removed_indices.push(k);
+        } else if k > first_cand {
+            between.record_kept_stmt(&prefix[k], local_names);
+        }
+    }
+    (sunk_then_rev, sunk_else_rev, removed_indices)
 }
 
 pub(super) fn sink_in_loop_block(
     block: &mut Vec<Stmt>,
     local_names: &HashSet<String>,
-    usage: &HashMap<String, crate::lower::js::ast_util::LocalRwUsage>,
+    usage: &HashMap<String, LocalRwUsage>,
 ) -> bool {
     let mut sunk_any = false;
     let mut i = 0usize;
     while i < block.len() {
-        if matches!(&block[i], Stmt::If(_, _, Some(_)))
-            && i > 0
-            && block[..i].iter().any(|s| {
-                matches!(
-                    s,
-                    Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), _))
-                        if local_names.contains(dst)
-                            && usage
-                                .get(dst)
-                                .is_some_and(|u| u.reads > 0 && !u.in_closure && !u.shadowed)
-                )
-            })
-        {
-            // Walk backwards from `i - 1` down to `0`, sinking any pure or dominated slice-wrapper
-            // local definition whose ONLY reads in the entire function live inside one arm.
-            let mut sunk_then_rev: Vec<Stmt> = Vec::new();
-            let mut sunk_else_rev: Vec<Stmt> = Vec::new();
-            let mut removed_indices: Vec<usize> = Vec::new();
-            let mut kept_between: Vec<usize> = Vec::new();
+        if i > 0 && matches!(&block[i], Stmt::If(_, _, Some(_))) {
+            let (prefix, rest) = block.split_at(i);
+            if let Some(first_cand) = prefix
+                .iter()
+                .position(|s| is_candidate_sink_assign(s, local_names, usage))
+            {
+                let Stmt::If(cond_ref, then_ref, Some(else_ref)) = &rest[0] else {
+                    unreachable!()
+                };
+                let (sunk_then_rev, sunk_else_rev, removed_indices) = plan_sinks_before_if_else(
+                    prefix,
+                    first_cand,
+                    cond_ref,
+                    then_ref,
+                    else_ref,
+                    local_names,
+                    usage,
+                );
 
-            let (cond_clone, then_clone, else_clone) = match &block[i] {
-                Stmt::If(c, t, Some(e)) => (c.clone(), t.clone(), e.clone()),
-                _ => unreachable!(),
-            };
-            // Mutable working copies of arms so transitive chains (e.g. `az = C.$b` sunk first,
-            // then `C = ...` becomes single-arm-only!) cascade in a single backwards pass.
-            let mut then_work = then_clone;
-            let mut else_work = else_clone;
-
-            let mut k = i;
-            while k > 0 {
-                k -= 1;
-                let sink_decision = (|| -> Option<bool> {
-                    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = &block[k]
-                    else {
-                        return None;
-                    };
-                    if !local_names.contains(dst) {
-                        return None;
+                if !removed_indices.is_empty() {
+                    sunk_any = true;
+                    let mut sunk_then: Vec<Stmt> = Vec::with_capacity(sunk_then_rev.len());
+                    for &idx in sunk_then_rev.iter().rev() {
+                        sunk_then.push(std::mem::replace(&mut block[idx], Stmt::Block(Vec::new())));
                     }
-                    let u = usage.get(dst)?;
-                    if u.in_closure || u.shadowed || u.reads == 0 {
-                        return None;
+                    let mut sunk_else: Vec<Stmt> = Vec::with_capacity(sunk_else_rev.len());
+                    for &idx in sunk_else_rev.iter().rev() {
+                        sunk_else.push(std::mem::replace(&mut block[idx], Stmt::Block(Vec::new())));
                     }
-                    // Every read of `dst` across the entire function must sit strictly inside ONE
-                    // arm (`then_work` OR `else_work`) and NOT in `cond` or `kept_between`.
-                    let reads_then = count_ident_reads_stmts(&then_work, dst);
-                    let reads_else = count_ident_reads_stmts(&else_work, dst);
-                    let target_is_then = if reads_then == u.reads && reads_else == 0 {
-                        true
-                    } else if reads_else == u.reads && reads_then == 0 {
-                        false
-                    } else {
-                        return None;
-                    };
-                    // Also check `dst` is not read by `cond` or any kept statement between `k` and `i`.
-                    if expr_reads_ident(&cond_clone, dst) {
-                        return None;
-                    }
-                    let between: Vec<Stmt> = kept_between
-                        .iter()
-                        .rev()
-                        .map(|&idx| block[idx].clone())
-                        .collect();
-                    if stmts_read_ident(&between, dst) {
-                        return None;
-                    }
-                    let pure = is_sinkable_pure_rhs(rhs);
-                    let dom_slice = !pure && is_sinkable_speculative_slice_call(rhs, &between);
-                    if !pure && !dom_slice {
-                        return None;
-                    }
-                    // Ensure neither `dst` itself (WAW hazard: e.g. `had_errors = false` sunk past
-                    // an inner loop setting `had_errors = true`) nor any operand read by `rhs` is
-                    // overwritten in `between` or `cond`.
-                    let mut written_between = HashSet::new();
-                    collect_written_idents_stmts_with(
-                        &between,
-                        &mut written_between,
-                        WriteScanMode::ALL,
-                    );
-                    collect_written_idents_expr(&cond_clone, &mut written_between);
-                    if written_between.contains(dst)
-                        || expr_mentions_any_local_ident(rhs, &written_between)
-                    {
-                        return None;
-                    }
-                    if expr_reads_non_local_ident(rhs, local_names)
-                        && (stmts_have_any_call(&between) || expr_has_call(&cond_clone))
-                    {
-                        return None;
-                    }
-                    if expr_reads_any_member_or_index(rhs) {
-                        let mut prop_w = HashSet::new();
-                        collect_any_prop_name_writes_stmts(&between, &mut prop_w);
-                        collect_any_prop_name_writes_expr(&cond_clone, &mut prop_w);
-                        if !prop_w.is_empty()
-                            || stmts_have_non_panic_call(&between)
-                            || expr_has_non_panic_call(&cond_clone)
-                        {
-                            return None;
+                    if let Stmt::If(_, then_b, Some(else_b)) = &mut block[i] {
+                        if !sunk_then.is_empty() {
+                            then_b.splice(0..0, sunk_then);
+                        }
+                        if !sunk_else.is_empty() {
+                            else_b.splice(0..0, sunk_else);
                         }
                     }
-                    Some(target_is_then)
-                })();
-
-                if let Some(target_is_then) = sink_decision {
-                    let s = block[k].clone();
-                    if target_is_then {
-                        then_work.insert(0, s.clone());
-                        sunk_then_rev.push(s);
-                    } else {
-                        else_work.insert(0, s.clone());
-                        sunk_else_rev.push(s);
-                    }
-                    removed_indices.push(k);
-                } else {
-                    kept_between.push(k);
+                    // `removed_indices` is strictly descending; sweep in one O(B) pass.
+                    let removed_count = removed_indices.len();
+                    let mut rm_iter = removed_indices.iter().rev().copied().peekable();
+                    let mut idx = 0usize;
+                    block.retain(|_| {
+                        let keep = if rm_iter.peek() == Some(&idx) {
+                            rm_iter.next();
+                            false
+                        } else {
+                            true
+                        };
+                        idx += 1;
+                        keep
+                    });
+                    i -= removed_count;
                 }
-            }
-
-            if !removed_indices.is_empty() {
-                sunk_any = true;
-                if let Stmt::If(_, then_b, Some(else_b)) = &mut block[i] {
-                    if !sunk_then_rev.is_empty() {
-                        sunk_then_rev.reverse();
-                        then_b.splice(0..0, sunk_then_rev);
-                    }
-                    if !sunk_else_rev.is_empty() {
-                        sunk_else_rev.reverse();
-                        else_b.splice(0..0, sunk_else_rev);
-                    }
-                }
-                // `removed_indices` is already strictly descending (`i-1` down to `0`).
-                let removed_count = removed_indices.len();
-                for idx in removed_indices {
-                    block.remove(idx);
-                }
-                i -= removed_count;
             }
         }
 

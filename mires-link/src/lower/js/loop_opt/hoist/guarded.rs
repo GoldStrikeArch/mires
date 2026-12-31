@@ -2128,6 +2128,194 @@ pub(super) fn try_hoist_guarded_loop(
     try_specialize_map_get_loop(stmts, loop_idx, scanned, cx, state, entry_guard.as_ref())
 }
 
+/// Zero-clone read-only probe matching the exact 6-statement dyn-PIC pattern of
+/// [`find_dyn_pic_in_stmts`] across `If`/`Block` nesting.
+fn has_dyn_pic_candidate_in_stmts(
+    stmts: &[Stmt],
+    assigned_in_loop: &HashSet<String>,
+    any_prop_name_written: &HashSet<String>,
+    local_names: &HashSet<String>,
+) -> bool {
+    if stmts.len() >= 6 {
+        for idx in 0..=stmts.len() - 6 {
+            let Some((fat_var, fat_rhs)) = match_simple_ident_assign(&stmts[idx]) else {
+                continue;
+            };
+            let Some((Expr::Ident(obj), field)) = static_prop_access(fat_rhs) else {
+                continue;
+            };
+            if assigned_in_loop.contains(obj)
+                || !is_hoistable_field_prop(field)
+                || prop_name_written(any_prop_name_written, field)
+            {
+                continue;
+            }
+            let Some((ptr_var, ptr_rhs)) = match_simple_ident_assign(&stmts[idx + 1]) else {
+                continue;
+            };
+            if ptr_var == fat_var
+                || !matches!(
+                    static_prop_access(ptr_rhs),
+                    Some((Expr::Ident(o), p)) if o == fat_var && p == PTR
+                )
+            {
+                continue;
+            }
+            let Some((rec_var, rec_rhs)) = match_simple_ident_assign(&stmts[idx + 2]) else {
+                continue;
+            };
+            if rec_var == fat_var || !is_slot_unwrap_cond(rec_rhs, ptr_var) {
+                continue;
+            }
+            let Some((data_var, data_rhs)) = match_simple_ident_assign(&stmts[idx + 3]) else {
+                continue;
+            };
+            if data_var == fat_var || match_dyn_tail_value_unwrap(data_rhs, rec_var).is_none() {
+                continue;
+            }
+            let Some((meta_var, meta_rhs)) = match_simple_ident_assign(&stmts[idx + 4]) else {
+                continue;
+            };
+            if meta_var == data_var
+                || !matches!(
+                    static_prop_access(meta_rhs),
+                    Some((Expr::Ident(o), p)) if o == fat_var && p == META
+                )
+            {
+                continue;
+            }
+            let Stmt::If(cond, _, Some(else_body)) = &stmts[idx + 5] else {
+                continue;
+            };
+            let vtable_ident = match cond {
+                Expr::Binary(BinOp::StrictEq, l, r) => match (l.as_ref(), r.as_ref()) {
+                    (Expr::Ident(m), Expr::Ident(vt))
+                        if m == meta_var && !local_names.contains(vt) =>
+                    {
+                        vt.as_str()
+                    }
+                    (Expr::Ident(vt), Expr::Ident(m))
+                        if m == meta_var && !local_names.contains(vt) =>
+                    {
+                        vt.as_str()
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if assigned_in_loop.contains(vtable_ident)
+                || !is_vtable_virtual_dispatch_else(else_body, meta_var, data_var)
+                || prop_name_written(any_prop_name_written, PTR)
+                || prop_name_written(any_prop_name_written, META)
+                || prop_name_written(any_prop_name_written, BUF)
+                || prop_name_written(any_prop_name_written, OFF)
+                || extract_dyn_tail_field_name(data_rhs)
+                    .is_some_and(|p| prop_name_written(any_prop_name_written, p))
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    for stmt in stmts {
+        match stmt {
+            Stmt::If(_, a, b) => {
+                if has_dyn_pic_candidate_in_stmts(
+                    a,
+                    assigned_in_loop,
+                    any_prop_name_written,
+                    local_names,
+                ) || b.as_deref().is_some_and(|eb| {
+                    has_dyn_pic_candidate_in_stmts(
+                        eb,
+                        assigned_in_loop,
+                        any_prop_name_written,
+                        local_names,
+                    )
+                }) {
+                    return true;
+                }
+            }
+            Stmt::Block(b)
+                if has_dyn_pic_candidate_in_stmts(
+                    b,
+                    assigned_in_loop,
+                    any_prop_name_written,
+                    local_names,
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Zero-alloc read-only probe checking whether a loop body contains any 1-arg `.get(arg)` (when
+/// `Map` is unshadowed) or `.has(arg)` (when `Set` is unshadowed) call reachable by
+/// [`collect_and_rewrite_map_calls_stmts`].
+fn loop_has_map_get_or_set_has_call(loop_stmt: &Stmt, local_names: &HashSet<String>) -> bool {
+    let allow_map = !local_names.contains("Map");
+    let allow_set = !local_names.contains("Set");
+    if !allow_map && !allow_set {
+        return false;
+    }
+    let Some(lp) = loop_stmt.as_loop() else {
+        return false;
+    };
+    struct Probe {
+        allow_map: bool,
+        allow_set: bool,
+    }
+    impl TryVisit for Probe {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            match stmt {
+                Stmt::ExprStmt(e) => self.visit_expr(e),
+                Stmt::If(c, a, b) => {
+                    self.visit_expr(c)?;
+                    self.visit_stmts(a)?;
+                    if let Some(eb) = b {
+                        self.visit_stmts(eb)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                Stmt::Block(b) => self.visit_stmts(b),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Arrow(..) => ControlFlow::Continue(()),
+                Expr::Call(callee, args) => {
+                    if args.len() == 1 && args[0].as_value().is_some() {
+                        if let Expr::Member(_, prop) = callee.as_ref() {
+                            if (self.allow_map && prop == "get")
+                                || (self.allow_set && prop == "has")
+                            {
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                    self.visit_expr(callee)?;
+                    for a in args {
+                        self.visit_expr(a.expr())?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    Probe {
+        allow_map,
+        allow_set,
+    }
+    .visit_stmts(lp.body)
+    .is_break()
+}
+
 fn try_specialize_dyn_pic_loop(
     stmts: &mut [Stmt],
     loop_idx: usize,
@@ -2136,8 +2324,18 @@ fn try_specialize_dyn_pic_loop(
     state: &LicmState,
     entry_guard: Option<&Expr>,
 ) -> bool {
-    let orig_loop = stmts[loop_idx].clone();
-    let mut fast_loop = orig_loop.clone();
+    let Some(lp) = stmts[loop_idx].as_loop() else {
+        return false;
+    };
+    if !has_dyn_pic_candidate_in_stmts(
+        lp.body,
+        &scanned.analysis.assigned_in_loop,
+        &scanned.analysis.any_prop_name_written,
+        cx.local_names,
+    ) {
+        return false;
+    }
+    let mut fast_loop = stmts[loop_idx].clone();
     let placeholder_data = "$dd_probe";
     let Some(fast_lp) = fast_loop.as_loop_mut() else {
         return false;
@@ -2323,6 +2521,7 @@ fn try_specialize_dyn_pic_loop(
     let (guard_cond, mut then_body) =
         build_guarded_condition(initial_guards, &hoister.pre_stmts_and_guards);
     then_body.push(fast_loop);
+    let orig_loop = std::mem::replace(&mut stmts[loop_idx], Stmt::Block(Vec::new()));
     stmts[loop_idx] = Stmt::If(guard_cond, then_body, Some(vec![orig_loop]));
     cx.changed = true;
     true
@@ -2336,11 +2535,11 @@ fn try_specialize_map_get_loop(
     state: &LicmState,
     entry_guard: Option<&Expr>,
 ) -> bool {
-    let orig_loop = stmts[loop_idx].clone();
-    let mut fast_loop = orig_loop.clone();
-
+    if !loop_has_map_get_or_set_has_call(&stmts[loop_idx], cx.local_names) {
+        return false;
+    }
     let numeric_bases_opt = collect_non_fresh_numeric_write_bases(
-        &fast_loop,
+        &stmts[loop_idx],
         &scanned.analysis.loop_fresh_bufs,
         &scanned.analysis.assigned_in_loop,
     );
@@ -2348,6 +2547,8 @@ fn try_specialize_map_get_loop(
         Some(bases) => (true, bases),
         None => (false, Vec::new()),
     };
+
+    let mut fast_loop = stmts[loop_idx].clone();
 
     // Probe: resolve `.get`/`.has` receivers to loop-invariant paths and rewrite to temp placeholders.
     let mut plan = MapCallPlan {
@@ -2483,6 +2684,7 @@ fn try_specialize_map_get_loop(
     let (guard_cond, mut then_body) =
         build_guarded_condition(initial_guards, &hoister.pre_stmts_and_guards);
     then_body.push(fast_loop);
+    let orig_loop = std::mem::replace(&mut stmts[loop_idx], Stmt::Block(Vec::new()));
     stmts[loop_idx] = Stmt::If(guard_cond, then_body, Some(vec![orig_loop]));
     cx.changed = true;
     true

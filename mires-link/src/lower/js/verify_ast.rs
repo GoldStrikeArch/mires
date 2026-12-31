@@ -24,16 +24,20 @@
 //!      clearing (`$rK = undefined`), or across a clobbering/loop-carried/divergent call, as
 //!      well as writing `$rK = val` and calling a clobbering function prior to `return`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use mires_jsast::jsast::{
-    walk_assign_target, walk_expr, ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase, Visit,
+    self, walk_assign_target, walk_expr, ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp,
+    Expr, Stmt, SwitchCase, UnOp, Visit,
 };
 use mires_object::item::JsName;
 use mires_runtime::rt_helper::{RtSymbol, ShimHelper};
 
-use super::ast_util::TypedArrayKind;
+use super::ast_util::{
+    expr_has_side_effect, expr_mentions_ident, is_panic_callee, is_pure_math_callee,
+    negate_bool_expr, rt_shim_member, TypedArrayKind,
+};
 use super::i64_pair::{
     HELPER_BITS_TO_F64, HELPER_DIV, HELPER_DIVREM, HELPER_F2I, HELPER_F64_TO_BITS, HELPER_HI,
     HELPER_I64_F32, HELPER_MUL, HELPER_MUL_OVF, HELPER_OVF, HELPER_RH, HELPER_RL, HELPER_SDIV,
@@ -43,13 +47,46 @@ use super::i64_pair::{
 /// One invariant violation detected in lowered JavaScript AST.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AstVerifyError {
-    DuplicateBinding { name: String, context: String },
-    ConstReassignment { name: String },
-    InvalidBreak { label: Option<String> },
-    InvalidContinue { label: Option<String> },
-    UnknownLabel { kind: &'static str, label: String },
-    UndeclaredLocalTemp { name: String },
-    CrossCallScratchGlobal { name: String, detail: String },
+    DuplicateBinding {
+        name: String,
+        context: String,
+    },
+    ConstReassignment {
+        name: String,
+    },
+    InvalidBreak {
+        label: Option<String>,
+    },
+    InvalidContinue {
+        label: Option<String>,
+    },
+    UnknownLabel {
+        kind: &'static str,
+        label: String,
+    },
+    UndeclaredLocalTemp {
+        name: String,
+    },
+    CrossCallScratchGlobal {
+        name: String,
+        detail: String,
+    },
+    CoalesceInterference {
+        orig: String,
+        slot: String,
+        clobbered_by: Option<String>,
+    },
+    HoistedUseBeforeInit {
+        name: String,
+    },
+    StaleHoistedProp {
+        name: String,
+        detail: String,
+    },
+    MissingCounterWriteback {
+        name: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for AstVerifyError {
@@ -82,6 +119,38 @@ impl fmt::Display for AstVerifyError {
             Self::CrossCallScratchGlobal { name, detail } => {
                 write!(f, "unsafe scratch global `{name}`: {detail}")
             }
+            Self::CoalesceInterference {
+                orig,
+                slot,
+                clobbered_by: Some(other),
+            } => {
+                write!(
+                    f,
+                    "coalesce interference reading `{orig}` from slot `{slot}` (clobbered by `{other}`)"
+                )
+            }
+            Self::CoalesceInterference {
+                orig,
+                slot,
+                clobbered_by: None,
+            } => {
+                write!(
+                    f,
+                    "coalesce interference reading `{orig}` from conflicting slot `{slot}`"
+                )
+            }
+            Self::HoistedUseBeforeInit { name } => {
+                write!(
+                    f,
+                    "hoisted temporary `{name}` read before definite initialization"
+                )
+            }
+            Self::StaleHoistedProp { name, detail } => {
+                write!(f, "stale hoisted property `{name}`: {detail}")
+            }
+            Self::MissingCounterWriteback { name, detail } => {
+                write!(f, "missing counter writeback for `{name}`: {detail}")
+            }
         }
     }
 }
@@ -102,10 +171,43 @@ pub struct VerifyConfig<'a> {
     pub known_globals: BTreeSet<&'a str>,
 }
 
+/// Optional pre-coalesce loop-hoisting invariant configuration.
+///
+/// Kept separate from [`VerifyConfig`] so post-coalesce and post-minification verification sites
+/// skip hoisted-temp tracking while pre-coalesce lowering supplies immutable slice descriptor and
+/// read-only callee facts.
+#[derive(Clone, Debug, Default)]
+pub struct HoistedVerifyConfig<'a> {
+    /// Non-flat slice descriptors (`&[T]` / `&mut [T]`) whose `$b`/`$o`/`$l` descriptor fields
+    /// are immutable throughout the function.
+    pub immutable_slices: Option<&'a HashSet<String>>,
+    /// Proven read-only compiled callees that cannot mutate heap properties.
+    pub readonly_callees: Option<&'a BTreeSet<JsName>>,
+}
+
 /// Verifies a lowered top-level declaration (`Stmt::FunctionDecl`, `Stmt::Const`, etc.).
 pub fn verify_decl(decl: &Stmt, cfg: &VerifyConfig<'_>) -> Result<(), Vec<AstVerifyError>> {
-    let presence = scan_decl_scratch_presence(decl, cfg);
-    let mut verifier = AstVerifier::new(cfg, presence);
+    verify_decl_inner(decl, cfg, None)
+}
+
+/// Verifies a lowered top-level declaration together with pre-coalesce hoisted-temp invariants
+/// (dominance/definite-initialization, property freshness across effect barriers, and promoted
+/// scalar counter `$lp_*` writebacks).
+pub fn verify_decl_with_hoisted(
+    decl: &Stmt,
+    cfg: &VerifyConfig<'_>,
+    hoisted: &HoistedVerifyConfig<'_>,
+) -> Result<(), Vec<AstVerifyError>> {
+    verify_decl_inner(decl, cfg, Some(hoisted))
+}
+
+fn verify_decl_inner(
+    decl: &Stmt,
+    cfg: &VerifyConfig<'_>,
+    hoisted: Option<&HoistedVerifyConfig<'_>>,
+) -> Result<(), Vec<AstVerifyError>> {
+    let presence = scan_decl_scratch_presence(decl, cfg, hoisted.is_some());
+    let mut verifier = AstVerifier::new(cfg, hoisted, presence);
     let mut state = FlowScratch::default();
     verifier.check_stmt(decl, &mut state);
     if verifier.errors.is_empty() {
@@ -115,17 +217,40 @@ pub fn verify_decl(decl: &Stmt, cfg: &VerifyConfig<'_>) -> Result<(), Vec<AstVer
     }
 }
 
-struct ScratchPresence {
-    mentioned_cfg_spills: BTreeSet<String>,
-    has_spill_ref: bool,
-    has_i64_scratch: bool,
-    has_sentinel_ident: bool,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PresenceFlags(u8);
+
+impl PresenceFlags {
+    const SPILL_REF: u8 = 1 << 0;
+    const I64_SCRATCH: u8 = 1 << 1;
+    const SENTINEL_IDENT: u8 = 1 << 2;
+    const HOISTED_TEMP: u8 = 1 << 3;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
 }
 
-fn scan_decl_scratch_presence(decl: &Stmt, cfg: &VerifyConfig<'_>) -> ScratchPresence {
+struct ScratchPresence {
+    mentioned_cfg_spills: BTreeSet<String>,
+    flags: PresenceFlags,
+}
+
+fn scan_decl_scratch_presence(
+    decl: &Stmt,
+    cfg: &VerifyConfig<'_>,
+    check_hoisted: bool,
+) -> ScratchPresence {
     struct Scanner<'a> {
         cfg_spills: BTreeSet<&'a str>,
         spills_exact: bool,
+        check_hoisted: bool,
         sentinel_err: Option<&'a str>,
         out: ScratchPresence,
     }
@@ -134,20 +259,23 @@ fn scan_decl_scratch_presence(decl: &Stmt, cfg: &VerifyConfig<'_>) -> ScratchPre
         fn check_ident(&mut self, name: &str) {
             if name.starts_with('$') {
                 if I64Scratch::from_name(name).is_some() {
-                    self.out.has_i64_scratch = true;
+                    self.out.flags.set(PresenceFlags::I64_SCRATCH);
                 }
                 if !self.spills_exact && is_default_spill_name(name) {
-                    self.out.has_spill_ref = true;
+                    self.out.flags.set(PresenceFlags::SPILL_REF);
+                }
+                if self.check_hoisted && hoisted_temp_kind(name).is_some() {
+                    self.out.flags.set(PresenceFlags::HOISTED_TEMP);
                 }
             }
             if !self.cfg_spills.is_empty() && self.cfg_spills.contains(name) {
-                self.out.has_spill_ref = true;
+                self.out.flags.set(PresenceFlags::SPILL_REF);
                 if !self.out.mentioned_cfg_spills.contains(name) {
                     self.out.mentioned_cfg_spills.insert(name.to_owned());
                 }
             }
             if self.sentinel_err == Some(name) {
-                self.out.has_sentinel_ident = true;
+                self.out.flags.set(PresenceFlags::SENTINEL_IDENT);
             }
         }
     }
@@ -172,12 +300,11 @@ fn scan_decl_scratch_presence(decl: &Stmt, cfg: &VerifyConfig<'_>) -> ScratchPre
     let mut scanner = Scanner {
         cfg_spills,
         spills_exact: cfg.spills_exact,
+        check_hoisted,
         sentinel_err: cfg.sentinel_err,
         out: ScratchPresence {
             mentioned_cfg_spills: BTreeSet::new(),
-            has_spill_ref: false,
-            has_i64_scratch: false,
-            has_sentinel_ident: false,
+            flags: PresenceFlags::default(),
         },
     };
     scanner.visit_stmt(decl);
@@ -517,12 +644,473 @@ impl SentinelSpillState {
     }
 }
 
-/// Live scratch-global dataflow state along a reachable control-flow path.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Classification of compiler-hoisted local temporaries tracked by pre-coalesce AST verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HoistedTempKind {
+    /// Hoisted property or constant-index load (`$hp_*`, `$hb_*`, `$ho_*`, `$hl_*`, `$hi_*`):
+    /// checked for both definite-initialization and property freshness across effect barriers.
+    Prop,
+    /// Promoted loop scalar counter (`$lp_*`):
+    /// checked for both definite-initialization and dirty writeback at exits/barriers.
+    Counter,
+    /// Other loop-hoisted temporaries (`$hw_*`, `$ha_*`, `$hc_*`, `$hv_*`, `$hm_*`, `$fn_*`,
+    /// `$iv_*`, `$hz_*`, `$gm_*`, `$df_*`, `$dp_*`, `$dr_*`, `$dd_*`, `$dv_*`):
+    /// checked for definite-initialization.
+    OtherInit,
+}
+
+fn hoisted_temp_kind(name: &str) -> Option<HoistedTempKind> {
+    let rest = name.strip_prefix('$')?;
+    for (prefix, kind) in [
+        ("hp_", HoistedTempKind::Prop),
+        ("hb_", HoistedTempKind::Prop),
+        ("ho_", HoistedTempKind::Prop),
+        ("hl_", HoistedTempKind::Prop),
+        ("hi_", HoistedTempKind::Prop),
+        ("lp_", HoistedTempKind::Counter),
+        ("hw_", HoistedTempKind::OtherInit),
+        ("ha_", HoistedTempKind::OtherInit),
+        ("hc_", HoistedTempKind::OtherInit),
+        ("hv_", HoistedTempKind::OtherInit),
+        ("hm_", HoistedTempKind::OtherInit),
+        ("fn_", HoistedTempKind::OtherInit),
+        ("iv_", HoistedTempKind::OtherInit),
+        ("hz_", HoistedTempKind::OtherInit),
+        ("gm_", HoistedTempKind::OtherInit),
+        ("df_", HoistedTempKind::OtherInit),
+        ("dp_", HoistedTempKind::OtherInit),
+        ("dr_", HoistedTempKind::OtherInit),
+        ("dd_", HoistedTempKind::OtherInit),
+        ("dv_", HoistedTempKind::OtherInit),
+    ] {
+        if let Some(digits) = rest.strip_prefix(prefix) {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// Initialization state of a hoisted local temporary along reaching control-flow paths.
+#[derive(Clone, Debug, PartialEq)]
+enum HoistedInit {
+    /// Definitely initialized on every reaching path.
+    DefInit,
+    /// Initialized whenever every conjunct guard in this list holds (from a guarded pre-loop
+    /// `if (G) { $h = ...; }` hoist).
+    Guarded(Vec<Expr>),
+}
+
+impl HoistedInit {
+    fn join(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (Self::DefInit, Self::DefInit) => Some(Self::DefInit),
+            // Loop backedge join: `pre_loop` holds `Guarded(G)` while the backedge (having
+            // passed the loop-entry guard on iteration 0) holds `DefInit`.
+            (Self::DefInit, Self::Guarded(g)) | (Self::Guarded(g), Self::DefInit) => {
+                Some(Self::Guarded(g.clone()))
+            }
+            (Self::Guarded(a), Self::Guarded(b)) if a == b => Some(Self::Guarded(a.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Property or constant-index key cached by a hoisted property temporary.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum HoistedPropKey {
+    Named(String),
+    ConstIndex(u32),
+}
+
+/// Freshness state of a hoisted property temporary (`$hp_*`, `$hb_*`, `$ho_*`, `$hl_*`, `$hi_*`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum HoistedPropState {
+    Valid {
+        base: String,
+        key: HoistedPropKey,
+        is_slice_imm: bool,
+    },
+    Stale(&'static str),
+}
+
+impl HoistedPropState {
+    fn join(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (
+                Self::Valid {
+                    base: b1,
+                    key: k1,
+                    is_slice_imm: s1,
+                },
+                Self::Valid {
+                    base: b2,
+                    key: k2,
+                    is_slice_imm: s2,
+                },
+            ) if b1 == b2 && k1 == k2 => Some(Self::Valid {
+                base: b1.clone(),
+                key: k1.clone(),
+                is_slice_imm: *s1 && *s2,
+            }),
+            (Self::Stale(reason), _) | (_, Self::Stale(reason)) => Some(Self::Stale(reason)),
+            _ => None,
+        }
+    }
+}
+
+/// Active state of a promoted loop scalar counter (`$lp_*` mirroring `obj.prop`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CounterState {
+    obj: String,
+    prop: String,
+    dirty: bool,
+    /// Control-stack depth when `$lp_* = obj.prop` was first loaded prior to the loop.
+    /// A `break`/`continue` targeting a frame index `< owner_ctrl_depth` bypasses the
+    /// post-loop `obj.prop = $lp_*` writeback and must flush `dirty == false` first.
+    owner_ctrl_depth: usize,
+}
+
+/// Forward dataflow state for pre-coalesce hoisted-temp invariants.
+///
+/// Remains completely empty (zero heap allocations) whenever hoisted checking is disabled or the
+/// function contains no hoisted temporaries.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LiveHoisted {
+    init: BTreeMap<String, HoistedInit>,
+    props: BTreeMap<String, HoistedPropState>,
+    counters: BTreeMap<String, CounterState>,
+    fresh_objs: BTreeSet<String>,
+    fresh_bufs: BTreeSet<String>,
+    disjoint_pairs: BTreeSet<(String, String)>,
+    local_values: BTreeMap<String, Expr>,
+}
+
+impl LiveHoisted {
+    fn is_empty(&self) -> bool {
+        self.init.is_empty()
+            && self.props.is_empty()
+            && self.counters.is_empty()
+            && self.fresh_objs.is_empty()
+            && self.fresh_bufs.is_empty()
+            && self.disjoint_pairs.is_empty()
+            && self.local_values.is_empty()
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        if self.is_empty() && other.is_empty() {
+            return Self::default();
+        }
+        let mut init = BTreeMap::new();
+        for (name, a) in &self.init {
+            if let Some(b) = other.init.get(name) {
+                if let Some(joined) = a.join(b) {
+                    init.insert(name.clone(), joined);
+                }
+            }
+        }
+        let mut props = BTreeMap::new();
+        for name in self.props.keys().chain(other.props.keys()) {
+            if props.contains_key(name) {
+                continue;
+            }
+            match (self.props.get(name), other.props.get(name)) {
+                (Some(a), Some(b)) => {
+                    if let Some(joined) = a.join(b) {
+                        props.insert(name.clone(), joined);
+                    }
+                }
+                (Some(only), None) | (None, Some(only)) => {
+                    if init.contains_key(name) {
+                        props.insert(name.clone(), only.clone());
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        let mut counters = BTreeMap::new();
+        for name in self.counters.keys().chain(other.counters.keys()) {
+            if counters.contains_key(name) {
+                continue;
+            }
+            match (self.counters.get(name), other.counters.get(name)) {
+                (Some(a), Some(b)) if a.obj == b.obj && a.prop == b.prop => {
+                    counters.insert(
+                        name.clone(),
+                        CounterState {
+                            obj: a.obj.clone(),
+                            prop: a.prop.clone(),
+                            dirty: a.dirty || b.dirty,
+                            owner_ctrl_depth: a.owner_ctrl_depth.min(b.owner_ctrl_depth),
+                        },
+                    );
+                }
+                (Some(c), None) | (None, Some(c)) if c.dirty => {
+                    counters.insert(name.clone(), c.clone());
+                }
+                _ => {}
+            }
+        }
+        let fresh_objs: BTreeSet<String> = self
+            .fresh_objs
+            .intersection(&other.fresh_objs)
+            .cloned()
+            .collect();
+        let fresh_bufs: BTreeSet<String> = self
+            .fresh_bufs
+            .intersection(&other.fresh_bufs)
+            .cloned()
+            .collect();
+        let disjoint_pairs: BTreeSet<(String, String)> = self
+            .disjoint_pairs
+            .intersection(&other.disjoint_pairs)
+            .cloned()
+            .collect();
+        let mut local_values = BTreeMap::new();
+        for (k, v) in &self.local_values {
+            if other.local_values.get(k) == Some(v) {
+                local_values.insert(k.clone(), v.clone());
+            }
+        }
+        Self {
+            init,
+            props,
+            counters,
+            fresh_objs,
+            fresh_bufs,
+            disjoint_pairs,
+            local_values,
+        }
+    }
+
+    fn resolve_alias<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut cur = name;
+        for _ in 0..4 {
+            match self.local_values.get(cur) {
+                Some(Expr::Ident(next)) if next != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    fn is_disjoint_pair(&self, a: &str, b: &str) -> bool {
+        if self.disjoint_pairs.is_empty() {
+            return false;
+        }
+        let check = |x: &str, y: &str| -> bool {
+            if x == y {
+                return false;
+            }
+            let pair = if x < y {
+                (x.to_owned(), y.to_owned())
+            } else {
+                (y.to_owned(), x.to_owned())
+            };
+            self.disjoint_pairs.contains(&pair)
+        };
+        if check(a, b) {
+            return true;
+        }
+        let ra = self.resolve_alias(a);
+        let rb = self.resolve_alias(b);
+        check(ra, rb) || check(a, rb) || check(ra, b)
+    }
+
+    fn insert_disjoint_pair(&mut self, a: &str, b: &str) {
+        if a == b {
+            return;
+        }
+        let pair = if a < b {
+            (a.to_owned(), b.to_owned())
+        } else {
+            (b.to_owned(), a.to_owned())
+        };
+        self.disjoint_pairs.insert(pair);
+    }
+
+    fn escape_ident(&mut self, id: &str) {
+        self.fresh_objs.remove(id);
+        self.fresh_bufs.remove(id);
+    }
+
+    fn invalidate_ident_deps(&mut self, name: &str) {
+        for st in self.props.values_mut() {
+            if matches!(st, HoistedPropState::Valid { base, .. } if base == name) {
+                *st = HoistedPropState::Stale("base local reassigned");
+            }
+        }
+        self.init.retain(|_, init| match init {
+            HoistedInit::DefInit => true,
+            HoistedInit::Guarded(guards) => !guards.iter().any(|g| expr_mentions_ident(g, name)),
+        });
+        self.local_values
+            .retain(|k, v| k != name && !expr_mentions_ident(v, name));
+        self.disjoint_pairs.retain(|(a, b)| a != name && b != name);
+    }
+
+    fn stale_for_prop_write(&mut self, obj_ident: Option<&str>, prop: &str) {
+        let resolved_obj = obj_ident.map(|o| self.resolve_alias(o).to_owned());
+        let obj_is_fresh = obj_ident.is_some_and(|o| self.fresh_objs.contains(o))
+            || resolved_obj
+                .as_deref()
+                .is_some_and(|o| self.fresh_objs.contains(o));
+        for st in self.props.values_mut() {
+            if let HoistedPropState::Valid {
+                base,
+                key: HoistedPropKey::Named(p),
+                is_slice_imm,
+            } = st
+            {
+                if p != prop {
+                    continue;
+                }
+                let is_direct = obj_ident == Some(base.as_str())
+                    || resolved_obj.as_deref() == Some(base.as_str());
+                if is_direct {
+                    *st = HoistedPropState::Stale("property directly overwritten");
+                } else if !*is_slice_imm && !obj_is_fresh && !self.fresh_objs.contains(base) {
+                    *st = HoistedPropState::Stale("aliased property write");
+                }
+            }
+        }
+        self.init.retain(|_, init| match init {
+            HoistedInit::DefInit => true,
+            HoistedInit::Guarded(guards) => !guards.iter().any(|g| expr_reads_prop(g, prop)),
+        });
+        self.local_values.retain(|_, v| !expr_reads_prop(v, prop));
+    }
+
+    fn stale_for_index_write(&mut self, object: &Expr, key: &Expr) {
+        let obj_ident = match object {
+            Expr::Ident(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let resolved_obj = obj_ident.map(|o| self.resolve_alias(o).to_owned());
+        let const_k = exact_nonneg_u32_expr(key);
+        let is_numeric_key = is_provably_numeric_index_expr(key);
+        let obj_is_fresh_buf = is_fresh_buf_expr(object, &self.fresh_bufs)
+            || resolved_obj
+                .as_deref()
+                .is_some_and(|o| self.fresh_bufs.contains(o));
+        let obj_is_buf_array = is_known_buf_array_expr(object);
+
+        let fresh_objs = &self.fresh_objs;
+        let mut to_stale: Vec<(String, &'static str)> = Vec::new();
+        for (h_name, st) in &self.props {
+            let HoistedPropState::Valid {
+                base,
+                key: prop_key,
+                is_slice_imm,
+            } = st
+            else {
+                continue;
+            };
+            let is_direct =
+                obj_ident == Some(base.as_str()) || resolved_obj.as_deref() == Some(base.as_str());
+            match prop_key {
+                HoistedPropKey::ConstIndex(k) => {
+                    if is_direct {
+                        if const_k.is_none_or(|wk| wk == *k) {
+                            to_stale.push((h_name.clone(), "indexed element directly overwritten"));
+                        }
+                    } else if !obj_is_fresh_buf
+                        && !obj_ident.is_some_and(|o| self.is_disjoint_pair(base, o))
+                        && !resolved_obj
+                            .as_deref()
+                            .is_some_and(|o| self.is_disjoint_pair(base, o))
+                    {
+                        to_stale.push((h_name.clone(), "aliased indexed element write"));
+                    }
+                }
+                HoistedPropKey::Named(_) => {
+                    if !is_numeric_key && !obj_is_buf_array {
+                        if is_direct {
+                            to_stale.push((h_name.clone(), "dynamic index write on property base"));
+                        } else if !*is_slice_imm && !obj_is_fresh_buf && !fresh_objs.contains(base)
+                        {
+                            to_stale.push((h_name.clone(), "aliased dynamic index write"));
+                        }
+                    }
+                }
+            }
+        }
+        for (h_name, reason) in to_stale {
+            self.props.insert(h_name, HoistedPropState::Stale(reason));
+        }
+        self.local_values.retain(|_, v| !expr_has_index(v));
+    }
+
+    fn stale_for_mutating_call(&mut self, reason: &'static str) {
+        for st in self.props.values_mut() {
+            if let HoistedPropState::Valid {
+                base, is_slice_imm, ..
+            } = st
+            {
+                if !*is_slice_imm && !self.fresh_objs.contains(base) {
+                    *st = HoistedPropState::Stale(reason);
+                }
+            }
+        }
+        self.init.retain(|_, init| match init {
+            HoistedInit::DefInit => true,
+            HoistedInit::Guarded(guards) => !guards
+                .iter()
+                .any(|g| expr_reads_mutable_member_or_index(g, &self.fresh_objs)),
+        });
+        self.local_values
+            .retain(|_, v| !expr_reads_mutable_member_or_index(v, &self.fresh_objs));
+    }
+
+    fn stale_const_indices_for_array_mutator(&mut self, recv: Option<&Expr>) {
+        let recv_ident = match recv {
+            Some(Expr::Ident(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        let resolved_recv = recv_ident.map(|o| self.resolve_alias(o).to_owned());
+        let recv_is_fresh_buf = recv.is_some_and(|r| is_fresh_buf_expr(r, &self.fresh_bufs))
+            || resolved_recv
+                .as_deref()
+                .is_some_and(|o| self.fresh_bufs.contains(o));
+        let mut to_stale: Vec<String> = Vec::new();
+        for (h_name, st) in &self.props {
+            let HoistedPropState::Valid {
+                base,
+                key: HoistedPropKey::ConstIndex(_),
+                ..
+            } = st
+            else {
+                continue;
+            };
+            let is_direct = recv_ident == Some(base.as_str())
+                || resolved_recv.as_deref() == Some(base.as_str());
+            if is_direct
+                || (!recv_is_fresh_buf
+                    && !recv_ident.is_some_and(|o| self.is_disjoint_pair(base, o))
+                    && !resolved_recv
+                        .as_deref()
+                        .is_some_and(|o| self.is_disjoint_pair(base, o)))
+            {
+                to_stale.push(h_name.clone());
+            }
+        }
+        for h_name in to_stale {
+            self.props.insert(
+                h_name,
+                HoistedPropState::Stale("array mutator call overwrote elements"),
+            );
+        }
+    }
+}
+
+/// Live scratch-global and hoisted-temp dataflow state along a reachable control-flow path.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct LiveScratch {
     i64: [I64State; I64Scratch::COUNT],
     spills: BTreeMap<String, SpillState>,
     sentinel_proof: BTreeMap<String, SentinelSpillState>,
+    hoisted: LiveHoisted,
 }
 
 impl LiveScratch {
@@ -546,10 +1134,12 @@ impl LiveScratch {
                 sentinel_proof.insert(name.clone(), a.join(b));
             }
         }
+        let hoisted = self.hoisted.join(&other.hoisted);
         Self {
             i64,
             spills,
             sentinel_proof,
+            hoisted,
         }
     }
 
@@ -571,6 +1161,7 @@ impl LiveScratch {
             };
             out.sentinel_proof.insert(name.clone(), next);
         }
+        out.hoisted = self.hoisted.clone();
         out
     }
 
@@ -618,19 +1209,19 @@ impl LiveScratch {
     }
 }
 
-/// Forward dataflow state for compiler scratch globals across control flow.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Forward dataflow state for compiler scratch globals and hoisted temporaries across control flow.
+#[derive(Clone, Debug, PartialEq)]
 enum FlowScratch {
     /// Control flow has unconditionally terminated (`return`, `throw`, `break`, `continue`, or
     /// diverging call); no live scratch state exists.
     Unreachable,
     /// Control flow is reachable with tracked live scratch state.
-    Reachable(LiveScratch),
+    Reachable(Box<LiveScratch>),
 }
 
 impl Default for FlowScratch {
     fn default() -> Self {
-        Self::Reachable(LiveScratch::default())
+        Self::Reachable(Box::default())
     }
 }
 
@@ -641,14 +1232,14 @@ impl FlowScratch {
             (Self::Unreachable, Self::Reachable(r)) | (Self::Reachable(r), Self::Unreachable) => {
                 Self::Reachable(r.clone())
             }
-            (Self::Reachable(a), Self::Reachable(b)) => Self::Reachable(a.join(b)),
+            (Self::Reachable(a), Self::Reachable(b)) => Self::Reachable(Box::new(a.join(b))),
         }
     }
 
     fn clobber_for_catch(&self) -> Self {
         match self {
             Self::Unreachable => Self::Unreachable,
-            Self::Reachable(live) => Self::Reachable(live.clobber_for_catch()),
+            Self::Reachable(live) => Self::Reachable(Box::new(live.clobber_for_catch())),
         }
     }
 }
@@ -686,13 +1277,16 @@ impl SpillMatcher {
 struct ScratchTrack<'a> {
     spills: Option<SpillMatcher>,
     track_i64: bool,
+    track_hoisted: bool,
     sentinel_err: Option<&'a str>,
+    immutable_slices: Option<&'a HashSet<String>>,
+    readonly_callees: Option<&'a BTreeSet<JsName>>,
 }
 
 impl ScratchTrack<'_> {
     #[inline]
     const fn enabled(&self) -> bool {
-        self.spills.is_some() || self.track_i64
+        self.spills.is_some() || self.track_i64 || self.track_hoisted
     }
 }
 
@@ -701,14 +1295,21 @@ struct AstVerifier<'a> {
     scratch: ScratchTrack<'a>,
     scopes: Vec<BTreeMap<String, BindingKind>>,
     controls: Vec<ControlFrame>,
+    catch_stack: Vec<FlowScratch>,
+    loop_entry_guarded_values: Vec<(BTreeSet<String>, BTreeMap<String, Expr>)>,
+    fn_depth: usize,
     errors: Vec<AstVerifyError>,
     emit_errors: bool,
     next_call_id: u32,
 }
 
 impl<'a> AstVerifier<'a> {
-    fn new(cfg: &VerifyConfig<'a>, presence: ScratchPresence) -> Self {
-        let spills = if presence.has_spill_ref {
+    fn new(
+        cfg: &VerifyConfig<'a>,
+        hoisted: Option<&HoistedVerifyConfig<'a>>,
+        presence: ScratchPresence,
+    ) -> Self {
+        let spills = if presence.flags.has(PresenceFlags::SPILL_REF) {
             Some(if cfg.spills_exact {
                 SpillMatcher::Exact(presence.mentioned_cfg_spills)
             } else {
@@ -717,21 +1318,34 @@ impl<'a> AstVerifier<'a> {
         } else {
             None
         };
-        let track_i64 = presence.has_i64_scratch;
-        let sentinel_err = if (spills.is_some() || track_i64) && presence.has_sentinel_ident {
+        let track_i64 = presence.flags.has(PresenceFlags::I64_SCRATCH);
+        let track_hoisted = hoisted.is_some() && presence.flags.has(PresenceFlags::HOISTED_TEMP);
+        let sentinel_err = if (spills.is_some() || track_i64)
+            && presence.flags.has(PresenceFlags::SENTINEL_IDENT)
+        {
             cfg.sentinel_err
         } else {
             None
+        };
+        let (immutable_slices, readonly_callees) = match hoisted {
+            Some(h) if track_hoisted => (h.immutable_slices, h.readonly_callees),
+            _ => (None, None),
         };
         Self {
             known_globals: cfg.known_globals.clone(),
             scratch: ScratchTrack {
                 spills,
                 track_i64,
+                track_hoisted,
                 sentinel_err,
+                immutable_slices,
+                readonly_callees,
             },
             scopes: Vec::new(),
             controls: Vec::new(),
+            catch_stack: Vec::new(),
+            loop_entry_guarded_values: Vec::new(),
+            fn_depth: 0,
             errors: Vec::new(),
             emit_errors: true,
             next_call_id: 1,
@@ -741,6 +1355,18 @@ impl<'a> AstVerifier<'a> {
     #[inline]
     fn track_scratch(&self) -> bool {
         self.scratch.enabled()
+    }
+
+    #[inline]
+    fn try_depth(&self) -> usize {
+        self.catch_stack.len()
+    }
+
+    fn join_into_enclosing_catch(&mut self, state: &FlowScratch) {
+        if let Some(catch_accum) = self.catch_stack.last_mut() {
+            let clobbered = state.clobber_for_catch();
+            *catch_accum = catch_accum.join(&clobbered);
+        }
     }
 
     fn record_error(&mut self, err: AstVerifyError) {
@@ -822,6 +1448,15 @@ impl<'a> AstVerifier<'a> {
 
     fn check_function_body(&mut self, fn_name: Option<&str>, params: &[String], body: &[Stmt]) {
         let saved_controls = std::mem::take(&mut self.controls);
+        let saved_catch_stack = std::mem::take(&mut self.catch_stack);
+        let saved_loop_guarded = std::mem::take(&mut self.loop_entry_guarded_values);
+        let saved_track_hoisted = self.scratch.track_hoisted;
+        self.fn_depth += 1;
+        // Loop hoisting only operates on the top-level function body, never inside nested
+        // functions or arrows; keep lexical & scratch checks active inside nested bodies.
+        if self.fn_depth > 1 {
+            self.scratch.track_hoisted = false;
+        }
         // Optional enclosing name scope so self-recursion resolves without colliding with params.
         if let Some(name) = fn_name {
             self.push_scope();
@@ -830,15 +1465,29 @@ impl<'a> AstVerifier<'a> {
             }
         }
         self.push_scope();
+        let mut fn_state = FlowScratch::default();
         for param in params {
             self.declare(param, BindingKind::Param, "parameter list");
+            if self.scratch.track_hoisted && hoisted_temp_kind(param).is_some() {
+                if let FlowScratch::Reachable(live) = &mut fn_state {
+                    live.hoisted
+                        .init
+                        .insert(param.clone(), HoistedInit::DefInit);
+                }
+            }
         }
-        let mut fn_state = FlowScratch::default();
         self.check_block_stmts(body, &mut fn_state);
+        if self.scratch.track_hoisted {
+            self.check_dirty_counters_on_exit(&fn_state, "dirty counter at function exit", true);
+        }
         self.pop_scope();
         if fn_name.is_some() {
             self.pop_scope();
         }
+        self.fn_depth -= 1;
+        self.scratch.track_hoisted = saved_track_hoisted;
+        self.loop_entry_guarded_values = saved_loop_guarded;
+        self.catch_stack = saved_catch_stack;
         self.controls = saved_controls;
     }
 
@@ -853,6 +1502,12 @@ impl<'a> AstVerifier<'a> {
                     .and_then(|expr| self.check_rhs_for_sentinel(expr, state));
                 self.declare(name, BindingKind::Let, "block");
                 self.update_local_sentinel_proof(name, proof, state);
+                if self.scratch.track_hoisted {
+                    match init {
+                        Some(rhs) => self.on_hoisted_ident_assign(name, rhs, state),
+                        None => self.on_hoisted_ident_redeclared(name, state),
+                    }
+                }
             }
             Stmt::Lets(decls) => {
                 for (name, init) in decls {
@@ -861,12 +1516,21 @@ impl<'a> AstVerifier<'a> {
                         .and_then(|expr| self.check_rhs_for_sentinel(expr, state));
                     self.declare(name, BindingKind::Let, "block");
                     self.update_local_sentinel_proof(name, proof, state);
+                    if self.scratch.track_hoisted {
+                        match init {
+                            Some(rhs) => self.on_hoisted_ident_assign(name, rhs, state),
+                            None => self.on_hoisted_ident_redeclared(name, state),
+                        }
+                    }
                 }
             }
             Stmt::Const(name, init) => {
                 let proof = self.check_rhs_for_sentinel(init, state);
                 self.declare(name, BindingKind::Const, "block");
                 self.update_local_sentinel_proof(name, proof, state);
+                if self.scratch.track_hoisted {
+                    self.on_hoisted_ident_assign(name, init, state);
+                }
             }
             Stmt::Return(expr) => {
                 if let Some(expr) = expr {
@@ -884,31 +1548,47 @@ impl<'a> AstVerifier<'a> {
                         }
                     }
                 }
+                if self.scratch.track_hoisted {
+                    if let (Some(expr), FlowScratch::Reachable(live)) = (expr, &mut *state) {
+                        prune_fresh_escapes_expr(expr, &mut live.hoisted, self.try_depth());
+                    }
+                    self.check_dirty_counters_on_exit(state, "dirty counter on `return`", true);
+                }
                 if self.track_scratch() {
                     *state = FlowScratch::Unreachable;
                 }
             }
             Stmt::Throw(expr) => {
                 self.check_expr(expr, state);
+                if self.scratch.track_hoisted {
+                    if let FlowScratch::Reachable(live) = state {
+                        prune_fresh_escapes_expr(expr, &mut live.hoisted, self.try_depth());
+                    }
+                    self.check_dirty_counters_on_exit(
+                        state,
+                        "dirty counter before `throw`",
+                        self.try_depth() == 0,
+                    );
+                }
                 if self.track_scratch() {
+                    self.join_into_enclosing_catch(state);
                     *state = FlowScratch::Unreachable;
                 }
             }
             Stmt::If(test, then_body, else_body) => {
-                self.check_expr(test, state);
                 if !self.track_scratch() {
+                    self.check_expr(test, state);
                     self.check_scoped_block(then_body, state);
                     if let Some(eb) = else_body {
                         self.check_scoped_block(eb, state);
                     }
                 } else {
-                    let (mut then_state, mut else_state) =
-                        self.refine_branch_for_sentinel(test, state);
+                    let (mut then_state, mut else_state) = self.check_cond_expr(test, state);
                     self.check_scoped_block(then_body, &mut then_state);
                     if let Some(eb) = else_body {
                         self.check_scoped_block(eb, &mut else_state);
                     }
-                    *state = then_state.join(&else_state);
+                    *state = self.join_if_branches(test, &then_state, &else_state);
                 }
             }
             Stmt::Switch(disc, cases) => {
@@ -948,11 +1628,16 @@ impl<'a> AstVerifier<'a> {
                     self.pop_scope();
                 } else {
                     let pre_catch = state.clobber_for_catch();
+                    self.catch_stack.push(pre_catch);
                     let mut try_state = state.clone();
                     self.check_scoped_block(body, &mut try_state);
-                    let mut catch_state = pre_catch.join(&try_state.clobber_for_catch());
+                    let catch_accum = self.catch_stack.pop().expect("balanced catch stack");
+                    let mut catch_state = catch_accum.join(&try_state.clobber_for_catch());
                     self.push_scope();
                     self.declare(binding, BindingKind::Catch, "catch clause");
+                    if self.scratch.track_hoisted {
+                        self.on_hoisted_ident_redeclared(binding, &mut catch_state);
+                    }
                     self.check_block_stmts(handler, &mut catch_state);
                     self.pop_scope();
                     *state = try_state.join(&catch_state);
@@ -1056,9 +1741,9 @@ impl<'a> AstVerifier<'a> {
         body: &[Stmt],
         state: &mut FlowScratch,
     ) {
-        // When the declaration references neither spill registers nor `i64` scratch globals,
-        // dataflow state cannot affect any check; verify in one O(AST) pass without fixpoint
-        // re-walks.
+        // When the declaration references neither spill registers, `i64` scratch globals, nor
+        // hoisted temporaries, dataflow state cannot affect any check; verify in one O(AST) pass
+        // without fixpoint re-walks.
         if !self.track_scratch() {
             if let Some(cond_expr) = cond {
                 self.check_expr(cond_expr, state);
@@ -1075,30 +1760,32 @@ impl<'a> AstVerifier<'a> {
         let saved_call_id = self.next_call_id;
         let saved_errors_len = self.errors.len();
         let saved_spill_names_len = self.scratch.spills.as_ref().map_or(0, |s| s.names().len());
+        let saved_catch_top = self.catch_stack.last().cloned();
 
         // Tentative iteration 0 with `saved_emit`: if header state and known spill set are
         // unchanged across the backedges, the fixpoint converged immediately and we avoid
         // repeating the entire loop subtree (turning O(2^D) converged nested loops into O(AST)).
-        let mut body_state = pre_loop.clone();
-        let cond_exit = if let Some(cond_expr) = cond {
-            self.check_expr(cond_expr, &mut body_state);
-            Some(body_state.clone())
-        } else {
-            None
+        let (mut body_state, cond_exit) = match cond {
+            Some(cond_expr) => {
+                let (t_state, f_state) = self.check_cond_expr(cond_expr, &pre_loop);
+                (t_state, Some(f_state))
+            }
+            None => (pre_loop.clone(), None),
         };
         self.controls
             .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
         self.check_scoped_block(body, &mut body_state);
         let frame = self.controls.pop().expect("balanced control stack");
-        let mut next_header = pre_loop.join(&body_state);
+        let mut backedge_only = body_state;
         if let ControlKind::Loop {
             continue_states, ..
         } = &frame.kind
         {
             for cs in continue_states {
-                next_header = next_header.join(cs);
+                backedge_only = backedge_only.join(cs);
             }
         }
+        let next_header = pre_loop.join(&backedge_only);
         let cur_spill_names_len = self.scratch.spills.as_ref().map_or(0, |s| s.names().len());
         if next_header == pre_loop && cur_spill_names_len == saved_spill_names_len {
             let mut exit_state = cond_exit.unwrap_or(FlowScratch::Unreachable);
@@ -1109,6 +1796,8 @@ impl<'a> AstVerifier<'a> {
             return;
         }
 
+        let pushed_entry_guarded = self.push_iter0_promoted_guarded(&pre_loop, &backedge_only);
+
         // Backedge changed header state (or discovered a new spill name); discard tentative
         // errors from iteration 0, finish dry-run fixpoint, and run the final verifying pass.
         self.errors.truncate(saved_errors_len);
@@ -1118,10 +1807,15 @@ impl<'a> AstVerifier<'a> {
             for _ in 1..4 {
                 // Reset call IDs on each iteration so identical call sites get stable ProducerIds.
                 self.next_call_id = saved_call_id;
-                let mut iter_state = header_state.clone();
-                if let Some(cond_expr) = cond {
-                    self.check_expr(cond_expr, &mut iter_state);
+                if let (Some(slot), Some(saved)) =
+                    (self.catch_stack.last_mut(), saved_catch_top.as_ref())
+                {
+                    *slot = saved.clone();
                 }
+                let mut iter_state = match cond {
+                    Some(cond_expr) => self.check_cond_expr(cond_expr, &header_state).0,
+                    None => header_state.clone(),
+                };
                 self.controls
                     .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
                 self.check_scoped_block(body, &mut iter_state);
@@ -1145,17 +1839,23 @@ impl<'a> AstVerifier<'a> {
         // Final verifying pass with converged header state.
         self.emit_errors = saved_emit;
         self.next_call_id = saved_call_id;
-        let mut body_state = header_state;
-        let cond_exit = if let Some(cond_expr) = cond {
-            self.check_expr(cond_expr, &mut body_state);
-            Some(body_state.clone())
-        } else {
-            None
+        if let (Some(slot), Some(saved)) = (self.catch_stack.last_mut(), saved_catch_top.as_ref()) {
+            *slot = saved.clone();
+        }
+        let (mut body_state, cond_exit) = match cond {
+            Some(cond_expr) => {
+                let (t_state, f_state) = self.check_cond_expr(cond_expr, &header_state);
+                (t_state, Some(f_state))
+            }
+            None => (header_state, None),
         };
         self.controls
             .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
         self.check_scoped_block(body, &mut body_state);
         let frame = self.controls.pop().expect("balanced control stack");
+        if pushed_entry_guarded {
+            self.loop_entry_guarded_values.pop();
+        }
 
         let mut exit_state = cond_exit.unwrap_or(FlowScratch::Unreachable);
         for bs in &frame.break_states {
@@ -1168,28 +1868,38 @@ impl<'a> AstVerifier<'a> {
         let track = self.track_scratch();
         match label {
             None => {
-                if let Some(frame) = self
+                let found = self
                     .controls
-                    .iter_mut()
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .find(|f| f.accepts_unlabeled_break())
-                {
+                    .find(|(_, f)| f.accepts_unlabeled_break())
+                    .map(|(idx, _)| idx);
+                if let Some(target_idx) = found {
+                    if self.scratch.track_hoisted {
+                        self.check_dirty_counters_on_jump(state, target_idx, "break");
+                    }
                     if track {
-                        frame.break_states.push(state.clone());
+                        self.controls[target_idx].break_states.push(state.clone());
                     }
                 } else {
                     self.record_error(AstVerifyError::InvalidBreak { label: None });
                 }
             }
             Some(target) => {
-                if let Some(frame) = self
+                let found = self
                     .controls
-                    .iter_mut()
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .find(|f| f.label() == Some(target))
-                {
+                    .find(|(_, f)| f.label() == Some(target))
+                    .map(|(idx, _)| idx);
+                if let Some(target_idx) = found {
+                    if self.scratch.track_hoisted {
+                        self.check_dirty_counters_on_jump(state, target_idx, "break");
+                    }
                     if track {
-                        frame.break_states.push(state.clone());
+                        self.controls[target_idx].break_states.push(state.clone());
                     }
                 } else {
                     self.record_error(AstVerifyError::UnknownLabel {
@@ -1205,29 +1915,47 @@ impl<'a> AstVerifier<'a> {
         let track = self.track_scratch();
         match label {
             None => {
-                if let Some(continue_states) = self
+                let found = self
                     .controls
-                    .iter_mut()
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .find_map(ControlFrame::continue_states_mut)
-                {
+                    .find(|(_, f)| matches!(f.kind, ControlKind::Loop { .. }))
+                    .map(|(idx, _)| idx);
+                if let Some(target_idx) = found {
+                    if self.scratch.track_hoisted {
+                        self.check_dirty_counters_on_jump(state, target_idx, "continue");
+                    }
                     if track {
-                        continue_states.push(state.clone());
+                        if let Some(continue_states) =
+                            self.controls[target_idx].continue_states_mut()
+                        {
+                            continue_states.push(state.clone());
+                        }
                     }
                 } else {
                     self.record_error(AstVerifyError::InvalidContinue { label: None });
                 }
             }
             Some(target) => {
-                if let Some(frame) = self
+                let found = self
                     .controls
-                    .iter_mut()
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .find(|f| f.label() == Some(target))
-                {
-                    if let Some(continue_states) = frame.continue_states_mut() {
+                    .find(|(_, f)| f.label() == Some(target))
+                    .map(|(idx, _)| idx);
+                if let Some(target_idx) = found {
+                    if matches!(self.controls[target_idx].kind, ControlKind::Loop { .. }) {
+                        if self.scratch.track_hoisted {
+                            self.check_dirty_counters_on_jump(state, target_idx, "continue");
+                        }
                         if track {
-                            continue_states.push(state.clone());
+                            if let Some(continue_states) =
+                                self.controls[target_idx].continue_states_mut()
+                            {
+                                continue_states.push(state.clone());
+                            }
                         }
                     } else {
                         self.record_error(AstVerifyError::InvalidContinue {
@@ -1245,10 +1973,8 @@ impl<'a> AstVerifier<'a> {
     }
 
     fn check_ident_read(&mut self, name: &str, state: &FlowScratch) {
-        if !self.is_lexically_bound(name)
-            && !self.known_globals.contains(name)
-            && is_compiler_local_temp(name)
-        {
+        let lexically_bound = self.is_lexically_bound(name);
+        if !lexically_bound && !self.known_globals.contains(name) && is_compiler_local_temp(name) {
             self.record_error(AstVerifyError::UndeclaredLocalTemp {
                 name: name.to_owned(),
             });
@@ -1260,6 +1986,24 @@ impl<'a> AstVerifier<'a> {
         let FlowScratch::Reachable(live) = state else {
             return;
         };
+        if self.scratch.track_hoisted && lexically_bound {
+            if let Some(kind) = hoisted_temp_kind(name) {
+                if !matches!(live.hoisted.init.get(name), Some(HoistedInit::DefInit)) {
+                    self.record_error(AstVerifyError::HoistedUseBeforeInit {
+                        name: name.to_owned(),
+                    });
+                }
+                if kind == HoistedTempKind::Prop {
+                    if let Some(HoistedPropState::Stale(reason)) = live.hoisted.props.get(name) {
+                        self.record_error(AstVerifyError::StaleHoistedProp {
+                            name: name.to_owned(),
+                            detail: (*reason).to_owned(),
+                        });
+                    }
+                }
+                return;
+            }
+        }
         if self.scratch.track_i64 {
             if let Some(scratch) = self.is_i64_scratch(name) {
                 match live.i64_state(scratch) {
@@ -1383,34 +2127,40 @@ impl<'a> AstVerifier<'a> {
             Expr::Ident(name) => {
                 self.check_ident_read(name, state);
             }
-            Expr::Member(obj, _) => {
+            Expr::Member(obj, prop) => {
                 self.check_expr(obj, state);
+                if self.scratch.track_hoisted {
+                    self.check_counter_direct_prop_read(obj, prop, state);
+                }
             }
             Expr::Index(obj, idx) => {
                 self.check_expr(obj, state);
                 self.check_expr(idx, state);
+                if self.scratch.track_hoisted {
+                    if let Expr::Str(prop) = idx.as_ref() {
+                        self.check_counter_direct_prop_read(obj, prop, state);
+                    }
+                }
             }
             Expr::Unary(_, inner) => {
                 self.check_expr(inner, state);
             }
             Expr::Binary(op, lhs, rhs) => {
-                self.check_expr(lhs, state);
                 if matches!(op, BinOp::And | BinOp::Or) && self.track_scratch() {
-                    let mut rhs_state = state.clone();
-                    self.check_expr(rhs, &mut rhs_state);
-                    *state = state.join(&rhs_state);
+                    let (t_state, f_state) = self.check_cond_expr(expr, state);
+                    *state = t_state.join(&f_state);
                 } else {
+                    self.check_expr(lhs, state);
                     self.check_expr(rhs, state);
                 }
             }
             Expr::Cond(test, cons, alt) => {
-                self.check_expr(test, state);
                 if !self.track_scratch() {
+                    self.check_expr(test, state);
                     self.check_expr(cons, state);
                     self.check_expr(alt, state);
                 } else {
-                    let (mut cons_state, mut alt_state) =
-                        self.refine_branch_for_sentinel(test, state);
+                    let (mut cons_state, mut alt_state) = self.check_cond_expr(test, state);
                     self.check_expr(cons, &mut cons_state);
                     self.check_expr(alt, &mut alt_state);
                     *state = cons_state.join(&alt_state);
@@ -1421,19 +2171,44 @@ impl<'a> AstVerifier<'a> {
                     let proof = self.check_rhs_for_sentinel(rhs, state);
                     self.check_ident_write(name, matches!(rhs.as_ref(), Expr::Undefined), state);
                     self.update_local_sentinel_proof(name, proof, state);
+                    if self.scratch.track_hoisted {
+                        self.on_hoisted_ident_assign(name, rhs, state);
+                    }
                 } else {
                     self.check_assign_target_subexprs(lhs, state);
                     self.check_expr(rhs, state);
+                    if self.scratch.track_hoisted {
+                        self.on_hoisted_target_assign(lhs, rhs, false, state);
+                    }
                 }
             }
-            Expr::CompoundAssign(_, lhs, rhs) => {
+            Expr::CompoundAssign(op, lhs, rhs) => {
                 if let AssignTarget::Ident(name) = lhs {
                     self.check_ident_read(name, state);
-                    self.check_expr(rhs, state);
-                    self.check_ident_write(name, false, state);
+                    if matches!(op, CompoundOp::And | CompoundOp::Or) && self.track_scratch() {
+                        let mut rhs_state = state.clone();
+                        self.check_expr(rhs, &mut rhs_state);
+                        self.check_ident_write(name, false, &mut rhs_state);
+                        if self.scratch.track_hoisted {
+                            self.on_hoisted_ident_compound_assign(name, rhs, &mut rhs_state);
+                        }
+                        *state = state.join(&rhs_state);
+                    } else {
+                        self.check_expr(rhs, state);
+                        self.check_ident_write(name, false, state);
+                        if self.scratch.track_hoisted {
+                            self.on_hoisted_ident_compound_assign(name, rhs, state);
+                        }
+                    }
                 } else {
                     self.check_assign_target_subexprs(lhs, state);
+                    if self.scratch.track_hoisted {
+                        self.check_counter_direct_target_read(lhs, state);
+                    }
                     self.check_expr(rhs, state);
+                    if self.scratch.track_hoisted {
+                        self.on_hoisted_target_assign(lhs, rhs, true, state);
+                    }
                 }
             }
             Expr::Object(fields) => {
@@ -1465,25 +2240,64 @@ impl<'a> AstVerifier<'a> {
                 for arg in args {
                     self.check_expr(arg.expr(), state);
                 }
-                self.apply_call_effect(callee, false, state);
+                self.apply_call_effect(callee, args, false, state);
             }
             Expr::New(callee, args) => {
                 self.check_expr(callee, state);
                 for arg in args {
                     self.check_expr(arg.expr(), state);
                 }
-                self.apply_call_effect(callee, true, state);
+                self.apply_call_effect(callee, args, true, state);
             }
         }
     }
 
-    fn apply_call_effect(&mut self, callee: &Expr, is_new: bool, state: &mut FlowScratch) {
+    fn apply_call_effect(
+        &mut self,
+        callee: &Expr,
+        args: &[ArgOrElem],
+        is_new: bool,
+        state: &mut FlowScratch,
+    ) {
         if !self.track_scratch() || matches!(state, FlowScratch::Unreachable) {
             return;
         }
         if is_diverging_call(callee, is_new, &self.scopes) {
+            if self.scratch.track_hoisted {
+                self.check_dirty_counters_on_exit(
+                    state,
+                    "dirty counter before diverging call",
+                    self.try_depth() == 0,
+                );
+                if self.try_depth() > 0 {
+                    if let FlowScratch::Reachable(live) = state {
+                        live.hoisted
+                            .stale_for_mutating_call("catchable diverging call inside try");
+                    }
+                    self.join_into_enclosing_catch(state);
+                }
+            }
             *state = FlowScratch::Unreachable;
             return;
+        }
+        if !is_new && self.scratch.track_hoisted && is_panic_callee(callee) {
+            self.check_dirty_counters_on_exit(
+                state,
+                "dirty counter before panicking call",
+                self.try_depth() == 0,
+            );
+            if self.try_depth() > 0 {
+                if let FlowScratch::Reachable(live) = state {
+                    live.hoisted
+                        .stale_for_mutating_call("catchable panic call inside try");
+                }
+                self.join_into_enclosing_catch(state);
+            }
+            *state = FlowScratch::Unreachable;
+            return;
+        }
+        if self.scratch.track_hoisted {
+            self.apply_hoisted_call_effect(callee, args, is_new, state);
         }
         if is_pure_non_clobbering_call(callee, is_new, &self.scopes) {
             return;
@@ -1517,6 +2331,585 @@ impl<'a> AstVerifier<'a> {
                 Some(id)
             };
             live.clobber_spills_for_call(spills.names(), spill_producer);
+        }
+    }
+
+    fn apply_hoisted_call_effect(
+        &mut self,
+        callee: &Expr,
+        args: &[ArgOrElem],
+        is_new: bool,
+        state: &mut FlowScratch,
+    ) {
+        let try_depth = self.try_depth();
+        let has_spread = args.iter().any(ArgOrElem::is_spread);
+        let counter_call_allowed =
+            !has_spread && is_allowed_counter_call_for_verify(callee, is_new, &self.scopes);
+        let non_staling = !has_spread
+            && is_non_staling_hoisted_call(
+                callee,
+                is_new,
+                &self.scopes,
+                self.scratch.readonly_callees,
+            );
+        let mut dirty_names: Vec<String> = Vec::new();
+        let mut should_join_catch = false;
+
+        if let FlowScratch::Reachable(live) = state {
+            prune_fresh_escapes_for_call(callee, args, is_new, try_depth, &mut live.hoisted);
+            if !counter_call_allowed {
+                let in_try = try_depth > 0;
+                dirty_names.extend(
+                    live.hoisted
+                        .counters
+                        .iter()
+                        .filter(|(_, c)| {
+                            c.dirty && (in_try || !live.hoisted.fresh_objs.contains(&c.obj))
+                        })
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+            if !non_staling {
+                let shim = (!is_new && !has_spread)
+                    .then(|| rt_shim_member(callee))
+                    .flatten();
+                if shim.is_some_and(is_nv_buf_realloc_helper) {
+                    let arg0_ident = match args.first() {
+                        Some(ArgOrElem::Value(Expr::Ident(v))) => Some(v.as_str()),
+                        _ => None,
+                    };
+                    live.hoisted.stale_for_prop_write(arg0_ident, "buf");
+                } else if shim == Some(ShimHelper::NvBoxTrackSlot) {
+                    let recv = args.first().and_then(ArgOrElem::as_value);
+                    live.hoisted.stale_const_indices_for_array_mutator(recv);
+                } else if !has_spread && !is_new && is_array_element_mutator_call(callee) {
+                    let recv = match callee {
+                        Expr::Member(obj, _) => Some(obj.as_ref()),
+                        _ => None,
+                    };
+                    live.hoisted.stale_const_indices_for_array_mutator(recv);
+                } else {
+                    live.hoisted
+                        .stale_for_mutating_call("intervening mutating call");
+                }
+                should_join_catch = true;
+            }
+        }
+
+        for name in dirty_names {
+            self.record_error(AstVerifyError::MissingCounterWriteback {
+                name,
+                detail: "dirty counter before non-pure call".to_owned(),
+            });
+        }
+        if should_join_catch {
+            self.join_into_enclosing_catch(state);
+        }
+    }
+
+    fn check_cond_expr(&mut self, expr: &Expr, state: &FlowScratch) -> (FlowScratch, FlowScratch) {
+        match expr {
+            Expr::Binary(BinOp::And, lhs, rhs) => {
+                let (l_true, l_false) = self.check_cond_expr(lhs, state);
+                let (r_true, r_false) = self.check_cond_expr(rhs, &l_true);
+                (r_true, l_false.join(&r_false))
+            }
+            Expr::Binary(BinOp::Or, lhs, rhs) => {
+                let (l_true, l_false) = self.check_cond_expr(lhs, state);
+                let (r_true, r_false) = self.check_cond_expr(rhs, &l_false);
+                (l_true.join(&r_true), r_false)
+            }
+            Expr::Unary(UnOp::Not, inner) => {
+                let (i_true, i_false) = self.check_cond_expr(inner, state);
+                (i_false, i_true)
+            }
+            Expr::Seq(items) if !items.is_empty() => {
+                let mut cur = state.clone();
+                for item in &items[..items.len() - 1] {
+                    self.check_expr(item, &mut cur);
+                }
+                self.check_cond_expr(items.last().expect("non-empty seq"), &cur)
+            }
+            _ => {
+                let mut cur = state.clone();
+                self.check_expr(expr, &mut cur);
+                let (mut t_state, mut e_state) = self.refine_branch_for_sentinel(expr, &cur);
+                if self.scratch.track_hoisted {
+                    self.refine_hoisted_branch_cond(expr, true, &mut t_state);
+                    self.refine_hoisted_branch_cond(expr, false, &mut e_state);
+                }
+                (t_state, e_state)
+            }
+        }
+    }
+
+    fn refine_hoisted_branch_cond(&self, cond: &Expr, truth: bool, state: &mut FlowScratch) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        let eff_cond = if truth {
+            cond.clone()
+        } else {
+            negate_bool_expr(cond)
+        };
+        if let Expr::Binary(BinOp::StrictNe, l, r) = &eff_cond {
+            if let (Expr::Ident(a), Expr::Ident(b)) = (l.as_ref(), r.as_ref()) {
+                live.hoisted.insert_disjoint_pair(a, b);
+            }
+        } else if let Expr::Unary(UnOp::Not, inner) = &eff_cond {
+            if let Expr::Binary(BinOp::StrictEq, l, r) = inner.as_ref() {
+                if let (Expr::Ident(a), Expr::Ident(b)) = (l.as_ref(), r.as_ref()) {
+                    live.hoisted.insert_disjoint_pair(a, b);
+                }
+            }
+        }
+        if live.hoisted.init.is_empty() {
+            return;
+        }
+        let local_vals = live.hoisted.local_values.clone();
+        for (name, init) in &mut live.hoisted.init {
+            let HoistedInit::Guarded(guards) = init else {
+                continue;
+            };
+            guards.retain(|g| {
+                if cond_implies_single_guard(&eff_cond, g, &local_vals) {
+                    return false;
+                }
+                for (promoted_names, entry_vals) in &self.loop_entry_guarded_values {
+                    if promoted_names.contains(name)
+                        && cond_implies_single_guard(&eff_cond, g, entry_vals)
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            if guards.is_empty() {
+                *init = HoistedInit::DefInit;
+            }
+        }
+    }
+
+    fn join_if_branches(
+        &self,
+        test: &Expr,
+        then_state: &FlowScratch,
+        else_state: &FlowScratch,
+    ) -> FlowScratch {
+        let mut joined = then_state.join(else_state);
+        if !self.scratch.track_hoisted || expr_has_side_effect(test) || expr_has_nan(test) {
+            return joined;
+        }
+        let (
+            FlowScratch::Reachable(t_live),
+            FlowScratch::Reachable(e_live),
+            FlowScratch::Reachable(j_live),
+        ) = (then_state, else_state, &mut joined)
+        else {
+            return joined;
+        };
+        let mut then_guards: Option<Vec<Expr>> = None;
+        for (name, init) in &t_live.hoisted.init {
+            if e_live.hoisted.init.contains_key(name) {
+                continue;
+            }
+            let base_guards = then_guards.get_or_insert_with(|| flatten_and_conjuncts(test));
+            let combined = match init {
+                HoistedInit::DefInit => base_guards.clone(),
+                HoistedInit::Guarded(inner) => {
+                    let mut g = base_guards.clone();
+                    g.extend(inner.iter().cloned());
+                    g
+                }
+            };
+            j_live
+                .hoisted
+                .init
+                .insert(name.clone(), HoistedInit::Guarded(combined));
+            if let Some(p) = t_live.hoisted.props.get(name) {
+                j_live.hoisted.props.insert(name.clone(), p.clone());
+            }
+        }
+        let mut else_guards: Option<Vec<Expr>> = None;
+        for (name, init) in &e_live.hoisted.init {
+            if t_live.hoisted.init.contains_key(name) {
+                continue;
+            }
+            let base_guards = else_guards.get_or_insert_with(|| {
+                let neg = negate_bool_expr(test);
+                flatten_and_conjuncts(&neg)
+            });
+            let combined = match init {
+                HoistedInit::DefInit => base_guards.clone(),
+                HoistedInit::Guarded(inner) => {
+                    let mut g = base_guards.clone();
+                    g.extend(inner.iter().cloned());
+                    g
+                }
+            };
+            j_live
+                .hoisted
+                .init
+                .insert(name.clone(), HoistedInit::Guarded(combined));
+            if let Some(p) = e_live.hoisted.props.get(name) {
+                j_live.hoisted.props.insert(name.clone(), p.clone());
+            }
+        }
+        joined
+    }
+
+    fn on_hoisted_ident_redeclared(&self, name: &str, state: &mut FlowScratch) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        live.hoisted.invalidate_ident_deps(name);
+        live.hoisted.init.remove(name);
+        live.hoisted.props.remove(name);
+        live.hoisted.counters.remove(name);
+        live.hoisted.fresh_objs.remove(name);
+        live.hoisted.fresh_bufs.remove(name);
+    }
+
+    fn on_hoisted_ident_assign(&mut self, name: &str, rhs: &Expr, state: &mut FlowScratch) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        let prop_src = extract_prop_source(rhs);
+        let rhs_is_fresh_buf_prop = matches!(
+            &prop_src,
+            Some((base, HoistedPropKey::Named(p)))
+                if (p == "buf" || p == mires_jsast::ptr::BUF) && live.hoisted.fresh_bufs.contains(base)
+        );
+        let rhs_is_fresh_obj = is_fresh_unaliased_rhs(rhs);
+        let rhs_is_fresh_buf = is_fresh_vec_with_fresh_buf_rhs(rhs);
+        let kind = self
+            .is_lexically_bound(name)
+            .then(|| hoisted_temp_kind(name))
+            .flatten();
+
+        if !(kind == Some(HoistedTempKind::Prop) && rhs_is_fresh_buf_prop) {
+            prune_fresh_escapes_expr(rhs, &mut live.hoisted, self.try_depth());
+        }
+
+        // If `name` is the container of a tracked dirty counter, overwriting `name` loses the
+        // container reference before writing back `$lp_*`.
+        let orphan_counters: Vec<String> = live
+            .hoisted
+            .counters
+            .iter()
+            .filter(|(_, c)| c.obj == name && c.dirty)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for c_name in orphan_counters {
+            self.record_error(AstVerifyError::MissingCounterWriteback {
+                name: c_name,
+                detail: format!("counter base `{name}` reassigned while counter is dirty"),
+            });
+        }
+        live.hoisted.counters.retain(|_, c| c.obj != name);
+
+        live.hoisted.invalidate_ident_deps(name);
+        if is_simple_local_value_rhs(rhs, name) {
+            live.hoisted
+                .local_values
+                .insert(name.to_owned(), rhs.clone());
+        }
+        if rhs_is_fresh_obj {
+            live.hoisted.fresh_objs.insert(name.to_owned());
+        } else {
+            live.hoisted.fresh_objs.remove(name);
+        }
+        if rhs_is_fresh_buf || rhs_is_fresh_buf_prop {
+            live.hoisted.fresh_bufs.insert(name.to_owned());
+        } else {
+            live.hoisted.fresh_bufs.remove(name);
+        }
+
+        match kind {
+            Some(HoistedTempKind::Prop) => {
+                live.hoisted
+                    .init
+                    .insert(name.to_owned(), HoistedInit::DefInit);
+                if let Some((base, key)) = prop_src {
+                    let is_slice_imm = matches!(&key, HoistedPropKey::Named(p) if is_slice_prop_name(p))
+                        && self
+                            .scratch
+                            .immutable_slices
+                            .is_some_and(|set| set.contains(&base));
+                    live.hoisted.props.insert(
+                        name.to_owned(),
+                        HoistedPropState::Valid {
+                            base,
+                            key,
+                            is_slice_imm,
+                        },
+                    );
+                } else {
+                    live.hoisted.props.remove(name);
+                }
+            }
+            Some(HoistedTempKind::Counter) => {
+                live.hoisted
+                    .init
+                    .insert(name.to_owned(), HoistedInit::DefInit);
+                if let Some((obj, HoistedPropKey::Named(prop))) = prop_src {
+                    if let Some(existing) = live.hoisted.counters.get_mut(name) {
+                        if existing.obj == obj && existing.prop == prop {
+                            existing.dirty = false;
+                            return;
+                        }
+                    }
+                    live.hoisted.counters.insert(
+                        name.to_owned(),
+                        CounterState {
+                            obj,
+                            prop,
+                            dirty: false,
+                            owner_ctrl_depth: self.controls.len(),
+                        },
+                    );
+                } else if let Some(counter) = live.hoisted.counters.get_mut(name) {
+                    counter.dirty = true;
+                }
+            }
+            Some(HoistedTempKind::OtherInit) => {
+                live.hoisted
+                    .init
+                    .insert(name.to_owned(), HoistedInit::DefInit);
+            }
+            None => {}
+        }
+    }
+
+    fn on_hoisted_ident_compound_assign(
+        &mut self,
+        name: &str,
+        rhs: &Expr,
+        state: &mut FlowScratch,
+    ) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        prune_fresh_escapes_expr(rhs, &mut live.hoisted, self.try_depth());
+        live.hoisted.invalidate_ident_deps(name);
+        live.hoisted.fresh_objs.remove(name);
+        live.hoisted.fresh_bufs.remove(name);
+        if self.is_lexically_bound(name)
+            && hoisted_temp_kind(name) == Some(HoistedTempKind::Counter)
+        {
+            if let Some(counter) = live.hoisted.counters.get_mut(name) {
+                counter.dirty = true;
+            }
+        }
+    }
+
+    fn on_hoisted_target_assign(
+        &mut self,
+        lhs: &AssignTarget,
+        rhs: &Expr,
+        is_compound: bool,
+        state: &mut FlowScratch,
+    ) {
+        let try_depth = self.try_depth();
+        let mut should_join_catch = false;
+        if let FlowScratch::Reachable(live) = state {
+            prune_fresh_escapes_expr(rhs, &mut live.hoisted, try_depth);
+            match lhs {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member { object, prop } => {
+                    let prop_str = prop.as_str();
+                    if prop_str == "buf" {
+                        if let Expr::Ident(id) = object.as_ref() {
+                            live.hoisted.fresh_bufs.remove(id);
+                        }
+                    }
+                    if !is_compound {
+                        clear_dirty_counter_writeback(
+                            &mut live.hoisted.counters,
+                            &live.hoisted.local_values,
+                            object,
+                            prop_str,
+                            rhs,
+                        );
+                    }
+                    let obj_ident = match object.as_ref() {
+                        Expr::Ident(id) => Some(id.as_str()),
+                        _ => None,
+                    };
+                    live.hoisted.stale_for_prop_write(obj_ident, prop_str);
+                    should_join_catch = true;
+                }
+                AssignTarget::Index(object, key) => {
+                    prune_fresh_escapes_expr(key, &mut live.hoisted, try_depth);
+                    if let Expr::Str(prop_str) = key.as_ref() {
+                        if prop_str == "buf" {
+                            if let Expr::Ident(id) = object.as_ref() {
+                                live.hoisted.fresh_bufs.remove(id);
+                            }
+                        }
+                        if !is_compound {
+                            clear_dirty_counter_writeback(
+                                &mut live.hoisted.counters,
+                                &live.hoisted.local_values,
+                                object,
+                                prop_str,
+                                rhs,
+                            );
+                        }
+                        let obj_ident = match object.as_ref() {
+                            Expr::Ident(id) => Some(id.as_str()),
+                            _ => None,
+                        };
+                        live.hoisted.stale_for_prop_write(obj_ident, prop_str);
+                    } else {
+                        if !is_fresh_buf_expr(object, &live.hoisted.fresh_bufs) {
+                            prune_fresh_escapes_expr(object, &mut live.hoisted, try_depth);
+                        }
+                        live.hoisted.stale_for_index_write(object, key);
+                    }
+                    should_join_catch = true;
+                }
+            }
+        }
+        if should_join_catch {
+            self.join_into_enclosing_catch(state);
+        }
+    }
+
+    fn check_counter_direct_prop_read(&mut self, obj: &Expr, prop: &str, state: &FlowScratch) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        if live.hoisted.counters.is_empty() {
+            return;
+        }
+        let Expr::Ident(obj_id) = obj else {
+            return;
+        };
+        let dirty_names: Vec<String> = live
+            .hoisted
+            .counters
+            .iter()
+            .filter(|(_, c)| c.dirty && c.obj == *obj_id && c.prop == prop)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in dirty_names {
+            self.record_error(AstVerifyError::MissingCounterWriteback {
+                name,
+                detail: format!("`{obj_id}.{prop}` read directly while promoted counter is dirty"),
+            });
+        }
+    }
+
+    fn check_counter_direct_target_read(&mut self, lhs: &AssignTarget, state: &FlowScratch) {
+        match lhs {
+            AssignTarget::Member { object, prop } => {
+                self.check_counter_direct_prop_read(object, prop.as_str(), state);
+            }
+            AssignTarget::Index(object, key) => {
+                if let Expr::Str(prop) = key.as_ref() {
+                    self.check_counter_direct_prop_read(object, prop, state);
+                }
+            }
+            AssignTarget::Ident(_) => {}
+        }
+    }
+
+    fn check_dirty_counters_on_exit(
+        &mut self,
+        state: &FlowScratch,
+        detail: &'static str,
+        exempt_fresh_obj: bool,
+    ) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        if live.hoisted.counters.is_empty() {
+            return;
+        }
+        let dirty_names: Vec<String> = live
+            .hoisted
+            .counters
+            .iter()
+            .filter(|(_, c)| {
+                c.dirty && !(exempt_fresh_obj && live.hoisted.fresh_objs.contains(&c.obj))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in dirty_names {
+            self.record_error(AstVerifyError::MissingCounterWriteback {
+                name,
+                detail: detail.to_owned(),
+            });
+        }
+    }
+
+    fn push_iter0_promoted_guarded(
+        &mut self,
+        pre_loop: &FlowScratch,
+        backedge_only: &FlowScratch,
+    ) -> bool {
+        if !self.scratch.track_hoisted {
+            return false;
+        }
+        let FlowScratch::Reachable(pre_live) = pre_loop else {
+            return false;
+        };
+        if pre_live.hoisted.local_values.is_empty() {
+            return false;
+        }
+        let mut promoted = BTreeSet::new();
+        for (name, init) in &pre_live.hoisted.init {
+            if matches!(init, HoistedInit::Guarded(_)) {
+                let backedge_def = match backedge_only {
+                    FlowScratch::Unreachable => true,
+                    FlowScratch::Reachable(b_live) => {
+                        matches!(b_live.hoisted.init.get(name), Some(HoistedInit::DefInit))
+                    }
+                };
+                if backedge_def {
+                    promoted.insert(name.clone());
+                }
+            }
+        }
+        if promoted.is_empty() {
+            return false;
+        }
+        self.loop_entry_guarded_values
+            .push((promoted, pre_live.hoisted.local_values.clone()));
+        true
+    }
+
+    fn check_dirty_counters_on_jump(
+        &mut self,
+        state: &FlowScratch,
+        target_idx: usize,
+        jump_kind: &'static str,
+    ) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        if live.hoisted.counters.is_empty() {
+            return;
+        }
+        let dirty_names: Vec<String> = live
+            .hoisted
+            .counters
+            .iter()
+            .filter(|(_, c)| {
+                c.dirty
+                    && target_idx < c.owner_ctrl_depth
+                    && !live.hoisted.fresh_objs.contains(&c.obj)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in dirty_names {
+            self.record_error(AstVerifyError::MissingCounterWriteback {
+                name,
+                detail: format!(
+                    "dirty counter bypasses loop exit writeback via outer `{jump_kind}`"
+                ),
+            });
         }
     }
 
@@ -1605,8 +2998,7 @@ impl<'a> AstVerifier<'a> {
             return None;
         }
         if let Expr::Cond(test, cons, alt) = rhs {
-            self.check_expr(test, state);
-            let (mut cons_state, mut alt_state) = self.refine_branch_for_sentinel(test, state);
+            let (mut cons_state, mut alt_state) = self.check_cond_expr(test, state);
             let cons_non_sent = self.is_provably_non_sentinel(cons, &cons_state);
             self.check_expr(cons, &mut cons_state);
             let alt_non_sent = self.is_provably_non_sentinel(alt, &alt_state);
@@ -1708,7 +3100,8 @@ fn is_default_spill_name(name: &str) -> bool {
 }
 
 /// Returns `true` when `name` matches one of the compiler's local temporary naming patterns
-/// (e.g. `$t0`, `$s1`, `$v2`, `$p0`, `$a0`, `$c0`, `$sw0`, `$mc0`, `$hz_0`, `$he_0`, `$loc`).
+/// (e.g. `$t0`, `$s1`, `$v2`, `$p0`, `$a0`, `$c0`, `$sw0`, `$mc0`, `$hp_0`, `$hb_0`, `$lp_0`,
+/// `$hz_0`, `$he_0`, `$loc`).
 fn is_compiler_local_temp(name: &str) -> bool {
     if name == "$loc" {
         return true;
@@ -1717,11 +3110,14 @@ fn is_compiler_local_temp(name: &str) -> bool {
         return false;
     };
     // Exclude known module-level globals and Rust-mangled item names (`$__mires_*`, `$BI_*`,
-    // `$hc*`, `$ur*`, `$es_h*`, `$ol_*`, `$mires_*`, `$se`, `$r1`, `$LT$...`, `...$h<16hex>`).
+    // `$hc0`, `$ur*`, `$es_h*`, `$ol_*`, `$mires_*`, `$se`, `$r1`, `$LT$...`, `...$h<16hex>`).
+    // Keep `$hc_<digits>` (SoA local column temps; module-level `$hc_<digits>` hoisted consts
+    // are always listed in `VerifyConfig::known_globals`) while excluding `$hc0` (no underscore)
+    // and partition-hashed `$hc_h*` (non-digit tail).
     if rest.starts_with("__mires_")
         || rest.starts_with("BI_")
         || rest.starts_with("BI$")
-        || rest.starts_with("hc")
+        || (rest.starts_with("hc") && !rest.starts_with("hc_"))
         || rest.starts_with("ur")
         || rest.starts_with("es_h")
         || rest.starts_with("ol_")
@@ -1758,8 +3154,11 @@ fn is_compiler_local_temp(name: &str) -> bool {
         None => rest,
     };
     for prefix in [
-        "hz_", "he_", "sw", "mc", "ms", "ta", "te", "to", "fp", "fa", "fl", "fr", "nl", "nr", "t",
-        "s", "v", "p", "a", "c", "k", "b", "e", "i", "l",
+        "hp_", "hb_", "ho_", "hl_", "hw_", "ha_", "hc_", "hv_", "hi_", "hm_", "fn_", "lp_", "iv_",
+        "sb_", "so_", "gm_", "df_", "dp_", "dr_", "dd_", "dv_", "cp_si_", "cp_di_", "cp_or_",
+        "cp_p_", "cp_sb_", "cp_db_", "cp_ss_", "cp_se_", "cp_ds_", "cp_de_", "hz_", "he_", "sw",
+        "mc", "ms", "ta", "te", "to", "fp", "fa", "fl", "fr", "nl", "nr", "t", "s", "v", "p", "a",
+        "c", "k", "b", "e", "i", "l",
     ] {
         if let Some(digits) = stem.strip_prefix(prefix) {
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -2009,6 +3408,1799 @@ fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKi
 /// classification verified in lockstep against `runtime/shim.js`.
 fn is_pure_leaf_rt_helper(member: &str) -> bool {
     ShimHelper::from_name(member).is_some_and(ShimHelper::is_scratch_safe_leaf)
+}
+
+// =============================================================================================
+// Hoisted-temp helper predicates, escape pruning, and guard-implication logic
+// =============================================================================================
+
+fn is_slice_prop_name(prop: &str) -> bool {
+    matches!(
+        prop,
+        "buf"
+            | "off"
+            | "len"
+            | mires_jsast::ptr::BUF
+            | mires_jsast::ptr::OFF
+            | mires_jsast::ptr::LEN
+    )
+}
+
+fn exact_nonneg_u32_expr(expr: &Expr) -> Option<u32> {
+    let Expr::Num(n) = expr else {
+        return None;
+    };
+    if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX) {
+        Some(*n as u32)
+    } else {
+        None
+    }
+}
+
+fn extract_prop_source(expr: &Expr) -> Option<(String, HoistedPropKey)> {
+    match expr {
+        Expr::Member(obj, prop) => match obj.as_ref() {
+            Expr::Ident(base) => Some((base.clone(), HoistedPropKey::Named(prop.clone()))),
+            _ => None,
+        },
+        Expr::Index(obj, key) => {
+            let Expr::Ident(base) = obj.as_ref() else {
+                return None;
+            };
+            if let Expr::Str(prop) = key.as_ref() {
+                return Some((base.clone(), HoistedPropKey::Named(prop.clone())));
+            }
+            exact_nonneg_u32_expr(key).map(|k| (base.clone(), HoistedPropKey::ConstIndex(k)))
+        }
+        Expr::Cond(_, then_e, else_e)
+            if matches!(else_e.as_ref(), Expr::Undefined | Expr::Num(_)) =>
+        {
+            extract_prop_source(then_e)
+        }
+        _ => None,
+    }
+}
+
+fn clear_dirty_counter_writeback(
+    counters: &mut BTreeMap<String, CounterState>,
+    local_values: &BTreeMap<String, Expr>,
+    object: &Expr,
+    prop_str: &str,
+    rhs: &Expr,
+) {
+    let Expr::Ident(obj) = object else {
+        return;
+    };
+    for (c_name, counter) in counters.iter_mut() {
+        if counter.obj != *obj || counter.prop != prop_str {
+            continue;
+        }
+        let matches_counter = matches!(rhs, Expr::Ident(val) if val == c_name)
+            || local_values.get(c_name).is_some_and(|v| v == rhs);
+        if matches_counter {
+            counter.dirty = false;
+        }
+    }
+}
+
+fn is_simple_local_value_rhs(expr: &Expr, dst: &str) -> bool {
+    match expr {
+        Expr::Num(n) => !n.is_nan(),
+        Expr::Bool(_) | Expr::Str(_) | Expr::Null | Expr::Undefined => true,
+        Expr::Ident(id) => id != dst,
+        Expr::Member(obj, _) => matches!(obj.as_ref(), Expr::Ident(id) if id != dst),
+        Expr::Index(obj, key) => {
+            matches!(obj.as_ref(), Expr::Ident(id) if id != dst)
+                && matches!(key.as_ref(), Expr::Str(_) | Expr::Num(_))
+                && !expr_has_nan(key)
+        }
+        Expr::Binary(BinOp::Sub, l, r) => {
+            matches!(l.as_ref(), Expr::Ident(_) | Expr::Num(_))
+                && matches!(r.as_ref(), Expr::Ident(_) | Expr::Num(_))
+                && !expr_mentions_ident(expr, dst)
+                && !expr_has_nan(expr)
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_nan(expr: &Expr) -> bool {
+    struct NanScan {
+        hit: bool,
+    }
+    impl Visit for NanScan {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit {
+                return;
+            }
+            if let Expr::Num(n) = expr {
+                if n.is_nan() {
+                    self.hit = true;
+                    return;
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = NanScan { hit: false };
+    scan.visit_expr(expr);
+    scan.hit
+}
+
+fn expr_reads_prop(expr: &Expr, prop: &str) -> bool {
+    struct PropScan<'a> {
+        prop: &'a str,
+        hit: bool,
+    }
+    impl Visit for PropScan<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Member(_, p) if p == self.prop => {
+                    self.hit = true;
+                    return;
+                }
+                Expr::Index(_, key)
+                    if matches!(key.as_ref(), Expr::Str(p) if p == self.prop)
+                        || !matches!(key.as_ref(), Expr::Str(_) | Expr::Num(_)) =>
+                {
+                    self.hit = true;
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = PropScan { prop, hit: false };
+    scan.visit_expr(expr);
+    scan.hit
+}
+
+fn expr_has_index(expr: &Expr) -> bool {
+    struct IdxScan {
+        hit: bool,
+    }
+    impl Visit for IdxScan {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if matches!(expr, Expr::Index(..)) {
+                self.hit = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = IdxScan { hit: false };
+    scan.visit_expr(expr);
+    scan.hit
+}
+
+fn expr_reads_mutable_member_or_index(expr: &Expr, fresh_objs: &BTreeSet<String>) -> bool {
+    struct Scan<'a> {
+        fresh_objs: &'a BTreeSet<String>,
+        hit: bool,
+    }
+    impl Visit for Scan<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Member(obj, _) => {
+                    if !matches!(obj.as_ref(), Expr::Ident(id) if self.fresh_objs.contains(id)) {
+                        self.hit = true;
+                        return;
+                    }
+                }
+                Expr::Index(..) => {
+                    self.hit = true;
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        fresh_objs,
+        hit: false,
+    };
+    scan.visit_expr(expr);
+    scan.hit
+}
+
+fn is_provably_numeric_index_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(n) => n.is_finite(),
+        Expr::Unary(UnOp::Neg | UnOp::Pos | UnOp::BitNot, _) => true,
+        Expr::Binary(
+            BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_provably_numeric_index_expr(l) || is_provably_numeric_index_expr(r)
+        }
+        Expr::Call(callee, _) => is_pure_math_callee(callee),
+        _ => false,
+    }
+}
+
+fn is_known_buf_array_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(id) => {
+            id.starts_with("$hb_")
+                || id.starts_with("$hc_")
+                || id.starts_with("$hz_")
+                || id.starts_with("$cp_db_")
+                || id.starts_with("$cp_sb_")
+                || id.ends_with("$buf")
+        }
+        Expr::Member(_, prop) => prop == "buf" || prop == mires_jsast::ptr::BUF,
+        Expr::Index(_, key) => {
+            matches!(key.as_ref(), Expr::Str(p) if p == "buf" || p == mires_jsast::ptr::BUF)
+        }
+        _ => false,
+    }
+}
+
+fn is_fresh_buf_expr(expr: &Expr, fresh_bufs: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Ident(id) => fresh_bufs.contains(id),
+        Expr::Member(obj, prop) if prop == "buf" || prop == mires_jsast::ptr::BUF => {
+            matches!(obj.as_ref(), Expr::Ident(id) if fresh_bufs.contains(id))
+        }
+        Expr::Index(obj, key) if matches!(key.as_ref(), Expr::Str(p) if p == "buf" || p == mires_jsast::ptr::BUF) =>
+        {
+            matches!(obj.as_ref(), Expr::Ident(id) if fresh_bufs.contains(id))
+        }
+        _ => false,
+    }
+}
+
+fn is_fresh_alloc_rt_helper(helper: ShimHelper) -> bool {
+    matches!(
+        helper,
+        ShimHelper::Sfp
+            | ShimHelper::BstrBytes
+            | ShimHelper::BstrBytesConst
+            | ShimHelper::UnwindowSlice
+            | ShimHelper::Scale
+            | ShimHelper::ScaleScalar
+            | ShimHelper::Unscale
+            | ShimHelper::UnscaleScalar
+            | ShimHelper::UnscalePodScalar
+            | ShimHelper::NvWithCapU8
+            | ShimHelper::NvWithCapI8
+            | ShimHelper::NvWithCapU16
+            | ShimHelper::NvWithCapI16
+            | ShimHelper::NvWithCapU32
+            | ShimHelper::NvWithCapI32
+            | ShimHelper::NvWithCapF32
+            | ShimHelper::NvWithCapF64
+            | ShimHelper::NvWithCapArr
+            | ShimHelper::NvZeroedU8
+            | ShimHelper::NvZeroedI8
+            | ShimHelper::NvZeroedU16
+            | ShimHelper::NvZeroedI16
+            | ShimHelper::NvZeroedU32
+            | ShimHelper::NvZeroedI32
+            | ShimHelper::NvZeroedF32
+            | ShimHelper::NvZeroedF64
+            | ShimHelper::NvZeroedArr
+            | ShimHelper::NvZeroedArrP
+            | ShimHelper::NvZeroedArrFn
+            | ShimHelper::NvZeroedArrFnP
+    )
+}
+
+fn is_fresh_unaliased_rhs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Object(_) | Expr::Array(_) | Expr::New(..) => true,
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Ident(n) => n
+                .strip_prefix("$rt_")
+                .and_then(ShimHelper::from_name)
+                .is_some_and(is_fresh_alloc_rt_helper),
+            _ => rt_shim_member(callee).is_some_and(is_fresh_alloc_rt_helper),
+        },
+        _ => false,
+    }
+}
+
+fn is_fresh_vec_with_fresh_buf_rhs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(callee, _) => rt_shim_member(callee).is_some_and(|h| {
+            matches!(
+                h,
+                ShimHelper::NvWithCapU8
+                    | ShimHelper::NvWithCapI8
+                    | ShimHelper::NvWithCapU16
+                    | ShimHelper::NvWithCapI16
+                    | ShimHelper::NvWithCapU32
+                    | ShimHelper::NvWithCapI32
+                    | ShimHelper::NvWithCapF32
+                    | ShimHelper::NvWithCapF64
+                    | ShimHelper::NvWithCapArr
+                    | ShimHelper::NvZeroedU8
+                    | ShimHelper::NvZeroedI8
+                    | ShimHelper::NvZeroedU16
+                    | ShimHelper::NvZeroedI16
+                    | ShimHelper::NvZeroedU32
+                    | ShimHelper::NvZeroedI32
+                    | ShimHelper::NvZeroedF32
+                    | ShimHelper::NvZeroedF64
+                    | ShimHelper::NvZeroedArr
+                    | ShimHelper::NvZeroedArrP
+                    | ShimHelper::NvZeroedArrFn
+                    | ShimHelper::NvZeroedArrFnP
+            )
+        }),
+        Expr::Object(entries) => entries.iter().any(|(k, v)| {
+            k == "buf"
+                && match v {
+                    Expr::Array(_) | Expr::New(..) => true,
+                    Expr::Call(callee, _) => rt_shim_member(callee).is_some_and(|h| {
+                        matches!(
+                            h,
+                            ShimHelper::NvEa
+                                | ShimHelper::NvEt
+                                | ShimHelper::TAllocArr
+                                | ShimHelper::ArrRepeat
+                        )
+                    }),
+                    _ => false,
+                }
+        }),
+        _ => false,
+    }
+}
+
+fn is_nv_buf_realloc_helper(helper: ShimHelper) -> bool {
+    matches!(
+        helper,
+        ShimHelper::NvGrowOneArr
+            | ShimHelper::NvGrowU8
+            | ShimHelper::NvGrowI8
+            | ShimHelper::NvGrowU16
+            | ShimHelper::NvGrowI16
+            | ShimHelper::NvGrowU32
+            | ShimHelper::NvGrowI32
+            | ShimHelper::NvGrowF32
+            | ShimHelper::NvGrowF64
+            | ShimHelper::NvReserveArr
+            | ShimHelper::NvReserveU8
+            | ShimHelper::NvReserveI8
+            | ShimHelper::NvReserveU16
+            | ShimHelper::NvReserveI16
+            | ShimHelper::NvReserveU32
+            | ShimHelper::NvReserveI32
+            | ShimHelper::NvReserveF32
+            | ShimHelper::NvReserveF64
+    )
+}
+
+fn is_array_element_mutator_call(callee: &Expr) -> bool {
+    matches!(
+        callee,
+        Expr::Member(_, member)
+            if matches!(
+                member.as_str(),
+                "set"
+                    | "fill"
+                    | "copyWithin"
+                    | "reverse"
+                    | "setInt8"
+                    | "setUint8"
+                    | "setInt16"
+                    | "setUint16"
+                    | "setInt32"
+                    | "setUint32"
+                    | "setFloat32"
+                    | "setFloat64"
+                    | "setBigInt64"
+                    | "setBigUint64"
+            )
+    )
+}
+
+fn is_allowed_counter_call_for_verify(
+    callee: &Expr,
+    is_new: bool,
+    scopes: &[BTreeMap<String, BindingKind>],
+) -> bool {
+    if is_new {
+        return false;
+    }
+    let shadowed = |name: &str| scopes.iter().any(|s| s.contains_key(name));
+    match callee {
+        Expr::Ident(name) => {
+            !shadowed(name)
+                && (I64Helper::from_name(name).is_some()
+                    || matches!(
+                        name.as_str(),
+                        "Number" | "BigInt" | "Boolean" | "isNaN" | "isFinite"
+                    ))
+        }
+        Expr::Member(obj, member) => {
+            let Expr::Ident(root) = obj.as_ref() else {
+                return false;
+            };
+            if shadowed(root) {
+                return false;
+            }
+            match root.as_str() {
+                "Math" => true,
+                "String" => matches!(member.as_str(), "fromCharCode" | "fromCodePoint"),
+                "Number" => matches!(
+                    member.as_str(),
+                    "isNaN" | "isFinite" | "isInteger" | "isSafeInteger"
+                ),
+                "BigInt" => matches!(member.as_str(), "asIntN" | "asUintN"),
+                "ArrayBuffer" => member == "isView",
+                "Array" => member == "isArray",
+                "Object" => member == "is",
+                "__rt" => ShimHelper::from_name(member) == Some(ShimHelper::BstrChar),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_non_staling_hoisted_call(
+    callee: &Expr,
+    is_new: bool,
+    scopes: &[BTreeMap<String, BindingKind>],
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) -> bool {
+    let shadowed = |name: &str| scopes.iter().any(|s| s.contains_key(name));
+    match callee {
+        Expr::Ident(name) => {
+            if shadowed(name) {
+                return false;
+            }
+            if is_new {
+                TypedArrayKind::from_ctor_name(name).is_some()
+                    || matches!(
+                        name.as_str(),
+                        "Array"
+                            | "ArrayBuffer"
+                            | "DataView"
+                            | "Uint8ClampedArray"
+                            | "BigInt64Array"
+                            | "BigUint64Array"
+                            | "Map"
+                            | "Set"
+                            | "Error"
+                            | "TypeError"
+                            | "RangeError"
+                    )
+            } else {
+                I64Helper::from_name(name).is_some()
+                    || matches!(
+                        name.as_str(),
+                        "BigInt"
+                            | "Number"
+                            | "String"
+                            | "Boolean"
+                            | "Array"
+                            | "Object"
+                            | "isNaN"
+                            | "isFinite"
+                    )
+                    || readonly_callees.is_some_and(|ro| ro.contains(name.as_str()))
+            }
+        }
+        Expr::Member(obj, member) if !is_new => {
+            if let Expr::Ident(root) = obj.as_ref() {
+                if !shadowed(root) {
+                    match root.as_str() {
+                        "Math" => return true,
+                        "Number" => {
+                            return matches!(
+                                member.as_str(),
+                                "isNaN" | "isFinite" | "isInteger" | "isSafeInteger"
+                            );
+                        }
+                        "BigInt" => return matches!(member.as_str(), "asIntN" | "asUintN"),
+                        "String" => {
+                            return matches!(member.as_str(), "fromCharCode" | "fromCodePoint");
+                        }
+                        "Array" => return matches!(member.as_str(), "isArray" | "of"),
+                        "ArrayBuffer" => return member == "isView",
+                        "Object" => {
+                            return matches!(
+                                member.as_str(),
+                                "is" | "keys" | "values" | "entries" | "create"
+                            );
+                        }
+                        "Reflect" => return matches!(member.as_str(), "get" | "has"),
+                        "__rt" => {
+                            return ShimHelper::from_name(member).is_some_and(|h| {
+                                matches!(
+                                    h,
+                                    ShimHelper::Unwindow
+                                        | ShimHelper::ArrayRef
+                                        | ShimHelper::ResolveFnAddr
+                                ) || (h.is_callable()
+                                    && !h.effects().writes_heap()
+                                    && !h.effects().diverges())
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if root.starts_with("$gm_") && matches!(member.as_str(), "get" | "has") {
+                    return true;
+                }
+            }
+            matches!(
+                member.as_str(),
+                "charCodeAt"
+                    | "codePointAt"
+                    | "slice"
+                    | "subarray"
+                    | "indexOf"
+                    | "lastIndexOf"
+                    | "includes"
+                    | "startsWith"
+                    | "endsWith"
+                    | "concat"
+                    | "repeat"
+                    | "at"
+                    | "getInt8"
+                    | "getUint8"
+                    | "getInt16"
+                    | "getUint16"
+                    | "getInt32"
+                    | "getUint32"
+                    | "getFloat32"
+                    | "getFloat64"
+                    | "getBigInt64"
+                    | "getBigUint64"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn prune_fresh_escapes_expr(expr: &Expr, hoisted: &mut LiveHoisted, try_depth: usize) {
+    if hoisted.fresh_objs.is_empty() && hoisted.fresh_bufs.is_empty() {
+        return;
+    }
+    struct Pruner<'a> {
+        hoisted: &'a mut LiveHoisted,
+        try_depth: usize,
+    }
+    impl Visit for Pruner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            match target {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member { object, prop } => {
+                    if let Expr::Ident(id) = object.as_ref() {
+                        if prop.as_str() == "buf" {
+                            self.hoisted.fresh_bufs.remove(id);
+                        }
+                        return;
+                    }
+                    self.visit_expr(object);
+                }
+                AssignTarget::Index(object, key) => {
+                    if let (Expr::Ident(id), Expr::Str(prop)) = (object.as_ref(), key.as_ref()) {
+                        if prop == "buf" {
+                            self.hoisted.fresh_bufs.remove(id);
+                        }
+                        return;
+                    }
+                    if matches!(object.as_ref(), Expr::Member(inner, p) if p == "buf" && matches!(inner.as_ref(), Expr::Ident(_)))
+                    {
+                        self.visit_expr(key);
+                        return;
+                    }
+                    self.visit_expr(object);
+                    self.visit_expr(key);
+                }
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hoisted.fresh_objs.is_empty() && self.hoisted.fresh_bufs.is_empty() {
+                return;
+            }
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Ident(id) => {
+                    self.hoisted.escape_ident(id);
+                }
+                Expr::Member(inner, prop) => {
+                    if prop == "length"
+                        && matches!(
+                            inner.as_ref(),
+                            Expr::Member(b, p) if p == "buf" && matches!(b.as_ref(), Expr::Ident(_))
+                        )
+                    {
+                        return;
+                    }
+                    if let Expr::Ident(id) = inner.as_ref() {
+                        if prop == "buf" || prop == mires_jsast::ptr::BUF {
+                            self.hoisted.fresh_bufs.remove(id);
+                        }
+                        return;
+                    }
+                    self.visit_expr(inner);
+                }
+                Expr::Index(inner, key) => {
+                    if matches!(
+                        inner.as_ref(),
+                        Expr::Member(b, p) if p == "buf" && matches!(b.as_ref(), Expr::Ident(_))
+                    ) {
+                        self.visit_expr(key);
+                        return;
+                    }
+                    if let (Expr::Ident(id), Expr::Str(prop)) = (inner.as_ref(), key.as_ref()) {
+                        if prop == "buf" || prop == mires_jsast::ptr::BUF {
+                            self.hoisted.fresh_bufs.remove(id);
+                        }
+                        return;
+                    }
+                    self.visit_expr(inner);
+                    self.visit_expr(key);
+                }
+                Expr::Unary(UnOp::TypeOf, inner) if matches!(inner.as_ref(), Expr::Ident(_)) => {}
+                Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => {
+                    if !matches!(l.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(l);
+                    }
+                    if !matches!(r.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(r);
+                    }
+                }
+                Expr::Call(callee, args) => {
+                    prune_fresh_escapes_for_call(callee, args, false, self.try_depth, self.hoisted);
+                }
+                Expr::New(callee, args) => {
+                    prune_fresh_escapes_for_call(callee, args, true, self.try_depth, self.hoisted);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    Pruner { hoisted, try_depth }.visit_expr(expr);
+}
+
+fn prune_fresh_escapes_for_call(
+    callee: &Expr,
+    args: &[ArgOrElem],
+    is_new: bool,
+    try_depth: usize,
+    hoisted: &mut LiveHoisted,
+) {
+    if hoisted.fresh_objs.is_empty() && hoisted.fresh_bufs.is_empty() {
+        return;
+    }
+    if !is_new && try_depth == 0 && is_panic_callee(callee) {
+        return;
+    }
+    let shim = (!is_new).then(|| rt_shim_member(callee)).flatten();
+    if let Some(h) = shim {
+        if is_nv_buf_realloc_helper(h) {
+            for arg in args.iter().skip(1) {
+                prune_fresh_escapes_expr(arg.expr(), hoisted, try_depth);
+            }
+            return;
+        }
+        if h == ShimHelper::NvBoxTrackSlot {
+            if let Some(first) = args.first() {
+                if !is_fresh_buf_expr(first.expr(), &hoisted.fresh_bufs) {
+                    prune_fresh_escapes_expr(first.expr(), hoisted, try_depth);
+                }
+            }
+            for arg in args.iter().skip(1) {
+                prune_fresh_escapes_expr(arg.expr(), hoisted, try_depth);
+            }
+            return;
+        }
+    }
+    if !is_new {
+        if let Expr::Member(obj, member) = callee {
+            if !is_array_element_mutator_call(callee)
+                && !matches!(
+                    member.as_str(),
+                    "slice" | "subarray" | "at" | "indexOf" | "includes"
+                )
+            {
+                prune_fresh_escapes_expr(obj, hoisted, try_depth);
+            }
+        } else {
+            prune_fresh_escapes_expr(callee, hoisted, try_depth);
+        }
+    }
+    for arg in args {
+        prune_fresh_escapes_expr(arg.expr(), hoisted, try_depth);
+    }
+}
+
+fn flatten_and_conjuncts(expr: &Expr) -> Vec<Expr> {
+    let mut out = Vec::new();
+    fn rec(e: &Expr, out: &mut Vec<Expr>) {
+        match e {
+            Expr::Binary(BinOp::And, l, r) => {
+                rec(l, out);
+                rec(r, out);
+            }
+            _ => out.push(e.clone()),
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
+fn subst_expr_one_step(expr: &Expr, local_vals: &BTreeMap<String, Expr>) -> Expr {
+    if local_vals.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Ident(id) => local_vals.get(id).cloned().unwrap_or_else(|| expr.clone()),
+        Expr::Unary(op, inner) => {
+            Expr::Unary(*op, Box::new(subst_expr_one_step(inner, local_vals)))
+        }
+        Expr::Binary(op, l, r) => Expr::Binary(
+            *op,
+            Box::new(subst_expr_one_step(l, local_vals)),
+            Box::new(subst_expr_one_step(r, local_vals)),
+        ),
+        Expr::Member(obj, prop) => {
+            Expr::Member(Box::new(subst_expr_one_step(obj, local_vals)), prop.clone())
+        }
+        Expr::Index(obj, key) => Expr::Index(
+            Box::new(subst_expr_one_step(obj, local_vals)),
+            Box::new(subst_expr_one_step(key, local_vals)),
+        ),
+        _ => expr.clone(),
+    }
+}
+
+fn normalize_bool_expr(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Unary(UnOp::Not, inner) => match inner.as_ref() {
+            Expr::Unary(UnOp::Not, nested) => normalize_bool_expr(nested),
+            Expr::Binary(op, l, r) => {
+                let flipped = match op {
+                    BinOp::Lt => Some(BinOp::Ge),
+                    BinOp::Le => Some(BinOp::Gt),
+                    BinOp::Gt => Some(BinOp::Le),
+                    BinOp::Ge => Some(BinOp::Lt),
+                    BinOp::StrictEq => Some(BinOp::StrictNe),
+                    BinOp::StrictNe => Some(BinOp::StrictEq),
+                    BinOp::Eq => Some(BinOp::Ne),
+                    BinOp::Ne => Some(BinOp::Eq),
+                    _ => None,
+                };
+                match flipped {
+                    Some(new_op) => {
+                        normalize_bool_expr(&Expr::Binary(new_op, l.clone(), r.clone()))
+                    }
+                    None => Expr::Unary(UnOp::Not, Box::new(normalize_bool_expr(inner))),
+                }
+            }
+            _ => Expr::Unary(UnOp::Not, Box::new(normalize_bool_expr(inner))),
+        },
+        Expr::Binary(BinOp::Gt, l, r) => Expr::Binary(
+            BinOp::Lt,
+            Box::new(normalize_bool_expr(r)),
+            Box::new(normalize_bool_expr(l)),
+        ),
+        Expr::Binary(BinOp::Ge, l, r) => Expr::Binary(
+            BinOp::Le,
+            Box::new(normalize_bool_expr(r)),
+            Box::new(normalize_bool_expr(l)),
+        ),
+        Expr::Binary(op, l, r) => Expr::Binary(
+            *op,
+            Box::new(normalize_bool_expr(l)),
+            Box::new(normalize_bool_expr(r)),
+        ),
+        _ => expr.clone(),
+    }
+}
+
+fn norm_expr_equiv(a: &Expr, b: &Expr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (
+            Expr::Binary(op1 @ (BinOp::StrictEq | BinOp::StrictNe | BinOp::Eq | BinOp::Ne), l1, r1),
+            Expr::Binary(op2, l2, r2),
+        ) if op1 == op2 => {
+            (norm_expr_equiv(l1, l2) && norm_expr_equiv(r1, r2))
+                || (norm_expr_equiv(l1, r2) && norm_expr_equiv(r1, l2))
+        }
+        _ => false,
+    }
+}
+
+fn numeric_bound_implies(cond: &Expr, guard: &Expr) -> bool {
+    // Normalized `cond` is `Num(m) < X` (`strict = true`) or `Num(m) <= X` (`strict = false`).
+    let (m, strict_c, x) = match cond {
+        Expr::Binary(BinOp::Lt, l, r) => match l.as_ref() {
+            Expr::Num(m) if m.is_finite() => (*m, true, r.as_ref()),
+            _ => return false,
+        },
+        Expr::Binary(BinOp::Le, l, r) => match l.as_ref() {
+            Expr::Num(m) if m.is_finite() => (*m, false, r.as_ref()),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    match guard {
+        Expr::Binary(BinOp::Lt, gl, gr) => {
+            match gl.as_ref() {
+                Expr::Num(k) if k.is_finite() && norm_expr_equiv(x, gr) => {
+                    return if strict_c { m >= *k } else { m > *k };
+                }
+                _ => {}
+            }
+            // `(B - A) > m` (m >= 0) or `(B - A) >= m` (m > 0) implies `A < B`.
+            if let Expr::Binary(BinOp::Sub, b, a) = x {
+                if norm_expr_equiv(a, gl) && norm_expr_equiv(b, gr) {
+                    return if strict_c { m >= 0.0 } else { m > 0.0 };
+                }
+            }
+            false
+        }
+        Expr::Binary(BinOp::Le, gl, gr) => {
+            matches!(gl.as_ref(), Expr::Num(k) if k.is_finite() && norm_expr_equiv(x, gr) && m >= *k)
+        }
+        Expr::Binary(BinOp::StrictNe | BinOp::Ne, gl, gr) => {
+            let check_ne = |num_e: &Expr, other: &Expr| -> bool {
+                matches!(
+                    num_e,
+                    Expr::Num(k)
+                        if k.is_finite()
+                            && norm_expr_equiv(x, other)
+                            && if strict_c { m >= *k } else { m > *k }
+                )
+            };
+            if check_ne(gl, gr) || check_ne(gr, gl) {
+                return true;
+            }
+            if let Expr::Binary(BinOp::Sub, b, a) = x {
+                if (norm_expr_equiv(a, gl) && norm_expr_equiv(b, gr))
+                    || (norm_expr_equiv(a, gr) && norm_expr_equiv(b, gl))
+                {
+                    return if strict_c { m >= 0.0 } else { m > 0.0 };
+                }
+            }
+            false
+        }
+        Expr::Ident(_) => norm_expr_equiv(x, guard) && if strict_c { m >= 0.0 } else { m > 0.0 },
+        _ => false,
+    }
+}
+
+fn subst_expr_bounded(expr: &Expr, local_vals: &BTreeMap<String, Expr>, max_steps: usize) -> Expr {
+    let mut cur = expr.clone();
+    for _ in 0..max_steps {
+        let next = subst_expr_one_step(&cur, local_vals);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn cond_implies_single_guard(
+    cond: &Expr,
+    guard: &Expr,
+    local_vals: &BTreeMap<String, Expr>,
+) -> bool {
+    if let Expr::Binary(BinOp::Or, g1, g2) = guard {
+        return cond_implies_single_guard(cond, g1, local_vals)
+            || cond_implies_single_guard(cond, g2, local_vals);
+    }
+    let norm_c = normalize_bool_expr(cond);
+    let norm_g = normalize_bool_expr(guard);
+    if norm_expr_equiv(&norm_c, &norm_g) || numeric_bound_implies(&norm_c, &norm_g) {
+        return true;
+    }
+    if local_vals.is_empty() {
+        return false;
+    }
+    let subst_c1 = normalize_bool_expr(&subst_expr_one_step(cond, local_vals));
+    if norm_expr_equiv(&subst_c1, &norm_g) || numeric_bound_implies(&subst_c1, &norm_g) {
+        return true;
+    }
+    let subst_g1 = normalize_bool_expr(&subst_expr_one_step(guard, local_vals));
+    if norm_expr_equiv(&norm_c, &subst_g1)
+        || norm_expr_equiv(&subst_c1, &subst_g1)
+        || numeric_bound_implies(&norm_c, &subst_g1)
+        || numeric_bound_implies(&subst_c1, &subst_g1)
+    {
+        return true;
+    }
+    let subst_cn = normalize_bool_expr(&subst_expr_bounded(cond, local_vals, 4));
+    let subst_gn = normalize_bool_expr(&subst_expr_bounded(guard, local_vals, 4));
+    norm_expr_equiv(&subst_cn, &subst_gn)
+        || numeric_bound_implies(&subst_cn, &subst_gn)
+        || norm_expr_equiv(&subst_cn, &norm_g)
+        || norm_expr_equiv(&norm_c, &subst_gn)
+}
+
+// =============================================================================================
+// Part A: `regalloc2`-style independent local-coalescing live-range interference verifier
+// =============================================================================================
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SlotId(u32);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct OrigId(u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SlotOwner {
+    /// Lattice bottom: no participating original has written this slot on any reaching path.
+    Uninit,
+    /// Every reaching path that wrote this slot most recently wrote `OrigId`.
+    Holds(OrigId),
+    /// Lattice top: two distinct originals can reach this program point in the same slot.
+    Conflict,
+}
+
+impl SlotOwner {
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Uninit, x) | (x, Self::Uninit) => x,
+            (Self::Holds(a), Self::Holds(b)) if a == b => Self::Holds(a),
+            _ => Self::Conflict,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SlotState {
+    Unreachable,
+    Reachable(Vec<SlotOwner>),
+}
+
+impl SlotState {
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Unreachable, Self::Unreachable) => Self::Unreachable,
+            (Self::Unreachable, Self::Reachable(s)) | (Self::Reachable(s), Self::Unreachable) => {
+                Self::Reachable(s.clone())
+            }
+            (Self::Reachable(a), Self::Reachable(b)) => {
+                let merged = a.iter().zip(b.iter()).map(|(&x, &y)| x.join(y)).collect();
+                Self::Reachable(merged)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CoalesceControlKind {
+    Loop {
+        label: Option<String>,
+        continue_states: Vec<SlotState>,
+    },
+    Switch,
+    LabeledBlock {
+        label: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct CoalesceControlFrame {
+    kind: CoalesceControlKind,
+    break_states: Vec<SlotState>,
+}
+
+impl CoalesceControlFrame {
+    fn loop_(label: Option<String>) -> Self {
+        Self {
+            kind: CoalesceControlKind::Loop {
+                label,
+                continue_states: Vec::new(),
+            },
+            break_states: Vec::new(),
+        }
+    }
+
+    fn switch() -> Self {
+        Self {
+            kind: CoalesceControlKind::Switch,
+            break_states: Vec::new(),
+        }
+    }
+
+    fn labeled_block(label: String) -> Self {
+        Self {
+            kind: CoalesceControlKind::LabeledBlock { label },
+            break_states: Vec::new(),
+        }
+    }
+
+    fn label(&self) -> Option<&str> {
+        match &self.kind {
+            CoalesceControlKind::Loop { label, .. } => label.as_deref(),
+            CoalesceControlKind::Switch => None,
+            CoalesceControlKind::LabeledBlock { label } => Some(label.as_str()),
+        }
+    }
+
+    fn accepts_unlabeled_break(&self) -> bool {
+        matches!(
+            self.kind,
+            CoalesceControlKind::Loop { .. } | CoalesceControlKind::Switch
+        )
+    }
+
+    fn continue_states_mut(&mut self) -> Option<&mut Vec<SlotState>> {
+        match &mut self.kind {
+            CoalesceControlKind::Loop {
+                continue_states, ..
+            } => Some(continue_states),
+            CoalesceControlKind::Switch | CoalesceControlKind::LabeledBlock { .. } => None,
+        }
+    }
+}
+
+struct CoalesceVerifier<'a> {
+    orig_map: BTreeMap<&'a str, (OrigId, SlotId)>,
+    orig_names: Vec<&'a str>,
+    slot_names: Vec<&'a str>,
+    shadow_scopes: Vec<BTreeSet<String>>,
+    controls: Vec<CoalesceControlFrame>,
+    catch_stack: Vec<SlotState>,
+    errors: Vec<AstVerifyError>,
+    emit_errors: bool,
+}
+
+impl<'a> CoalesceVerifier<'a> {
+    fn record_error(&mut self, err: AstVerifyError) {
+        if self.emit_errors && !self.errors.contains(&err) {
+            self.errors.push(err);
+        }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.shadow_scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn join_catch(&mut self, state: &SlotState) {
+        if let Some(catch_accum) = self.catch_stack.last_mut() {
+            *catch_accum = catch_accum.join(state);
+        }
+    }
+
+    fn check_read(&mut self, name: &str, state: &SlotState) {
+        if self.is_shadowed(name) {
+            return;
+        }
+        let Some(&(orig_id, slot_id)) = self.orig_map.get(name) else {
+            return;
+        };
+        let SlotState::Reachable(slots) = state else {
+            return;
+        };
+        match slots[slot_id.0 as usize] {
+            SlotOwner::Uninit => {}
+            SlotOwner::Holds(cur) if cur == orig_id => {}
+            SlotOwner::Holds(other) => {
+                self.record_error(AstVerifyError::CoalesceInterference {
+                    orig: self.orig_names[orig_id.0 as usize].to_owned(),
+                    slot: self.slot_names[slot_id.0 as usize].to_owned(),
+                    clobbered_by: Some(self.orig_names[other.0 as usize].to_owned()),
+                });
+            }
+            SlotOwner::Conflict => {
+                self.record_error(AstVerifyError::CoalesceInterference {
+                    orig: self.orig_names[orig_id.0 as usize].to_owned(),
+                    slot: self.slot_names[slot_id.0 as usize].to_owned(),
+                    clobbered_by: None,
+                });
+            }
+        }
+    }
+
+    fn apply_write(&mut self, name: &str, state: &mut SlotState) {
+        if self.is_shadowed(name) {
+            return;
+        }
+        let Some(&(orig_id, slot_id)) = self.orig_map.get(name) else {
+            return;
+        };
+        if !self.catch_stack.is_empty() {
+            self.join_catch(state);
+        }
+        if let SlotState::Reachable(slots) = state {
+            slots[slot_id.0 as usize] = SlotOwner::Holds(orig_id);
+        }
+        if !self.catch_stack.is_empty() {
+            self.join_catch(state);
+        }
+    }
+
+    fn check_nested_closure_captures(
+        &mut self,
+        params: &[String],
+        body_stmts: Option<&[Stmt]>,
+        body_expr: Option<&Expr>,
+    ) {
+        struct CaptureScan<'a, 'b> {
+            verifier: &'b mut CoalesceVerifier<'a>,
+            local_shadows: Vec<BTreeSet<String>>,
+        }
+        impl CaptureScan<'_, '_> {
+            fn shadowed(&self, name: &str) -> bool {
+                self.verifier.is_shadowed(name)
+                    || self.local_shadows.iter().any(|s| s.contains(name))
+            }
+            fn check_ident(&mut self, name: &str) {
+                if self.shadowed(name) {
+                    return;
+                }
+                if let Some(&(orig_id, slot_id)) = self.verifier.orig_map.get(name) {
+                    self.verifier
+                        .record_error(AstVerifyError::CoalesceInterference {
+                            orig: self.verifier.orig_names[orig_id.0 as usize].to_owned(),
+                            slot: self.verifier.slot_names[slot_id.0 as usize].to_owned(),
+                            clobbered_by: None,
+                        });
+                }
+            }
+        }
+        impl Visit for CaptureScan<'_, '_> {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                match stmt {
+                    Stmt::Let(n, init) => {
+                        if let Some(e) = init {
+                            self.visit_expr(e);
+                        }
+                        if let Some(scope) = self.local_shadows.last_mut() {
+                            scope.insert(n.clone());
+                        }
+                    }
+                    Stmt::Lets(decls) => {
+                        for (n, init) in decls {
+                            if let Some(e) = init {
+                                self.visit_expr(e);
+                            }
+                            if let Some(scope) = self.local_shadows.last_mut() {
+                                scope.insert(n.clone());
+                            }
+                        }
+                    }
+                    Stmt::Const(n, init) => {
+                        self.visit_expr(init);
+                        if let Some(scope) = self.local_shadows.last_mut() {
+                            scope.insert(n.clone());
+                        }
+                    }
+                    Stmt::TryCatch {
+                        body,
+                        binding,
+                        handler,
+                    } => {
+                        self.local_shadows.push(BTreeSet::new());
+                        self.visit_stmts(body);
+                        self.local_shadows.pop();
+                        let mut catch_scope = BTreeSet::new();
+                        catch_scope.insert(binding.clone());
+                        self.local_shadows.push(catch_scope);
+                        self.visit_stmts(handler);
+                        self.local_shadows.pop();
+                    }
+                    Stmt::FunctionDecl { name, params, body } => {
+                        if let Some(scope) = self.local_shadows.last_mut() {
+                            scope.insert(name.clone());
+                        }
+                        let mut fn_scope: BTreeSet<String> = params.iter().cloned().collect();
+                        fn_scope.insert(name.clone());
+                        self.local_shadows.push(fn_scope);
+                        self.visit_stmts(body);
+                        self.local_shadows.pop();
+                    }
+                    Stmt::Block(stmts) | Stmt::LoopForever(stmts) => {
+                        self.local_shadows.push(BTreeSet::new());
+                        self.visit_stmts(stmts);
+                        self.local_shadows.pop();
+                    }
+                    Stmt::While(cond, stmts) => {
+                        self.visit_expr(cond);
+                        self.local_shadows.push(BTreeSet::new());
+                        self.visit_stmts(stmts);
+                        self.local_shadows.pop();
+                    }
+                    Stmt::If(test, then_b, else_b) => {
+                        self.visit_expr(test);
+                        self.local_shadows.push(BTreeSet::new());
+                        self.visit_stmts(then_b);
+                        self.local_shadows.pop();
+                        if let Some(eb) = else_b {
+                            self.local_shadows.push(BTreeSet::new());
+                            self.visit_stmts(eb);
+                            self.local_shadows.pop();
+                        }
+                    }
+                    Stmt::Switch(disc, cases) => {
+                        self.visit_expr(disc);
+                        self.local_shadows.push(BTreeSet::new());
+                        for case in cases {
+                            for t in case.tests() {
+                                self.visit_expr(t);
+                            }
+                            self.visit_stmts(case.body());
+                        }
+                        self.local_shadows.pop();
+                    }
+                    _ => jsast::walk_stmt(self, stmt),
+                }
+            }
+            fn visit_assign_target(&mut self, target: &AssignTarget) {
+                if let AssignTarget::Ident(n) = target {
+                    self.check_ident(n);
+                } else {
+                    walk_assign_target(self, target);
+                }
+            }
+            fn visit_expr(&mut self, expr: &Expr) {
+                match expr {
+                    Expr::Ident(n) => self.check_ident(n),
+                    Expr::Arrow(params, body) => {
+                        let scope: BTreeSet<String> = params.iter().cloned().collect();
+                        self.local_shadows.push(scope);
+                        match body {
+                            ArrowBody::Expr(e) => self.visit_expr(e),
+                            ArrowBody::Block(stmts) => self.visit_stmts(stmts),
+                        }
+                        self.local_shadows.pop();
+                    }
+                    _ => walk_expr(self, expr),
+                }
+            }
+        }
+        let initial_scope: BTreeSet<String> = params.iter().cloned().collect();
+        let mut scan = CaptureScan {
+            verifier: self,
+            local_shadows: vec![initial_scope],
+        };
+        if let Some(stmts) = body_stmts {
+            scan.visit_stmts(stmts);
+        }
+        if let Some(expr) = body_expr {
+            scan.visit_expr(expr);
+        }
+    }
+
+    fn check_stmts(&mut self, stmts: &[Stmt], state: &mut SlotState) {
+        for stmt in stmts {
+            self.check_stmt(stmt, state);
+        }
+    }
+
+    fn check_scoped_block(&mut self, stmts: &[Stmt], state: &mut SlotState) {
+        self.shadow_scopes.push(BTreeSet::new());
+        self.check_stmts(stmts, state);
+        self.shadow_scopes.pop();
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt, state: &mut SlotState) {
+        match stmt {
+            Stmt::ExprStmt(expr) => {
+                self.check_expr(expr, state);
+            }
+            Stmt::Let(name, init) => {
+                if let Some(e) = init {
+                    self.check_expr(e, state);
+                }
+                if let Some(scope) = self.shadow_scopes.last_mut() {
+                    scope.insert(name.clone());
+                } else if init.is_some() {
+                    self.apply_write(name, state);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(e) = init {
+                        self.check_expr(e, state);
+                    }
+                    if let Some(scope) = self.shadow_scopes.last_mut() {
+                        scope.insert(name.clone());
+                    } else if init.is_some() {
+                        self.apply_write(name, state);
+                    }
+                }
+            }
+            Stmt::Const(name, init) => {
+                self.check_expr(init, state);
+                if let Some(scope) = self.shadow_scopes.last_mut() {
+                    scope.insert(name.clone());
+                } else {
+                    self.apply_write(name, state);
+                }
+            }
+            Stmt::Return(expr) => {
+                if let Some(e) = expr {
+                    self.check_expr(e, state);
+                }
+                *state = SlotState::Unreachable;
+            }
+            Stmt::Throw(expr) => {
+                self.check_expr(expr, state);
+                self.join_catch(state);
+                *state = SlotState::Unreachable;
+            }
+            Stmt::If(test, then_body, else_body) => {
+                self.check_expr(test, state);
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+                self.check_scoped_block(then_body, &mut then_state);
+                if let Some(eb) = else_body {
+                    self.check_scoped_block(eb, &mut else_state);
+                }
+                *state = then_state.join(&else_state);
+            }
+            Stmt::Switch(disc, cases) => {
+                self.check_switch(disc, cases, state);
+            }
+            Stmt::Labeled(label, inner) => {
+                self.check_labeled(label, inner, state);
+            }
+            Stmt::LoopForever(body) => {
+                self.check_loop(None, None, body, state);
+            }
+            Stmt::While(cond, body) => {
+                self.check_loop(None, Some(cond), body, state);
+            }
+            Stmt::Break(label) => {
+                self.record_break(label.as_deref(), state);
+                *state = SlotState::Unreachable;
+            }
+            Stmt::Continue(label) => {
+                self.record_continue(label.as_deref(), state);
+                *state = SlotState::Unreachable;
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                self.catch_stack.push(state.clone());
+                let mut try_state = state.clone();
+                self.check_scoped_block(body, &mut try_state);
+                let catch_accum = self
+                    .catch_stack
+                    .pop()
+                    .expect("balanced coalesce catch stack");
+                let mut catch_state = catch_accum.join(&try_state);
+                let mut catch_scope = BTreeSet::new();
+                catch_scope.insert(binding.clone());
+                self.shadow_scopes.push(catch_scope);
+                self.check_stmts(handler, &mut catch_state);
+                self.shadow_scopes.pop();
+                *state = try_state.join(&catch_state);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                if let Some(scope) = self.shadow_scopes.last_mut() {
+                    scope.insert(name.clone());
+                }
+                let mut fn_params = params.clone();
+                fn_params.push(name.clone());
+                self.check_nested_closure_captures(&fn_params, Some(body), None);
+            }
+            Stmt::Block(stmts) => {
+                self.check_scoped_block(stmts, state);
+            }
+            Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => {}
+        }
+    }
+
+    fn check_switch(&mut self, disc: &Expr, cases: &[SwitchCase], state: &mut SlotState) {
+        self.check_expr(disc, state);
+        let mut test_state = state.clone();
+        self.controls.push(CoalesceControlFrame::switch());
+        self.shadow_scopes.push(BTreeSet::new());
+        let mut has_default = false;
+        let mut fallthrough = SlotState::Unreachable;
+        for case in cases {
+            if case.is_default() {
+                has_default = true;
+            }
+            for test in case.tests() {
+                self.check_expr(test, &mut test_state);
+            }
+            let mut cur = test_state.join(&fallthrough);
+            self.check_stmts(case.body(), &mut cur);
+            fallthrough = cur;
+        }
+        self.shadow_scopes.pop();
+        let frame = self
+            .controls
+            .pop()
+            .expect("balanced coalesce control stack");
+        let mut out = fallthrough;
+        if !has_default {
+            out = out.join(&test_state);
+        }
+        for bs in &frame.break_states {
+            out = out.join(bs);
+        }
+        *state = out;
+    }
+
+    fn check_labeled(&mut self, label: &str, inner: &Stmt, state: &mut SlotState) {
+        match inner {
+            Stmt::LoopForever(body) => self.check_loop(Some(label), None, body, state),
+            Stmt::While(cond, body) => self.check_loop(Some(label), Some(cond), body, state),
+            _ => {
+                let frame = if is_labeled_loop(inner) {
+                    CoalesceControlFrame::loop_(Some(label.to_owned()))
+                } else {
+                    CoalesceControlFrame::labeled_block(label.to_owned())
+                };
+                self.controls.push(frame);
+                self.check_stmt(inner, state);
+                let frame = self
+                    .controls
+                    .pop()
+                    .expect("balanced coalesce control stack");
+                for bs in &frame.break_states {
+                    *state = state.join(bs);
+                }
+            }
+        }
+    }
+
+    fn check_loop(
+        &mut self,
+        label: Option<&str>,
+        cond: Option<&Expr>,
+        body: &[Stmt],
+        state: &mut SlotState,
+    ) {
+        let pre_loop = state.clone();
+        let saved_emit = self.emit_errors;
+        let saved_errors_len = self.errors.len();
+        let saved_catch_top = self.catch_stack.last().cloned();
+
+        // Tentative iteration 0 with `saved_emit`: 1-pass O(AST) fast path when converged.
+        let mut body_state = pre_loop.clone();
+        let cond_exit = if let Some(cond_expr) = cond {
+            self.check_expr(cond_expr, &mut body_state);
+            Some(body_state.clone())
+        } else {
+            None
+        };
+        self.controls
+            .push(CoalesceControlFrame::loop_(label.map(ToOwned::to_owned)));
+        self.check_scoped_block(body, &mut body_state);
+        let frame = self
+            .controls
+            .pop()
+            .expect("balanced coalesce control stack");
+        let mut next_header = pre_loop.join(&body_state);
+        if let CoalesceControlKind::Loop {
+            continue_states, ..
+        } = &frame.kind
+        {
+            for cs in continue_states {
+                next_header = next_header.join(cs);
+            }
+        }
+        if next_header == pre_loop {
+            let mut exit_state = cond_exit.unwrap_or(SlotState::Unreachable);
+            for bs in &frame.break_states {
+                exit_state = exit_state.join(bs);
+            }
+            *state = exit_state;
+            return;
+        }
+
+        // Fixed-point iteration: every slot is an independent 2-height lattice
+        // (`Uninit -> Holds(v) -> Conflict`), so convergence is guaranteed within 3 iterations.
+        self.errors.truncate(saved_errors_len);
+        self.emit_errors = false;
+        let mut header_state = next_header;
+        for _ in 1..4 {
+            if let (Some(slot), Some(saved)) =
+                (self.catch_stack.last_mut(), saved_catch_top.as_ref())
+            {
+                *slot = saved.clone();
+            }
+            let mut iter_state = header_state.clone();
+            if let Some(cond_expr) = cond {
+                self.check_expr(cond_expr, &mut iter_state);
+            }
+            self.controls
+                .push(CoalesceControlFrame::loop_(label.map(ToOwned::to_owned)));
+            self.check_scoped_block(body, &mut iter_state);
+            let frame = self
+                .controls
+                .pop()
+                .expect("balanced coalesce control stack");
+            let mut iter_next = pre_loop.join(&iter_state);
+            if let CoalesceControlKind::Loop {
+                continue_states, ..
+            } = &frame.kind
+            {
+                for cs in continue_states {
+                    iter_next = iter_next.join(cs);
+                }
+            }
+            if iter_next == header_state {
+                break;
+            }
+            header_state = iter_next;
+        }
+
+        // Final verifying pass with converged header state.
+        self.emit_errors = saved_emit;
+        if let (Some(slot), Some(saved)) = (self.catch_stack.last_mut(), saved_catch_top.as_ref()) {
+            *slot = saved.clone();
+        }
+        let mut body_state = header_state;
+        let cond_exit = if let Some(cond_expr) = cond {
+            self.check_expr(cond_expr, &mut body_state);
+            Some(body_state.clone())
+        } else {
+            None
+        };
+        self.controls
+            .push(CoalesceControlFrame::loop_(label.map(ToOwned::to_owned)));
+        self.check_scoped_block(body, &mut body_state);
+        let frame = self
+            .controls
+            .pop()
+            .expect("balanced coalesce control stack");
+        let mut exit_state = cond_exit.unwrap_or(SlotState::Unreachable);
+        for bs in &frame.break_states {
+            exit_state = exit_state.join(bs);
+        }
+        *state = exit_state;
+    }
+
+    fn record_break(&mut self, label: Option<&str>, state: &SlotState) {
+        let target = match label {
+            None => self
+                .controls
+                .iter_mut()
+                .rev()
+                .find(|f| f.accepts_unlabeled_break()),
+            Some(lbl) => self
+                .controls
+                .iter_mut()
+                .rev()
+                .find(|f| f.label() == Some(lbl)),
+        };
+        if let Some(frame) = target {
+            frame.break_states.push(state.clone());
+        }
+    }
+
+    fn record_continue(&mut self, label: Option<&str>, state: &SlotState) {
+        let target = match label {
+            None => self
+                .controls
+                .iter_mut()
+                .rev()
+                .find_map(CoalesceControlFrame::continue_states_mut),
+            Some(lbl) => self
+                .controls
+                .iter_mut()
+                .rev()
+                .find(|f| f.label() == Some(lbl))
+                .and_then(CoalesceControlFrame::continue_states_mut),
+        };
+        if let Some(continue_states) = target {
+            continue_states.push(state.clone());
+        }
+    }
+
+    fn check_assign_target_subexprs(&mut self, target: &AssignTarget, state: &mut SlotState) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member { object, .. } => self.check_expr(object, state),
+            AssignTarget::Index(object, key) => {
+                self.check_expr(object, state);
+                self.check_expr(key, state);
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, state: &mut SlotState) {
+        match expr {
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Raw(_) => {}
+            Expr::Ident(name) => {
+                self.check_read(name, state);
+            }
+            Expr::Member(obj, _) => {
+                self.check_expr(obj, state);
+                self.join_catch(state);
+            }
+            Expr::Index(obj, idx) => {
+                self.check_expr(obj, state);
+                self.check_expr(idx, state);
+                self.join_catch(state);
+            }
+            Expr::Unary(_, inner) => {
+                self.check_expr(inner, state);
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                self.check_expr(lhs, state);
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let mut rhs_state = state.clone();
+                    self.check_expr(rhs, &mut rhs_state);
+                    *state = state.join(&rhs_state);
+                } else {
+                    self.check_expr(rhs, state);
+                }
+            }
+            Expr::Cond(test, cons, alt) => {
+                self.check_expr(test, state);
+                let mut cons_state = state.clone();
+                let mut alt_state = state.clone();
+                self.check_expr(cons, &mut cons_state);
+                self.check_expr(alt, &mut alt_state);
+                *state = cons_state.join(&alt_state);
+            }
+            Expr::Assign(lhs, rhs) => {
+                if let AssignTarget::Ident(name) = lhs {
+                    self.check_expr(rhs, state);
+                    self.apply_write(name, state);
+                } else {
+                    // JS strict left-to-right evaluation order: LHS target subexprs before RHS.
+                    self.check_assign_target_subexprs(lhs, state);
+                    self.check_expr(rhs, state);
+                    self.join_catch(state);
+                }
+            }
+            Expr::CompoundAssign(op, lhs, rhs) => {
+                if let AssignTarget::Ident(name) = lhs {
+                    self.check_read(name, state);
+                    if matches!(op, CompoundOp::And | CompoundOp::Or) {
+                        let mut rhs_state = state.clone();
+                        self.check_expr(rhs, &mut rhs_state);
+                        self.apply_write(name, &mut rhs_state);
+                        *state = state.join(&rhs_state);
+                    } else {
+                        self.check_expr(rhs, state);
+                        self.apply_write(name, state);
+                    }
+                } else {
+                    self.check_assign_target_subexprs(lhs, state);
+                    self.check_expr(rhs, state);
+                    self.join_catch(state);
+                }
+            }
+            Expr::Object(fields) => {
+                for (_, val) in fields {
+                    self.check_expr(val, state);
+                }
+            }
+            Expr::Array(items) => {
+                for item in items {
+                    self.check_expr(item.expr(), state);
+                }
+            }
+            Expr::Seq(items) => {
+                for item in items {
+                    self.check_expr(item, state);
+                }
+            }
+            Expr::Arrow(params, body) => match body {
+                ArrowBody::Expr(e) => self.check_nested_closure_captures(params, None, Some(e)),
+                ArrowBody::Block(stmts) => {
+                    self.check_nested_closure_captures(params, Some(stmts), None);
+                }
+            },
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.check_expr(callee, state);
+                for arg in args {
+                    self.check_expr(arg.expr(), state);
+                }
+                self.join_catch(state);
+            }
+        }
+    }
+}
+
+/// Independently verifies a local-coalescing `rename` map against `stmts` (the function body or
+/// post-prefix statement list) and `params` using a forward symbolic dataflow analysis modeled on
+/// Cranelift's `regalloc2` checker.
+///
+/// Tracks only physical slots that receive `>= 2` distinct original locals (each original `v`
+/// mapped to `rename.get(v).unwrap_or(v)`). Returns `Ok(())` in O(1) when zero slots receive
+/// multiple locals.
+pub(crate) fn verify_coalesce_renames(
+    stmts: &[Stmt],
+    params: &[String],
+    rename: &HashMap<String, String>,
+) -> Result<(), Vec<AstVerifyError>> {
+    if rename.is_empty() {
+        return Ok(());
+    }
+    let mut slot_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (orig, target) in rename {
+        let orig_s = orig.as_str();
+        let target_s = target.as_str();
+        slot_members.entry(target_s).or_default().insert(orig_s);
+        let canonical_slot = rename.get(target_s).map_or(target_s, String::as_str);
+        slot_members
+            .entry(canonical_slot)
+            .or_default()
+            .insert(target_s);
+    }
+    slot_members.retain(|_, members| members.len() >= 2);
+    if slot_members.is_empty() {
+        return Ok(());
+    }
+
+    let mut slot_names: Vec<&str> = Vec::with_capacity(slot_members.len());
+    let mut orig_names: Vec<&str> = Vec::new();
+    let mut orig_map: BTreeMap<&str, (OrigId, SlotId)> = BTreeMap::new();
+    for (slot_name, members) in slot_members {
+        let slot_id = SlotId(slot_names.len() as u32);
+        slot_names.push(slot_name);
+        for orig_name in members {
+            let orig_id = OrigId(orig_names.len() as u32);
+            orig_names.push(orig_name);
+            orig_map.insert(orig_name, (orig_id, slot_id));
+        }
+    }
+
+    let mut entry_slots = vec![SlotOwner::Uninit; slot_names.len()];
+    for p in params {
+        if let Some(&(orig_id, slot_id)) = orig_map.get(p.as_str()) {
+            let slot = &mut entry_slots[slot_id.0 as usize];
+            *slot = slot.join(SlotOwner::Holds(orig_id));
+        }
+    }
+    let mut state = SlotState::Reachable(entry_slots);
+    let mut verifier = CoalesceVerifier {
+        orig_map,
+        orig_names,
+        slot_names,
+        shadow_scopes: Vec::new(),
+        controls: Vec::new(),
+        catch_stack: Vec::new(),
+        errors: Vec::new(),
+        emit_errors: true,
+    };
+    verifier.check_stmts(stmts, &mut state);
+    if verifier.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(verifier.errors)
+    }
 }
 
 #[cfg(test)]
@@ -2834,5 +6026,688 @@ mod tests {
                 "expected CrossCallScratchGlobal for $r1 on `__rt.{clobber_helper}`, got: {errs:?}"
             );
         }
+    }
+
+    fn verify_hoisted(
+        stmt: &Stmt,
+        immutable_slices: Option<&HashSet<String>>,
+        readonly_callees: Option<&BTreeSet<JsName>>,
+    ) -> Result<(), Vec<AstVerifyError>> {
+        let cfg = VerifyConfig::default();
+        let hoisted = HoistedVerifyConfig {
+            immutable_slices,
+            readonly_callees,
+        };
+        verify_decl_with_hoisted(stmt, &cfg, &hoisted)
+    }
+
+    #[test]
+    fn coalesce_verifier_accepts_disjoint_and_rejects_straight_line_overlap() {
+        let rename = HashMap::from([("b".to_owned(), "a".to_owned())]);
+
+        // Disjoint sequential lifetimes: `a` dies before `b` is written.
+        let disjoint = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("a")])),
+            jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(2.0)),
+            jsast::ret(jsast::id("b")),
+        ];
+        verify_coalesce_renames(&disjoint, &[], &rename)
+            .expect("disjoint sequential lifetimes must verify");
+
+        // Conditional init before later disjoint lifetime: `Uninit ⊔ Holds(b) = Holds(b)`.
+        let cond_before = vec![
+            jsast::if_(
+                jsast::id("g"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("b"),
+                    jsast::num(2.0),
+                )],
+            ),
+            jsast::if_(
+                jsast::id("g"),
+                vec![jsast::expr_stmt(jsast::call(
+                    jsast::id("sink"),
+                    vec![jsast::id("b")],
+                ))],
+            ),
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            jsast::ret(jsast::id("a")),
+        ];
+        verify_coalesce_renames(&cond_before, &["g".to_owned()], &rename)
+            .expect("guarded init prior to disjoint reuse must verify");
+
+        // Overlapping straight-line lifetimes: `b` clobbers live `a`.
+        let overlap = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(2.0)),
+            jsast::ret(jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"))),
+        ];
+        let errs = verify_coalesce_renames(&overlap, &[], &rename)
+            .expect_err("overlapping straight-line rename must fail");
+        assert!(errs.contains(&AstVerifyError::CoalesceInterference {
+            orig: "a".to_owned(),
+            slot: "a".to_owned(),
+            clobbered_by: Some("b".to_owned()),
+        }));
+
+        // Param mapped to same slot as overwritten local is caught.
+        let param_clobber = vec![
+            jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(9.0)),
+            jsast::ret(jsast::id("a")),
+        ];
+        let param_errs = verify_coalesce_renames(&param_clobber, &["a".to_owned()], &rename)
+            .expect_err("clobbering live parameter slot must fail");
+        assert!(param_errs.contains(&AstVerifyError::CoalesceInterference {
+            orig: "a".to_owned(),
+            slot: "a".to_owned(),
+            clobbered_by: Some("b".to_owned()),
+        }));
+    }
+
+    #[test]
+    fn coalesce_verifier_catches_try_catch_switch_loop_shortcircuit_and_eval_order() {
+        let rename = HashMap::from([("b".to_owned(), "a".to_owned())]);
+
+        // 1. `try`/`catch` unwind edge: `b = 2` inside `try` clobbers `a` read in `catch`.
+        let try_bad = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            Stmt::TryCatch {
+                body: vec![
+                    jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(2.0)),
+                    jsast::expr_stmt(jsast::call(jsast::id("may_throw"), vec![])),
+                ],
+                binding: "e".to_owned(),
+                handler: vec![jsast::ret(jsast::id("a"))],
+            },
+            jsast::ret(jsast::num(0.0)),
+        ];
+        let try_errs = verify_coalesce_renames(&try_bad, &[], &rename)
+            .expect_err("try/catch unwind clobber must fail");
+        assert!(try_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CoalesceInterference { orig, slot, .. } if orig == "a" && slot == "a"
+        )));
+
+        // 2. `switch` fallthrough: `case 0` writes `b` and falls through into `case 1` reading `a`.
+        let switch_bad = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            Stmt::Switch(
+                jsast::id("tag"),
+                vec![
+                    SwitchCase::single(
+                        jsast::num(0.0),
+                        vec![jsast::assign_stmt(
+                            AssignTarget::ident("b"),
+                            jsast::num(2.0),
+                        )],
+                    ),
+                    SwitchCase::single(jsast::num(1.0), vec![jsast::ret(jsast::id("a"))]),
+                ],
+            ),
+            jsast::ret(jsast::num(0.0)),
+        ];
+        let sw_errs = verify_coalesce_renames(&switch_bad, &["tag".to_owned()], &rename)
+            .expect_err("switch fallthrough clobber must fail");
+        assert!(sw_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CoalesceInterference { orig, slot, .. } if orig == "a" && slot == "a"
+        )));
+
+        // 3. `while` / `LoopForever` / labeled `continue` backedge clobber.
+        let loop_bad = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            jsast::labeled(
+                "L",
+                jsast::while_(
+                    jsast::id("cond"),
+                    vec![
+                        jsast::if_(
+                            jsast::id("flag"),
+                            vec![
+                                jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(2.0)),
+                                jsast::continue_("L"),
+                            ],
+                        ),
+                        jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("a")])),
+                    ],
+                ),
+            ),
+        ];
+        let lp_errs =
+            verify_coalesce_renames(&loop_bad, &["cond".to_owned(), "flag".to_owned()], &rename)
+                .expect_err("labeled continue backedge clobber must fail");
+        assert!(lp_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CoalesceInterference { orig, slot, .. } if orig == "a" && slot == "a"
+        )));
+
+        let forever_bad = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            Stmt::LoopForever(vec![
+                jsast::if_(jsast::id("done"), vec![jsast::ret(jsast::id("a"))]),
+                jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(2.0)),
+            ]),
+        ];
+        let forever_errs = verify_coalesce_renames(&forever_bad, &["done".to_owned()], &rename)
+            .expect_err("LoopForever backedge clobber must fail");
+        assert!(forever_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CoalesceInterference { orig, slot, .. } if orig == "a" && slot == "a"
+        )));
+
+        // 4. Short-circuit `&&` / `||`: conditional RHS clobbers live `a`.
+        let sc_bad = vec![
+            jsast::assign_stmt(AssignTarget::ident("a"), jsast::num(1.0)),
+            jsast::expr_stmt(jsast::binary(
+                BinOp::And,
+                jsast::id("flag"),
+                jsast::assign(AssignTarget::ident("b"), jsast::num(2.0)),
+            )),
+            jsast::ret(jsast::id("a")),
+        ];
+        let sc_errs = verify_coalesce_renames(&sc_bad, &["flag".to_owned()], &rename)
+            .expect_err("short-circuit && clobber must fail");
+        assert!(sc_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CoalesceInterference { orig, slot, .. } if orig == "a" && slot == "a"
+        )));
+
+        // 5. `arr[i] = rhs` LHS-before-RHS evaluation order.
+        let idx_rename = HashMap::from([("b".to_owned(), "i".to_owned())]);
+        // Valid: LHS evaluates `i` first, then RHS writes `b` (dead `i`).
+        let lhs_first_ok = vec![
+            jsast::assign_stmt(AssignTarget::ident("i"), jsast::num(0.0)),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("arr"), jsast::id("i")),
+                jsast::assign(AssignTarget::ident("b"), jsast::num(42.0)),
+            ),
+            jsast::ret(jsast::id("b")),
+        ];
+        verify_coalesce_renames(&lhs_first_ok, &["arr".to_owned()], &idx_rename)
+            .expect("LHS reading `i` before RHS writes `b` is valid in JS");
+
+        // Invalid: LHS index writes `i = 0` BEFORE RHS reads `b`!
+        let lhs_clobbers_rhs_bad = vec![
+            jsast::assign_stmt(AssignTarget::ident("b"), jsast::num(42.0)),
+            jsast::assign_stmt(
+                AssignTarget::index(
+                    jsast::id("arr"),
+                    jsast::assign(AssignTarget::ident("i"), jsast::num(0.0)),
+                ),
+                jsast::id("b"),
+            ),
+        ];
+        let order_errs =
+            verify_coalesce_renames(&lhs_clobbers_rhs_bad, &["arr".to_owned()], &idx_rename)
+                .expect_err("LHS index write to `i` before RHS read of `b` must fail");
+        assert!(order_errs.contains(&AstVerifyError::CoalesceInterference {
+            orig: "b".to_owned(),
+            slot: "i".to_owned(),
+            clobbered_by: Some("i".to_owned()),
+        }));
+    }
+
+    #[test]
+    fn compiler_local_temp_covers_hoisted_prefixes_while_excluding_module_hc0() {
+        for temp in [
+            "$hp_0", "$hb_0", "$ho_0", "$hl_0", "$hw_0", "$ha_0", "$hc_0", "$hv_0", "$hi_0",
+            "$hm_0", "$fn_0", "$lp_0", "$iv_0", "$sb_0", "$so_0", "$gm_0", "$df_0", "$dp_0",
+            "$dr_0", "$dd_0", "$dv_0",
+        ] {
+            assert!(
+                is_compiler_local_temp(temp),
+                "expected `{temp}` to be recognized as compiler local temp"
+            );
+        }
+        assert!(
+            !is_compiler_local_temp("$hc0"),
+            "module-level `$hc0` (no underscore) must stay excluded"
+        );
+        assert!(
+            !is_compiler_local_temp("$hc_h0123456789abcdef"),
+            "partition-hashed `$hc_h*` must stay excluded"
+        );
+
+        // Module-level `$hc_0` in `known_globals` passes `verify_decl`.
+        let cfg_with_global = VerifyConfig {
+            known_globals: BTreeSet::from(["$hc_0"]),
+            ..VerifyConfig::default()
+        };
+        let mod_const_decl = jsast::function(
+            "reads_hc_global",
+            vec![],
+            vec![jsast::ret(jsast::id("$hc_0"))],
+        );
+        verify_decl(&mod_const_decl, &cfg_with_global)
+            .expect("$hc_0 listed in known_globals must verify");
+    }
+
+    #[test]
+    fn hoisted_init_accepts_valid_guarded_hoists_and_rejects_unguarded_or_mismatched_reads() {
+        // 1. Valid guarded hoist `if (i < n) { $hb_0 = a.buf; } while (i < n) { ... $hb_0[i] ... }`.
+        let guarded_ok = jsast::function(
+            "guarded_while_ok",
+            vec!["a".to_owned(), "n".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("i".to_owned(), Some(jsast::num(0.0))),
+                    ("acc".to_owned(), Some(jsast::num(0.0))),
+                    ("$hb_0".to_owned(), None),
+                ]),
+                // Folded iter-0 guard `0 < n` matches `while (i < n)` via `i = 0`!
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, jsast::num(0.0), jsast::id("n")),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_0"),
+                        jsast::member(jsast::id("a"), "buf"),
+                    )],
+                ),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                    vec![
+                        Stmt::ExprStmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("acc"),
+                            jsast::index(jsast::id("$hb_0"), jsast::id("i")),
+                        )),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                jsast::ret(jsast::id("acc")),
+            ],
+        );
+        verify_hoisted(&guarded_ok, None, None)
+            .expect("folded iter-0 guarded hoist into matching while loop must verify");
+
+        // 2. Valid `for (;;)` with `if (i >= n) break;` exit guard + negated pre-loop guard.
+        let forever_guarded_ok = jsast::function(
+            "guarded_forever_ok",
+            vec!["a".to_owned(), "i".to_owned(), "n".to_owned()],
+            vec![
+                jsast::let_uninit("$hb_0"),
+                jsast::if_(
+                    jsast::not(jsast::binary(BinOp::Ge, jsast::id("i"), jsast::id("n"))),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_0"),
+                        jsast::member(jsast::id("a"), "buf"),
+                    )],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::if_(
+                        jsast::binary(BinOp::Ge, jsast::id("i"), jsast::id("n")),
+                        vec![Stmt::Break(None)],
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("i"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::index(jsast::id("$hb_0"), jsast::id("i")),
+                            jsast::num(1.0),
+                        ),
+                    ),
+                ]),
+                jsast::ret(jsast::id("i")),
+            ],
+        );
+        verify_hoisted(&forever_guarded_ok, None, None)
+            .expect("negated exit-guard hoist into LoopForever must verify");
+
+        // 3. Valid SoA short-circuit guard initializing `$hb_0` and `$hc_0` inside `if` condition.
+        let soa_ok = jsast::function(
+            "soa_short_circuit_ok",
+            vec!["d".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("$hb_0".to_owned(), None),
+                    ("$hc_0".to_owned(), None),
+                    ("$hv_0".to_owned(), None),
+                ]),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::assign(
+                                AssignTarget::ident("$hb_0"),
+                                jsast::member(jsast::id("d"), "$b"),
+                            ),
+                            jsast::null(),
+                        ),
+                        jsast::binary(
+                            BinOp::Or,
+                            jsast::method_call(
+                                jsast::id("ArrayBuffer"),
+                                "isView",
+                                vec![jsast::assign(
+                                    AssignTarget::ident("$hc_0"),
+                                    jsast::member(jsast::id("$hb_0"), "f0"),
+                                )],
+                            ),
+                            jsast::method_call(
+                                jsast::id("Array"),
+                                "isArray",
+                                vec![jsast::id("$hc_0")],
+                            ),
+                        ),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$hv_0"),
+                            jsast::index(jsast::id("$hc_0"), jsast::num(0.0)),
+                        ),
+                        jsast::ret(jsast::id("$hv_0")),
+                    ],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        verify_hoisted(&soa_ok, None, None).expect("SoA short-circuit condition init must verify");
+
+        // 4. Unguarded read after conditional init MUST fail with `HoistedUseBeforeInit`.
+        let unguarded_bad = jsast::function(
+            "unguarded_read_bad",
+            vec!["a".to_owned(), "flag".to_owned()],
+            vec![
+                jsast::let_uninit("$hp_0"),
+                jsast::if_(
+                    jsast::id("flag"),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hp_0"),
+                        jsast::member(jsast::id("a"), "f"),
+                    )],
+                ),
+                jsast::ret(jsast::id("$hp_0")),
+            ],
+        );
+        let errs = verify_hoisted(&unguarded_bad, None, None)
+            .expect_err("reading conditionally initialized $hp_0 without guard must fail");
+        assert!(errs.contains(&AstVerifyError::HoistedUseBeforeInit {
+            name: "$hp_0".to_owned(),
+        }));
+
+        // 5. Mismatched guard (`g1` vs `g2`) MUST fail with `HoistedUseBeforeInit`.
+        let mismatched_bad = jsast::function(
+            "mismatched_guard_bad",
+            vec!["a".to_owned(), "g1".to_owned(), "g2".to_owned()],
+            vec![
+                jsast::let_uninit("$hb_0"),
+                jsast::if_(
+                    jsast::id("g1"),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_0"),
+                        jsast::member(jsast::id("a"), "buf"),
+                    )],
+                ),
+                jsast::while_(
+                    jsast::id("g2"),
+                    vec![jsast::ret(jsast::index(
+                        jsast::id("$hb_0"),
+                        jsast::num(0.0),
+                    ))],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let mis_errs = verify_hoisted(&mismatched_bad, None, None)
+            .expect_err("mismatched while guard must fail");
+        assert!(mis_errs.contains(&AstVerifyError::HoistedUseBeforeInit {
+            name: "$hb_0".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn hoisted_prop_freshness_catches_direct_write_mutating_call_and_try_throw() {
+        // 1. Direct property overwrite stales `$hp_0`.
+        let direct_write = jsast::function(
+            "stale_direct_write",
+            vec!["a".to_owned()],
+            vec![
+                jsast::let_("$hp_0", jsast::member(jsast::id("a"), "f")),
+                jsast::assign_stmt(AssignTarget::member(jsast::id("a"), "f"), jsast::num(99.0)),
+                jsast::ret(jsast::id("$hp_0")),
+            ],
+        );
+        let dw_errs =
+            verify_hoisted(&direct_write, None, None).expect_err("direct write must stale $hp_0");
+        assert!(dw_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hp_0")
+        ));
+
+        // 2. Non-readonly mutating call stales `$hp_0` on escaped param, while `readonly_callees`
+        //    and `immutable_slices` preserve freshness.
+        let mut_call = jsast::function(
+            "stale_mut_call",
+            vec!["a".to_owned()],
+            vec![
+                jsast::let_("$hp_0", jsast::member(jsast::id("a"), "f")),
+                jsast::expr_stmt(jsast::call(jsast::id("mutate_heap"), vec![])),
+                jsast::ret(jsast::id("$hp_0")),
+            ],
+        );
+        let mc_errs =
+            verify_hoisted(&mut_call, None, None).expect_err("mutating call must stale $hp_0");
+        assert!(mc_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hp_0")
+        ));
+
+        let ro_set = BTreeSet::from([JsName::new("mutate_heap".to_owned())]);
+        verify_hoisted(&mut_call, None, Some(&ro_set))
+            .expect("proven readonly callee must preserve $hp_0");
+
+        let imm_slices = HashSet::from(["s".to_owned()]);
+        let slice_across_call = jsast::function(
+            "imm_slice_across_call",
+            vec!["s".to_owned()],
+            vec![
+                jsast::let_("$hb_0", jsast::member(jsast::id("s"), "$b")),
+                jsast::expr_stmt(jsast::call(jsast::id("mutate_heap"), vec![])),
+                jsast::ret(jsast::index(jsast::id("$hb_0"), jsast::num(0.0))),
+            ],
+        );
+        verify_hoisted(&slice_across_call, Some(&imm_slices), None)
+            .expect("immutable slice descriptor $hb_0 must survive mutating call");
+
+        // 3. `try`/`catch` throw after write or catchable panic stales `$hp_0` in `catch`.
+        let try_throw_bad = jsast::function(
+            "stale_try_throw",
+            vec!["a".to_owned()],
+            vec![
+                jsast::let_("$hp_0", jsast::member(jsast::id("a"), "f")),
+                Stmt::TryCatch {
+                    body: vec![
+                        jsast::assign_stmt(
+                            AssignTarget::member(jsast::id("a"), "f"),
+                            jsast::num(7.0),
+                        ),
+                        Stmt::Throw(jsast::num(1.0)),
+                    ],
+                    binding: "e".to_owned(),
+                    handler: vec![jsast::ret(jsast::id("$hp_0"))],
+                },
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let tt_errs = verify_hoisted(&try_throw_bad, None, None)
+            .expect_err("throw after property write inside try must stale $hp_0 in catch");
+        assert!(tt_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hp_0")
+        ));
+
+        // 4. Non-escaping fresh local object survives unrelated mutating call.
+        let fresh_ok = jsast::function(
+            "fresh_local_ok",
+            vec![],
+            vec![
+                jsast::let_("v", jsast::object(vec![("f".to_owned(), jsast::num(10.0))])),
+                jsast::let_("$hp_0", jsast::member(jsast::id("v"), "f")),
+                jsast::expr_stmt(jsast::call(jsast::id("unrelated_call"), vec![])),
+                jsast::ret(jsast::id("$hp_0")),
+            ],
+        );
+        verify_hoisted(&fresh_ok, None, None)
+            .expect("non-escaping fresh local object must survive unrelated call");
+    }
+
+    #[test]
+    fn promoted_counter_writeback_passes_when_flushed_and_catches_missing_flushes() {
+        // 1. Valid `$lp_0` promotion with writebacks on early return, call, and loop exit.
+        let valid_counter = jsast::function(
+            "counter_ok",
+            vec!["a".to_owned(), "n".to_owned()],
+            vec![
+                jsast::let_("$lp_0", jsast::member(jsast::id("a"), "pos")),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("$lp_0"), jsast::id("n")),
+                    vec![
+                        Stmt::ExprStmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("$lp_0"),
+                            jsast::num(1.0),
+                        )),
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("$lp_0"), jsast::num(5.0)),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::member(jsast::id("a"), "pos"),
+                                    jsast::id("$lp_0"),
+                                ),
+                                jsast::ret(jsast::num(1.0)),
+                            ],
+                        ),
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("$lp_0"), jsast::num(3.0)),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::member(jsast::id("a"), "pos"),
+                                    jsast::id("$lp_0"),
+                                ),
+                                jsast::expr_stmt(jsast::call(jsast::id("helper"), vec![])),
+                                jsast::assign_stmt(
+                                    AssignTarget::ident("$lp_0"),
+                                    jsast::member(jsast::id("a"), "pos"),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("a"), "pos"),
+                    jsast::id("$lp_0"),
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        verify_hoisted(&valid_counter, None, None)
+            .expect("properly flushed $lp_0 counter must verify");
+
+        // 2. Missing writeback on early `return`.
+        let missing_ret = jsast::function(
+            "counter_missing_ret",
+            vec!["a".to_owned(), "n".to_owned()],
+            vec![
+                jsast::let_("$lp_0", jsast::member(jsast::id("a"), "pos")),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("$lp_0"), jsast::id("n")),
+                    vec![
+                        Stmt::ExprStmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("$lp_0"),
+                            jsast::num(1.0),
+                        )),
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("$lp_0"), jsast::num(5.0)),
+                            vec![jsast::ret(jsast::num(1.0))],
+                        ),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("a"), "pos"),
+                    jsast::id("$lp_0"),
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let ret_errs = verify_hoisted(&missing_ret, None, None)
+            .expect_err("missing $lp_0 writeback on early return must fail");
+        assert!(ret_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::MissingCounterWriteback { name, .. } if name == "$lp_0"
+        )));
+
+        // 3. Missing writeback on outer labeled `break`.
+        let missing_outer_break = jsast::function(
+            "counter_missing_outer_break",
+            vec!["a".to_owned(), "n".to_owned(), "abort".to_owned()],
+            vec![
+                jsast::let_uninit("$lp_0"),
+                jsast::loop_forever(
+                    "OUTER",
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$lp_0"),
+                            jsast::member(jsast::id("a"), "pos"),
+                        ),
+                        jsast::while_(
+                            jsast::binary(BinOp::Lt, jsast::id("$lp_0"), jsast::id("n")),
+                            vec![
+                                Stmt::ExprStmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    AssignTarget::ident("$lp_0"),
+                                    jsast::num(1.0),
+                                )),
+                                jsast::if_(jsast::id("abort"), vec![jsast::break_("OUTER")]),
+                            ],
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::member(jsast::id("a"), "pos"),
+                            jsast::id("$lp_0"),
+                        ),
+                        jsast::break_("OUTER"),
+                    ],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let brk_errs = verify_hoisted(&missing_outer_break, None, None)
+            .expect_err("missing $lp_0 writeback on outer break must fail");
+        assert!(brk_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::MissingCounterWriteback { name, .. } if name == "$lp_0"
+        )));
+
+        // 4. Missing writeback before mutating call.
+        let missing_call = jsast::function(
+            "counter_missing_call",
+            vec!["a".to_owned(), "n".to_owned()],
+            vec![
+                jsast::let_("$lp_0", jsast::member(jsast::id("a"), "pos")),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("$lp_0"), jsast::id("n")),
+                    vec![
+                        Stmt::ExprStmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            AssignTarget::ident("$lp_0"),
+                            jsast::num(1.0),
+                        )),
+                        jsast::expr_stmt(jsast::call(jsast::id("observe_state"), vec![])),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("a"), "pos"),
+                    jsast::id("$lp_0"),
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let call_errs = verify_hoisted(&missing_call, None, None)
+            .expect_err("missing $lp_0 writeback before mutating call must fail");
+        assert!(call_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::MissingCounterWriteback { name, .. } if name == "$lp_0"
+        )));
     }
 }
