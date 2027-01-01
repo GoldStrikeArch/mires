@@ -17,7 +17,8 @@ use crate::jir::types::{AdtKind, EnumTagLayout, FieldIdx, TypeKind, VariantIdx};
 use super::super::cfg::{mask, sign_extend};
 use super::super::range;
 use super::anchored::{
-    width_max, GuardPolarity, MemoryCheckMode, OpLoc, VecLenCheck, WitnessCheckCx,
+    width_max, BoundsMemoKey, BoundsMemoVal, GuardPolarity, MemoEnter, MemoryCheckMode, OpLoc,
+    VecLenCheck, WitnessCheckCx,
 };
 use super::value_equiv::{
     def_op_loc, is_length_like_expr, len_snapshot_site, peel_witness_slice_source,
@@ -101,16 +102,43 @@ fn witness_bounds_at_depth(
     depth: u8,
 ) -> Option<(u128, u128)> {
     let cx = eval.cx;
+    let p = cx.peel(v);
+    if let Some(c) = cx.const_unsigned(p) {
+        return Some((c, c));
+    }
+    let key = BoundsMemoKey::Unsigned {
+        block,
+        val: v,
+        skip_loop_param: eval.skip_loop_param,
+        skip_all_loop_params: eval.skip_all_loop_params,
+    };
+    let enter = cx.bounds_memo.borrow_mut().enter(key, depth);
+    let frame_idx = match enter {
+        MemoEnter::Hit(BoundsMemoVal::Unsigned(res)) => return res,
+        MemoEnter::Hit(_) | MemoEnter::Cycle => return None,
+        MemoEnter::Compute { frame_idx } => frame_idx,
+    };
+    let res = compute_unsigned_bounds_at_depth(eval, block, v, p, depth);
+    cx.bounds_memo
+        .borrow_mut()
+        .exit(key, frame_idx, depth, BoundsMemoVal::Unsigned(res));
+    res
+}
+
+fn compute_unsigned_bounds_at_depth(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    v: ValueId,
+    p: ValueId,
+    depth: u8,
+) -> Option<(u128, u128)> {
+    let cx = eval.cx;
     let param_b = if depth < MAX_EVAL_DEPTH {
         cx.unsigned_bits(v)
             .and_then(|bits| bounds_from_param(eval, block, v, bits, depth))
     } else {
         None
     };
-    let p = cx.peel(v);
-    if let Some(c) = cx.const_unsigned(p) {
-        return Some((c, c));
-    }
     let bits = cx.unsigned_bits(p)?;
     let max = width_max(bits);
     let mut def = bounds_from_def(eval, block, p, bits, depth);
@@ -120,11 +148,13 @@ fn witness_bounds_at_depth(
     if is_unsigned_nonzero_ty(cx, cx.func.values[p].ty) {
         def.0 = def.0.max(1).min(def.1);
     }
-    let (dom_lo, dom_hi, ne_vals) = bounds_from_dominators_and_ne(eval, block, p, bits, depth);
-    let mut lo = def.0.max(dom_lo).min(max);
-    let mut hi = def.1.min(dom_hi).min(max);
+    let mut dom = bounds_from_dominators_and_ne(eval, block, p, bits, depth);
+    let mut lo = def.0.max(dom.lo).min(max);
+    let mut hi = def.1.min(dom.hi).min(max);
     if lo <= hi {
-        apply_ne_exclusions(&mut lo, &mut hi, &ne_vals);
+        apply_ne_and_sub_reverse(&mut lo, &mut hi, max, &mut dom);
+    }
+    if lo <= hi {
         Some((lo, hi))
     } else {
         Some(def)
@@ -579,6 +609,37 @@ fn witness_signed_bounds_at(
         return None;
     }
     let p = cx.peel(v);
+    if let Some(OpKind::Const(ConstTree::Scalar { bits: raw, width })) = cx.def_kind(p) {
+        let c = sign_extend(mask(*raw, width.bytes()), from_bits);
+        return Some((c, c));
+    }
+    let key = BoundsMemoKey::Signed {
+        block,
+        val: p,
+        from_bits,
+        skip_param,
+    };
+    let enter = cx.bounds_memo.borrow_mut().enter(key, depth);
+    let frame_idx = match enter {
+        MemoEnter::Hit(BoundsMemoVal::Signed(res)) => return res,
+        MemoEnter::Hit(_) | MemoEnter::Cycle => return None,
+        MemoEnter::Compute { frame_idx } => frame_idx,
+    };
+    let res = compute_signed_bounds_at(cx, block, p, from_bits, depth, skip_param);
+    cx.bounds_memo
+        .borrow_mut()
+        .exit(key, frame_idx, depth, BoundsMemoVal::Signed(res));
+    res
+}
+
+fn compute_signed_bounds_at(
+    cx: &WitnessCheckCx<'_>,
+    block: RBlockId,
+    p: ValueId,
+    from_bits: u32,
+    depth: u8,
+    skip_param: Option<ValueId>,
+) -> Option<(i128, i128)> {
     let const_signed = |val: ValueId, bits: u32| -> Option<i128> {
         let pv = cx.peel(val);
         let OpKind::Const(ConstTree::Scalar { bits: raw, width }) = cx.def_kind(pv)? else {
@@ -586,9 +647,6 @@ fn witness_signed_bounds_at(
         };
         Some(sign_extend(mask(*raw, width.bytes()), bits))
     };
-    if let Some(c) = const_signed(p, from_bits) {
-        return Some((c, c));
-    }
     let (min_signed, max_signed) = if from_bits >= 128 {
         (i128::MIN, i128::MAX)
     } else {
@@ -1162,6 +1220,17 @@ fn witness_signed_nonneg_bounds_at(
 
 fn witness_vec_has_dominating_push(eval: EvalCx<'_>, len_val: ValueId) -> bool {
     let cx = eval.cx;
+    let key = cx.peel(len_val);
+    if let Some(&cached) = cx.vec_dom_push_cache.borrow().get(&key) {
+        return cached;
+    }
+    let res = compute_vec_has_dominating_push(eval, len_val);
+    cx.vec_dom_push_cache.borrow_mut().insert(key, res);
+    res
+}
+
+fn compute_vec_has_dominating_push(eval: EvalCx<'_>, len_val: ValueId) -> bool {
+    let cx = eval.cx;
     let Some(read_loc) = len_snapshot_site(cx, len_val) else {
         return false;
     };
@@ -1532,6 +1601,34 @@ fn slice_param_len_bounds(
 }
 
 fn witness_slice_len_bounds_at(
+    eval: EvalCx<'_>,
+    block: RBlockId,
+    slice: ValueId,
+    bits: u32,
+    depth: u8,
+) -> (u128, u128) {
+    let cx = eval.cx;
+    let key = BoundsMemoKey::SliceLen {
+        block,
+        slice: cx.peel(slice),
+        bits,
+        skip_loop_param: eval.skip_loop_param,
+        skip_all_loop_params: eval.skip_all_loop_params,
+    };
+    let enter = cx.bounds_memo.borrow_mut().enter(key, depth);
+    let frame_idx = match enter {
+        MemoEnter::Hit(BoundsMemoVal::SliceLen(res)) => return res,
+        MemoEnter::Hit(_) | MemoEnter::Cycle => return (0, width_max(bits)),
+        MemoEnter::Compute { frame_idx } => frame_idx,
+    };
+    let res = compute_slice_len_bounds_at(eval, block, slice, bits, depth);
+    cx.bounds_memo
+        .borrow_mut()
+        .exit(key, frame_idx, depth, BoundsMemoVal::SliceLen(res));
+    res
+}
+
+fn compute_slice_len_bounds_at(
     eval: EvalCx<'_>,
     block: RBlockId,
     slice: ValueId,
@@ -2844,6 +2941,52 @@ fn observe_min_max_cmp(
     }
 }
 
+struct DomBoundsFacts {
+    lo: u128,
+    hi: u128,
+    ne_vals: Vec<u128>,
+    sub_lo_facts: Vec<(u128, u128)>,
+    sub_ne_facts: Vec<(u128, u128)>,
+}
+
+/// Applies `!=` exclusions and deferred non-underflowing `(p - k)` lower-bound/disequality
+/// reverse-transfer facts to `[lo, hi]` in a monotone fixpoint: once `lo >= k` is independently
+/// established, `p - k` cannot underflow so `(p - k) >= l` implies `p >= l + k` and `(p - k) != c`
+/// implies `p != c + k`.
+fn apply_ne_and_sub_reverse(lo: &mut u128, hi: &mut u128, max: u128, dom: &mut DomBoundsFacts) {
+    apply_ne_exclusions(lo, hi, &dom.ne_vals);
+    if dom.sub_lo_facts.is_empty() && dom.sub_ne_facts.is_empty() {
+        return;
+    }
+    let max_iters = dom.sub_lo_facts.len() + dom.sub_ne_facts.len() + 1;
+    let mut applied_ne = vec![false; dom.sub_ne_facts.len()];
+    for _ in 0..max_iters {
+        let prev_lo = *lo;
+        for &(k, sub_lo) in &dom.sub_lo_facts {
+            if *lo >= k {
+                if let Some(b) = sub_lo.checked_add(k).filter(|&b| b <= max) {
+                    *lo = (*lo).max(b);
+                }
+            }
+        }
+        for (i, &(k, sub_ne)) in dom.sub_ne_facts.iter().enumerate() {
+            if !applied_ne[i] && *lo >= k {
+                applied_ne[i] = true;
+                if let Some(excl) = sub_ne.checked_add(k).filter(|&e| e <= max) {
+                    dom.ne_vals.push(excl);
+                }
+            }
+        }
+        if *lo > *hi {
+            break;
+        }
+        apply_ne_exclusions(lo, hi, &dom.ne_vals);
+        if *lo == prev_lo {
+            break;
+        }
+    }
+}
+
 fn bounds_from_dominators(
     eval: EvalCx<'_>,
     block: RBlockId,
@@ -2851,8 +2994,13 @@ fn bounds_from_dominators(
     bits: u32,
     depth: u8,
 ) -> (u128, u128) {
-    let (mut lo, mut hi, ne_vals) = bounds_from_dominators_and_ne(eval, block, p, bits, depth);
-    apply_ne_exclusions(&mut lo, &mut hi, &ne_vals);
+    let max = width_max(bits);
+    let mut dom = bounds_from_dominators_and_ne(eval, block, p, bits, depth);
+    let mut lo = dom.lo;
+    let mut hi = dom.hi;
+    if lo <= hi {
+        apply_ne_and_sub_reverse(&mut lo, &mut hi, max, &mut dom);
+    }
     (lo, hi)
 }
 
@@ -2873,6 +3021,8 @@ fn observe_indirect_cmp(
     other_bounds: &impl Fn(ValueId) -> Option<(u128, u128)>,
     lo: &mut u128,
     hi: &mut u128,
+    sub_lo_facts: &mut Vec<(u128, u128)>,
+    sub_ne_facts: &mut Vec<(u128, u128)>,
 ) {
     let IndirectCmp {
         p,
@@ -2917,22 +3067,23 @@ fn observe_indirect_cmp(
         );
         return;
     }
-    // Reverse-transfer of unsigned wrapping subtraction `(p - k) </<= other` at width `bits`:
-    // if `(p - k) mod 2^bits <= u` with `k > 0` and `u + k <= 2^bits - 1`, then `p < k` would
-    // wrap to `>= 2^bits - k > u`, so `p in [k, u + k]`.
+    // Reverse-transfer of unsigned wrapping subtraction `(p - k)` at width `bits`:
+    // 1. Upper bound: if `(p - k) mod 2^bits <= u` with `k > 0` and `u + k <= 2^bits - 1`, then
+    //    `p < k` would wrap to `>= 2^bits - k > u`, so unconditionally `p in [k, u + k]`.
+    // 2. Lower bound / disequality: `(p - k) >= l` (or `!= c`) is recorded in `sub_lo_facts` /
+    //    `sub_ne_facts` and applied ONLY after `p >= k` (no underflow) is independently proven.
     if cx.table.int_info(cmp_ty) == Some((false, bits)) {
         let max = width_max(bits);
-        let p_peeled = super::value_equiv::peel_transparent_int(cx, p);
+        let p_peeled = super::value_equiv::peel_zero_offset_int(cx, p);
+        let match_sub_k = |cand: ValueId| -> Option<u128> {
+            let (sub_base, k, sub_bits) = super::value_equiv::extract_const_sub_peeled(cx, cand)?;
+            (k > 0 && sub_bits == bits && same_ssa_value(cx, sub_base, p_peeled, 0)).then_some(k)
+        };
         let check_sub_upper =
             |cand: ValueId, other: ValueId, strict: bool, lo: &mut u128, hi: &mut u128| {
-                let Some((sub_base, k, sub_bits)) =
-                    super::value_equiv::extract_const_sub_peeled(cx, cand)
-                else {
+                let Some(k) = match_sub_k(cand) else {
                     return;
                 };
-                if k == 0 || sub_bits != bits || !same_ssa_value(cx, sub_base, p_peeled, 0) {
-                    return;
-                }
                 let Some((_, oh)) = other_bounds(other) else {
                     return;
                 };
@@ -2942,14 +3093,53 @@ fn observe_indirect_cmp(
                     *hi = (*hi).min(sub_hi);
                 }
             };
+        let check_sub_lower =
+            |cand: ValueId, other: ValueId, strict: bool, sub_lo_facts: &mut Vec<(u128, u128)>| {
+                let Some(k) = match_sub_k(cand) else {
+                    return;
+                };
+                let Some((ol, _)) = other_bounds(other) else {
+                    return;
+                };
+                let sub_lo = if strict { ol.checked_add(1) } else { Some(ol) };
+                if let Some(sl) = sub_lo {
+                    sub_lo_facts.push((k, sl));
+                }
+            };
+        let check_sub_ne = |cand: ValueId, other: ValueId, sub_ne_facts: &mut Vec<(u128, u128)>| {
+            let Some(k) = match_sub_k(cand) else {
+                return;
+            };
+            if let Some(c) = cx.const_unsigned(other) {
+                sub_ne_facts.push((k, c));
+            }
+        };
         match (expected, bop) {
-            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) => check_sub_upper(l, r, true, lo, hi),
-            (true, BinaryOp::Gt) | (false, BinaryOp::Le) => check_sub_upper(r, l, true, lo, hi),
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt) => check_sub_upper(l, r, false, lo, hi),
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) => check_sub_upper(r, l, false, lo, hi),
+            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) => {
+                check_sub_upper(l, r, true, lo, hi);
+                check_sub_lower(r, l, true, sub_lo_facts);
+            }
+            (true, BinaryOp::Gt) | (false, BinaryOp::Le) => {
+                check_sub_upper(r, l, true, lo, hi);
+                check_sub_lower(l, r, true, sub_lo_facts);
+            }
+            (true, BinaryOp::Le) | (false, BinaryOp::Gt) => {
+                check_sub_upper(l, r, false, lo, hi);
+                check_sub_lower(r, l, false, sub_lo_facts);
+            }
+            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) => {
+                check_sub_upper(r, l, false, lo, hi);
+                check_sub_lower(l, r, false, sub_lo_facts);
+            }
             (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
                 check_sub_upper(l, r, false, lo, hi);
                 check_sub_upper(r, l, false, lo, hi);
+                check_sub_lower(l, r, false, sub_lo_facts);
+                check_sub_lower(r, l, false, sub_lo_facts);
+            }
+            (true, BinaryOp::Ne) | (false, BinaryOp::Eq) => {
+                check_sub_ne(l, r, sub_ne_facts);
+                check_sub_ne(r, l, sub_ne_facts);
             }
             _ => {}
         }
@@ -2998,19 +3188,120 @@ fn observe_indirect_cmp(
     }
 }
 
+struct NonCmpSwitch<'a> {
+    block: RBlockId,
+    p: ValueId,
+    p_zero_peeled: ValueId,
+    p_is_len: bool,
+    bits: u32,
+    scrut: ValueId,
+    cases: &'a [crate::jir::repr::SwitchCase],
+    default_block: RBlockId,
+}
+
+fn observe_non_cmp_switch_arm(eval: EvalCx<'_>, sw: NonCmpSwitch<'_>, dom: &mut DomBoundsFacts) {
+    let NonCmpSwitch {
+        block: b,
+        p,
+        p_zero_peeled,
+        p_is_len,
+        bits,
+        scrut,
+        cases,
+        default_block,
+    } = sw;
+    let cx = eval.cx;
+    let max = width_max(bits);
+    let case_bounds = || {
+        let mut min_c = u128::MAX;
+        let mut max_c = 0u128;
+        let mut any = false;
+        for c in cases {
+            if c.target.block == b {
+                min_c = min_c.min(c.value);
+                max_c = max_c.max(c.value);
+                any = true;
+            }
+        }
+        any.then_some((min_c, max_c))
+    };
+
+    if same_ssa_value(cx, scrut, p, 0)
+        || (cx.unsigned_bits(scrut) == Some(bits)
+            && same_ssa_value(
+                cx,
+                super::value_equiv::peel_zero_offset_int(cx, scrut),
+                p_zero_peeled,
+                0,
+            ))
+    {
+        if default_block != b {
+            if let Some((min_c, max_c)) = case_bounds() {
+                dom.lo = dom.lo.max(min_c);
+                dom.hi = dom.hi.min(max_c);
+            }
+        } else if cases.iter().all(|c| c.target.block != b) {
+            for c in cases {
+                dom.ne_vals.push(c.value);
+            }
+        }
+    } else if let Some((_, k, _)) = super::value_equiv::extract_const_sub_peeled(cx, scrut)
+        .filter(|&(sb_v, k, sb)| k > 0 && sb == bits && same_ssa_value(cx, sb_v, p_zero_peeled, 0))
+    {
+        if default_block != b {
+            if let Some((min_c, max_c)) = case_bounds() {
+                dom.sub_lo_facts.push((k, min_c));
+                if let Some(sub_hi) = max_c.checked_add(k).filter(|&h| h <= max) {
+                    dom.lo = dom.lo.max(k);
+                    dom.hi = dom.hi.min(sub_hi);
+                }
+            }
+        } else if cases.iter().all(|c| c.target.block != b) {
+            for c in cases {
+                dom.sub_ne_facts.push((k, c.value));
+            }
+        }
+    } else if let Some(kind) = witness_min_max_of(cx, scrut, p, bits).or_else(|| {
+        (p_is_len
+            && cx.const_unsigned(scrut).is_none()
+            && same_length_value(cx, eval.arena_facts, scrut, p))
+        .then_some(MinMaxKind::Min)
+    }) {
+        if default_block != b {
+            if let Some((min_c, max_c)) = case_bounds() {
+                match kind {
+                    MinMaxKind::Min => dom.lo = dom.lo.max(min_c),
+                    MinMaxKind::Max => dom.hi = dom.hi.min(max_c),
+                }
+            }
+        } else if kind == MinMaxKind::Min && cases.iter().all(|c| c.target.block != b) {
+            let mut q_lo = 0u128;
+            let mut q_hi = max;
+            let excl: Vec<u128> = cases.iter().map(|c| c.value).collect();
+            apply_ne_exclusions(&mut q_lo, &mut q_hi, &excl);
+            dom.lo = dom.lo.max(q_lo);
+        }
+    }
+}
+
 fn bounds_from_dominators_and_ne(
     eval: EvalCx<'_>,
     block: RBlockId,
     p: ValueId,
     bits: u32,
     depth: u8,
-) -> (u128, u128, Vec<u128>) {
+) -> DomBoundsFacts {
     let cx = eval.cx;
     let max = width_max(bits);
-    let mut lo = 0u128;
-    let mut hi = max;
-    let mut ne_vals: Vec<u128> = Vec::new();
+    let mut dom = DomBoundsFacts {
+        lo: 0,
+        hi: max,
+        ne_vals: Vec::new(),
+        sub_lo_facts: Vec::new(),
+        sub_ne_facts: Vec::new(),
+    };
     let p_is_len = is_length_like_expr(cx, p);
+    let p_zero_peeled = super::value_equiv::peel_zero_offset_int(cx, p);
 
     let other_bounds = |at_blk: RBlockId, other: ValueId| -> Option<(u128, u128)> {
         if let Some(c) = cx.const_unsigned(other) {
@@ -3022,114 +3313,128 @@ fn bounds_from_dominators_and_ne(
         None
     };
 
-    let observe_cmp = |at_blk: RBlockId,
-                       cond: ValueId,
-                       expected: bool,
-                       lo: &mut u128,
-                       hi: &mut u128,
-                       ne_vals: &mut Vec<u128>| {
-        let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(cond)) else {
-            return;
+    let observe_cmp =
+        |at_blk: RBlockId, cond: ValueId, expected: bool, dom: &mut DomBoundsFacts| {
+            let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(cond)) else {
+                return;
+            };
+            if !matches!(cx.table.int_info(*ty), Some((false, _))) {
+                return;
+            }
+            let same_width = cx.table.int_info(*ty) == Some((false, bits));
+            let l_is_p = same_ssa_value(cx, *l, p, 0)
+                || (same_width
+                    && same_ssa_value(
+                        cx,
+                        super::value_equiv::peel_zero_offset_int(cx, *l),
+                        p_zero_peeled,
+                        0,
+                    ));
+            let r_is_p = !l_is_p
+                && (same_ssa_value(cx, *r, p, 0)
+                    || (same_width
+                        && same_ssa_value(
+                            cx,
+                            super::value_equiv::peel_zero_offset_int(cx, *r),
+                            p_zero_peeled,
+                            0,
+                        )));
+            if !l_is_p && !r_is_p {
+                observe_indirect_cmp(
+                    eval,
+                    IndirectCmp {
+                        p,
+                        p_is_len,
+                        bits,
+                        bop: *bop,
+                        l: *l,
+                        r: *r,
+                        cmp_ty: *ty,
+                        expected,
+                    },
+                    &|v| other_bounds(at_blk, v),
+                    &mut dom.lo,
+                    &mut dom.hi,
+                    &mut dom.sub_lo_facts,
+                    &mut dom.sub_ne_facts,
+                );
+                return;
+            }
+            match (expected, bop, l_is_p) {
+                // Upper bounds on `p`:
+                (true, BinaryOp::Lt, true) | (false, BinaryOp::Ge, true) => {
+                    if let Some((_, oh)) = other_bounds(at_blk, *r) {
+                        if let Some(b) = oh.checked_sub(1) {
+                            dom.hi = dom.hi.min(b);
+                        }
+                    }
+                }
+                (true, BinaryOp::Gt, false) | (false, BinaryOp::Le, false) => {
+                    if let Some((_, oh)) = other_bounds(at_blk, *l) {
+                        if let Some(b) = oh.checked_sub(1) {
+                            dom.hi = dom.hi.min(b);
+                        }
+                    }
+                }
+                (true, BinaryOp::Le, true) | (false, BinaryOp::Gt, true) => {
+                    if let Some((_, oh)) = other_bounds(at_blk, *r) {
+                        dom.hi = dom.hi.min(oh);
+                    }
+                }
+                (true, BinaryOp::Ge, false) | (false, BinaryOp::Lt, false) => {
+                    if let Some((_, oh)) = other_bounds(at_blk, *l) {
+                        dom.hi = dom.hi.min(oh);
+                    }
+                }
+                // Lower bounds on `p`:
+                (true, BinaryOp::Ge, true) | (false, BinaryOp::Lt, true) => {
+                    if let Some((ol, _)) = other_bounds(at_blk, *r) {
+                        dom.lo = dom.lo.max(ol);
+                    }
+                }
+                (true, BinaryOp::Le, false) | (false, BinaryOp::Gt, false) => {
+                    if let Some((ol, _)) = other_bounds(at_blk, *l) {
+                        dom.lo = dom.lo.max(ol);
+                    }
+                }
+                (true, BinaryOp::Gt, true) | (false, BinaryOp::Le, true) => {
+                    if let Some((ol, _)) = other_bounds(at_blk, *r) {
+                        if let Some(b) = ol.checked_add(1) {
+                            dom.lo = dom.lo.max(b);
+                        }
+                    }
+                }
+                (true, BinaryOp::Lt, false) | (false, BinaryOp::Ge, false) => {
+                    if let Some((ol, _)) = other_bounds(at_blk, *l) {
+                        if let Some(b) = ol.checked_add(1) {
+                            dom.lo = dom.lo.max(b);
+                        }
+                    }
+                }
+                // Equality:
+                (true, BinaryOp::Eq, _) | (false, BinaryOp::Ne, _) => {
+                    let other = if l_is_p { *r } else { *l };
+                    if let Some((ol, oh)) = other_bounds(at_blk, other) {
+                        dom.lo = dom.lo.max(ol);
+                        dom.hi = dom.hi.min(oh);
+                    }
+                }
+                // Disequality:
+                (true, BinaryOp::Ne, _) | (false, BinaryOp::Eq, _) => {
+                    let other = if l_is_p { *r } else { *l };
+                    if let Some(c) = cx.const_unsigned(other) {
+                        dom.ne_vals.push(c);
+                    }
+                }
+                _ => {}
+            }
         };
-        if !matches!(cx.table.int_info(*ty), Some((false, _))) {
-            return;
-        }
-        let l_is_p = same_ssa_value(cx, *l, p, 0);
-        let r_is_p = !l_is_p && same_ssa_value(cx, *r, p, 0);
-        if !l_is_p && !r_is_p {
-            observe_indirect_cmp(
-                eval,
-                IndirectCmp {
-                    p,
-                    p_is_len,
-                    bits,
-                    bop: *bop,
-                    l: *l,
-                    r: *r,
-                    cmp_ty: *ty,
-                    expected,
-                },
-                &|v| other_bounds(at_blk, v),
-                lo,
-                hi,
-            );
-            return;
-        }
-        match (expected, bop, l_is_p) {
-            // Upper bounds on `p`:
-            (true, BinaryOp::Lt, true) | (false, BinaryOp::Ge, true) => {
-                if let Some((_, oh)) = other_bounds(at_blk, *r) {
-                    if let Some(b) = oh.checked_sub(1) {
-                        *hi = (*hi).min(b);
-                    }
-                }
-            }
-            (true, BinaryOp::Gt, false) | (false, BinaryOp::Le, false) => {
-                if let Some((_, oh)) = other_bounds(at_blk, *l) {
-                    if let Some(b) = oh.checked_sub(1) {
-                        *hi = (*hi).min(b);
-                    }
-                }
-            }
-            (true, BinaryOp::Le, true) | (false, BinaryOp::Gt, true) => {
-                if let Some((_, oh)) = other_bounds(at_blk, *r) {
-                    *hi = (*hi).min(oh);
-                }
-            }
-            (true, BinaryOp::Ge, false) | (false, BinaryOp::Lt, false) => {
-                if let Some((_, oh)) = other_bounds(at_blk, *l) {
-                    *hi = (*hi).min(oh);
-                }
-            }
-            // Lower bounds on `p`:
-            (true, BinaryOp::Ge, true) | (false, BinaryOp::Lt, true) => {
-                if let Some((ol, _)) = other_bounds(at_blk, *r) {
-                    *lo = (*lo).max(ol);
-                }
-            }
-            (true, BinaryOp::Le, false) | (false, BinaryOp::Gt, false) => {
-                if let Some((ol, _)) = other_bounds(at_blk, *l) {
-                    *lo = (*lo).max(ol);
-                }
-            }
-            (true, BinaryOp::Gt, true) | (false, BinaryOp::Le, true) => {
-                if let Some((ol, _)) = other_bounds(at_blk, *r) {
-                    if let Some(b) = ol.checked_add(1) {
-                        *lo = (*lo).max(b);
-                    }
-                }
-            }
-            (true, BinaryOp::Lt, false) | (false, BinaryOp::Ge, false) => {
-                if let Some((ol, _)) = other_bounds(at_blk, *l) {
-                    if let Some(b) = ol.checked_add(1) {
-                        *lo = (*lo).max(b);
-                    }
-                }
-            }
-            // Equality:
-            (true, BinaryOp::Eq, _) | (false, BinaryOp::Ne, _) => {
-                let other = if l_is_p { *r } else { *l };
-                if let Some((ol, oh)) = other_bounds(at_blk, other) {
-                    *lo = (*lo).max(ol);
-                    *hi = (*hi).min(oh);
-                }
-            }
-            // Disequality:
-            (true, BinaryOp::Ne, _) | (false, BinaryOp::Eq, _) => {
-                let other = if l_is_p { *r } else { *l };
-                if let Some(c) = cx.const_unsigned(other) {
-                    ne_vals.push(c);
-                }
-            }
-            _ => {}
-        }
-    };
 
     let mut cur = Some(block);
     while let Some(b) = cur {
         for op in cx.func.blocks[b].all_ops() {
             if let OpKind::Assert { cond, expected, .. } = &op.kind {
-                observe_cmp(b, *cond, *expected, &mut lo, &mut hi, &mut ne_vals);
+                observe_cmp(b, *cond, *expected, &mut dom);
             }
         }
         if b.0 != 0 {
@@ -3145,64 +3450,24 @@ fn bounds_from_dominators_and_ne(
                     if matches!(cx.def_kind(cx.peel(*scrut)), Some(OpKind::Binary { .. })) {
                         for pol in pols {
                             if let GuardPolarity::Bool(expected) = pol {
-                                observe_cmp(b, *scrut, expected, &mut lo, &mut hi, &mut ne_vals);
+                                observe_cmp(b, *scrut, expected, &mut dom);
                             }
                         }
-                    } else if same_ssa_value(cx, *scrut, p, 0) {
-                        if default.block != b {
-                            let mut min_c = u128::MAX;
-                            let mut max_c = 0u128;
-                            let mut any = false;
-                            for c in cases {
-                                if c.target.block == b {
-                                    min_c = min_c.min(c.value);
-                                    max_c = max_c.max(c.value);
-                                    any = true;
-                                }
-                            }
-                            if any {
-                                lo = lo.max(min_c);
-                                hi = hi.min(max_c);
-                            }
-                        } else if cases.iter().all(|c| c.target.block != b) {
-                            for c in cases {
-                                ne_vals.push(c.value);
-                            }
-                        }
-                    } else if let Some(kind) =
-                        witness_min_max_of(cx, *scrut, p, bits).or_else(|| {
-                            (p_is_len
-                                && cx.const_unsigned(*scrut).is_none()
-                                && same_length_value(cx, eval.arena_facts, *scrut, p))
-                            .then_some(MinMaxKind::Min)
-                        })
-                    {
-                        if default.block != b {
-                            let mut min_c = u128::MAX;
-                            let mut max_c = 0u128;
-                            let mut any = false;
-                            for c in cases {
-                                if c.target.block == b {
-                                    min_c = min_c.min(c.value);
-                                    max_c = max_c.max(c.value);
-                                    any = true;
-                                }
-                            }
-                            if any {
-                                match kind {
-                                    MinMaxKind::Min => lo = lo.max(min_c),
-                                    MinMaxKind::Max => hi = hi.min(max_c),
-                                }
-                            }
-                        } else if kind == MinMaxKind::Min
-                            && cases.iter().all(|c| c.target.block != b)
-                        {
-                            let mut q_lo = 0u128;
-                            let mut q_hi = max;
-                            let excl: Vec<u128> = cases.iter().map(|c| c.value).collect();
-                            apply_ne_exclusions(&mut q_lo, &mut q_hi, &excl);
-                            lo = lo.max(q_lo);
-                        }
+                    } else {
+                        observe_non_cmp_switch_arm(
+                            eval,
+                            NonCmpSwitch {
+                                block: b,
+                                p,
+                                p_zero_peeled,
+                                p_is_len,
+                                bits,
+                                scrut: *scrut,
+                                cases,
+                                default_block: default.block,
+                            },
+                            &mut dom,
+                        );
                     }
                 }
             }
@@ -3210,7 +3475,9 @@ fn bounds_from_dominators_and_ne(
         cur = cx.cfg().doms.idom[b];
     }
 
-    (lo.min(max), hi.min(max), ne_vals)
+    dom.lo = dom.lo.min(max);
+    dom.hi = dom.hi.min(max);
+    dom
 }
 
 #[derive(Clone, Copy)]
@@ -3651,7 +3918,10 @@ fn witness_loop_param_lower_bound(
         // Case 1: upward non-wrapping `p + k` (k >= 1) with `p_hi <= max - k` at `pr`.
         if let Some(k) = extract_loop_const_add(cx, arg, p, bits).filter(|&k| k >= 1) {
             let nonwrap = max.checked_sub(k).is_some_and(|lim| {
-                witness_bounds_at_depth(eval, pr, p, depth + 1).is_some_and(|(_, hi)| hi <= lim)
+                witness_bounds_at_depth(eval_skip_p, pr, p, depth + 1)
+                    .is_some_and(|(_, hi)| hi <= lim)
+                    || witness_loop_param_upper_bound(eval_skip_p, slot, bits, depth + 1)
+                        .is_some_and(|hi| hi <= lim)
             });
             if nonwrap {
                 continue;
@@ -3667,8 +3937,11 @@ fn witness_loop_param_lower_bound(
         {
             if cx.table.int_info(*ty) == Some((false, bits)) && same_ssa_value(cx, *l, p, 0) {
                 if let Some(s) = witness_const_shift_amount(cx, *r, bits).filter(|&s| s >= 1) {
-                    let nonwrap = witness_bounds_at_depth(eval, pr, p, depth + 1)
-                        .is_some_and(|(_, hi)| hi <= (max >> s));
+                    let lim = max >> s;
+                    let nonwrap = witness_bounds_at_depth(eval_skip_p, pr, p, depth + 1)
+                        .is_some_and(|(_, hi)| hi <= lim)
+                        || witness_loop_param_upper_bound(eval_skip_p, slot, bits, depth + 1)
+                            .is_some_and(|hi| hi <= lim);
                     if nonwrap {
                         continue;
                     }
@@ -3677,7 +3950,7 @@ fn witness_loop_param_lower_bound(
         }
         // Case 3: guarded downward decrement `p - k` where `p >= b_lo >= k` at `pr`.
         if let Some(k) = extract_loop_const_sub(cx, arg, p, bits) {
-            let (dom_lo, _) = bounds_from_dominators(eval, pr, p, bits, depth + 1);
+            let (dom_lo, _) = bounds_from_dominators(eval_skip_p, pr, p, bits, depth + 1);
             if dom_lo >= k {
                 floor = floor.min(dom_lo - k);
                 if floor > 0 {
@@ -3805,9 +4078,9 @@ fn witness_loop_param_upper_bound(
         // Downward non-underflowing decrement `p - k` with dominating `p >= k` or inductive
         // lower bound `p >= k` preserves `bound`.
         if let Some(k) = extract_loop_const_sub(cx, arg, p, bits) {
-            let (dom_lo, _) = bounds_from_dominators(eval, pr, p, bits, depth + 1);
+            let (dom_lo, _) = bounds_from_dominators(eval_skip_p, pr, p, bits, depth + 1);
             if dom_lo >= k
-                || witness_loop_param_lower_bound(eval, slot, bits, depth + 1)
+                || witness_loop_param_lower_bound(eval_skip_p, slot, bits, depth + 1)
                     .is_some_and(|lo| lo >= k)
             {
                 continue;
@@ -3819,7 +4092,7 @@ fn witness_loop_param_upper_bound(
             if cx.table.int_info(*ty) == Some((false, bits)) && same_ssa_value(cx, *l, p, 0) {
                 let non_increasing = match op {
                     BinaryOp::Shr | BinaryOp::ShrUnchecked => true,
-                    BinaryOp::Div => witness_bounds_at_depth(eval, pr, *r, depth + 1)
+                    BinaryOp::Div => witness_bounds_at_depth(eval_skip_p, pr, *r, depth + 1)
                         .is_some_and(|(r_lo, _)| r_lo >= 1),
                     _ => false,
                 };
@@ -3852,7 +4125,7 @@ fn witness_loop_param_upper_bound(
             if same_ssa_value(cx, rhs, p, 0) {
                 return;
             }
-            let Some((_, rhs_hi)) = witness_bounds_at_depth(eval, pr, rhs, depth + 1) else {
+            let Some((_, rhs_hi)) = witness_bounds_at_depth(eval_skip_p, pr, rhs, depth + 1) else {
                 return;
             };
             let raw_b = if strict {

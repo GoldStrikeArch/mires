@@ -3632,7 +3632,8 @@ impl LaneCore<'_> {
                     item_index: &self.indexes.items,
                     drop_glue: &self.indexes.drop_glue,
                     native_string_enabled: self.indexes.heap().native_string_enabled(),
-                    native_vec_enabled: self.indexes.heap().native_vec_enabled(),
+                    native_vec_enabled: self.indexes.heap().native_vec_enabled()
+                        && !self.indexes.heap().has_disqualified_vecs(),
                     string_capacity_observed: self.indexes.heap().string_capacity_observed(),
                 },
             )

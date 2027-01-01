@@ -9,8 +9,8 @@ use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::js::ast_util::{
     collect_written_idents_expr, collect_written_idents_stmts_with, expr_has_side_effect,
-    is_panic_callee, is_pure_math_callee, negate_bool_expr, rt_member, rt_shim_member,
-    stmts_definitely_diverge, WriteScanMode,
+    expr_mentions_ident, is_panic_callee, is_pure_math_callee, negate_bool_expr, rt_member,
+    rt_shim_member, stmts_definitely_diverge, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{expr_has_non_panic_call, stmts_definitely_exit_loop};
 
@@ -456,6 +456,7 @@ pub(super) fn extract_iter0_guard_and_bases(stmt: &Stmt) -> Option<(Expr, HashSe
             [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
                 if matches!(fl, AssignTarget::Ident(fn_) if fn_ == fu)
                     && !expr_has_side_effect(fr)
+                    && !expr_mentions_ident(fr, fu)
                     && stmts_definitely_exit_loop(else_b, lp.label) =>
             {
                 (fr.as_ref().clone(), then_b.as_slice())

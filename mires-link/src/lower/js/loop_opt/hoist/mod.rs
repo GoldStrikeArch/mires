@@ -170,6 +170,33 @@ pub(in crate::lower::js) struct ImmutableSliceFacts {
     pub readonly_flat_pairs: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct FallbackSuppression(u8);
+
+impl FallbackSuppression {
+    const SOA: u8 = 1 << 0;
+    const GUARDED: u8 = 1 << 1;
+
+    pub(super) const fn in_soa(self) -> bool {
+        (self.0 & Self::SOA) != 0
+    }
+
+    pub(super) const fn in_guarded(self) -> bool {
+        (self.0 & Self::GUARDED) != 0
+    }
+
+    fn suppress_for_guard(self, cond: &Expr) -> Self {
+        let mut bits = self.0;
+        if props::is_soa_hoist_guard_cond(cond) {
+            bits |= Self::SOA;
+        }
+        if props::is_guarded_loop_guard_cond(cond) {
+            bits |= Self::GUARDED;
+        }
+        Self(bits)
+    }
+}
+
 pub(super) struct HoistPropsCx<'a> {
     pub(super) local_names: &'a mut HashSet<String>,
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
@@ -180,7 +207,7 @@ pub(super) struct HoistPropsCx<'a> {
     readonly_callees: Option<&'a BTreeSet<JsName>>,
     fn_ident_reads: HashMap<String, usize>,
     pub(super) fn_has_raw: bool,
-    pub(super) in_soa_fallback: bool,
+    pub(super) fallback: FallbackSuppression,
     pub(super) changed: bool,
 }
 
@@ -532,7 +559,7 @@ fn hoist_loop_invariant_props_inner(
         readonly_callees,
         fn_ident_reads,
         fn_has_raw,
-        in_soa_fallback: false,
+        fallback: FallbackSuppression::default(),
         changed: false,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
@@ -879,12 +906,10 @@ fn hoist_props_if_with_tree(
             let mut a_st = state.clone();
             hoist_props_in_block_with_tree(a, tree, a_id, cx, &mut a_st, false);
             if let (Some(eb), Some(eb_id)) = (b.as_mut(), b_id) {
-                let prev_soa_fallback = cx.in_soa_fallback;
-                if props::is_soa_hoist_guard_cond(cond) {
-                    cx.in_soa_fallback = true;
-                }
+                let prev_fallback = cx.fallback;
+                cx.fallback = cx.fallback.suppress_for_guard(cond);
                 hoist_props_in_block_with_tree(eb, tree, eb_id, cx, state, false);
-                cx.in_soa_fallback = prev_soa_fallback;
+                cx.fallback = prev_fallback;
             }
         } else if a_has_loop {
             hoist_props_in_block_with_tree(a, tree, a_id, cx, state, false);
@@ -901,12 +926,12 @@ fn hoist_props_if_with_tree(
 
     if let (Some(eb), Some(eb_id)) = (b.as_mut(), b_id) {
         let mut b_st = state.clone();
-        let prev_soa_fallback = cx.in_soa_fallback;
-        if b_has_loop && props::is_soa_hoist_guard_cond(cond) && a_has_loop {
-            cx.in_soa_fallback = true;
+        let prev_fallback = cx.fallback;
+        if b_has_loop && a_has_loop {
+            cx.fallback = cx.fallback.suppress_for_guard(cond);
         }
         hoist_props_in_block_with_tree(eb, tree, eb_id, cx, &mut b_st, true);
-        cx.in_soa_fallback = prev_soa_fallback;
+        cx.fallback = prev_fallback;
         let b_div = stmts_definitely_diverge(eb);
         if b_div && !a_div {
             *state = a_st;

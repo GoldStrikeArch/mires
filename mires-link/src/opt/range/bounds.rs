@@ -243,6 +243,20 @@ impl Analysis {
 
         let (active_facts, active_ne) = self.active_facts_at(block, index, deleted);
 
+        // Fail closed on blocks already proven unreachable by contradictory dominating facts:
+        // loop-header parameters inside an infeasible subgraph can retain partial Round-0
+        // intervals whose backedges were skipped as infeasible, and anchoring a `BoundsRemoved`
+        // witness in a dead block also blocks Phase 2 from folding the dominating dead branch.
+        if self.edge_is_infeasible(
+            block,
+            ActiveFacts {
+                facts: &active_facts,
+                ne_facts: &active_ne,
+            },
+        ) {
+            return None;
+        }
+
         // 0. Whole-program closed-world non-empty ADT slice / `Box<[T]>` / `Rc<[T]>` / `Vec<T>`
         //    field fact: proves `0 < field.len()` with an independently verified witness.
         if let Some(found) = self.prove_nonempty_adt_slice_field(

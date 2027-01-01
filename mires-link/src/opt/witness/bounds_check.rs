@@ -26,12 +26,12 @@ use super::{
 /// Independent verification for [`super::AnchoredWitness::BoundsRemoved`].
 pub(super) fn check_bounds(
     cx: &WitnessCheckCx<'_>,
-    arena_facts: Option<&ProgramBoundsFacts>,
     block: RBlockId,
     index: ValueId,
     length: ValueId,
     fact: &BoundsFact,
 ) -> Result<(), WitnessFailure> {
+    let arena_facts = cx.arena_facts;
     let func = cx.func;
     if func.blocks.get(block).is_none() {
         return Err(WitnessFailure::MissingBlock(block));
@@ -3341,8 +3341,18 @@ impl LocalVecWriteCx<'_> {
                 if let Some(or) = self.tracker.loaded_root(cx, base) {
                     let pb = self.proven.get(&or).copied();
                     let lo = witness_lower_bound_at(cx, self.arena_facts, wblk, base).unwrap_or(0);
-                    if (pb == Some(WitnessLocalBound::Le) && k == 1 && lo >= 1)
-                        || (pb == Some(WitnessLocalBound::LePlusOne) && k == 2 && lo >= 2)
+                    if (matches!(pb, Some(WitnessLocalBound::Lt | WitnessLocalBound::Le))
+                        && k == 1
+                        && lo >= 1)
+                        || (matches!(
+                            pb,
+                            Some(
+                                WitnessLocalBound::Lt
+                                    | WitnessLocalBound::Le
+                                    | WitnessLocalBound::LePlusOne
+                            )
+                        ) && k == 2
+                            && lo >= 2)
                     {
                         return true;
                     }
@@ -3387,7 +3397,9 @@ impl LocalVecWriteCx<'_> {
         match bound {
             WitnessLocalBound::Lt => val_lt_len(inner),
             WitnessLocalBound::Le => val_lt_len(inner) || is_add_const_lt(1),
-            WitnessLocalBound::LePlusOne => val_lt_len(inner) || is_add_const_lt(2),
+            WitnessLocalBound::LePlusOne => {
+                val_lt_len(inner) || is_add_const_lt(1) || is_add_const_lt(2)
+            }
         }
     }
 }
@@ -3476,76 +3488,108 @@ fn check_bounds_local_vec(
     let len_max = width_max(site.len_bits);
     let len_hi =
         witness_upper_bound_at(cx, arena_facts, site.block, site.length).unwrap_or(len_max);
-    let headroom_ok = match required_bound {
+    let bound_headroom_ok = |b: WitnessLocalBound| match b {
         WitnessLocalBound::Lt => true,
         WitnessLocalBound::Le => len_hi < len_max,
         WitnessLocalBound::LePlusOne => len_hi.checked_add(1).is_some_and(|h| h < len_max),
     };
     req(
-        headroom_ok,
+        bound_headroom_ok(required_bound),
         "local vec length lacks headroom for sub_offset",
     )?;
 
-    // Run 3-round fixpoint over all tracked local vecs against `site.length`.
-    let mut proven: BTreeMap<LocalVecRoot, WitnessLocalBound> = BTreeMap::new();
-    for _ in 0..3 {
-        let mut changed = false;
-        for (&root, state) in &tracker.roots {
-            if proven.contains_key(&root) {
-                continue;
-            }
-            let WitnessVecState::Tracked { init, writes } = state else {
-                continue;
-            };
-            if writes.is_empty() {
-                continue;
-            }
-            for cand_bound in [
-                WitnessLocalBound::Lt,
-                WitnessLocalBound::Le,
-                WitnessLocalBound::LePlusOne,
-            ] {
-                if let WitnessVecInit::ZeroedAt(init_blk) = *init {
-                    if cand_bound == WitnessLocalBound::Lt
-                        && !witness_lower_bound_at(cx, arena_facts, init_blk, site.length)
-                            .is_some_and(|lo| lo >= 1)
-                    {
-                        continue;
-                    }
-                }
-                let wcx = LocalVecWriteCx {
-                    cx,
-                    arena_facts,
-                    tracker: &tracker,
-                    proven: &proven,
-                    length: site.length,
-                };
-                let ok = writes
-                    .iter()
-                    .all(|&(wblk, wval)| wcx.write_ok(root, wblk, wval, cand_bound));
-                if ok {
-                    proven.insert(root, cand_bound);
-                    changed = true;
-                    break;
-                }
-            }
+    let weaken_bound = |b: WitnessLocalBound| match b {
+        WitnessLocalBound::Lt if bound_headroom_ok(WitnessLocalBound::Le) => {
+            Some(WitnessLocalBound::Le)
         }
-        if !changed || proven.contains_key(&site.vec_root) {
-            break;
+        WitnessLocalBound::Le if bound_headroom_ok(WitnessLocalBound::LePlusOne) => {
+            Some(WitnessLocalBound::LePlusOne)
+        }
+        _ => None,
+    };
+
+    // Greatest-fixpoint co-induction over all tracked non-escaping local vecs against
+    // `site.length`: initialize each root to the tightest bound permitted by its initialization
+    // and length headroom, then monotonically weaken any root with an uncertified write until all
+    // surviving roots are mutually self-consistent (terminates in <= 3 * |roots| + 1 rounds).
+    let mut proven: BTreeMap<LocalVecRoot, WitnessLocalBound> = BTreeMap::new();
+    for (&root, state) in &tracker.roots {
+        let WitnessVecState::Tracked { init, writes } = state else {
+            continue;
+        };
+        if writes.is_empty() {
+            continue;
+        }
+        let init_lt_ok = match *init {
+            WitnessVecInit::Empty => true,
+            WitnessVecInit::ZeroedAt(init_blk) => {
+                witness_lower_bound_at(cx, arena_facts, init_blk, site.length)
+                    .is_some_and(|lo| lo >= 1)
+            }
+        };
+        let initial = if init_lt_ok {
+            Some(WitnessLocalBound::Lt)
+        } else if bound_headroom_ok(WitnessLocalBound::Le) {
+            Some(WitnessLocalBound::Le)
+        } else {
+            None
+        };
+        if let Some(b) = initial {
+            proven.insert(root, b);
         }
     }
 
-    let satisfied = proven.get(&site.vec_root).is_some_and(|&pb| {
-        matches!(
-            (pb, required_bound),
-            (WitnessLocalBound::Lt, _)
-                | (
-                    WitnessLocalBound::Le,
-                    WitnessLocalBound::Le | WitnessLocalBound::LePlusOne
-                )
-                | (WitnessLocalBound::LePlusOne, WitnessLocalBound::LePlusOne)
-        )
-    });
+    let mut converged = false;
+    let max_rounds = proven.len().saturating_mul(3).saturating_add(1);
+    for _ in 0..max_rounds {
+        let mut to_weaken: Vec<(LocalVecRoot, Option<WitnessLocalBound>)> = Vec::new();
+        for (&root, &cand_bound) in &proven {
+            let Some(WitnessVecState::Tracked { writes, .. }) = tracker.roots.get(&root) else {
+                to_weaken.push((root, None));
+                continue;
+            };
+            let wcx = LocalVecWriteCx {
+                cx,
+                arena_facts,
+                tracker: &tracker,
+                proven: &proven,
+                length: site.length,
+            };
+            let ok = writes
+                .iter()
+                .all(|&(wblk, wval)| wcx.write_ok(root, wblk, wval, cand_bound));
+            if !ok {
+                to_weaken.push((root, weaken_bound(cand_bound)));
+            }
+        }
+        if to_weaken.is_empty() {
+            converged = true;
+            break;
+        }
+        for (root, next) in to_weaken {
+            match next {
+                Some(b) => {
+                    proven.insert(root, b);
+                }
+                None => {
+                    proven.remove(&root);
+                }
+            }
+        }
+    }
+
+    let satisfied = converged
+        && proven.get(&site.vec_root).is_some_and(|&pb| {
+            matches!(
+                (pb, required_bound),
+                (WitnessLocalBound::Lt, _)
+                    | (
+                        WitnessLocalBound::Le,
+                        WitnessLocalBound::Le | WitnessLocalBound::LePlusOne
+                    )
+                    | (WitnessLocalBound::LePlusOne, WitnessLocalBound::LePlusOne)
+            )
+        });
     req(
         satisfied,
         "local vec writes are not independently certified bounded by length",
@@ -3747,7 +3791,6 @@ mod nonempty_slice_field_witness_tests {
         );
         fb.terminate(e, RTerm::Return(Some(len0)));
         let func = fb.finish();
-        let cx = WitnessCheckCx::new(&func, &interns.types, Some(&interns));
 
         let mut facts = ProgramBoundsFacts::default();
         facts.nonempty_adt_slice_fields.insert((node_def, 0, 0));
@@ -3760,12 +3803,14 @@ mod nonempty_slice_field_witness_tests {
                 field: 0,
             },
         };
+        let cx_with_f0 =
+            WitnessCheckCx::with_arena_facts(&func, &interns.types, Some(&interns), Some(&facts));
         assert!(
-            check_bounds(&cx, Some(&facts), e, zero, len0, &good_fact).is_ok(),
+            check_bounds(&cx_with_f0, e, zero, len0, &good_fact).is_ok(),
             "valid NonEmptySliceField witness (index == 0, matching field 0) must verify"
         );
         assert!(
-            check_bounds(&cx, Some(&facts), e, one, len0, &good_fact).is_err(),
+            check_bounds(&cx_with_f0, e, one, len0, &good_fact).is_err(),
             "NonEmptySliceField with non-zero index MUST fail witness verification"
         );
         let wrong_field_fact = BoundsFact::MonotoneArena {
@@ -3777,12 +3822,15 @@ mod nonempty_slice_field_witness_tests {
             },
         };
         facts.nonempty_adt_slice_fields.insert((node_def, 0, 1));
+        let cx_with_both =
+            WitnessCheckCx::with_arena_facts(&func, &interns.types, Some(&interns), Some(&facts));
         assert!(
-            check_bounds(&cx, Some(&facts), e, zero, len0, &wrong_field_fact).is_err(),
+            check_bounds(&cx_with_both, e, zero, len0, &wrong_field_fact).is_err(),
             "NonEmptySliceField pointing to mismatched field index MUST fail witness verification"
         );
+        let cx_none = WitnessCheckCx::new(&func, &interns.types, Some(&interns));
         assert!(
-            check_bounds(&cx, None, e, zero, len0, &good_fact).is_err(),
+            check_bounds(&cx_none, e, zero, len0, &good_fact).is_err(),
             "NonEmptySliceField without ProgramBoundsFacts MUST fail witness verification"
         );
     }

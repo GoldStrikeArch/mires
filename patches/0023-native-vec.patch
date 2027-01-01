@@ -633,7 +633,7 @@
 +    ) -> Result<Vec<T, Self>, TryReserveError> {
 +        let mut v = mires_vec_new();
 +        if capacity > 0 && !mires_vec_try_reserve_exact(&mut v, 0, capacity) {
-+            return Err(crate::collections::TryReserveErrorKind::CapacityOverflow.into());
++            return Err(match core::alloc::Layout::array::<T>(capacity) { Ok(layout) => crate::collections::TryReserveErrorKind::AllocError { layout, non_exhaustive: () }, Err(_) => crate::collections::TryReserveErrorKind::CapacityOverflow }.into());
 +        }
 +        Ok(v)
 +    }
@@ -661,7 +661,7 @@
 +        if mires_vec_try_reserve(v, used_len, additional) {
 +            Ok(())
 +        } else {
-+            Err(crate::collections::TryReserveErrorKind::CapacityOverflow.into())
++            Err(match used_len.checked_add(additional).and_then(|req| core::alloc::Layout::array::<T>(req).ok()) { Some(layout) => crate::collections::TryReserveErrorKind::AllocError { layout, non_exhaustive: () }, None => crate::collections::TryReserveErrorKind::CapacityOverflow }.into())
 +        }
 +    }
 +    #[inline]
@@ -673,7 +673,7 @@
 +        if mires_vec_try_reserve_exact(v, used_len, additional) {
 +            Ok(())
 +        } else {
-+            Err(crate::collections::TryReserveErrorKind::CapacityOverflow.into())
++            Err(match used_len.checked_add(additional).and_then(|req| core::alloc::Layout::array::<T>(req).ok()) { Some(layout) => crate::collections::TryReserveErrorKind::AllocError { layout, non_exhaustive: () }, None => crate::collections::TryReserveErrorKind::CapacityOverflow }.into())
 +        }
 +    }
 +    #[cfg(not(no_global_oom_handling))]
@@ -689,7 +689,7 @@
 +        if mires_vec_try_shrink_to(v, target_cap) {
 +            Ok(())
 +        } else {
-+            Err(crate::collections::TryReserveErrorKind::CapacityOverflow.into())
++            Err(match core::alloc::Layout::array::<T>(target_cap) { Ok(layout) => crate::collections::TryReserveErrorKind::AllocError { layout, non_exhaustive: () }, Err(_) => crate::collections::TryReserveErrorKind::CapacityOverflow }.into())
 +        }
 +    }
 +    #[cfg(not(no_global_oom_handling))]

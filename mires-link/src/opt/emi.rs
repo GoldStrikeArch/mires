@@ -27,7 +27,10 @@ use mires_object::jir::hash::Hasher128;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::OriginId;
 use mires_object::jir::semantic::{BinaryOp, ConstTree, TypeId, UnaryOp};
-use mires_object::jir::types::{AdtKind, FieldIdx, IntWidth, PointerForm, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, BoundaryKind, FieldIdx, IntWidth, JsShape, PinnedBoundary, PointerForm, TypeKind,
+    TypeTable,
+};
 
 use crate::jir::repr::{
     BlockTarget, Carrier, CellDef, Dominators, Func, FuncMut, Op, OpKind, PreAbi, RBlock, RBlockId,
@@ -669,7 +672,13 @@ fn is_safe_decoy_cell_ty(table: &TypeTable, ty: TypeId) -> bool {
     let Some(desc) = table.get(ty) else {
         return false;
     };
-    if !desc.layout.is_sized() || desc.layout.is_zst() || table.unsized_tail(ty).is_some() {
+    if desc.js.transparent.is_some()
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || table.unsized_tail(ty).is_some()
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+    {
         return false;
     }
     match &desc.kind {
@@ -679,10 +688,11 @@ fn is_safe_decoy_cell_ty(table: &TypeTable, ty: TypeId) -> bool {
         | TypeKind::Float(_)
         | TypeKind::Tuple(_)
         | TypeKind::Array { .. } => true,
-        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => matches!(
+        TypeKind::Reference { mutable: false, .. } | TypeKind::RawPointer { .. } => matches!(
             desc.js.pointer_form(),
             Some(PointerForm::Thin | PointerForm::Slot | PointerForm::FatSlice | PointerForm::Str)
         ),
+        TypeKind::Reference { mutable: true, .. } => false,
         TypeKind::Adt {
             kind: AdtKind::Struct { .. },
             ..
@@ -690,7 +700,7 @@ fn is_safe_decoy_cell_ty(table: &TypeTable, ty: TypeId) -> bool {
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
-        } => !variants.is_empty(),
+        } => !variants.is_empty() && matches!(desc.js.shape, JsShape::Plain),
         TypeKind::Str
         | TypeKind::Never
         | TypeKind::Slice(_)
@@ -712,7 +722,12 @@ fn is_safe_decoy_cell_ty(table: &TypeTable, ty: TypeId) -> bool {
 
 fn first_readable_field(table: &TypeTable, ty: TypeId) -> Option<(u32, TypeId)> {
     let desc = table.get(ty)?;
-    if desc.js.transparent.is_some() || !desc.layout.is_sized() || desc.layout.is_zst() {
+    if desc.js.transparent.is_some()
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+    {
         return None;
     }
     let count = match &desc.kind {
@@ -747,7 +762,13 @@ fn is_borrowable_pointee(table: &TypeTable, pointee_ty: TypeId) -> bool {
     let Some(desc) = table.get(pointee_ty) else {
         return false;
     };
-    if !desc.layout.is_sized() || desc.layout.is_zst() || table.unsized_tail(pointee_ty).is_some() {
+    if desc.js.transparent.is_some()
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || table.unsized_tail(pointee_ty).is_some()
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+    {
         return false;
     }
     !matches!(
@@ -785,17 +806,18 @@ fn find_ptr_candidates(table: &TypeTable, pointee_ty: TypeId) -> Vec<PtrCandidat
         if !matches!(form, PointerForm::Slot | PointerForm::Thin) {
             continue;
         }
+        let form_ok =
+            (!indirect && form == PointerForm::Slot) || (indirect && form == PointerForm::Thin);
+        if !form_ok {
+            continue;
+        }
         match desc.kind {
             TypeKind::Reference { pointee, mutable } if pointee == pointee_ty => {
-                let form_ok = (!indirect && form == PointerForm::Slot)
-                    || (indirect && form == PointerForm::Thin);
-                if form_ok {
-                    out.push(PtrCandidate {
-                        ptr_ty: desc.id,
-                        is_raw: false,
-                        mutable,
-                    });
-                }
+                out.push(PtrCandidate {
+                    ptr_ty: desc.id,
+                    is_raw: false,
+                    mutable,
+                });
             }
             TypeKind::RawPointer { pointee, mutable } if pointee == pointee_ty => {
                 out.push(PtrCandidate {
@@ -870,7 +892,10 @@ fn collect_live_at(
                 }
             }
         };
-        if !available || snap.is_moved_in_set(&moved_set, v) {
+        // Place-view SSA values (`BorrowView` / `RawView`) may carry a non-pointer placeholder
+        // `TypeId` (synthetic views from `ssa::build_with` whose sole consumer must inline them
+        // in the same block). Never expose any view value as an EMI scalar, phi, or decoy operand.
+        if !available || snap.is_moved_in_set(&moved_set, v) || snap.is_view_val[v] {
             continue;
         }
 
@@ -893,7 +918,7 @@ fn collect_live_at(
                 }
             }
         }
-        if !snap.is_view_val[v] && is_safe_decoy_cell_ty(table, def.ty) {
+        if is_safe_decoy_cell_ty(table, def.ty) {
             pool.decoy_lives.push((v, def.ty));
             if let Some((fi, fty)) = first_readable_field(table, def.ty) {
                 pool.decoy_fields.push((v, fi, fty));
@@ -1194,6 +1219,60 @@ struct SplitSite {
     origin: OriginId,
 }
 
+/// Returns all `split_idx` positions in `0..=n_ops` that do NOT separate any `BorrowView`/`RawView`
+/// defined in `block` from a consumer in `block` (including `invoke_op` and `term`). Synthetic
+/// place views rely on same-block inlining (`fuse.rs:inline_adjacent_place_views`), so splitting a
+/// block across a view and its consumer would materialize a non-pointer-typed view across a switch.
+fn valid_split_indices(block: &RBlock) -> Vec<usize> {
+    let n_ops = block.plain_ops.len();
+    let mut blocked = vec![false; n_ops + 1];
+    for (def_idx, op) in block.plain_ops.iter().enumerate() {
+        if !matches!(op.kind, OpKind::BorrowView { .. } | OpKind::RawView { .. }) {
+            continue;
+        }
+        let Some(view_val) = op.result else {
+            continue;
+        };
+        let mut used_in_tail = false;
+        if let Some(inv) = block.invoke_op() {
+            inv.for_each_use(|u| {
+                if u == view_val {
+                    used_in_tail = true;
+                }
+            });
+        }
+        block.term.for_each_use(|u| {
+            if u == view_val {
+                used_in_tail = true;
+            }
+        });
+        if used_in_tail {
+            for slot in &mut blocked[(def_idx + 1)..=n_ops] {
+                *slot = true;
+            }
+            continue;
+        }
+        let mut max_use = None;
+        for (use_idx, use_op) in block.plain_ops.iter().enumerate().skip(def_idx + 1) {
+            use_op.kind.for_each_use(|u| {
+                if u == view_val {
+                    max_use = Some(use_idx);
+                }
+            });
+        }
+        if let Some(last_use) = max_use {
+            for slot in &mut blocked[(def_idx + 1)..=last_use] {
+                *slot = true;
+            }
+        }
+    }
+    blocked
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, is_blocked)| (!is_blocked).then_some(idx))
+        .collect()
+}
+
 fn try_mutate_block(
     fm: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -1205,16 +1284,20 @@ fn try_mutate_block(
     if !snap.doms.is_reachable(block_id) {
         return None;
     }
-    let n_ops = fm.blocks[block_id].plain_ops.len();
-    let split_idx = rng.usize_below(n_ops + 1);
+    let valid_splits = valid_split_indices(&fm.blocks[block_id]);
+    if valid_splits.is_empty() {
+        return None;
+    }
+    let split_idx = valid_splits[rng.usize_below(valid_splits.len())];
     let mut pool = collect_live_at(fm.as_func(), &snap, table, block_id, split_idx);
     let mut actual_split = split_idx;
     let mut family = pick_family(mode, &pool, rng);
     // If the random split point had no live predicate yet (e.g. ENTRY before its first op), retry
-    // at the end of `plain_ops` where all ops in the block are defined.
-    if family.is_none() && split_idx != n_ops {
-        pool = collect_live_at(fm.as_func(), &snap, table, block_id, n_ops);
-        actual_split = n_ops;
+    // at the latest valid split point where more ops in the block are defined.
+    let latest_valid = *valid_splits.last().expect("non-empty valid_splits");
+    if family.is_none() && split_idx != latest_valid {
+        pool = collect_live_at(fm.as_func(), &snap, table, block_id, latest_valid);
+        actual_split = latest_valid;
         family = pick_family(mode, &pool, rng);
     }
     let family = family?;
@@ -1529,8 +1612,8 @@ mod tests {
         AbiSignature, CallSemantic, DefinitionId, DirectItemRef, InlineHint, ItemId, Signature,
     };
     use mires_object::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
-        PinnedBoundary, StructMeta, TypeDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, NominalAbi, StructMeta,
+        TypeDescriptor,
     };
 
     use super::*;
@@ -2262,5 +2345,109 @@ mod tests {
             saw_view,
             "expected Athena/Hermes decoy blocks to emit BorrowView/RawView for matching I32 ref/raw types"
         );
+    }
+
+    #[test]
+    fn synthetic_non_pointer_view_is_never_used_as_scalar_or_split_from_consumer() {
+        let interns = build_test_interns();
+        let mut b = FuncBuilder::new(
+            item_id(91),
+            Signature {
+                arguments: vec![I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let x = b.param(I32, O);
+        let cell = b.cell(I32, true, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: x }, O);
+        // Synthetic view with non-pointer scalar placeholder type `I32`, mirroring
+        // `ssa::build_with` (`view_ty`) when `&mut T` is absent from the CGU TypeTable.
+        let syn_view = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            I32,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough {
+                ptr: syn_view,
+                v: x,
+            },
+            O,
+        );
+        let out = b.op(FuncBuilder::ENTRY, OpKind::CellLoad(cell), I32, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+
+        let base = b
+            .finish()
+            .into_verified_with_interns::<PreAbi>(&interns)
+            .expect("synthetic-view func verifies");
+
+        for mode in [
+            EmiMode::All,
+            EmiMode::Athena,
+            EmiMode::Hermes,
+            EmiMode::Orion,
+        ] {
+            for seed in 0..32u64 {
+                let mutated = mutate_with_config(
+                    base.clone(),
+                    "core$cell$impl_53_drop$synthetic_view",
+                    &interns.types,
+                    &interns,
+                    EmiConfig {
+                        seed,
+                        rate: 100,
+                        mode,
+                        verbose: false,
+                    },
+                );
+                let func = mutated.as_func();
+                func.verify_stage_with_interns::<PreAbi>(&interns, mutated.carrier_policy())
+                    .expect("mutated synthetic-view func verifies");
+                // The synthetic view must remain single-use in the exact same block as its
+                // StoreThrough consumer, never referenced by any scalar op, switch, or phi.
+                let mut def_block = None;
+                let mut use_blocks = Vec::new();
+                for (bb, blk) in func.blocks.iter_enumerated() {
+                    for op in &blk.plain_ops {
+                        if op.result == Some(syn_view) {
+                            def_block = Some(bb);
+                        }
+                        op.kind.for_each_use(|u| {
+                            if u == syn_view {
+                                assert!(
+                                    matches!(op.kind, OpKind::StoreThrough { ptr, .. } if ptr == syn_view),
+                                    "seed={seed} mode={mode:?}: synthetic view misused in {:?}",
+                                    op.kind
+                                );
+                                use_blocks.push(bb);
+                            }
+                        });
+                    }
+                    blk.term.for_each_use(|u| {
+                        assert_ne!(
+                            u, syn_view,
+                            "seed={seed} mode={mode:?}: synthetic view leaked into terminator"
+                        );
+                    });
+                }
+                assert_eq!(
+                    use_blocks,
+                    vec![def_block.expect("syn_view def present")],
+                    "seed={seed} mode={mode:?}: synthetic view must stay in the same block as its sole StoreThrough consumer"
+                );
+            }
+        }
     }
 }

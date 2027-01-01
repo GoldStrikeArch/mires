@@ -1574,6 +1574,7 @@ fn extract_iter0_guard_and_bases_with_meta(
                 if let Stmt::If(Expr::Ident(fu), then_b, Some(else_b)) = &lp.body[if_idx] {
                     if iv == fu
                         && !expr_has_side_effect(init_rhs)
+                        && !expr_reads_ident(init_rhs, iv)
                         && stmts_definitely_exit_loop_skip_meta(else_b, lp.label)
                     {
                         let bases = collect_iter0_bases_skip_meta(then_b);
@@ -2229,7 +2230,8 @@ pub(super) fn hoist_loop_props(
     } else {
         // Try guarded loop specialization (`tail_place_dynamic_untracked` + vtable PIC or
         // `Map.prototype.get` / `Set.prototype.has` loops) before bailing out on mutating calls.
-        if initial_scan.analysis.has_mutating_call
+        if !cx.fallback.in_guarded()
+            && initial_scan.analysis.has_mutating_call
             && super::guarded::try_hoist_guarded_loop(stmts, i, &initial_scan, cx, state)
         {
             state.invalidate_effects(
@@ -2990,6 +2992,51 @@ pub(super) fn is_soa_hoist_guard_cond(cond: &Expr) -> bool {
     finder.hit
 }
 
+/// True iff `cond` contains a runtime guard emitted by `try_hoist_guarded_loop`
+/// (`Map.prototype.get`, `Map.prototype.has`, `Set.prototype.has`, or a `$df_*`/`$dp_*`
+/// dynamic-PIC prelude assignment), used to prevent re-specializing the untouched `else`
+/// fallback loop on a second `post_opt` pass.
+pub(super) fn is_guarded_loop_guard_cond(cond: &Expr) -> bool {
+    struct Finder {
+        hit: bool,
+    }
+    impl Visit for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.hit || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Member(proto_obj, method)
+                    if matches!(method.as_str(), "get" | "has")
+                        && matches!(
+                            proto_obj.as_ref(),
+                            Expr::Member(ctor, p)
+                                if p == "prototype"
+                                    && matches!(
+                                        ctor.as_ref(),
+                                        Expr::Ident(c) if c == "Map" || c == "Set"
+                                    )
+                        ) =>
+                {
+                    self.hit = true;
+                    return;
+                }
+                Expr::Assign(AssignTarget::Ident(id), _)
+                    if id.starts_with("$df_") || id.starts_with("$dp_") =>
+                {
+                    self.hit = true;
+                    return;
+                }
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut finder = Finder { hit: false };
+    finder.visit_expr(cond);
+    finder.hit
+}
+
 /// Guarded disjoint SoA column hoisting for mutation-free loops that write to one or more SoA
 /// columns (e.g. `d.$b.f3[d.$o] += fx`, `d.$b.f4[d.$o] += fy`) while reading loop-invariant
 /// elements from distinct columns (e.g. `d.$b.f1[d.$o]`, `d.$b.f2[d.$o]`).
@@ -3004,7 +3051,7 @@ fn try_hoist_disjoint_soa_columns(
     scanned: &ScannedLoop,
     cx: &mut HoistPropsCx<'_>,
 ) -> bool {
-    if cx.in_soa_fallback
+    if cx.fallback.in_soa()
         || cx.local_names.contains("ArrayBuffer")
         || cx.local_names.contains("Array")
     {

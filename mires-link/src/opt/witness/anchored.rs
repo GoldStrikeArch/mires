@@ -2,7 +2,7 @@
 //! memory-preservation checking, and lightweight structural checks for aligned-prefix and
 //! hash-capacity-check elisions.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::analysis::arena::ProgramBoundsFacts;
@@ -22,8 +22,9 @@ use super::bounds_check::check_bounds;
 use super::bounds_eval::witness_upper_bound_at;
 use super::loop_check::{check_loop_versioned, check_slice_cursor_loop};
 use super::value_equiv::{
-    elem_ptr_container_root, vec_container_root_of_ref, vec_roots_provably_disjoint,
-    VecContainerBase, VecContainerRoot, VecContainerStep,
+    elem_ptr_container_root, is_safe_ref_val, same_vec_container_root, vec_container_root_of_ref,
+    vec_roots_provably_disjoint, VecContainerBase, VecContainerRoot, VecContainerStep,
+    WitnessVecLen,
 };
 use super::{
     BoundsFact, CmpOp, GuardSite, RecordedWitnessError, Witness, WitnessFailure, WitnessFaultTarget,
@@ -96,21 +97,24 @@ impl AnchoredWitness {
         table: &TypeTable,
         arena_facts: Option<&ProgramBoundsFacts>,
     ) -> Result<(), WitnessFailure> {
-        self.check_with_cx(&WitnessCheckCx::new(func, table, None), arena_facts)
+        self.check_with_cx(&WitnessCheckCx::with_all_facts(
+            func,
+            table,
+            None,
+            arena_facts,
+            None,
+            None,
+        ))
     }
 
-    fn check_with_cx(
-        &self,
-        cx: &WitnessCheckCx<'_>,
-        arena_facts: Option<&ProgramBoundsFacts>,
-    ) -> Result<(), WitnessFailure> {
+    fn check_with_cx(&self, cx: &WitnessCheckCx<'_>) -> Result<(), WitnessFailure> {
         match self {
             Self::BoundsRemoved {
                 block,
                 index,
                 length,
                 fact,
-            } => check_bounds(cx, arena_facts, *block, *index, *length, fact),
+            } => check_bounds(cx, *block, *index, *length, fact),
             Self::AlignedPrefix {
                 left,
                 right,
@@ -120,7 +124,7 @@ impl AnchoredWitness {
             Self::SliceCursorLoop { .. } => check_slice_cursor_loop(cx, self),
             Self::LoopVersioned { .. } => check_loop_versioned(cx, self),
             Self::HashCapacityCheckElided { block, cap, cap_hi } => {
-                check_hash_capacity_check_elided(cx, arena_facts, *block, *cap, *cap_hi)
+                check_hash_capacity_check_elided(cx, cx.arena_facts, *block, *cap, *cap_hi)
             }
         }
     }
@@ -175,10 +179,11 @@ pub fn check_anchored_with_all_facts(
     if witnesses.is_empty() {
         return Ok(());
     }
-    let cx = WitnessCheckCx::with_all_facts(func, table, interns, effects, field_effects);
+    let cx =
+        WitnessCheckCx::with_all_facts(func, table, interns, arena_facts, effects, field_effects);
     for witness in witnesses {
         witness
-            .check_with_cx(&cx, arena_facts)
+            .check_with_cx(&cx)
             .map_err(|cause| RecordedWitnessError {
                 witness: Box::new(Witness::Anchored(witness.clone())),
                 cause,
@@ -596,30 +601,194 @@ fn for_each_term_non_op_use(term: &RTerm, mut f: impl FnMut(ValueId)) {
     }
 }
 
-/// Lazily computed per-function indices shared across a batch of witness checks.
+/// Result of entering a [`CycleSafeMemo`] query.
+pub(super) enum MemoEnter<V> {
+    /// Cached result valid at the caller's recursion depth.
+    Hit(V),
+    /// Key is already active on the current DFS stack; caller must return a conservative fallback.
+    Cycle,
+    /// Caller must compute the result and then unconditionally call [`CycleSafeMemo::exit`].
+    Compute { frame_idx: usize },
+}
+
+/// Cycle-safe, depth-monotone memoization table for per-function witness queries.
+///
+/// Tracks an active DFS stack (`visiting`) and per-frame ancestor-cycle bitmasks (`frame_deps`)
+/// so:
+/// 1. Cyclic re-entries conservatively return a fallback without widening/narrowing unsoundly.
+/// 2. Results tainted by cutting a cycle to a strict ancestor are stored only in `cycle` and
+///    automatically evicted as soon as the deepest cut ancestor pops — preventing both
+///    exponential blowup on cyclic diamonds and false-negative poisoning on independent queries.
+/// 3. Results computed at `computed_at_depth <= query_depth` (with at least as much remaining
+///    recursion budget) are reused directly.
+pub(super) struct CycleSafeMemo<K: Ord + Copy, V: Copy> {
+    perm: BTreeMap<K, (u8, V)>,
+    cycle: BTreeMap<K, (u64, u8, V)>,
+    visiting: BTreeMap<K, usize>,
+    evict_at: Vec<Vec<K>>,
+    frame_deps: Vec<(u64, bool)>,
+}
+
+impl<K: Ord + Copy, V: Copy> CycleSafeMemo<K, V> {
+    pub(super) fn new() -> Self {
+        Self {
+            perm: BTreeMap::new(),
+            cycle: BTreeMap::new(),
+            visiting: BTreeMap::new(),
+            evict_at: Vec::new(),
+            frame_deps: Vec::new(),
+        }
+    }
+
+    pub(super) fn enter(&mut self, key: K, depth: u8) -> MemoEnter<V> {
+        if let Some(&hit_idx) = self.visiting.get(&key) {
+            if let Some((deps, overflow)) = self.frame_deps.last_mut() {
+                if hit_idx < 64 {
+                    *deps |= 1u64 << hit_idx;
+                } else {
+                    *overflow = true;
+                }
+            }
+            return MemoEnter::Cycle;
+        }
+        if let Some(&(cached_depth, val)) = self.perm.get(&key) {
+            if cached_depth <= depth {
+                return MemoEnter::Hit(val);
+            }
+        }
+        if let Some(&(entry_deps, cached_depth, val)) = self.cycle.get(&key) {
+            if cached_depth <= depth {
+                if let Some((deps, _)) = self.frame_deps.last_mut() {
+                    *deps |= entry_deps;
+                }
+                return MemoEnter::Hit(val);
+            }
+        }
+        let frame_idx = self.evict_at.len();
+        self.visiting.insert(key, frame_idx);
+        self.evict_at.push(Vec::new());
+        self.frame_deps.push((0, false));
+        MemoEnter::Compute { frame_idx }
+    }
+
+    pub(super) fn exit(&mut self, key: K, frame_idx: usize, depth: u8, value: V) {
+        self.visiting.remove(&key);
+        debug_assert_eq!(self.evict_at.len(), frame_idx + 1);
+        if let Some(to_evict) = self.evict_at.pop() {
+            for k in to_evict {
+                self.cycle.remove(&k);
+            }
+        }
+        let (my_deps, my_overflow) = self.frame_deps.pop().unwrap_or((0, true));
+        if my_overflow || frame_idx >= 64 {
+            if let Some((_, parent_overflow)) = self.frame_deps.last_mut() {
+                *parent_overflow = true;
+            }
+            return;
+        }
+        let strict_mask = (1u64 << frame_idx) - 1;
+        let strict_anc_deps = my_deps & strict_mask;
+        if strict_anc_deps == 0 {
+            let should_write = self
+                .perm
+                .get(&key)
+                .is_none_or(|&(prev_depth, _)| depth < prev_depth);
+            if should_write {
+                self.perm.insert(key, (depth, value));
+            }
+        } else {
+            let deepest_anc = 63 - strict_anc_deps.leading_zeros() as usize;
+            let should_write = self
+                .cycle
+                .get(&key)
+                .is_none_or(|&(_, prev_depth, _)| depth < prev_depth);
+            if should_write {
+                self.cycle.insert(key, (strict_anc_deps, depth, value));
+                self.evict_at[deepest_anc].push(key);
+            }
+            if let Some((parent_deps, _)) = self.frame_deps.last_mut() {
+                *parent_deps |= strict_anc_deps;
+            }
+        }
+    }
+}
+
+/// Unified key for mutually recursive unsigned/slice/signed bound queries in `bounds_eval`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum BoundsMemoKey {
+    Unsigned {
+        block: RBlockId,
+        val: ValueId,
+        skip_loop_param: Option<ValueId>,
+        skip_all_loop_params: bool,
+    },
+    SliceLen {
+        block: RBlockId,
+        slice: ValueId,
+        bits: u32,
+        skip_loop_param: Option<ValueId>,
+        skip_all_loop_params: bool,
+    },
+    Signed {
+        block: RBlockId,
+        val: ValueId,
+        from_bits: u32,
+        skip_param: Option<ValueId>,
+    },
+}
+
+/// Unified cached result for [`BoundsMemoKey`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BoundsMemoVal {
+    Unsigned(Option<(u128, u128)>),
+    SliceLen((u128, u128)),
+    Signed(Option<(i128, i128)>),
+}
+
+/// Lazily computed per-function indices and cycle-safe memoization caches shared across a batch
+/// of witness checks.
 pub(super) struct WitnessCheckCx<'a> {
     pub(super) func: &'a Func,
     pub(super) table: &'a TypeTable,
     pub(super) interns: Option<&'a Interns>,
+    pub(super) arena_facts: Option<&'a ProgramBoundsFacts>,
     pub(super) effects: Option<&'a EffectsSummaries>,
     pub(super) field_effects: Option<&'a FieldEffects>,
     cfg: OnceCell<Cfg>,
     def_use: OnceCell<DefUse>,
     non_escaped_cells: OnceCell<BTreeSet<CellId>>,
     len_immutable_vec_cells: OnceCell<BTreeSet<CellId>>,
+    len_monotone_vec_cells: OnceCell<BTreeSet<CellId>>,
+    len_preserved_vec_val_cache: RefCell<BTreeMap<(ValueId, bool), bool>>,
     mut_vec_header_borrow_tys: OnceCell<BTreeSet<TypeId>>,
+    pub(super) bounds_memo: RefCell<CycleSafeMemo<BoundsMemoKey, BoundsMemoVal>>,
+    pub(super) same_length_memo: RefCell<CycleSafeMemo<(ValueId, ValueId), bool>>,
+    pub(super) container_len_origin_cache:
+        RefCell<BTreeMap<(ValueId, bool), Option<WitnessVecLen>>>,
+    pub(super) vec_dom_push_cache: RefCell<BTreeMap<ValueId, bool>>,
 }
 
 impl<'a> WitnessCheckCx<'a> {
     #[cfg(test)]
     pub(super) fn new(func: &'a Func, table: &'a TypeTable, interns: Option<&'a Interns>) -> Self {
-        Self::with_all_facts(func, table, interns, None, None)
+        Self::with_all_facts(func, table, interns, None, None, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_arena_facts(
+        func: &'a Func,
+        table: &'a TypeTable,
+        interns: Option<&'a Interns>,
+        arena_facts: Option<&'a ProgramBoundsFacts>,
+    ) -> Self {
+        Self::with_all_facts(func, table, interns, arena_facts, None, None)
     }
 
     pub(super) fn with_all_facts(
         func: &'a Func,
         table: &'a TypeTable,
         interns: Option<&'a Interns>,
+        arena_facts: Option<&'a ProgramBoundsFacts>,
         effects: Option<&'a EffectsSummaries>,
         field_effects: Option<&'a FieldEffects>,
     ) -> Self {
@@ -627,13 +796,20 @@ impl<'a> WitnessCheckCx<'a> {
             func,
             table,
             interns,
+            arena_facts,
             effects,
             field_effects,
             cfg: OnceCell::new(),
             def_use: OnceCell::new(),
             non_escaped_cells: OnceCell::new(),
             len_immutable_vec_cells: OnceCell::new(),
+            len_monotone_vec_cells: OnceCell::new(),
+            len_preserved_vec_val_cache: RefCell::new(BTreeMap::new()),
             mut_vec_header_borrow_tys: OnceCell::new(),
+            bounds_memo: RefCell::new(CycleSafeMemo::new()),
+            same_length_memo: RefCell::new(CycleSafeMemo::new()),
+            container_len_origin_cache: RefCell::new(BTreeMap::new()),
+            vec_dom_push_cache: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -678,177 +854,209 @@ impl<'a> WitnessCheckCx<'a> {
     }
 
     /// Local `Vec<T, Global>` cells stored at most once whose address never escapes through a raw
-    /// pointer or a mutable borrow outside length-preserving operations (e.g. `VecAsSlice`,
-    /// `VecAsMutSlice`, `NativeVecAsMutPtr`, `VecLen`, or immutable `&Vec` calls). External calls
-    /// and unrelated pointer stores cannot mutate the `Vec::len` header of such a cell.
-    fn len_immutable_vec_cells(&self) -> &BTreeSet<CellId> {
-        self.len_immutable_vec_cells.get_or_init(|| {
-            let mut borrows: BTreeMap<ValueId, CellId> = BTreeMap::new();
-            let mut store_counts: BTreeMap<CellId, usize> = BTreeMap::new();
-            let mut disqualified: BTreeSet<CellId> = BTreeSet::new();
-            let is_immut_ref = |ty: TypeId| {
+    /// pointer or a mutable borrow outside length-preserving operations (plus `Vec::push` when
+    /// `allow_monotone_push` is `true`). External calls and unrelated pointer stores cannot shrink
+    /// (or, when `!allow_monotone_push`, alter) the `Vec::len` header of such a cell.
+    fn compute_len_preserved_vec_cells(&self, allow_monotone_push: bool) -> BTreeSet<CellId> {
+        let mut borrows: BTreeMap<ValueId, CellId> = BTreeMap::new();
+        let mut store_counts: BTreeMap<CellId, usize> = BTreeMap::new();
+        let mut disqualified: BTreeSet<CellId> = BTreeSet::new();
+        let is_immut_ref = |ty: TypeId| {
+            matches!(
+                self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: false, .. })
+            )
+        };
+        let is_len_field_proj = |base_ty: TypeId, path: &[Proj]| {
+            self.interns.is_some_and(|i| {
                 matches!(
-                    self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
-                    Some(TypeKind::Reference { mutable: false, .. })
+                    path,
+                    [Proj::Field { field, .. }] | [Proj::Deref, Proj::Field { field, .. }]
+                        if is_vec_len_field(self.table, i, base_ty, *field)
                 )
-            };
-            let is_len_field_proj = |base_ty: TypeId, path: &[Proj]| {
-                self.interns.is_some_and(|i| {
-                    matches!(
-                        path,
-                        [Proj::Field { field, .. }] | [Proj::Deref, Proj::Field { field, .. }]
-                            if is_vec_len_field(self.table, i, base_ty, *field)
-                    )
-                })
-            };
+            })
+        };
 
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellStore { cell, .. }
+                        if is_global_vec_ty(self.table, self.func.cells[*cell].ty) =>
+                    {
+                        let c = store_counts.entry(*cell).or_insert(0);
+                        *c += 1;
+                        if *c > 1 {
+                            disqualified.insert(*cell);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path,
+                        mutable,
+                    } if is_global_vec_ty(self.table, self.func.cells[*cell].ty) => {
+                        if path.is_empty() {
+                            if let Some(res) = op.result {
+                                borrows.insert(res, *cell);
+                            }
+                        } else if *mutable {
+                            disqualified.insert(*cell);
+                        }
+                    }
+                    OpKind::RawView {
+                        root: Root::Cell(cell),
+                        ..
+                    } if is_global_vec_ty(self.table, self.func.cells[*cell].ty) => {
+                        disqualified.insert(*cell);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Propagate whole-cell borrows transitively through `Copy`/`Move`/whole-ref reborrows.
+        loop {
+            let before = borrows.len();
             for block in &self.func.blocks {
                 for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if borrows.contains_key(&res) {
+                        continue;
+                    }
                     match &op.kind {
-                        OpKind::CellStore { cell, .. }
-                            if is_global_vec_ty(self.table, self.func.cells[*cell].ty) =>
-                        {
-                            let c = store_counts.entry(*cell).or_insert(0);
-                            *c += 1;
-                            if *c > 1 {
-                                disqualified.insert(*cell);
+                        OpKind::Copy(s) | OpKind::Move(s) => {
+                            if let Some(&cid) = borrows.get(s) {
+                                borrows.insert(res, cid);
                             }
                         }
                         OpKind::BorrowView {
-                            root: Root::Cell(cell),
+                            root: Root::Value(s),
                             path,
-                            mutable,
-                        } if is_global_vec_ty(self.table, self.func.cells[*cell].ty) => {
-                            if path.is_empty() {
-                                if let Some(res) = op.result {
-                                    borrows.insert(res, *cell);
-                                }
-                            } else if *mutable {
-                                disqualified.insert(*cell);
-                            }
-                        }
-                        OpKind::RawView {
-                            root: Root::Cell(cell),
                             ..
-                        } if is_global_vec_ty(self.table, self.func.cells[*cell].ty) => {
-                            disqualified.insert(*cell);
+                        } if matches!(path.as_slice(), [] | [Proj::Deref]) => {
+                            if let Some(&cid) = borrows.get(s) {
+                                borrows.insert(res, cid);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
-
-            // Propagate whole-cell borrows transitively through `Copy`/`Move`/whole-ref reborrows.
-            loop {
-                let before = borrows.len();
-                for block in &self.func.blocks {
-                    for op in block.all_ops() {
-                        let Some(res) = op.result else { continue };
-                        if borrows.contains_key(&res) {
-                            continue;
-                        }
-                        match &op.kind {
-                            OpKind::Copy(s) | OpKind::Move(s) => {
-                                if let Some(&cid) = borrows.get(s) {
-                                    borrows.insert(res, cid);
-                                }
-                            }
-                            OpKind::BorrowView {
-                                root: Root::Value(s),
-                                path,
-                                ..
-                            } if matches!(path.as_slice(), [] | [Proj::Deref]) => {
-                                if let Some(&cid) = borrows.get(s) {
-                                    borrows.insert(res, cid);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if borrows.len() == before {
-                    break;
-                }
+            if borrows.len() == before {
+                break;
             }
+        }
 
-            // Any use of a tracked borrow outside length-preserving ops, immutable `&Vec` calls,
-            // len-field reads, or no-op drops disqualifies the cell.
-            for block in &self.func.blocks {
-                for op in block.all_ops() {
-                    match &op.kind {
-                        OpKind::Copy(_)
-                        | OpKind::Move(_)
-                        | OpKind::Drop {
-                            glue: DropGlue::None,
-                            ..
-                        } => {}
-                        OpKind::Drop {
-                            root: Root::Value(v),
-                            path,
-                            ..
-                        } if path.is_empty()
-                            && is_direct_global_vec_ty(self.table, self.func.values[*v].ty) => {}
-                        OpKind::BorrowView {
-                            root: Root::Value(v),
-                            path,
-                            mutable,
-                        } if matches!(path.as_slice(), [] | [Proj::Deref])
-                            || (!mutable
-                                && (is_immut_ref(self.func.values[*v].ty)
-                                    || is_len_field_proj(
-                                        self.table
-                                            .pointee(self.func.values[*v].ty)
-                                            .unwrap_or(self.func.values[*v].ty),
-                                        path,
-                                    ))) => {}
-                        OpKind::Deref(v) if is_immut_ref(self.func.values[*v].ty) => {}
-                        OpKind::Call { semantic, args, .. } => {
-                            for &a in args {
-                                if let Some(&cid) = borrows.get(&a) {
-                                    if !self.is_vec_len_preserving_call(semantic)
-                                        && !is_immut_ref(self.func.values[a].ty)
-                                    {
-                                        disqualified.insert(cid);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            op.kind.for_each_use(|u| {
-                                if let Some(&cid) = borrows.get(&u) {
+        // Any use of a tracked borrow outside length-preserving ops, monotone pushes (when
+        // permitted), immutable `&Vec` calls, len-field reads, or no-op drops disqualifies the
+        // cell.
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Drop {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    } if path.is_empty()
+                        && is_direct_global_vec_ty(self.table, self.func.values[*v].ty) => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        mutable,
+                    } if matches!(path.as_slice(), [] | [Proj::Deref])
+                        || (!mutable
+                            && (is_immut_ref(self.func.values[*v].ty)
+                                || is_len_field_proj(
+                                    self.table
+                                        .pointee(self.func.values[*v].ty)
+                                        .unwrap_or(self.func.values[*v].ty),
+                                    path,
+                                ))) => {}
+                    OpKind::Deref(v) if is_immut_ref(self.func.values[*v].ty) => {}
+                    OpKind::Call { semantic, args, .. } => {
+                        for &a in args {
+                            if let Some(&cid) = borrows.get(&a) {
+                                if !self.is_vec_len_preserving_call(semantic)
+                                    && !is_immut_ref(self.func.values[a].ty)
+                                    && !(allow_monotone_push && is_witness_vec_push_call(semantic))
+                                {
                                     disqualified.insert(cid);
                                 }
-                            });
+                            }
                         }
                     }
-                }
-                for_each_term_non_op_use(&block.term, |u| {
-                    if let Some(&cid) = borrows.get(&u) {
-                        disqualified.insert(cid);
+                    _ => {
+                        op.kind.for_each_use(|u| {
+                            if let Some(&cid) = borrows.get(&u) {
+                                disqualified.insert(cid);
+                            }
+                        });
                     }
-                });
-            }
-
-            let mut out = BTreeSet::new();
-            for (cid, decl) in self.func.cells.iter_enumerated() {
-                if is_global_vec_ty(self.table, decl.ty) && !disqualified.contains(&cid) {
-                    out.insert(cid);
                 }
             }
-            out
-        })
+            for_each_term_non_op_use(&block.term, |u| {
+                if let Some(&cid) = borrows.get(&u) {
+                    disqualified.insert(cid);
+                }
+            });
+        }
+
+        let mut out = BTreeSet::new();
+        for (cid, decl) in self.func.cells.iter_enumerated() {
+            if is_global_vec_ty(self.table, decl.ty) && !disqualified.contains(&cid) {
+                out.insert(cid);
+            }
+        }
+        out
     }
 
-    fn is_len_immutable_vec_cell(&self, cell: CellId) -> bool {
-        self.len_immutable_vec_cells().contains(&cell)
+    fn is_len_preserved_vec_cell(&self, cell: CellId, allow_monotone_push: bool) -> bool {
+        if allow_monotone_push {
+            self.len_monotone_vec_cells
+                .get_or_init(|| self.compute_len_preserved_vec_cells(true))
+                .contains(&cell)
+        } else {
+            self.len_immutable_vec_cells
+                .get_or_init(|| self.compute_len_preserved_vec_cells(false))
+                .contains(&cell)
+        }
     }
 
-    pub(super) fn is_len_immutable_vec_val(&self, val: ValueId) -> bool {
+    fn is_len_preserved_vec_val(&self, val: ValueId, allow_monotone_push: bool) -> bool {
         let root_val = self.peel(val);
+        let key = (root_val, allow_monotone_push);
+        if let Some(&cached) = self.len_preserved_vec_val_cache.borrow().get(&key) {
+            return cached;
+        }
+        let res = self.compute_is_len_preserved_vec_val(root_val, allow_monotone_push);
+        self.len_preserved_vec_val_cache
+            .borrow_mut()
+            .insert(key, res);
+        res
+    }
+
+    fn compute_is_len_preserved_vec_val(
+        &self,
+        root_val: ValueId,
+        allow_monotone_push: bool,
+    ) -> bool {
         let Some(vty) = self.func.values.get(root_val).map(|d| d.ty) else {
             return false;
         };
         if !is_global_vec_ty(self.table, vty) {
+            return false;
+        }
+        if self.def_kind(root_val).is_none()
+            && !self
+                .def_use()
+                .param_site(root_val)
+                .is_some_and(|(b, _)| b.0 == 0)
+        {
             return false;
         }
         let is_immut_ref = |ty: TypeId| {
@@ -866,22 +1074,42 @@ impl<'a> WitnessCheckCx<'a> {
                 )
             })
         };
+        let mut root_aliases: BTreeSet<ValueId> = BTreeSet::new();
+        root_aliases.insert(root_val);
+        loop {
+            let before = root_aliases.len();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if root_aliases.contains(&res) {
+                        continue;
+                    }
+                    if matches!(&op.kind, OpKind::Copy(s) | OpKind::Move(s) if root_aliases.contains(s))
+                    {
+                        root_aliases.insert(res);
+                    }
+                }
+            }
+            if root_aliases.len() == before {
+                break;
+            }
+        }
         let mut borrows: BTreeSet<ValueId> = BTreeSet::new();
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
-                    OpKind::SetField { base, .. } if self.peel(*base) == root_val => {
-                        return false;
-                    }
-                    OpKind::RawView {
+                    OpKind::Copy(_) | OpKind::Move(_) => {}
+                    OpKind::Field { .. } => {}
+                    OpKind::Drop {
                         root: Root::Value(v),
+                        path,
                         ..
-                    } if self.peel(*v) == root_val => return false,
+                    } if root_aliases.contains(v) && path.is_empty() => {}
                     OpKind::BorrowView {
                         root: Root::Value(v),
                         path,
                         mutable,
-                    } if self.peel(*v) == root_val => {
+                    } if root_aliases.contains(v) => {
                         if path.is_empty() {
                             if let Some(res) = op.result {
                                 borrows.insert(res);
@@ -890,7 +1118,28 @@ impl<'a> WitnessCheckCx<'a> {
                             return false;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        let mut root_escaped = false;
+                        op.kind.for_each_use(|u| {
+                            if root_aliases.contains(&u) {
+                                root_escaped = true;
+                            }
+                        });
+                        if root_escaped {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if !matches!(&block.term, RTerm::Return(_)) {
+                let mut root_escaped = false;
+                for_each_term_non_op_use(&block.term, |u| {
+                    if root_aliases.contains(&u) {
+                        root_escaped = true;
+                    }
+                });
+                if root_escaped {
+                    return false;
                 }
             }
         }
@@ -957,6 +1206,7 @@ impl<'a> WitnessCheckCx<'a> {
                             if borrows.contains(&a)
                                 && !self.is_vec_len_preserving_call(semantic)
                                 && !is_immut_ref(self.func.values[a].ty)
+                                && !(allow_monotone_push && is_witness_vec_push_call(semantic))
                             {
                                 return false;
                             }
@@ -1268,11 +1518,15 @@ impl<'a> WitnessCheckCx<'a> {
                     .is_some_and(|vk| vec_roots_provably_disjoint(self, &vk, rk))
             }
             OpKind::StoreThrough { ptr, v } => {
-                if matches!(self.def_kind(self.peel(*ptr)), Some(OpKind::RawView { .. })) {
+                let peeled_ptr = self.peel(*ptr);
+                if matches!(self.def_kind(peeled_ptr), Some(OpKind::RawView { .. })) {
                     return false;
                 }
                 let is_elem_ptr = self.ptr_is_safe_elem_ptr(*ptr);
-                let place_root = vec_container_root_of_ref(self, *ptr);
+                let place_root = (is_safe_ref_val(self, peeled_ptr)
+                    || matches!(self.def_kind(peeled_ptr), Some(OpKind::BorrowView { .. })))
+                .then(|| vec_container_root_of_ref(self, *ptr))
+                .flatten();
                 let has_safe_place = is_elem_ptr || place_root.is_some();
                 if self.safe_store_pointee(*ptr, *v, has_safe_place).is_none() {
                     return false;
@@ -1372,8 +1626,12 @@ impl<'a> WitnessCheckCx<'a> {
         let target_len_immutable_local = check.target_root.is_some_and(|r| {
             r.steps.is_empty()
                 && match r.base {
-                    VecContainerBase::Cell(cid) => self.is_len_immutable_vec_cell(cid),
-                    VecContainerBase::Value(val) => self.is_len_immutable_vec_val(val),
+                    VecContainerBase::Cell(cid) => {
+                        self.is_len_preserved_vec_cell(cid, check.allow_monotone_push)
+                    }
+                    VecContainerBase::Value(val) => {
+                        self.is_len_preserved_vec_val(val, check.allow_monotone_push)
+                    }
                 }
         });
         let root_matches_val = |v: ValueId| {
@@ -1386,14 +1644,18 @@ impl<'a> WitnessCheckCx<'a> {
             OpKind::CellAlloc(c) => {
                 !root_matches_cell(*c)
                     && (self.is_non_escaped_cell(*c)
+                        || target_len_immutable_local
                         || check.target_root.is_some_and(|r| {
                             !r.has_inner_deref()
                                 && match r.base {
                                     VecContainerBase::Cell(_) => true,
-                                    VecContainerBase::Value(v) => self
-                                        .def_use()
-                                        .param_site(self.peel(v))
-                                        .is_some_and(|(blk, _)| blk.0 == 0),
+                                    VecContainerBase::Value(v) => {
+                                        r.steps.is_empty()
+                                            || self
+                                                .def_use()
+                                                .param_site(self.peel(v))
+                                                .is_some_and(|(blk, _)| blk.0 == 0)
+                                    }
                                 }
                         }))
             }
@@ -1468,40 +1730,14 @@ impl<'a> WitnessCheckCx<'a> {
                     !witness_type_may_contain_vec(self.table, t, target_has_inner_deref)
                 })
             }
-            OpKind::StoreThrough { ptr, v } => {
-                if target_len_immutable_local {
-                    return true;
-                }
-                if matches!(self.def_kind(self.peel(*ptr)), Some(OpKind::RawView { .. })) {
-                    return false;
-                }
-                let is_elem_ptr = self.ptr_is_safe_elem_ptr(*ptr);
-                let Some(pointee_ty) = self.safe_store_pointee(*ptr, *v, is_elem_ptr) else {
-                    return false;
-                };
-                if check.is_plain_slice {
-                    return !witness_type_may_contain_vec(self.table, pointee_ty, true);
-                }
-                if is_elem_ptr
-                    && !witness_type_may_contain_vec(self.table, pointee_ty, target_has_inner_deref)
-                {
-                    return true;
-                }
-                if let (Some(tr), Some(wr)) =
-                    (check.target_root, vec_container_root_of_ref(self, *ptr))
-                {
-                    if vec_roots_provably_disjoint(self, &wr, tr) {
-                        return true;
-                    }
-                }
-                if !self.ptr_targets_vec_header(*ptr)
-                    && !self.target_vec_has_mut_header_borrow(check.target_vec_ty)
-                    && !witness_type_may_contain_vec(self.table, pointee_ty, target_has_inner_deref)
-                {
-                    return true;
-                }
-                op_is_fe_resize_free() && !self.ptr_targets_vec_header(*ptr)
-            }
+            OpKind::StoreThrough { ptr, v } => self.op_preserves_vec_len_store_through(
+                *ptr,
+                *v,
+                check,
+                target_len_immutable_local,
+                target_has_inner_deref,
+                op_is_fe_resize_free,
+            ),
             OpKind::Call {
                 callee,
                 semantic,
@@ -1568,6 +1804,7 @@ impl<'a> WitnessCheckCx<'a> {
                 .interns
                 .and_then(|i| i.str(*name))
                 .is_some_and(is_witness_pure_intrinsic),
+            OpKind::NativeMap(_) => target_len_immutable_local,
             OpKind::NativeRc(rc) => self.op_preserves_vec_len_native_rc(
                 rc,
                 check,
@@ -1577,6 +1814,60 @@ impl<'a> WitnessCheckCx<'a> {
             ),
             _ => false,
         }
+    }
+
+    fn op_preserves_vec_len_store_through(
+        &self,
+        ptr: ValueId,
+        v: ValueId,
+        check: VecLenCheck<'_>,
+        target_len_immutable_local: bool,
+        target_has_inner_deref: bool,
+        op_is_fe_resize_free: impl FnOnce() -> bool,
+    ) -> bool {
+        if target_len_immutable_local {
+            return true;
+        }
+        let peeled_ptr = self.peel(ptr);
+        if matches!(self.def_kind(peeled_ptr), Some(OpKind::RawView { .. })) {
+            return false;
+        }
+        let is_elem_ptr = self.ptr_is_safe_elem_ptr(ptr);
+        let place_root = (is_safe_ref_val(self, peeled_ptr)
+            || matches!(self.def_kind(peeled_ptr), Some(OpKind::BorrowView { .. })))
+        .then(|| vec_container_root_of_ref(self, ptr))
+        .flatten();
+        let has_safe_place = is_elem_ptr || place_root.is_some();
+        let Some(pointee_ty) = self.safe_store_pointee(ptr, v, has_safe_place) else {
+            return false;
+        };
+        if check.is_plain_slice {
+            return !witness_type_may_contain_vec(self.table, pointee_ty, true);
+        }
+        if is_elem_ptr {
+            if let (Some(tr), Some(vk)) = (check.target_root, elem_ptr_container_root(self, ptr)) {
+                if same_vec_container_root(self, &vk, tr)
+                    || vec_roots_provably_disjoint(self, &vk, tr)
+                {
+                    return true;
+                }
+            }
+            if !witness_type_may_contain_vec(self.table, pointee_ty, target_has_inner_deref) {
+                return true;
+            }
+        }
+        if let (Some(tr), Some(wr)) = (check.target_root, place_root.as_ref()) {
+            if vec_roots_provably_disjoint(self, wr, tr) {
+                return true;
+            }
+        }
+        if !self.ptr_targets_vec_header(ptr)
+            && !self.target_vec_has_mut_header_borrow(check.target_vec_ty)
+            && !witness_type_may_contain_vec(self.table, pointee_ty, target_has_inner_deref)
+        {
+            return true;
+        }
+        op_is_fe_resize_free() && !self.ptr_targets_vec_header(ptr)
     }
 
     fn op_preserves_vec_len_native_rc(
@@ -1664,20 +1955,46 @@ impl<'a> WitnessCheckCx<'a> {
                         });
                 }
                 Some(OpKind::BorrowView { root, path, .. }) => {
+                    let mut root_is_concrete_ref = false;
                     if matches!(path.first(), Some(Proj::Deref)) {
-                        let root_ty = match *root {
-                            Root::Value(v) => self.func.values.get(v).map(|d| d.ty),
-                            Root::Cell(c) => self.func.cells.get(c).map(|d| d.ty),
-                        };
-                        let root_is_safe_ref = root_ty.is_some_and(|t| {
-                            !self.table.crosses_transparent_union(t)
-                                && matches!(
-                                    self.table.get(self.table.peeled(t)).map(|td| &td.kind),
-                                    Some(TypeKind::Reference { .. })
-                                )
-                        });
-                        if !root_is_safe_ref {
-                            return false;
+                        match *root {
+                            Root::Cell(c) => {
+                                let ok = self.func.cells.get(c).is_some_and(|d| {
+                                    !self.table.crosses_transparent_union(d.ty)
+                                        && matches!(
+                                            self.table
+                                                .get(self.table.peeled(d.ty))
+                                                .map(|td| &td.kind),
+                                            Some(TypeKind::Reference { .. })
+                                        )
+                                });
+                                if !ok {
+                                    return false;
+                                }
+                                root_is_concrete_ref = true;
+                            }
+                            Root::Value(v) => {
+                                let vp = self.peel(v);
+                                let Some(d) = self.func.values.get(vp) else {
+                                    return false;
+                                };
+                                if self.table.crosses_transparent_union(d.ty) {
+                                    return false;
+                                }
+                                match self.table.get(self.table.peeled(d.ty)).map(|td| &td.kind) {
+                                    Some(TypeKind::Reference { .. }) => {
+                                        root_is_concrete_ref = true;
+                                    }
+                                    Some(TypeKind::RawPointer { .. }) => return false,
+                                    // Synthetic JIR-R `BorrowView` carries the pointee type
+                                    // directly; continue walking `vp` to validate its root.
+                                    _ if matches!(
+                                        self.def_kind(vp),
+                                        Some(OpKind::BorrowView { .. })
+                                    ) => {}
+                                    _ => return false,
+                                }
+                            }
                         }
                     }
                     let mut local_index = false;
@@ -1714,7 +2031,10 @@ impl<'a> WitnessCheckCx<'a> {
                             if matches!(self.def_kind(vp), Some(OpKind::RawView { .. })) {
                                 return false;
                             }
-                            if saw_index {
+                            if saw_index
+                                && (root_is_concrete_ref
+                                    || !matches!(path.first(), Some(Proj::Deref)))
+                            {
                                 return true;
                             }
                             cur = vp;
@@ -1776,7 +2096,7 @@ impl<'a> WitnessCheckCx<'a> {
                         Root::Cell(c) => self.func.cells.get(c).map(|d| d.ty),
                         Root::Value(v) => self.func.values.get(v).map(|d| d.ty),
                     };
-                    for step in path {
+                    for (idx, step) in path.iter().enumerate() {
                         if let Some(t) = cur_ty {
                             if is_global_vec_ty(self.table, t) && matches!(step, Proj::Field { .. })
                             {
@@ -1784,7 +2104,18 @@ impl<'a> WitnessCheckCx<'a> {
                             }
                         }
                         cur_ty = match (cur_ty, step) {
-                            (Some(t), Proj::Deref) => self.table.pointee(t),
+                            (Some(t), Proj::Deref) => self.table.pointee(t).or_else(|| {
+                                (idx == 0
+                                    && matches!(
+                                        *root,
+                                        Root::Value(v)
+                                            if matches!(
+                                                self.def_kind(self.peel(v)),
+                                                Some(OpKind::BorrowView { .. } | OpKind::RawView { .. })
+                                            )
+                                    ))
+                                .then_some(t)
+                            }),
                             (Some(_), Proj::Field { ty, .. }) => Some(*ty),
                             _ => None,
                         };
@@ -1807,24 +2138,42 @@ impl<'a> WitnessCheckCx<'a> {
     }
 
     fn ptr_targets_vec_header(&self, ptr: ValueId) -> bool {
-        let Some(OpKind::BorrowView { root, path, .. }) = self.def_kind(self.peel(ptr)) else {
-            return false;
-        };
-        let mut cur_ty = match *root {
-            Root::Cell(c) => self.func.cells.get(c).map(|d| d.ty),
-            Root::Value(v) => self.func.values.get(v).map(|d| d.ty),
-        };
-        for step in path {
-            if let Some(t) = cur_ty {
-                if is_global_vec_ty(self.table, t) && matches!(step, Proj::Field { .. }) {
-                    return true;
-                }
-            }
-            cur_ty = match (cur_ty, step) {
-                (Some(t), Proj::Deref) => self.table.pointee(t),
-                (Some(_), Proj::Field { ty, .. }) => Some(*ty),
-                _ => None,
+        let mut cur = self.peel(ptr);
+        for _ in 0..8 {
+            let Some(OpKind::BorrowView { root, path, .. }) = self.def_kind(cur) else {
+                return false;
             };
+            let mut cur_ty = match *root {
+                Root::Cell(c) => self.func.cells.get(c).map(|d| d.ty),
+                Root::Value(v) => self.func.values.get(v).map(|d| d.ty),
+            };
+            for (idx, step) in path.iter().enumerate() {
+                if let Some(t) = cur_ty {
+                    if is_global_vec_ty(self.table, t) && matches!(step, Proj::Field { .. }) {
+                        return true;
+                    }
+                }
+                cur_ty = match (cur_ty, step) {
+                    (Some(t), Proj::Deref) => self.table.pointee(t).or_else(|| {
+                        (idx == 0
+                            && matches!(
+                                *root,
+                                Root::Value(v)
+                                    if matches!(
+                                        self.def_kind(self.peel(v)),
+                                        Some(OpKind::BorrowView { .. } | OpKind::RawView { .. })
+                                    )
+                            ))
+                        .then_some(t)
+                    }),
+                    (Some(_), Proj::Field { ty, .. }) => Some(*ty),
+                    _ => None,
+                };
+            }
+            match *root {
+                Root::Value(v) => cur = self.peel(v),
+                Root::Cell(_) => return false,
+            }
         }
         false
     }

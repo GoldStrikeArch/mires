@@ -4393,3 +4393,2063 @@ fn numeric_bound_verifies_wrapping_sub_reverse_transfer() {
         "idx is unbounded before len > idx guard"
     );
 }
+
+fn mk_synthetic_borrow_state_interns() -> Interns {
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi, PinnedBoundary,
+        StructCandidate, StructMeta,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::StrId;
+
+    const U32: TypeId = TypeId(420);
+    const BOOL: TypeId = TypeId(421);
+    const VEC_U32: TypeId = TypeId(422);
+    const MUT_REF_VEC_U32: TypeId = TypeId(423);
+    const SLICE_U32: TypeId = TypeId(424);
+    const MUT_REF_SLICE_U32: TypeId = TypeId(425);
+    const STATE: TypeId = TypeId(426);
+    const MUT_REF_STATE: TypeId = TypeId(427);
+    const RAW_MUT_STATE: TypeId = TypeId(428);
+
+    let mut interns = Interns::new();
+    let len_field_name = interns.intern_str("len");
+    let buf_field_name = interns.intern_str("buf");
+    let tbl = &mut interns.types;
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+    let mut vec_fields = IndexVec::new();
+    vec_fields.push(FieldDescriptor {
+        key: FieldKey::Name(buf_field_name),
+        ty: U32,
+        offset: 0,
+    });
+    vec_fields.push(FieldDescriptor {
+        key: FieldKey::Name(len_field_name),
+        ty: U32,
+        offset: 4,
+    });
+    tbl.insert(TypeDescriptor {
+        id: VEC_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 420,
+            },
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: vec_fields,
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(VEC_U32),
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_VEC_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: VEC_U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(MUT_REF_VEC_U32),
+    });
+    tbl.insert(TypeDescriptor {
+        id: SLICE_U32,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts::unknown(false),
+        js: JsFacts::plain(SLICE_U32),
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_SLICE_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(MUT_REF_SLICE_U32),
+    });
+    let mut state_fields = IndexVec::new();
+    state_fields.push(FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: VEC_U32,
+        offset: 0,
+    });
+    state_fields.push(FieldDescriptor {
+        key: FieldKey::Index(1),
+        ty: U32,
+        offset: 8,
+    });
+    tbl.insert(TypeDescriptor {
+        id: STATE,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 421,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: state_fields,
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(STATE),
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_STATE,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: STATE,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(MUT_REF_STATE),
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_MUT_STATE,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: STATE,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(RAW_MUT_STATE),
+    });
+    interns
+}
+
+#[derive(Clone, Copy)]
+enum SyntheticStoreCase {
+    DisjointSyntheticField,
+    ChainedSyntheticVecHeader,
+    RawPtrSyntheticField,
+}
+
+fn run_synthetic_borrow_store_case(
+    interns: &Interns,
+    case: SyntheticStoreCase,
+) -> Result<(), RecordedWitnessError> {
+    const U32: TypeId = TypeId(420);
+    const BOOL: TypeId = TypeId(421);
+    const VEC_U32: TypeId = TypeId(422);
+    const MUT_REF_VEC_U32: TypeId = TypeId(423);
+    const MUT_REF_SLICE_U32: TypeId = TypeId(425);
+    const MUT_REF_STATE: TypeId = TypeId(427);
+    const RAW_MUT_STATE: TypeId = TypeId(428);
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 422,
+            },
+            instantiation: case as u128,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+            arguments: vec![MUT_REF_STATE, U32, RAW_MUT_STATE],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let state = b.param(MUT_REF_STATE, OriginId(0));
+    let idx = b.param(U32, OriginId(0));
+    let raw_state = b.param(RAW_MUT_STATE, OriginId(0));
+    let c0 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let vec_ref1 = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(state),
+            path: vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: VEC_U32,
+                },
+            ],
+            mutable: true,
+        },
+        MUT_REF_VEC_U32,
+        OriginId(0),
+    );
+    let slice1 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+            args: vec![vec_ref1],
+            track_caller: CallerLocation::None,
+        },
+        MUT_REF_SLICE_U32,
+        OriginId(0),
+    );
+    let len1 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: slice1,
+            ty: MUT_REF_SLICE_U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let cond = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: idx,
+            r: len1,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: idx,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    match case {
+        SyntheticStoreCase::DisjointSyntheticField => {
+            // Synthetic `BorrowView` carrying the pointee type `U32` directly (not `&mut U32`).
+            let sibling_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: true,
+                },
+                U32,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: sibling_ptr,
+                    v: c0,
+                },
+                OriginId(0),
+            );
+        }
+        SyntheticStoreCase::ChainedSyntheticVecHeader => {
+            // Two-step synthetic `BorrowView` projecting into `state.vec.len`.
+            let synth_vec = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(state),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: VEC_U32,
+                        },
+                    ],
+                    mutable: true,
+                },
+                VEC_U32,
+                OriginId(0),
+            );
+            let synth_len = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(synth_vec),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: true,
+                },
+                U32,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: synth_len,
+                    v: c0,
+                },
+                OriginId(0),
+            );
+        }
+        SyntheticStoreCase::RawPtrSyntheticField => {
+            // Synthetic `BorrowView` rooted in a raw pointer `*mut State`.
+            let raw_field = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(raw_state),
+                    path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                    mutable: true,
+                },
+                U32,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: raw_field,
+                    v: c0,
+                },
+                OriginId(0),
+            );
+        }
+    }
+    let vec_ref2 = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(vec_ref1),
+            path: vec![Proj::Deref],
+            mutable: true,
+        },
+        MUT_REF_VEC_U32,
+        OriginId(0),
+    );
+    let slice2 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+            args: vec![vec_ref2],
+            track_caller: CallerLocation::None,
+        },
+        MUT_REF_SLICE_U32,
+        OriginId(0),
+    );
+    let len2 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: slice2,
+            ty: MUT_REF_SLICE_U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    b.terminate(e, RTerm::Return(Some(len2)));
+    let func = b.finish();
+    func.verify(&interns.types).expect("func verifies");
+    let w = AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: idx,
+        length: len2,
+        fact: BoundsFact::Dominating {
+            guard: GuardSite { block: e, cond },
+            offset_index: 0,
+            offset_fact: 0,
+            strict: true,
+        },
+    };
+    check_anchored_with_all_facts(&[w], &func, &interns.types, Some(interns), None, None, None)
+}
+
+#[test]
+fn synthetic_borrow_view_disjoint_field_store_preserves_vec_len() {
+    let interns = mk_synthetic_borrow_state_interns();
+    assert!(
+        run_synthetic_borrow_store_case(&interns, SyntheticStoreCase::DisjointSyntheticField)
+            .is_ok(),
+        "disjoint synthetic BorrowView field store must preserve Vec length"
+    );
+    assert!(
+        run_synthetic_borrow_store_case(&interns, SyntheticStoreCase::ChainedSyntheticVecHeader)
+            .is_err(),
+        "chained synthetic BorrowView into Vec.len header MUST fail closed"
+    );
+    assert!(
+        run_synthetic_borrow_store_case(&interns, SyntheticStoreCase::RawPtrSyntheticField)
+            .is_err(),
+        "synthetic BorrowView dereferencing a raw pointer MUST fail closed"
+    );
+}
+
+fn mk_tree_vec_node_table() -> TypeTable {
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi, PinnedBoundary,
+        StructCandidate, StructMeta,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::StrId;
+
+    const U32: TypeId = TypeId(430);
+    const BOOL: TypeId = TypeId(431);
+    const VEC_U32: TypeId = TypeId(432);
+    const NODE: TypeId = TypeId(433);
+    const VEC_NODE: TypeId = TypeId(434);
+    const REF_VEC_NODE: TypeId = TypeId(435);
+    const MUT_REF_VEC_NODE: TypeId = TypeId(436);
+    const SLICE_NODE: TypeId = TypeId(437);
+    const REF_SLICE_NODE: TypeId = TypeId(438);
+    const MUT_REF_SLICE_NODE: TypeId = TypeId(439);
+    const TREE: TypeId = TypeId(440);
+    const MUT_REF_TREE: TypeId = TypeId(441);
+
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+    tbl.insert(TypeDescriptor {
+        id: VEC_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 430,
+            },
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(VEC_U32),
+    });
+    let mut node_fields = IndexVec::new();
+    node_fields.push(FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: U32,
+        offset: 0,
+    });
+    node_fields.push(FieldDescriptor {
+        key: FieldKey::Index(1),
+        ty: VEC_U32,
+        offset: 4,
+    });
+    tbl.insert(TypeDescriptor {
+        id: NODE,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 431,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: node_fields,
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(NODE),
+    });
+    tbl.insert(TypeDescriptor {
+        id: VEC_NODE,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 432,
+            },
+            args: vec![NODE],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(VEC_NODE),
+    });
+    for (id, pointee, mutable, size) in [
+        (REF_VEC_NODE, VEC_NODE, false, 4),
+        (MUT_REF_VEC_NODE, VEC_NODE, true, 4),
+        (REF_SLICE_NODE, SLICE_NODE, false, 8),
+        (MUT_REF_SLICE_NODE, SLICE_NODE, true, 8),
+        (MUT_REF_TREE, TREE, true, 4),
+    ] {
+        tbl.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(id),
+        });
+    }
+    tbl.insert(TypeDescriptor {
+        id: SLICE_NODE,
+        name: None,
+        kind: TypeKind::Slice(NODE),
+        layout: LayoutFacts::unknown(false),
+        js: JsFacts::plain(SLICE_NODE),
+    });
+    let mut tree_fields = IndexVec::new();
+    tree_fields.push(FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: VEC_NODE,
+        offset: 0,
+    });
+    tbl.insert(TypeDescriptor {
+        id: TREE,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 4,
+                local_hash: 433,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: tree_fields,
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(TREE),
+    });
+    tbl
+}
+
+#[test]
+fn chained_synthetic_elem_ptr_store_of_vec_field_preserves_outer_vec_len() {
+    const U32: TypeId = TypeId(430);
+    const BOOL: TypeId = TypeId(431);
+    const VEC_U32: TypeId = TypeId(432);
+    const NODE: TypeId = TypeId(433);
+    const VEC_NODE: TypeId = TypeId(434);
+    const REF_VEC_NODE: TypeId = TypeId(435);
+    const MUT_REF_VEC_NODE: TypeId = TypeId(436);
+    const REF_SLICE_NODE: TypeId = TypeId(438);
+    const MUT_REF_SLICE_NODE: TypeId = TypeId(439);
+    const MUT_REF_TREE: TypeId = TypeId(441);
+
+    let tbl = mk_tree_vec_node_table();
+
+    let run_case = |overwrite_outer_vec: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 434,
+                },
+                instantiation: u128::from(overwrite_outer_vec),
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_REF_TREE, U32, VEC_U32, VEC_NODE],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let tree = b.param(MUT_REF_TREE, OriginId(0));
+        let idx = b.param(U32, OriginId(0));
+        let new_children = b.param(VEC_U32, OriginId(0));
+        let new_nodes = b.param(VEC_NODE, OriginId(0));
+
+        let nodes_mut = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(tree),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: VEC_NODE,
+                    },
+                ],
+                mutable: true,
+            },
+            MUT_REF_VEC_NODE,
+            OriginId(0),
+        );
+        let slice1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+                args: vec![nodes_mut],
+                track_caller: CallerLocation::None,
+            },
+            MUT_REF_SLICE_NODE,
+            OriginId(0),
+        );
+        let len1 = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice1,
+                ty: MUT_REF_SLICE_NODE,
+            },
+            U32,
+            OriginId(0),
+        );
+        let cond = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len1,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len1,
+                    index: idx,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        if overwrite_outer_vec {
+            let outer_synth = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(tree),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: VEC_NODE,
+                        },
+                    ],
+                    mutable: true,
+                },
+                VEC_NODE,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: outer_synth,
+                    v: new_nodes,
+                },
+                OriginId(0),
+            );
+        } else {
+            // Two-step synthetic `BorrowView` into `tree.nodes[idx].children` (contains `Vec<u32>`).
+            let elem = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(slice1),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                NODE,
+                OriginId(0),
+            );
+            let elem_children = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(elem),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: VEC_U32,
+                        },
+                    ],
+                    mutable: true,
+                },
+                VEC_U32,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: elem_children,
+                    v: new_children,
+                },
+                OriginId(0),
+            );
+        }
+        let nodes_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(tree),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: VEC_NODE,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_VEC_NODE,
+            OriginId(0),
+        );
+        let slice2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+                args: vec![nodes_ref],
+                track_caller: CallerLocation::None,
+            },
+            REF_SLICE_NODE,
+            OriginId(0),
+        );
+        let len2 = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice2,
+                ty: REF_SLICE_NODE,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(len2)));
+        let func = b.finish();
+        func.verify(&tbl).expect("func verifies");
+        let w = AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: idx,
+            length: len2,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite { block: e, cond },
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        };
+        check_anchored(&[w], &func, &tbl)
+    };
+
+    assert!(
+        run_case(false).is_ok(),
+        "writing Vec-containing field inside outer Vec element preserves outer Vec length"
+    );
+    assert!(
+        run_case(true).is_err(),
+        "overwriting outer Vec itself via synthetic BorrowView MUST fail closed"
+    );
+}
+
+#[test]
+fn downward_loop_sub_offset_2_verifies_via_non_underflowing_sub_reverse_transfer() {
+    const U32: TypeId = TypeId(450);
+    const BOOL: TypeId = TypeId(451);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    // Positive shapes matching `rbush` reverse-path loops:
+    //   1. `param <= len`, `!(param < 1)` => `param >= 1`, `prev = param - 1`, `prev > 0` => `param >= 2`,
+    //      site index `prev - 1 = param - 2 < len`.
+    //   2. `param <= len`, `!(0 == param)` => `param >= 1`, `prev = ((param - 1) - 0) + 0`, `prev > 0`
+    //      => `param >= 2`, site index `prev - 1 = param - 2 < len`.
+    for with_zero_offsets in [false, true] {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 450,
+                },
+                instantiation: u128::from(with_zero_offsets),
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let b_ge1 = b.block();
+        let b_site = b.block();
+        let b_back = b.block();
+        let b_exit = b.block();
+
+        let len = b.param(U32, OriginId(0));
+        let c0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let c1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![len])));
+
+        let param = b.block_param(hdr, U32, OriginId(0));
+        let guard_cond = if with_zero_offsets {
+            b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: c0,
+                    r: param,
+                    ty: U32,
+                },
+                BOOL,
+                OriginId(0),
+            )
+        } else {
+            b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: param,
+                    r: c1,
+                    ty: U32,
+                },
+                BOOL,
+                OriginId(0),
+            )
+        };
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: guard_cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, b_ge1)],
+                default: BlockTarget::bare(b_exit),
+            },
+        );
+
+        let dec = b.op(
+            b_ge1,
+            OpKind::Binary {
+                op: BinaryOp::SubUnchecked,
+                l: param,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        let prev = if with_zero_offsets {
+            let s0 = b.op(
+                b_ge1,
+                OpKind::Binary {
+                    op: BinaryOp::SubUnchecked,
+                    l: dec,
+                    r: c0,
+                    ty: U32,
+                },
+                U32,
+                OriginId(0),
+            );
+            b.op(
+                b_ge1,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: s0,
+                    r: c0,
+                    ty: U32,
+                },
+                U32,
+                OriginId(0),
+            )
+        } else {
+            dec
+        };
+        let bad_idx_early = b.op(
+            b_ge1,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: prev,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        let prev_gt0 = b.op(
+            b_ge1,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: prev,
+                r: c0,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.terminate(
+            b_ge1,
+            RTerm::Switch {
+                scrut: prev_gt0,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, b_back)],
+                default: BlockTarget::bare(b_site),
+            },
+        );
+
+        let site_idx = b.op(
+            b_site,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: prev,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(b_site, RTerm::Goto(BlockTarget::bare(b_back)));
+        b.terminate(b_back, RTerm::Goto(BlockTarget::new(hdr, vec![dec])));
+        b.terminate(b_exit, RTerm::Return(Some(c0)));
+        let func = b.finish();
+        func.verify(&tbl).expect("func verifies");
+
+        let w_ok = AnchoredWitness::BoundsRemoved {
+            block: b_site,
+            index: site_idx,
+            length: len,
+            fact: BoundsFact::DownwardLoop {
+                header: hdr,
+                param,
+                guard: GuardSite {
+                    block: b_ge1,
+                    cond: guard_cond,
+                },
+                sub_offset: 2,
+                strict: false,
+            },
+        };
+        assert!(
+            check_anchored(&[w_ok], &func, &tbl).is_ok(),
+            "param >= 1 and (param - 1) > 0 must certify param >= 2 for sub_offset=2 (zero_offsets={with_zero_offsets})"
+        );
+
+        // Negative control 1: at `b_ge1` before `prev > 0`, `param` may equal 1 so `param - 2` wraps!
+        let w_early = AnchoredWitness::BoundsRemoved {
+            block: b_ge1,
+            index: bad_idx_early,
+            length: len,
+            fact: BoundsFact::DownwardLoop {
+                header: hdr,
+                param,
+                guard: GuardSite {
+                    block: b_ge1,
+                    cond: guard_cond,
+                },
+                sub_offset: 2,
+                strict: false,
+            },
+        };
+        assert!(
+            check_anchored(&[w_early], &func, &tbl).is_err(),
+            "sub_offset=2 MUST fail closed when only param >= 1 is proven"
+        );
+    }
+}
+
+#[test]
+fn wrapping_sub_lower_bound_without_no_underflow_guard_fails_closed() {
+    const U32: TypeId = TypeId(450);
+    const BOOL: TypeId = TypeId(451);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    // `(p - 1) > 0` WITHOUT an independent `p >= 1` guard MUST NOT infer `p >= 2`, because
+    // `p == 0` wraps `(0 - 1) == u32::MAX > 0`!
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 451,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let b_gt = b.block();
+    let b_exit = b.block();
+    let p = b.param(U32, OriginId(0));
+    let c0 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c1 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let sub1 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: p,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let gt0 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: sub1,
+            r: c0,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: gt0,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, b_exit)],
+            default: BlockTarget::bare(b_gt),
+        },
+    );
+    b.terminate(b_gt, RTerm::Return(Some(p)));
+    b.terminate(b_exit, RTerm::Return(Some(c0)));
+    let func = b.finish();
+    func.verify(&tbl).expect("func verifies");
+
+    // Claiming `1 < p` (`p >= 2`) is UNSOUND at `b_gt` because `p == 0` satisfies `(0 - 1) > 0`.
+    let w_wrap = AnchoredWitness::BoundsRemoved {
+        block: b_gt,
+        index: c1,
+        length: p,
+        fact: BoundsFact::Numeric(NumericBound::try_new(1, 2).unwrap()),
+    };
+    assert!(
+        check_anchored(&[w_wrap], &func, &tbl).is_err(),
+        "(p - 1) > 0 without independent p >= 1 MUST NOT infer p >= 2 (wrapping underflow at p == 0)"
+    );
+}
+
+#[test]
+fn bounds_memo_handles_deep_comparison_diamond_without_blowup_or_cycle_poisoning() {
+    const U32: TypeId = TypeId(460);
+    const BOOL: TypeId = TypeId(461);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    // Build a 16-variable mutually-constrained diamond (`x[i] <= x[i+1]` AND `x[i] <= x[i+2]`
+    // plus symmetric back-edges `x[i+1] <= x[i]` for `i == 0` to induce a DFS cycle `x0 <-> x1`),
+    // anchored by `x[15] < 100`, plus an unconstrained cyclic pair `(u, v)` with `u <= v && v <= u`.
+    const N: usize = 16;
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 460,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: (N + 2) as u16,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32; N + 2],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let xs: Vec<ValueId> = (0..N).map(|_| b.param(U32, OriginId(0))).collect();
+    let u = b.param(U32, OriginId(0));
+    let v = b.param(U32, OriginId(0));
+    let c10 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 10,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c100 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 100,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let assert_cmp = |b: &mut FuncBuilder, op: BinaryOp, l: ValueId, r: ValueId| {
+        let c = b.op(e, OpKind::Binary { op, l, r, ty: U32 }, BOOL, OriginId(0));
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond: c,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: r,
+                    index: l,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+    };
+
+    // Cyclic pair `(x[0], x[1])` where `x[0] <= x[1]`, `x[1] <= x[0]`, and `x[1] < 10`:
+    // querying `x[0]` cuts a cycle back to `x[0]` inside `x[1]`; `x[1]`'s cycle-tainted result
+    // must be evicted when `x[0]` finishes so a later query on `x[1]` still sees `x[1] <= 9`.
+    assert_cmp(&mut b, BinaryOp::Le, xs[0], xs[1]);
+    assert_cmp(&mut b, BinaryOp::Le, xs[1], xs[0]);
+    assert_cmp(&mut b, BinaryOp::Lt, xs[1], c10);
+
+    // Deep diamond DAG `xs[i] <= xs[i+1]` and `xs[i] <= xs[i+2]` (exponential without memo!).
+    for i in 0..(N - 1) {
+        assert_cmp(&mut b, BinaryOp::Le, xs[i], xs[i + 1]);
+        if i + 2 < N {
+            assert_cmp(&mut b, BinaryOp::Le, xs[i], xs[i + 2]);
+        }
+        assert_cmp(&mut b, BinaryOp::Le, xs[i + 1], xs[i]);
+    }
+    assert_cmp(&mut b, BinaryOp::Lt, xs[N - 1], c100);
+
+    // Unconstrained mutual cycle: `u <= v` and `v <= u` with NO upper bound.
+    assert_cmp(&mut b, BinaryOp::Le, u, v);
+    assert_cmp(&mut b, BinaryOp::Le, v, u);
+
+    b.terminate(e, RTerm::Return(Some(xs[0])));
+    let func = b.finish();
+    func.verify(&tbl).expect("func verifies");
+
+    // Batch queries in one `WitnessCheckCx`: querying `xs[0]` first, then `xs[1]` and `xs[N-3]`.
+    let good = [
+        AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: xs[0],
+            length: c10,
+            fact: BoundsFact::Numeric(NumericBound::try_new(9, 10).unwrap()),
+        },
+        AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: xs[1],
+            length: c10,
+            fact: BoundsFact::Numeric(NumericBound::try_new(9, 10).unwrap()),
+        },
+        AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: xs[N - 3],
+            length: c100,
+            fact: BoundsFact::Numeric(NumericBound::try_new(99, 100).unwrap()),
+        },
+    ];
+    assert!(
+        check_anchored(&good, &func, &tbl).is_ok(),
+        "memoized cyclic diamond must verify rapidly without cycle-poisoning xs[1]"
+    );
+
+    // Negative control: unconstrained cycle `u <= v && v <= u` MUST NOT prove `u < 100`.
+    let bad = [AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: u,
+        length: c100,
+        fact: BoundsFact::Numeric(NumericBound::try_new(99, 100).unwrap()),
+    }];
+    assert!(
+        check_anchored(&bad, &func, &tbl).is_err(),
+        "unconstrained cyclic inequalities u <= v && v <= u MUST fail closed"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct VecSliceTys {
+    u32_ty: TypeId,
+    bool_ty: TypeId,
+    vec_ty: TypeId,
+    ref_vec: TypeId,
+    mut_ref_vec: TypeId,
+    unit_ty: TypeId,
+    slice_u32: TypeId,
+    ref_slice: TypeId,
+    mut_ref_slice: TypeId,
+    ref_u32: TypeId,
+    mut_ref_u32: TypeId,
+}
+
+fn mk_vec_slice_u32_test_table(t: VecSliceTys) -> TypeTable {
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi, PinnedBoundary,
+        StructCandidate, StructMeta,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::StrId;
+
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(t.u32_ty, false, 32));
+    tbl.insert(mk_bool_desc(t.bool_ty));
+    tbl.insert(TypeDescriptor {
+        id: t.unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+        js: mk_js_facts(t.unit_ty, None),
+    });
+    let mut vec_fields = IndexVec::new();
+    vec_fields.push(FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: t.u32_ty,
+        offset: 0,
+    });
+    vec_fields.push(FieldDescriptor {
+        key: FieldKey::Index(1),
+        ty: t.u32_ty,
+        offset: 4,
+    });
+    tbl.insert(TypeDescriptor {
+        id: t.vec_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 342,
+            },
+            args: vec![t.u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: vec_fields,
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t.vec_ty)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: t.slice_u32,
+        name: None,
+        kind: TypeKind::Slice(t.u32_ty),
+        layout: LayoutFacts::default(),
+        js: mk_js_facts(t.slice_u32, None),
+    });
+    for (id, pointee, mutable, size) in [
+        (t.ref_vec, t.vec_ty, false, 4),
+        (t.mut_ref_vec, t.vec_ty, true, 4),
+        (t.ref_slice, t.slice_u32, false, 8),
+        (t.mut_ref_slice, t.slice_u32, true, 8),
+        (t.ref_u32, t.u32_ty, false, 4),
+        (t.mut_ref_u32, t.u32_ty, true, 4),
+    ] {
+        tbl.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js_facts(id, None),
+        });
+    }
+    tbl
+}
+
+#[test]
+fn vec_field_of_deref_matches_native_vec_as_slice_len() {
+    use mires_object::jir::interns::StrId;
+
+    const U32: TypeId = TypeId(470);
+    const BOOL: TypeId = TypeId(471);
+    const VEC_U32: TypeId = TypeId(472);
+    const REF_VEC: TypeId = TypeId(473);
+    const MUT_REF_VEC: TypeId = TypeId(474);
+    const UNIT: TypeId = TypeId(475);
+    const SLICE_U32: TypeId = TypeId(476);
+    const REF_SLICE: TypeId = TypeId(477);
+    const MUT_REF_SLICE: TypeId = TypeId(478);
+    const REF_U32: TypeId = TypeId(479);
+    const MUT_REF_U32: TypeId = TypeId(480);
+
+    let tbl = mk_vec_slice_u32_test_table(VecSliceTys {
+        u32_ty: U32,
+        bool_ty: BOOL,
+        vec_ty: VEC_U32,
+        ref_vec: REF_VEC,
+        mut_ref_vec: MUT_REF_VEC,
+        unit_ty: UNIT,
+        slice_u32: SLICE_U32,
+        ref_slice: REF_SLICE,
+        mut_ref_slice: MUT_REF_SLICE,
+        ref_u32: REF_U32,
+        mut_ref_u32: MUT_REF_U32,
+    });
+
+    // `Field(Deref(BorrowView(Value(v), [])), 1)` vs
+    // `PtrMetadata(NativeVecAsSlice(BorrowView(Value(v), [])))` with an intervening ordinary call.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 470,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let idx = b.param(U32, OriginId(0));
+    let v = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            args: vec![],
+            track_caller: CallerLocation::None,
+        },
+        VEC_U32,
+        OriginId(0),
+    );
+    let ref1 = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![],
+            mutable: false,
+        },
+        REF_VEC,
+        OriginId(0),
+    );
+    let deref_v = b.op(e, OpKind::Deref(ref1), VEC_U32, OriginId(0));
+    let len1 = b.op(
+        e,
+        OpKind::Field {
+            base: deref_v,
+            variant: None,
+            field: 1,
+        },
+        U32,
+        OriginId(0),
+    );
+    let guard = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: idx,
+            r: len1,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: guard,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: idx,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    let _opaque = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 999,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            semantic: CallSemantic::Ordinary,
+            args: vec![],
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        OriginId(0),
+    );
+    let ref2 = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![],
+            mutable: false,
+        },
+        REF_VEC,
+        OriginId(0),
+    );
+    let sl = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            args: vec![ref2],
+            track_caller: CallerLocation::None,
+        },
+        REF_SLICE,
+        OriginId(0),
+    );
+    let len2 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl,
+            ty: REF_SLICE,
+        },
+        U32,
+        OriginId(0),
+    );
+    b.terminate(e, RTerm::Return(Some(len2)));
+    let func = b.finish();
+    func.verify(&tbl).expect("case 1 verifies");
+
+    let w = [AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: idx,
+        length: len2,
+        fact: BoundsFact::Dominating {
+            guard: GuardSite {
+                block: e,
+                cond: guard,
+            },
+            offset_index: 0,
+            offset_fact: 0,
+            strict: true,
+        },
+    }];
+    assert!(
+        check_anchored(&w, &func, &tbl).is_ok(),
+        "Field(Deref(&v), len) must match PtrMetadata(NativeVecAsSlice(&v)) on local immutable Vec"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum MonotoneLocalVecMode {
+    MonotonePushOnly,
+    WithPop,
+    EscapesVecByVal,
+}
+
+fn build_monotone_local_vec_fixture(
+    t: &VecSliceTys,
+    mode: MonotoneLocalVecMode,
+) -> (Func, AnchoredWitness) {
+    use mires_object::jir::interns::StrId;
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 471,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![t.u32_ty],
+            result: t.u32_ty,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let idx = b.param(t.u32_ty, OriginId(0));
+    let cell = b.cell(t.u32_ty, false, OriginId(0));
+    let c0 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        t.u32_ty,
+        OriginId(0),
+    );
+    let std_call = |b: &mut FuncBuilder, op, args, ty| {
+        b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(op),
+                args,
+                track_caller: CallerLocation::None,
+            },
+            ty,
+            OriginId(0),
+        )
+    };
+    let v = std_call(
+        &mut b,
+        StandardOperation::NativeVecWithCapacity,
+        vec![c0],
+        t.vec_ty,
+    );
+    let push_ref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![],
+            mutable: true,
+        },
+        t.mut_ref_vec,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            args: vec![push_ref, idx],
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    let mref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![],
+            mutable: true,
+        },
+        t.mut_ref_vec,
+        OriginId(0),
+    );
+    let sl1 = std_call(
+        &mut b,
+        StandardOperation::NativeVecAsMutSlice,
+        vec![mref],
+        t.mut_ref_slice,
+    );
+    let len1 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl1,
+            ty: t.mut_ref_slice,
+        },
+        t.u32_ty,
+        OriginId(0),
+    );
+    let guard = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: idx,
+            r: len1,
+            ty: t.u32_ty,
+        },
+        t.bool_ty,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: guard,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: idx,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    b.effect(e, OpKind::CellAlloc(cell), OriginId(0));
+    let _cell_ref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: vec![],
+            mutable: false,
+        },
+        t.ref_u32,
+        OriginId(0),
+    );
+    let mk_direct = |hash, args| OpKind::Call {
+        callee: RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 4,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(0),
+        },
+        semantic: CallSemantic::Ordinary,
+        args,
+        track_caller: CallerLocation::None,
+    };
+    match mode {
+        MonotoneLocalVecMode::MonotonePushOnly => {
+            let _call = b.op(e, mk_direct(998, vec![]), t.u32_ty, OriginId(0));
+        }
+        MonotoneLocalVecMode::WithPop => {
+            let pop_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path: vec![],
+                    mutable: true,
+                },
+                t.mut_ref_vec,
+                OriginId(0),
+            );
+            let _pop = std_call(
+                &mut b,
+                StandardOperation::NativeVecPop,
+                vec![pop_ref],
+                t.u32_ty,
+            );
+        }
+        MonotoneLocalVecMode::EscapesVecByVal => {
+            let _esc = b.op(e, mk_direct(997, vec![v]), t.u32_ty, OriginId(0));
+        }
+    }
+    let iref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path: vec![],
+            mutable: false,
+        },
+        t.ref_vec,
+        OriginId(0),
+    );
+    let sl2 = std_call(
+        &mut b,
+        StandardOperation::NativeVecAsSlice,
+        vec![iref],
+        t.ref_slice,
+    );
+    let len2 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl2,
+            ty: t.ref_slice,
+        },
+        t.u32_ty,
+        OriginId(0),
+    );
+    b.terminate(e, RTerm::Return(Some(len2)));
+    let w = AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: idx,
+        length: len2,
+        fact: BoundsFact::Dominating {
+            guard: GuardSite {
+                block: e,
+                cond: guard,
+            },
+            offset_index: 0,
+            offset_fact: 0,
+            strict: true,
+        },
+    };
+    (b.finish(), w)
+}
+
+#[test]
+fn monotone_local_vec_preserves_len_across_cell_alloc_and_call_and_rejects_pop_or_escape() {
+    let tys = VecSliceTys {
+        u32_ty: TypeId(470),
+        bool_ty: TypeId(471),
+        vec_ty: TypeId(472),
+        ref_vec: TypeId(473),
+        mut_ref_vec: TypeId(474),
+        unit_ty: TypeId(475),
+        slice_u32: TypeId(476),
+        ref_slice: TypeId(477),
+        mut_ref_slice: TypeId(478),
+        ref_u32: TypeId(479),
+        mut_ref_u32: TypeId(480),
+    };
+    let tbl = mk_vec_slice_u32_test_table(VecSliceTys { ..tys });
+
+    for mode in [
+        MonotoneLocalVecMode::MonotonePushOnly,
+        MonotoneLocalVecMode::WithPop,
+        MonotoneLocalVecMode::EscapesVecByVal,
+    ] {
+        let (func, w) = build_monotone_local_vec_fixture(&tys, mode);
+        func.verify(&tbl).expect("monotone func verifies");
+        match mode {
+            MonotoneLocalVecMode::MonotonePushOnly => assert!(
+                check_anchored(&[w], &func, &tbl).is_ok(),
+                "monotone push-only local Vec must preserve len1 <= len2 across CellAlloc and ordinary call"
+            ),
+            MonotoneLocalVecMode::WithPop => assert!(
+                check_anchored(&[w], &func, &tbl).is_err(),
+                "VecPop on local Vec MUST fail closed"
+            ),
+            MonotoneLocalVecMode::EscapesVecByVal => assert!(
+                check_anchored(&[w], &func, &tbl).is_err(),
+                "local Vec escaping by value to an ordinary call MUST fail closed"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CoinductiveLocalVecCase {
+    MutualValid,
+    SelfIncrement,
+    MutualIncrement,
+}
+
+fn build_coinductive_local_vec_fixture(
+    t: &VecSliceTys,
+    case: CoinductiveLocalVecCase,
+) -> (Func, AnchoredWitness, AnchoredWitness) {
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 480,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![t.ref_slice],
+            result: t.u32_ty,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let b_nz = b.block();
+    let b_exit = b.block();
+    let input_sl = b.param(t.ref_slice, OriginId(0));
+    let n = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: input_sl,
+            ty: t.ref_slice,
+        },
+        t.u32_ty,
+        OriginId(0),
+    );
+    let mk_c = |b: &mut FuncBuilder, bits| {
+        b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: IntWidth::W32,
+            }),
+            t.u32_ty,
+            OriginId(0),
+        )
+    };
+    let c0 = mk_c(&mut b, 0);
+    let c1 = mk_c(&mut b, 1);
+    let c6 = mk_c(&mut b, 6);
+    let n_ge6 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Ge,
+            l: n,
+            r: c6,
+            ty: t.u32_ty,
+        },
+        t.bool_ty,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: n_ge6,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: n,
+                index: c6,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    let mk_zero_vec = |b: &mut FuncBuilder| {
+        let vec_v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecFromElem),
+                args: vec![c0, n],
+                track_caller: CallerLocation::None,
+            },
+            t.vec_ty,
+            OriginId(0),
+        );
+        let vref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(vec_v),
+                path: vec![],
+                mutable: true,
+            },
+            t.mut_ref_vec,
+            OriginId(0),
+        );
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+                args: vec![vref],
+                track_caller: CallerLocation::None,
+            },
+            t.mut_ref_slice,
+            OriginId(0),
+        );
+        (vec_v, sl)
+    };
+    let (he, he_sl) = mk_zero_vec(&mut b);
+    let (stack, stack_sl) = mk_zero_vec(&mut b);
+    let load0 = |b: &mut FuncBuilder, blk, sl| {
+        let p = b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![Proj::Deref, Proj::Index(c0)],
+                mutable: false,
+            },
+            t.ref_u32,
+            OriginId(0),
+        );
+        b.op(blk, OpKind::Deref(p), t.u32_ty, OriginId(0))
+    };
+    let store0 = |b: &mut FuncBuilder, blk, sl, val| {
+        let p = b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![Proj::Deref, Proj::Index(c0)],
+                mutable: true,
+            },
+            t.mut_ref_u32,
+            OriginId(0),
+        );
+        b.effect(blk, OpKind::StoreThrough { ptr: p, v: val }, OriginId(0));
+    };
+
+    let a = load0(&mut b, e, stack_sl);
+    let a_p1 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: a,
+            r: c1,
+            ty: t.u32_ty,
+        },
+        t.u32_ty,
+        OriginId(0),
+    );
+    store0(&mut b, e, he_sl, a_p1);
+    let b_enc = load0(&mut b, e, he_sl);
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: b_enc,
+            scrut_ty: t.u32_ty,
+            cases: vec![SwitchCase::bare(0, b_exit)],
+            default: BlockTarget::bare(b_nz),
+        },
+    );
+    let b_dec = b.op(
+        b_nz,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: b_enc,
+            r: c1,
+            ty: t.u32_ty,
+        },
+        t.u32_ty,
+        OriginId(0),
+    );
+    match case {
+        CoinductiveLocalVecCase::MutualValid => {
+            store0(&mut b, b_nz, stack_sl, b_dec);
+            let b_p1 = b.op(
+                b_nz,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: b_dec,
+                    r: c1,
+                    ty: t.u32_ty,
+                },
+                t.u32_ty,
+                OriginId(0),
+            );
+            store0(&mut b, b_nz, he_sl, b_p1);
+        }
+        CoinductiveLocalVecCase::SelfIncrement => store0(&mut b, b_nz, stack_sl, a_p1),
+        CoinductiveLocalVecCase::MutualIncrement => store0(&mut b, b_nz, stack_sl, b_enc),
+    }
+    b.terminate(b_nz, RTerm::Return(Some(a)));
+    b.terminate(b_exit, RTerm::Return(Some(c0)));
+    let w_stack = AnchoredWitness::BoundsRemoved {
+        block: b_nz,
+        index: a,
+        length: n,
+        fact: BoundsFact::LocalBoundedVec {
+            vec_root: LocalVecRoot::Value(stack),
+            load_val: a,
+            sub_offset: SubOffset::Zero,
+        },
+    };
+    let w_he = AnchoredWitness::BoundsRemoved {
+        block: b_nz,
+        index: b_dec,
+        length: n,
+        fact: BoundsFact::LocalBoundedVec {
+            vec_root: LocalVecRoot::Value(he),
+            load_val: b_enc,
+            sub_offset: SubOffset::Guarded {
+                offset: NonZeroU128::new(1).unwrap(),
+                guard: GuardSite {
+                    block: b_nz,
+                    cond: b_enc,
+                },
+            },
+        },
+    };
+    (b.finish(), w_stack, w_he)
+}
+
+#[test]
+fn local_bounded_vec_coinductive_greatest_fixpoint_accepts_mutual_cycle_and_rejects_self_increment()
+{
+    let tys = VecSliceTys {
+        u32_ty: TypeId(480),
+        bool_ty: TypeId(481),
+        vec_ty: TypeId(482),
+        ref_vec: TypeId(483),
+        mut_ref_vec: TypeId(484),
+        unit_ty: TypeId(485),
+        slice_u32: TypeId(486),
+        ref_slice: TypeId(487),
+        mut_ref_slice: TypeId(488),
+        ref_u32: TypeId(489),
+        mut_ref_u32: TypeId(490),
+    };
+    let tbl = mk_vec_slice_u32_test_table(VecSliceTys { ..tys });
+
+    for case in [
+        CoinductiveLocalVecCase::MutualValid,
+        CoinductiveLocalVecCase::SelfIncrement,
+        CoinductiveLocalVecCase::MutualIncrement,
+    ] {
+        let (func, w_stack, w_he) = build_coinductive_local_vec_fixture(&tys, case);
+        func.verify(&tbl).expect("func verifies");
+        match case {
+            CoinductiveLocalVecCase::MutualValid => {
+                assert!(
+                    check_anchored(&[w_stack], &func, &tbl).is_ok(),
+                    "co-inductive mutual local vecs (stack < n, he <= n) must certify stack"
+                );
+                assert!(
+                    check_anchored(&[w_he], &func, &tbl).is_ok(),
+                    "co-inductive mutual local vecs (stack < n, he <= n) must certify he - 1"
+                );
+            }
+            CoinductiveLocalVecCase::SelfIncrement => {
+                assert!(
+                    check_anchored(&[w_stack], &func, &tbl).is_err(),
+                    "self-incrementing local vec (stack[0] = stack[0] + 1) MUST fail closed"
+                );
+            }
+            CoinductiveLocalVecCase::MutualIncrement => {
+                assert!(
+                    check_anchored(&[w_stack], &func, &tbl).is_err(),
+                    "mutually incrementing local vecs without decrement MUST fail closed"
+                );
+                assert!(
+                    check_anchored(&[w_he], &func, &tbl).is_err(),
+                    "mutually incrementing he without decrement MUST fail closed"
+                );
+            }
+        }
+    }
+}

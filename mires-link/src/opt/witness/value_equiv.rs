@@ -12,7 +12,7 @@ use crate::jir::types::{AdtKind, TypeKind};
 
 use super::super::range;
 use super::anchored::{
-    is_witness_read_only_std_op, MemoryCheckMode, OpLoc, VecLenCheck, WitnessCheckCx,
+    is_witness_read_only_std_op, MemoEnter, MemoryCheckMode, OpLoc, VecLenCheck, WitnessCheckCx,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,6 +143,18 @@ pub(super) fn len_snapshot_site(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<O
             }
         }
     }
+    if let Some(OpKind::Field { base, .. }) = cx.def_kind(p) {
+        let base_p = cx.peel(*base);
+        if cx
+            .func
+            .values
+            .get(base_p)
+            .is_some_and(|d| is_global_vec_ty(cx.table, d.ty))
+            && matches!(cx.def_kind(base_p), Some(OpKind::Deref(_)))
+        {
+            return def_op_loc(cx, base_p);
+        }
+    }
     def_op_loc(cx, p)
 }
 
@@ -204,14 +216,109 @@ pub(super) fn peel_transparent_int(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> V
     cx.peel(v)
 }
 
-/// Extracts `(peel_transparent_int(l), k, bits)` when `peel_transparent_int(v)` is an unsigned
+/// Peels transparent integer wrappers AND exact algebraic zero-offset unsigned arithmetic
+/// identities (`x + 0`, `0 + x`, `x - 0`, including `*Unchecked`, `*WithOverflow.0`, and
+/// `wrapping_*`/`unchecked_*` intrinsics). Never crosses nonzero arithmetic that could wrap.
+pub(super) fn peel_zero_offset_int(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let vc = peel_transparent_int(cx, v);
+        let Some(bits) = cx.unsigned_bits(vc) else {
+            return vc;
+        };
+        let next = match cx.def_kind(vc) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((false, bits)) => {
+                if cx.const_unsigned(*r) == Some(0) {
+                    Some(*l)
+                } else if cx.const_unsigned(*l) == Some(0) {
+                    Some(*r)
+                } else {
+                    None
+                }
+            }
+            Some(OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((false, bits))
+                && cx.const_unsigned(*r) == Some(0) =>
+            {
+                Some(*l)
+            }
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            }) => match cx.def_kind(cx.peel(*base)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if cx.table.int_info(*ty) == Some((false, bits)) => {
+                    if cx.const_unsigned(*r) == Some(0) {
+                        Some(*l)
+                    } else if cx.const_unsigned(*l) == Some(0) {
+                        Some(*r)
+                    } else {
+                        None
+                    }
+                }
+                Some(OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if cx.table.int_info(*ty) == Some((false, bits))
+                    && cx.const_unsigned(*r) == Some(0) =>
+                {
+                    Some(*l)
+                }
+                _ => None,
+            },
+            Some(OpKind::Intrinsic { name, args, .. }) if args.len() == 2 => {
+                match cx.interns.and_then(|i| i.str(*name)) {
+                    Some("wrapping_add" | "unchecked_add") => {
+                        if cx.const_unsigned(args[1]) == Some(0) {
+                            Some(args[0])
+                        } else if cx.const_unsigned(args[0]) == Some(0) {
+                            Some(args[1])
+                        } else {
+                            None
+                        }
+                    }
+                    Some("wrapping_sub" | "unchecked_sub")
+                        if cx.const_unsigned(args[1]) == Some(0) =>
+                    {
+                        Some(args[0])
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(n) = next {
+            v = n;
+        } else {
+            return vc;
+        }
+    }
+    peel_transparent_int(cx, v)
+}
+
+/// Extracts `(peel_zero_offset_int(l), k, bits)` when `peel_zero_offset_int(v)` is an unsigned
 /// subtraction of a nonzero scalar constant `k >= 1` (`Sub`, `SubUnchecked`,
 /// `Field(SubWithOverflow, 0)`, or `wrapping_sub`/`unchecked_sub` intrinsic).
 pub(super) fn extract_const_sub_peeled(
     cx: &WitnessCheckCx<'_>,
     v: ValueId,
 ) -> Option<(ValueId, u128, u32)> {
-    let vc = peel_transparent_int(cx, v);
+    let vc = peel_zero_offset_int(cx, v);
     let (l, r, ty) = match cx.def_kind(vc)? {
         OpKind::Binary {
             op: BinaryOp::Sub | BinaryOp::SubUnchecked,
@@ -247,7 +354,7 @@ pub(super) fn extract_const_sub_peeled(
         return None;
     };
     let k = cx.const_unsigned(r).filter(|&k| k >= 1)?;
-    Some((peel_transparent_int(cx, l), k, bits))
+    Some((peel_zero_offset_int(cx, l), k, bits))
 }
 
 pub(super) fn witness_peel_affine(cx: &WitnessCheckCx<'_>, v: ValueId) -> (ValueId, i128) {
@@ -962,6 +1069,73 @@ fn is_ref_or_ptr_val(cx: &WitnessCheckCx<'_>, val: ValueId) -> bool {
     })
 }
 
+pub(super) fn is_safe_ref_val(cx: &WitnessCheckCx<'_>, val: ValueId) -> bool {
+    cx.func.values.get(val).is_some_and(|d| {
+        !cx.table.crosses_transparent_union(d.ty)
+            && matches!(
+                cx.table.get(cx.table.peeled(d.ty)).map(|td| &td.kind),
+                Some(TypeKind::Reference { .. })
+            )
+    })
+}
+
+fn borrow_path_is_safe_ref_chain(cx: &WitnessCheckCx<'_>, root: Root, eff_path: &[Proj]) -> bool {
+    let (mut cur_ty, start_idx) = match root {
+        Root::Cell(c) => {
+            let Some(decl) = cx.func.cells.get(c) else {
+                return false;
+            };
+            (decl.ty, 0usize)
+        }
+        Root::Value(v) => {
+            let vp = cx.peel(v);
+            let Some(decl) = cx.func.values.get(vp) else {
+                return false;
+            };
+            if matches!(eff_path.first(), Some(Proj::Deref)) {
+                if cx.table.crosses_transparent_union(decl.ty) {
+                    return false;
+                }
+                match cx.table.get(cx.table.peeled(decl.ty)).map(|d| &d.kind) {
+                    Some(TypeKind::Reference { pointee, .. }) => (*pointee, 1usize),
+                    Some(TypeKind::RawPointer { .. }) => return false,
+                    _ if matches!(cx.def_kind(vp), Some(OpKind::BorrowView { .. })) => {
+                        // Synthetic JIR-R `BorrowView` carries the pointee type directly; the
+                        // enclosing loop validates `vp` on the next iteration.
+                        (decl.ty, 1usize)
+                    }
+                    _ => return false,
+                }
+            } else {
+                (decl.ty, 0usize)
+            }
+        }
+    };
+    for step in &eff_path[start_idx..] {
+        if cx.table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        match step {
+            Proj::Deref => {
+                let Some(TypeKind::Reference { pointee, .. }) =
+                    cx.table.get(cx.table.peeled(cur_ty)).map(|d| &d.kind)
+                else {
+                    return false;
+                };
+                cur_ty = *pointee;
+            }
+            Proj::Field { field, ty } => {
+                if non_union_field_ty(cx, cur_ty, *field).is_none() {
+                    return false;
+                }
+                cur_ty = *ty;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Phase 2 container-root canonicalizer shared by `vec_container_root`, `vec_container_root_of_ref`,
 /// and `elem_ptr_container_root`.
 fn canonicalize_container_path(
@@ -970,7 +1144,9 @@ fn canonicalize_container_path(
     mut strip_trailing_vec_field: bool,
     reject_non_place: bool,
 ) -> Option<VecContainerRoot> {
-    let mut expect_ref = strip_trailing_vec_field || is_ref_or_ptr_val(cx, cur);
+    let mut expect_ref = strip_trailing_vec_field
+        || is_ref_or_ptr_val(cx, cur)
+        || matches!(cx.def_kind(cur), Some(OpKind::BorrowView { .. }));
     let mut rev_steps: Vec<VecContainerStep> = Vec::new();
     for _ in 0..16 {
         match cx.def_kind(cur) {
@@ -996,6 +1172,9 @@ fn canonicalize_container_path(
                         return None;
                     }
                     break;
+                }
+                if reject_non_place && !borrow_path_is_safe_ref_chain(cx, *root, eff_path) {
+                    return None;
                 }
                 match *root {
                     Root::Cell(c) => {
@@ -1045,6 +1224,9 @@ fn canonicalize_container_path(
                 }
             }
             Some(OpKind::Deref(ptr)) if !strip_trailing_vec_field => {
+                if reject_non_place && expect_ref && !is_safe_ref_val(cx, cur) {
+                    return None;
+                }
                 if expect_ref {
                     rev_steps.push(VecContainerStep::Deref);
                 }
@@ -1062,6 +1244,9 @@ fn canonicalize_container_path(
                 continue;
             }
             Some(OpKind::CellLoad(c)) if !strip_trailing_vec_field => {
+                if reject_non_place && expect_ref && !is_safe_ref_val(cx, cur) {
+                    return None;
+                }
                 if expect_ref {
                     rev_steps.push(VecContainerStep::Deref);
                 }
@@ -1091,6 +1276,9 @@ fn canonicalize_container_path(
         }
     }
     if strip_trailing_vec_field && reject_non_place {
+        return None;
+    }
+    if reject_non_place && expect_ref && !is_safe_ref_val(cx, cur) {
         return None;
     }
     if expect_ref {
@@ -1232,6 +1420,14 @@ fn container_root_of_slice_or_vec(
                 v = *inner;
                 continue;
             }
+            Some(OpKind::BorrowView {
+                root: Root::Value(inner),
+                path,
+                ..
+            }) if path.as_slice() == [Proj::Deref] => {
+                v = *inner;
+                continue;
+            }
             _ => break,
         }
     }
@@ -1365,7 +1561,7 @@ pub(super) fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<
                 cur = cx.peel(*base);
                 continue;
             }
-            Some(OpKind::Deref(ptr)) if !is_ref_or_ptr_val(cx, cur) => {
+            Some(OpKind::Deref(ptr)) if cx.unsigned_bits(cur).is_some() => {
                 cur = cx.peel(*ptr);
                 strip_trailing_vec_field = true;
                 break;
@@ -1615,6 +1811,21 @@ pub(super) fn is_length_like_expr(cx: &WitnessCheckCx<'_>, v: ValueId) -> bool {
 /// - When `allow_monotone_push == false`: certifies `len_op == origin` (exact equality).
 /// - When `allow_monotone_push == true`: certifies `origin <= len_op` (monotone lower bound).
 pub(super) fn resolve_container_len_origin(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    len_op: ValueId,
+    allow_monotone_push: bool,
+) -> Option<WitnessVecLen> {
+    let key = (cx.peel(len_op), allow_monotone_push);
+    if let Some(&cached) = cx.container_len_origin_cache.borrow().get(&key) {
+        return cached;
+    }
+    let res = compute_container_len_origin(cx, arena_facts, len_op, allow_monotone_push);
+    cx.container_len_origin_cache.borrow_mut().insert(key, res);
+    res
+}
+
+fn compute_container_len_origin(
     cx: &WitnessCheckCx<'_>,
     arena_facts: Option<&ProgramBoundsFacts>,
     len_op: ValueId,
@@ -1877,6 +2088,30 @@ fn same_length_value_depth(
 ) -> bool {
     let ra = resolve_pure_slice_len(cx, guard_len);
     let rb = resolve_pure_slice_len(cx, site_len);
+    if ra == rb {
+        return true;
+    }
+    let key = (ra, rb);
+    let enter = cx.same_length_memo.borrow_mut().enter(key, depth);
+    let frame_idx = match enter {
+        MemoEnter::Hit(res) => return res,
+        MemoEnter::Cycle => return false,
+        MemoEnter::Compute { frame_idx } => frame_idx,
+    };
+    let res = compute_same_length_value(cx, arena_facts, ra, rb, depth);
+    cx.same_length_memo
+        .borrow_mut()
+        .exit(key, frame_idx, depth, res);
+    res
+}
+
+fn compute_same_length_value(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    ra: ValueId,
+    rb: ValueId,
+    depth: u8,
+) -> bool {
     if same_ssa_value(cx, ra, rb, 0) {
         return true;
     }

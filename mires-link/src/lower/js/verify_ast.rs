@@ -711,7 +711,12 @@ impl HoistedInit {
             (Self::DefInit, Self::Guarded(g)) | (Self::Guarded(g), Self::DefInit) => {
                 Some(Self::Guarded(g.clone()))
             }
-            (Self::Guarded(a), Self::Guarded(b)) if a == b => Some(Self::Guarded(a.clone())),
+            (Self::Guarded(a), Self::Guarded(b)) if a.iter().all(|g| b.contains(g)) => {
+                Some(Self::Guarded(b.clone()))
+            }
+            (Self::Guarded(a), Self::Guarded(b)) if b.iter().all(|g| a.contains(g)) => {
+                Some(Self::Guarded(a.clone()))
+            }
             _ => None,
         }
     }
@@ -785,6 +790,9 @@ struct LiveHoisted {
     fresh_bufs: BTreeSet<String>,
     proven_nums: BTreeSet<String>,
     disjoint_pairs: BTreeSet<(String, String)>,
+    /// `(ident, method)` pairs proven to hold a native read-only collection method
+    /// (`Map.prototype.get`, `Map.prototype.has`, or `Set.prototype.has`) on every reaching path.
+    native_methods: BTreeSet<(String, &'static str)>,
     local_values: BTreeMap<String, Expr>,
 }
 
@@ -797,6 +805,7 @@ impl LiveHoisted {
             && self.fresh_bufs.is_empty()
             && self.proven_nums.is_empty()
             && self.disjoint_pairs.is_empty()
+            && self.native_methods.is_empty()
             && self.local_values.is_empty()
     }
 
@@ -874,6 +883,11 @@ impl LiveHoisted {
             .intersection(&other.disjoint_pairs)
             .cloned()
             .collect();
+        let native_methods: BTreeSet<(String, &'static str)> = self
+            .native_methods
+            .intersection(&other.native_methods)
+            .cloned()
+            .collect();
         let mut local_values = BTreeMap::new();
         for (k, v) in &self.local_values {
             if other.local_values.get(k) == Some(v) {
@@ -888,6 +902,7 @@ impl LiveHoisted {
             fresh_bufs,
             proven_nums,
             disjoint_pairs,
+            native_methods,
             local_values,
         }
     }
@@ -956,6 +971,7 @@ impl LiveHoisted {
         self.local_values
             .retain(|k, v| k != name && !expr_mentions_ident(v, name));
         self.disjoint_pairs.retain(|(a, b)| a != name && b != name);
+        self.native_methods.retain(|(obj, _)| obj != name);
     }
 
     fn stale_for_prop_write(&mut self, obj_ident: Option<&str>, prop: &str) {
@@ -988,6 +1004,7 @@ impl LiveHoisted {
             HoistedInit::Guarded(guards) => !guards.iter().any(|g| expr_reads_prop(g, prop)),
         });
         self.local_values.retain(|_, v| !expr_reads_prop(v, prop));
+        self.native_methods.retain(|(_, m)| *m != prop);
     }
 
     fn stale_for_index_write(&mut self, object: &Expr, key: &Expr) {
@@ -1057,7 +1074,23 @@ impl LiveHoisted {
         for (h_name, reason) in to_stale {
             self.props.insert(h_name, HoistedPropState::Stale(reason));
         }
-        self.local_values.retain(|_, v| !expr_has_index(v));
+        if !is_numeric_key && !obj_is_buf_array {
+            self.init.retain(|_, init| match init {
+                HoistedInit::DefInit => true,
+                HoistedInit::Guarded(guards) => !guards
+                    .iter()
+                    .any(|g| expr_reads_mutable_member_or_index(g, &self.fresh_objs)),
+            });
+            self.local_values
+                .retain(|_, v| !expr_reads_mutable_member_or_index(v, &self.fresh_objs));
+            self.native_methods.clear();
+        } else {
+            self.init.retain(|_, init| match init {
+                HoistedInit::DefInit => true,
+                HoistedInit::Guarded(guards) => !guards.iter().any(expr_has_index),
+            });
+            self.local_values.retain(|_, v| !expr_has_index(v));
+        }
     }
 
     fn stale_for_mutating_call(&mut self, reason: &'static str) {
@@ -1079,6 +1112,7 @@ impl LiveHoisted {
         });
         self.local_values
             .retain(|_, v| !expr_reads_mutable_member_or_index(v, &self.fresh_objs));
+        self.native_methods.clear();
     }
 
     fn stale_const_indices_for_array_mutator(&mut self, recv: Option<&Expr>) {
@@ -1119,6 +1153,11 @@ impl LiveHoisted {
                 HoistedPropState::Stale("array mutator call overwrote elements"),
             );
         }
+        self.init.retain(|_, init| match init {
+            HoistedInit::DefInit => true,
+            HoistedInit::Guarded(guards) => !guards.iter().any(expr_has_index),
+        });
+        self.local_values.retain(|_, v| !expr_has_index(v));
     }
 }
 
@@ -2363,17 +2402,18 @@ impl<'a> AstVerifier<'a> {
         let has_spread = args.iter().any(ArgOrElem::is_spread);
         let counter_call_allowed =
             !has_spread && is_allowed_counter_call_for_verify(callee, is_new, &self.scopes);
-        let non_staling = !has_spread
-            && is_non_staling_hoisted_call(
-                callee,
-                is_new,
-                &self.scopes,
-                self.scratch.readonly_callees,
-            );
         let mut dirty_names: Vec<String> = Vec::new();
         let mut should_join_catch = false;
 
         if let FlowScratch::Reachable(live) = state {
+            let non_staling = !has_spread
+                && is_non_staling_hoisted_call(
+                    callee,
+                    is_new,
+                    &self.scopes,
+                    self.scratch.readonly_callees,
+                    &live.hoisted.native_methods,
+                );
             prune_fresh_escapes_for_call(callee, args, is_new, try_depth, &mut live.hoisted);
             if !counter_call_allowed {
                 let in_try = try_depth > 0;
@@ -2481,10 +2521,25 @@ impl<'a> AstVerifier<'a> {
                 }
             }
         }
+        if let Some((obj, method)) =
+            extract_native_collection_method_guard(&eff_cond, &|id| self.is_lexically_bound(id))
+        {
+            let resolved = live.hoisted.resolve_alias(&obj).to_owned();
+            if resolved != obj {
+                live.hoisted.native_methods.insert((resolved, method));
+            }
+            live.hoisted.native_methods.insert((obj, method));
+        }
         if live.hoisted.init.is_empty() {
             return;
         }
         let local_vals = live.hoisted.local_values.clone();
+        let expanded_eff = if local_vals.is_empty() {
+            None
+        } else {
+            let expanded = subst_expr_bounded(&eff_cond, &local_vals, 4);
+            (expanded != eff_cond).then_some(expanded)
+        };
         for (name, init) in &mut live.hoisted.init {
             let HoistedInit::Guarded(guards) = init else {
                 continue;
@@ -2495,7 +2550,10 @@ impl<'a> AstVerifier<'a> {
                 }
                 for (promoted_names, entry_vals) in &self.loop_entry_guarded_values {
                     if promoted_names.contains(name)
-                        && cond_implies_single_guard(&eff_cond, g, entry_vals)
+                        && (cond_implies_single_guard(&eff_cond, g, entry_vals)
+                            || expanded_eff
+                                .as_ref()
+                                .is_some_and(|exp| cond_implies_single_guard(exp, g, entry_vals)))
                     {
                         return false;
                     }
@@ -2629,6 +2687,35 @@ impl<'a> AstVerifier<'a> {
         live.hoisted.counters.retain(|_, c| c.obj != name);
 
         live.hoisted.invalidate_ident_deps(name);
+        if let Expr::Ident(src) = rhs {
+            if src != name {
+                let inherited: Vec<&'static str> = live
+                    .hoisted
+                    .native_methods
+                    .iter()
+                    .filter(|(obj, _)| obj == src)
+                    .map(|(_, m)| *m)
+                    .collect();
+                for m in inherited {
+                    live.hoisted.native_methods.insert((name.to_owned(), m));
+                }
+            }
+        } else if let Expr::New(ctor, _) = rhs {
+            if let Expr::Ident(ctor_name) = ctor.as_ref() {
+                if !self.is_lexically_bound(ctor_name) {
+                    match ctor_name.as_str() {
+                        "Map" => {
+                            live.hoisted.native_methods.insert((name.to_owned(), "get"));
+                            live.hoisted.native_methods.insert((name.to_owned(), "has"));
+                        }
+                        "Set" => {
+                            live.hoisted.native_methods.insert((name.to_owned(), "has"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if is_simple_local_value_rhs(rhs, name) {
             live.hoisted
                 .local_values
@@ -3516,24 +3603,31 @@ fn clear_dirty_counter_writeback(
 }
 
 fn is_simple_local_value_rhs(expr: &Expr, dst: &str) -> bool {
-    match expr {
-        Expr::Num(n) => !n.is_nan(),
-        Expr::Bool(_) | Expr::Str(_) | Expr::Null | Expr::Undefined => true,
-        Expr::Ident(id) => id != dst,
-        Expr::Member(obj, _) => matches!(obj.as_ref(), Expr::Ident(id) if id != dst),
-        Expr::Index(obj, key) => {
-            matches!(obj.as_ref(), Expr::Ident(id) if id != dst)
-                && matches!(key.as_ref(), Expr::Str(_) | Expr::Num(_))
-                && !expr_has_nan(key)
+    fn check(expr: &Expr, dst: &str, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
         }
-        Expr::Binary(BinOp::Sub, l, r) => {
-            matches!(l.as_ref(), Expr::Ident(_) | Expr::Num(_))
-                && matches!(r.as_ref(), Expr::Ident(_) | Expr::Num(_))
-                && !expr_mentions_ident(expr, dst)
-                && !expr_has_nan(expr)
+        *budget -= 1;
+        match expr {
+            Expr::Num(n) => !n.is_nan(),
+            Expr::BigInt(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Null | Expr::Undefined => true,
+            Expr::Ident(id) => id != dst,
+            Expr::Unary(UnOp::Not | UnOp::Neg | UnOp::Pos | UnOp::BitNot | UnOp::TypeOf, inner) => {
+                check(inner, dst, budget)
+            }
+            Expr::Binary(op, l, r) if !matches!(op, BinOp::Instanceof) => {
+                check(l, dst, budget) && check(r, dst, budget)
+            }
+            Expr::Member(obj, _) => check(obj, dst, budget),
+            Expr::Index(obj, key) => check(obj, dst, budget) && check(key, dst, budget),
+            Expr::Cond(c, t, e) => {
+                check(c, dst, budget) && check(t, dst, budget) && check(e, dst, budget)
+            }
+            _ => false,
         }
-        _ => false,
     }
+    let mut budget = 16;
+    check(expr, dst, &mut budget)
 }
 
 fn expr_has_nan(expr: &Expr) -> bool {
@@ -3904,11 +3998,58 @@ fn is_allowed_counter_call_for_verify(
     }
 }
 
+/// Recognizes a proven native read-only collection method guard:
+/// `obj.get === Map.prototype.get`, `obj.has === Map.prototype.has`, or
+/// `obj.has === Set.prototype.has` (either operand order, or negated `!==`).
+fn extract_native_collection_method_guard(
+    expr: &Expr,
+    is_shadowed: &impl Fn(&str) -> bool,
+) -> Option<(String, &'static str)> {
+    let (lhs, rhs) = match expr {
+        Expr::Binary(BinOp::StrictEq, l, r) => (l.as_ref(), r.as_ref()),
+        Expr::Unary(UnOp::Not, inner) => match inner.as_ref() {
+            Expr::Binary(BinOp::StrictNe, l, r) => (l.as_ref(), r.as_ref()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let match_pair = |cand: &Expr, proto: &Expr| -> Option<(String, &'static str)> {
+        let Expr::Member(obj, method) = cand else {
+            return None;
+        };
+        let Expr::Ident(obj_name) = obj.as_ref() else {
+            return None;
+        };
+        let Expr::Member(proto_obj, proto_method) = proto else {
+            return None;
+        };
+        let Expr::Member(ctor_obj, proto_prop) = proto_obj.as_ref() else {
+            return None;
+        };
+        if proto_prop != "prototype" || method != proto_method {
+            return None;
+        }
+        let Expr::Ident(ctor_name) = ctor_obj.as_ref() else {
+            return None;
+        };
+        if is_shadowed(ctor_name) {
+            return None;
+        }
+        match (ctor_name.as_str(), method.as_str()) {
+            ("Map", "get") => Some((obj_name.clone(), "get")),
+            ("Map" | "Set", "has") => Some((obj_name.clone(), "has")),
+            _ => None,
+        }
+    };
+    match_pair(lhs, rhs).or_else(|| match_pair(rhs, lhs))
+}
+
 fn is_non_staling_hoisted_call(
     callee: &Expr,
     is_new: bool,
     scopes: &[BTreeMap<String, BindingKind>],
     readonly_callees: Option<&BTreeSet<JsName>>,
+    native_methods: &BTreeSet<(String, &'static str)>,
 ) -> bool {
     let shadowed = |name: &str| scopes.iter().any(|s| s.contains_key(name));
     match callee {
@@ -3987,7 +4128,10 @@ fn is_non_staling_hoisted_call(
                         _ => {}
                     }
                 }
-                if root.starts_with("$gm_") && matches!(member.as_str(), "get" | "has") {
+                if native_methods
+                    .iter()
+                    .any(|(obj, m)| obj == root && *m == member.as_str())
+                {
                     return true;
                 }
             }
@@ -4196,35 +4340,62 @@ fn flatten_and_conjuncts(expr: &Expr) -> Vec<Expr> {
     out
 }
 
-fn subst_expr_one_step(expr: &Expr, local_vals: &BTreeMap<String, Expr>) -> Expr {
-    if local_vals.is_empty() {
+fn subst_expr_one_step_budget(
+    expr: &Expr,
+    local_vals: &BTreeMap<String, Expr>,
+    budget: &mut usize,
+) -> Expr {
+    if local_vals.is_empty() || *budget == 0 {
         return expr.clone();
     }
+    *budget -= 1;
     match expr {
         Expr::Ident(id) => local_vals.get(id).cloned().unwrap_or_else(|| expr.clone()),
-        Expr::Unary(op, inner) => {
-            Expr::Unary(*op, Box::new(subst_expr_one_step(inner, local_vals)))
-        }
+        Expr::Unary(op, inner) => Expr::Unary(
+            *op,
+            Box::new(subst_expr_one_step_budget(inner, local_vals, budget)),
+        ),
         Expr::Binary(op, l, r) => Expr::Binary(
             *op,
-            Box::new(subst_expr_one_step(l, local_vals)),
-            Box::new(subst_expr_one_step(r, local_vals)),
+            Box::new(subst_expr_one_step_budget(l, local_vals, budget)),
+            Box::new(subst_expr_one_step_budget(r, local_vals, budget)),
         ),
-        Expr::Member(obj, prop) => {
-            Expr::Member(Box::new(subst_expr_one_step(obj, local_vals)), prop.clone())
-        }
+        Expr::Member(obj, prop) => Expr::Member(
+            Box::new(subst_expr_one_step_budget(obj, local_vals, budget)),
+            prop.clone(),
+        ),
         Expr::Index(obj, key) => Expr::Index(
-            Box::new(subst_expr_one_step(obj, local_vals)),
-            Box::new(subst_expr_one_step(key, local_vals)),
+            Box::new(subst_expr_one_step_budget(obj, local_vals, budget)),
+            Box::new(subst_expr_one_step_budget(key, local_vals, budget)),
+        ),
+        Expr::Cond(c, t, e) => Expr::Cond(
+            Box::new(subst_expr_one_step_budget(c, local_vals, budget)),
+            Box::new(subst_expr_one_step_budget(t, local_vals, budget)),
+            Box::new(subst_expr_one_step_budget(e, local_vals, budget)),
         ),
         _ => expr.clone(),
     }
+}
+
+fn subst_expr_one_step(expr: &Expr, local_vals: &BTreeMap<String, Expr>) -> Expr {
+    let mut budget = 64;
+    subst_expr_one_step_budget(expr, local_vals, &mut budget)
 }
 
 fn normalize_bool_expr(expr: &Expr) -> Expr {
     match expr {
         Expr::Unary(UnOp::Not, inner) => match inner.as_ref() {
             Expr::Unary(UnOp::Not, nested) => normalize_bool_expr(nested),
+            Expr::Binary(BinOp::And, l, r) => Expr::Binary(
+                BinOp::Or,
+                Box::new(normalize_bool_expr(&Expr::Unary(UnOp::Not, l.clone()))),
+                Box::new(normalize_bool_expr(&Expr::Unary(UnOp::Not, r.clone()))),
+            ),
+            Expr::Binary(BinOp::Or, l, r) => Expr::Binary(
+                BinOp::And,
+                Box::new(normalize_bool_expr(&Expr::Unary(UnOp::Not, l.clone()))),
+                Box::new(normalize_bool_expr(&Expr::Unary(UnOp::Not, r.clone()))),
+            ),
             Expr::Binary(op, l, r) => {
                 let flipped = match op {
                     BinOp::Lt => Some(BinOp::Ge),
@@ -4342,14 +4513,34 @@ fn numeric_bound_implies(cond: &Expr, guard: &Expr) -> bool {
 
 fn subst_expr_bounded(expr: &Expr, local_vals: &BTreeMap<String, Expr>, max_steps: usize) -> Expr {
     let mut cur = expr.clone();
+    let mut budget = 64;
     for _ in 0..max_steps {
-        let next = subst_expr_one_step(&cur, local_vals);
+        if budget == 0 {
+            break;
+        }
+        let next = subst_expr_one_step_budget(&cur, local_vals, &mut budget);
         if next == cur {
             break;
         }
         cur = next;
     }
     cur
+}
+
+fn single_expr_implies_guard(norm_c: &Expr, norm_g: &Expr) -> bool {
+    if norm_expr_equiv(norm_c, norm_g) || numeric_bound_implies(norm_c, norm_g) {
+        return true;
+    }
+    if let Expr::Binary(BinOp::And, g1, g2) = norm_g {
+        return single_expr_implies_guard(norm_c, g1) && single_expr_implies_guard(norm_c, g2);
+    }
+    if let Expr::Binary(BinOp::Or, g1, g2) = norm_g {
+        return single_expr_implies_guard(norm_c, g1) || single_expr_implies_guard(norm_c, g2);
+    }
+    if let Expr::Binary(BinOp::And, c1, c2) = norm_c {
+        return single_expr_implies_guard(c1, norm_g) || single_expr_implies_guard(c2, norm_g);
+    }
+    false
 }
 
 fn cond_implies_single_guard(
@@ -4363,30 +4554,27 @@ fn cond_implies_single_guard(
     }
     let norm_c = normalize_bool_expr(cond);
     let norm_g = normalize_bool_expr(guard);
-    if norm_expr_equiv(&norm_c, &norm_g) || numeric_bound_implies(&norm_c, &norm_g) {
+    if single_expr_implies_guard(&norm_c, &norm_g) {
         return true;
     }
     if local_vals.is_empty() {
         return false;
     }
     let subst_c1 = normalize_bool_expr(&subst_expr_one_step(cond, local_vals));
-    if norm_expr_equiv(&subst_c1, &norm_g) || numeric_bound_implies(&subst_c1, &norm_g) {
+    if single_expr_implies_guard(&subst_c1, &norm_g) {
         return true;
     }
     let subst_g1 = normalize_bool_expr(&subst_expr_one_step(guard, local_vals));
-    if norm_expr_equiv(&norm_c, &subst_g1)
-        || norm_expr_equiv(&subst_c1, &subst_g1)
-        || numeric_bound_implies(&norm_c, &subst_g1)
-        || numeric_bound_implies(&subst_c1, &subst_g1)
+    if single_expr_implies_guard(&norm_c, &subst_g1)
+        || single_expr_implies_guard(&subst_c1, &subst_g1)
     {
         return true;
     }
     let subst_cn = normalize_bool_expr(&subst_expr_bounded(cond, local_vals, 4));
     let subst_gn = normalize_bool_expr(&subst_expr_bounded(guard, local_vals, 4));
-    norm_expr_equiv(&subst_cn, &subst_gn)
-        || numeric_bound_implies(&subst_cn, &subst_gn)
-        || norm_expr_equiv(&subst_cn, &norm_g)
-        || norm_expr_equiv(&norm_c, &subst_gn)
+    single_expr_implies_guard(&subst_cn, &subst_gn)
+        || single_expr_implies_guard(&subst_cn, &norm_g)
+        || single_expr_implies_guard(&norm_c, &subst_gn)
 }
 
 // =============================================================================================
@@ -6751,5 +6939,464 @@ mod tests {
             e,
             AstVerifyError::MissingCounterWriteback { name, .. } if name == "$lp_0"
         )));
+    }
+
+    #[test]
+    fn hoisted_init_accepts_cached_bool_loop_guards_and_rejects_mismatched_or_clobbered() {
+        // 1. Valid `for (;;)` with live post-loop boolean condition `c = l < i; if (c) { ... } else { break; }`
+        //    (matches `marked` `tok_list` / `tok_code` / `block_tokens` guarded `$hb`/`$ho`/`$hl` hoists).
+        let cached_cmp_ok = jsast::function(
+            "cached_cmp_guarded_ok",
+            vec!["m".to_owned(), "i".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("l".to_owned(), Some(jsast::num(0.0))),
+                    ("c".to_owned(), None),
+                    ("$hb_1".to_owned(), None),
+                    ("$ho_1".to_owned(), None),
+                ]),
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$hb_1"),
+                            jsast::member(jsast::id("m"), "$b"),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$ho_1"),
+                            jsast::member(jsast::id("m"), "$o"),
+                        ),
+                    ],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("c"),
+                        jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    ),
+                    jsast::if_else(
+                        jsast::id("c"),
+                        vec![jsast::if_else(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::index(
+                                    jsast::id("$hb_1"),
+                                    jsast::binary(BinOp::Add, jsast::id("$ho_1"), jsast::id("l")),
+                                ),
+                                jsast::num(32.0),
+                            ),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("l"),
+                                jsast::binary(BinOp::Add, jsast::id("l"), jsast::num(1.0)),
+                            )],
+                            vec![Stmt::Break(None)],
+                        )],
+                        vec![Stmt::Break(None)],
+                    ),
+                ]),
+                jsast::ret(jsast::cond(jsast::id("c"), jsast::id("l"), jsast::num(0.0))),
+            ],
+        );
+        verify_hoisted(&cached_cmp_ok, None, None).expect(
+            "guarded hoist into `for (;;) { c = l < i; if (c) ... else break; }` must verify",
+        );
+
+        // 2. Folded iter-0 guard (`0 < i` via `l = 0`) paired with `c = l < i; if (c)` inside loop
+        //    must also verify across backedge fixpoint iterations.
+        let folded_cached_cmp_ok = jsast::function(
+            "folded_cached_cmp_guarded_ok",
+            vec!["m".to_owned(), "i".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("l".to_owned(), Some(jsast::num(0.0))),
+                    ("c".to_owned(), None),
+                    ("$hb_1".to_owned(), None),
+                    ("$ho_1".to_owned(), None),
+                ]),
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, jsast::num(0.0), jsast::id("i")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$hb_1"),
+                            jsast::member(jsast::id("m"), "$b"),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$ho_1"),
+                            jsast::member(jsast::id("m"), "$o"),
+                        ),
+                    ],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("c"),
+                        jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    ),
+                    jsast::if_else(
+                        jsast::id("c"),
+                        vec![jsast::assign_stmt(
+                            AssignTarget::ident("l"),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::index(
+                                    jsast::id("$hb_1"),
+                                    jsast::binary(BinOp::Add, jsast::id("$ho_1"), jsast::id("l")),
+                                ),
+                                jsast::num(1.0),
+                            ),
+                        )],
+                        vec![Stmt::Break(None)],
+                    ),
+                ]),
+                jsast::ret(jsast::id("l")),
+            ],
+        );
+        verify_hoisted(&folded_cached_cmp_ok, None, None)
+            .expect("folded iter-0 guard `0 < i` with cached `c = l < i; if (c)` must verify");
+
+        // 3. Compound boolean guard `a < b && d < e` cached in `ok` must discharge both conjuncts.
+        let compound_cached_ok = jsast::function(
+            "compound_cached_ok",
+            vec![
+                "m".to_owned(),
+                "a".to_owned(),
+                "b".to_owned(),
+                "d".to_owned(),
+                "e".to_owned(),
+            ],
+            vec![
+                jsast::lets(vec![("ok".to_owned(), None), ("$hb_0".to_owned(), None)]),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Lt, jsast::id("a"), jsast::id("b")),
+                        jsast::binary(BinOp::Lt, jsast::id("d"), jsast::id("e")),
+                    ),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_0"),
+                        jsast::member(jsast::id("m"), "$b"),
+                    )],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("ok"),
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::Lt, jsast::id("a"), jsast::id("b")),
+                            jsast::binary(BinOp::Lt, jsast::id("d"), jsast::id("e")),
+                        ),
+                    ),
+                    jsast::if_else(
+                        jsast::id("ok"),
+                        vec![jsast::assign_stmt(
+                            AssignTarget::ident("a"),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::index(jsast::id("$hb_0"), jsast::id("a")),
+                                jsast::num(1.0),
+                            ),
+                        )],
+                        vec![Stmt::Break(None)],
+                    ),
+                ]),
+                jsast::ret(jsast::id("a")),
+            ],
+        );
+        verify_hoisted(&compound_cached_ok, None, None)
+            .expect("compound `&&` guard cached in local boolean must verify");
+
+        // 4. Negative: weaker loop condition (`l <= i` vs pre-loop `l < i`) MUST fail.
+        let weaker_cmp_bad = jsast::function(
+            "weaker_cmp_bad",
+            vec!["m".to_owned(), "l".to_owned(), "i".to_owned()],
+            vec![
+                jsast::lets(vec![("c".to_owned(), None), ("$hb_1".to_owned(), None)]),
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_1"),
+                        jsast::member(jsast::id("m"), "$b"),
+                    )],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("c"),
+                        jsast::binary(BinOp::Le, jsast::id("l"), jsast::id("i")),
+                    ),
+                    jsast::if_else(
+                        jsast::id("c"),
+                        vec![jsast::ret(jsast::index(jsast::id("$hb_1"), jsast::id("l")))],
+                        vec![Stmt::Break(None)],
+                    ),
+                ]),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let weaker_errs = verify_hoisted(&weaker_cmp_bad, None, None)
+            .expect_err("weaker cached comparison `l <= i` must fail for `l < i` guard");
+        assert!(weaker_errs.contains(&AstVerifyError::HoistedUseBeforeInit {
+            name: "$hb_1".to_owned(),
+        }));
+
+        // 5. Negative: mutating `l` between `c = l < i` and `if (c)` MUST fail.
+        let mutated_between_bad = jsast::function(
+            "mutated_between_bad",
+            vec!["m".to_owned(), "l".to_owned(), "i".to_owned()],
+            vec![
+                jsast::lets(vec![("c".to_owned(), None), ("$hb_1".to_owned(), None)]),
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_1"),
+                        jsast::member(jsast::id("m"), "$b"),
+                    )],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("c"),
+                        jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("l"),
+                        jsast::binary(BinOp::Add, jsast::id("l"), jsast::num(1.0)),
+                    ),
+                    jsast::if_else(
+                        jsast::id("c"),
+                        vec![jsast::ret(jsast::index(jsast::id("$hb_1"), jsast::id("l")))],
+                        vec![Stmt::Break(None)],
+                    ),
+                ]),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let mut_errs = verify_hoisted(&mutated_between_bad, None, None)
+            .expect_err("reassignment to `l` before `if (c)` must invalidate guard");
+        assert!(mut_errs.contains(&AstVerifyError::HoistedUseBeforeInit {
+            name: "$hb_1".to_owned(),
+        }));
+
+        // 6. Negative: inverted polarity (`if (!c)` reads `$hb_1`) MUST fail.
+        let inverted_bad = jsast::function(
+            "inverted_polarity_bad",
+            vec!["m".to_owned(), "l".to_owned(), "i".to_owned()],
+            vec![
+                jsast::lets(vec![("c".to_owned(), None), ("$hb_1".to_owned(), None)]),
+                jsast::if_(
+                    jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_1"),
+                        jsast::member(jsast::id("m"), "$b"),
+                    )],
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("c"),
+                        jsast::binary(BinOp::Lt, jsast::id("l"), jsast::id("i")),
+                    ),
+                    jsast::if_else(
+                        jsast::not(jsast::id("c")),
+                        vec![jsast::ret(jsast::index(jsast::id("$hb_1"), jsast::id("l")))],
+                        vec![Stmt::Break(None)],
+                    ),
+                ]),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let inv_errs = verify_hoisted(&inverted_bad, None, None)
+            .expect_err("reading `$hb_1` under negated `!c` must fail");
+        assert!(inv_errs.contains(&AstVerifyError::HoistedUseBeforeInit {
+            name: "$hb_1".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn guarded_native_map_set_methods_preserve_hoisted_props_and_fail_closed_when_unguarded() {
+        let set_has_guard = |recv: &str| {
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(jsast::id(recv), "constructor"),
+                    jsast::id("Set"),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(jsast::id(recv), "has"),
+                    jsast::member(jsast::member(jsast::id("Set"), "prototype"), "has"),
+                ),
+            )
+        };
+
+        // 1. Valid: `ast_opt_post` copy-propagated `$gm_0 = h` back to `h.has(g)` inside a
+        //    `Set.prototype.has`-guarded fast path (exact `excalidraw` `HashSet::eq` shape).
+        let copy_prop_set_has_ok = jsast::function(
+            "copy_prop_set_has_ok",
+            vec!["f".to_owned(), "h".to_owned(), "d".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("c".to_owned(), Some(jsast::num(0.0))),
+                    ("g".to_owned(), None),
+                    ("$hb_0".to_owned(), None),
+                    ("$ho_0".to_owned(), None),
+                ]),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        set_has_guard("h"),
+                        Expr::Seq(vec![
+                            jsast::assign(
+                                AssignTarget::ident("$hb_0"),
+                                jsast::member(jsast::id("f"), "$b"),
+                            ),
+                            jsast::assign(
+                                AssignTarget::ident("$ho_0"),
+                                jsast::member(jsast::id("f"), "$o"),
+                            ),
+                            Expr::Bool(true),
+                        ]),
+                    ),
+                    vec![Stmt::LoopForever(vec![jsast::if_else(
+                        jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("d")),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::ident("g"),
+                                jsast::index(
+                                    jsast::id("$hb_0"),
+                                    jsast::binary(BinOp::Add, jsast::id("$ho_0"), jsast::id("c")),
+                                ),
+                            ),
+                            jsast::if_(
+                                jsast::method_call(jsast::id("h"), "has", vec![jsast::id("g")]),
+                                vec![
+                                    jsast::assign_stmt(
+                                        AssignTarget::ident("c"),
+                                        jsast::binary(BinOp::Add, jsast::id("c"), jsast::num(1.0)),
+                                    ),
+                                    Stmt::Continue(None),
+                                ],
+                            ),
+                            Stmt::Break(None),
+                        ],
+                        vec![Stmt::Break(None)],
+                    )])],
+                ),
+                jsast::ret(jsast::id("c")),
+            ],
+        );
+        verify_hoisted(&copy_prop_set_has_ok, None, None)
+            .expect("Set.prototype.has-guarded copy-propagated h.has(g) must preserve $hb_0/$ho_0");
+
+        // 2. Valid: `$gm_0 = m` alias after `m.get === Map.prototype.get` guard preserves props.
+        let aliased_map_get_ok = jsast::function(
+            "aliased_map_get_ok",
+            vec!["f".to_owned(), "m".to_owned()],
+            vec![
+                jsast::lets(vec![("$gm_0".to_owned(), None), ("$hp_0".to_owned(), None)]),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(jsast::id("m"), "get"),
+                            jsast::member(jsast::member(jsast::id("Map"), "prototype"), "get"),
+                        ),
+                        Expr::Seq(vec![
+                            jsast::assign(AssignTarget::ident("$gm_0"), jsast::id("m")),
+                            jsast::assign(
+                                AssignTarget::ident("$hp_0"),
+                                jsast::member(jsast::id("f"), "x"),
+                            ),
+                            Expr::Bool(true),
+                        ]),
+                    ),
+                    vec![
+                        jsast::expr_stmt(jsast::method_call(
+                            jsast::id("$gm_0"),
+                            "get",
+                            vec![jsast::num(1.0)],
+                        )),
+                        jsast::ret(jsast::id("$hp_0")),
+                    ],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        verify_hoisted(&aliased_map_get_ok, None, None)
+            .expect("Map.prototype.get-guarded $gm_0 alias must preserve $hp_0");
+
+        // 3. Negative: unguarded `h.has(g)` (even if receiver is named `$gm_0`!) MUST stale `$hb_0`.
+        let unguarded_gm_bad = jsast::function(
+            "unguarded_gm_bad",
+            vec!["f".to_owned(), "h".to_owned()],
+            vec![
+                jsast::let_("$gm_0", jsast::id("h")),
+                jsast::let_("$hb_0", jsast::member(jsast::id("f"), "$b")),
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::id("$gm_0"),
+                    "has",
+                    vec![jsast::num(1.0)],
+                )),
+                jsast::ret(jsast::index(jsast::id("$hb_0"), jsast::num(0.0))),
+            ],
+        );
+        let unguarded_errs = verify_hoisted(&unguarded_gm_bad, None, None)
+            .expect_err("unguarded $gm_0.has() without Set/Map.prototype proof must stale $hb_0");
+        assert!(unguarded_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hb_0")
+        ));
+
+        // 4. Negative: overwriting `h.has` or calling a different method (`m.set`) MUST stale `$hp_0`.
+        let mutated_method_bad = jsast::function(
+            "mutated_method_bad",
+            vec!["f".to_owned(), "h".to_owned(), "evil".to_owned()],
+            vec![
+                jsast::let_("$hp_0", jsast::member(jsast::id("f"), "x")),
+                jsast::if_(
+                    set_has_guard("h"),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::member(jsast::id("h"), "has"),
+                            jsast::id("evil"),
+                        ),
+                        jsast::expr_stmt(jsast::method_call(
+                            jsast::id("h"),
+                            "has",
+                            vec![jsast::num(1.0)],
+                        )),
+                        jsast::ret(jsast::id("$hp_0")),
+                    ],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let mut_m_errs = verify_hoisted(&mutated_method_bad, None, None)
+            .expect_err("overwriting h.has must invalidate native method proof");
+        assert!(mut_m_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hp_0")
+        ));
+
+        // 5. Negative: shadowed `Set` binding MUST NOT establish native `Set.prototype.has`.
+        let shadowed_set_bad = jsast::function(
+            "shadowed_set_bad",
+            vec!["f".to_owned(), "h".to_owned(), "Set".to_owned()],
+            vec![
+                jsast::let_("$hp_0", jsast::member(jsast::id("f"), "x")),
+                jsast::if_(
+                    set_has_guard("h"),
+                    vec![
+                        jsast::expr_stmt(jsast::method_call(
+                            jsast::id("h"),
+                            "has",
+                            vec![jsast::num(1.0)],
+                        )),
+                        jsast::ret(jsast::id("$hp_0")),
+                    ],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let shadow_errs = verify_hoisted(&shadowed_set_bad, None, None)
+            .expect_err("shadowed Set parameter must not prove native Set.prototype.has");
+        assert!(shadow_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hp_0")
+        ));
     }
 }

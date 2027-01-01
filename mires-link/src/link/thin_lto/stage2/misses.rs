@@ -5315,12 +5315,13 @@ impl ThinLtoMissRunner<'_> {
                 item_index: &work.item_index,
                 drop_glue: &work.drop_glue_index,
                 native_string_enabled: work.eff_heap.snapshot.heap.native_string_enabled(),
-                native_vec_enabled: work.eff_heap.snapshot.heap.native_vec_enabled(),
+                native_vec_enabled: work.eff_heap.snapshot.heap.native_vec_enabled()
+                    && !work.eff_heap.snapshot.heap.has_disqualified_vecs(),
                 string_capacity_observed: work.eff_heap.snapshot.heap.string_capacity_observed(),
             };
             if let (Some(cache), Some(d)) = (post_o_cache, post_o_digests.as_mut()) {
                 let mut env_h = Hasher128::new();
-                env_h.write(b"mires.b1.host_str_region.v4\0");
+                env_h.write(b"mires.b1.host_str_region.v5\0");
                 env_h.write(&self.opts_digest.to_bytes());
                 env_h.write(&d.all_universes_digest().to_bytes());
                 env_h.write(&env_digests.repr_bodies(&repr.bodies).to_bytes());

@@ -1949,3 +1949,113 @@ fn hoist_does_not_hoist_indexed_read_across_write_inside_labeled_stmt() {
         "k[0] MUST NOT hoist when mutated inside a Stmt::Labeled block:\n{js}"
     );
 }
+
+#[test]
+fn guarded_map_set_second_pass_does_not_respecialize_else_fallback() {
+    let mut body = vec![
+        jsast::assign_stmt(AssignTarget::ident("c"), jsast::num(0.0)),
+        Stmt::LoopForever(vec![jsast::if_else(
+            jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("d")),
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("g"),
+                    jsast::index(
+                        jsast::member(jsast::id("f"), "$b"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::member(jsast::id("f"), "$o"),
+                            jsast::id("c"),
+                        ),
+                    ),
+                ),
+                jsast::if_(
+                    jsast::method_call(jsast::id("h"), "has", vec![jsast::id("g")]),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("c"),
+                            jsast::binary(BinOp::Add, jsast::id("c"), jsast::num(1.0)),
+                        ),
+                        Stmt::Continue(None),
+                    ],
+                ),
+                Stmt::Break(None),
+            ],
+            vec![Stmt::Break(None)],
+        )]),
+        Stmt::Return(Some(jsast::id("c"))),
+    ];
+    let mut locals: HashSet<String> = ["f", "h", "d", "c", "g"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut extra = Vec::new();
+    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra, &HashSet::new(), None);
+    let after_round1 = jsast::stmt_to_string(&jsast::function(
+        "set_eq_r1",
+        vec!["f".into(), "h".into(), "d".into()],
+        body.clone(),
+    ));
+    assert_eq!(
+        after_round1.matches("Set.prototype.has").count(),
+        1,
+        "round 1 must specialize Set.prototype.has once:\n{after_round1}"
+    );
+    // Simulate a second `post_opt` round (e.g. after `resplit`): the `else` fallback must stay untouched.
+    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra, &HashSet::new(), None);
+    let after_round2 = jsast::stmt_to_string(&jsast::function(
+        "set_eq_r2",
+        vec!["f".into(), "h".into(), "d".into()],
+        body,
+    ));
+    assert_eq!(
+        after_round2.matches("Set.prototype.has").count(),
+        1,
+        "round 2 must NOT re-specialize the else fallback loop:\n{after_round2}"
+    );
+}
+
+#[test]
+fn self_referencing_cached_loop_cond_does_not_emit_guarded_hoist() {
+    // `for (;;) { c = c < n; if (c) { ... s.$b ... } else break; }` must not hoist `s.$b`
+    // under `if (c < n)` because assigning `c` clobbers `c` before `if (c)`.
+    let mut body = vec![
+        Stmt::LoopForever(vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("n")),
+            ),
+            jsast::if_else(
+                jsast::id("c"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::id("acc"),
+                        jsast::index(
+                            jsast::member(jsast::id("s"), "$b"),
+                            jsast::member(jsast::id("s"), "$o"),
+                        ),
+                    ),
+                )],
+                vec![Stmt::Break(None)],
+            ),
+        ]),
+        Stmt::Return(Some(jsast::id("acc"))),
+    ];
+    let mut locals: HashSet<String> = ["s", "c", "n", "acc"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut extra = Vec::new();
+    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra, &HashSet::new(), None);
+    let js = jsast::stmt_to_string(&jsast::function(
+        "self_ref_cond",
+        vec!["s".into(), "c".into(), "n".into(), "acc".into()],
+        body,
+    ));
+    let loop_pos = js.find("for (;;)").expect("loop");
+    assert!(
+        !js[..loop_pos].contains("$hb_") && !js[..loop_pos].contains("$ho_"),
+        "self-referencing `c = c < n` must not emit guarded pre-loop hoist:\n{js}"
+    );
+}

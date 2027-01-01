@@ -5053,18 +5053,10 @@ enum RematLeafKind {
     RcDeref,
 }
 
-/// Whether `op` is a read-only `Call(StandardOperation::RcDeref | NativeRcDeref, [ptr_val])` on
-/// an immutable `&Rc<T>` / `&Arc<T>` reference (including link-time erased transparent wrappers
-/// around `Rc`/`Arc`, for both `rcfree` direct `RcDeref` and Tier-2 `NativeRcDeref`), returning a
-/// baseline immutable reference `&T`.
-fn is_readonly_rc_or_native_rc_deref(
-    func: &Func,
-    table: &TypeTable,
-    op: &Op,
-    ptr_val: ValueId,
-    ptr_pointee: TypeId,
-) -> bool {
-    let is_legacy_rc_deref = match &op.kind {
+/// Returns `(recv, is_legacy_rc_deref)` when `kind` is a read-only `RcDeref`/`NativeRcDeref`
+/// call or lowered `OpKind::NativeRc(NativeRcAction::Deref { recv })`.
+fn readonly_rc_deref_recv(kind: &OpKind) -> Option<(ValueId, bool)> {
+    match kind {
         OpKind::Call {
             semantic:
                 CallSemantic::Standard(
@@ -5072,13 +5064,61 @@ fn is_readonly_rc_or_native_rc_deref(
                 ),
             args,
             ..
-        } if args.as_slice() == [ptr_val] => *std_op == StandardOperation::RcDeref,
+        } => {
+            let &[recv] = args.as_slice() else {
+                return None;
+            };
+            Some((recv, *std_op == StandardOperation::RcDeref))
+        }
         OpKind::NativeRc(rc) => match rc.action {
-            mires_jir_ssa::repr::NativeRcAction::Deref { recv } if recv == ptr_val => false,
-            _ => return false,
+            mires_jir_ssa::repr::NativeRcAction::Deref { recv } => Some((recv, false)),
+            _ => None,
         },
-        _ => return false,
+        _ => None,
+    }
+}
+
+/// Mutable counterpart of [`readonly_rc_deref_recv`]: returns a mutable reference to the single
+/// `&Rc<T>` / `&Arc<T>` receiver operand iff it matches `expected_recv`.
+///
+/// Pairing this with [`readonly_rc_deref_recv`] keeps audit and rewrite shapes synchronized so
+/// every `OpKind` accepted by [`is_readonly_rc_or_native_rc_deref`] rewrites cleanly.
+fn readonly_rc_deref_recv_mut(kind: &mut OpKind, expected_recv: ValueId) -> Option<&mut ValueId> {
+    match kind {
+        OpKind::Call {
+            semantic:
+                CallSemantic::Standard(StandardOperation::RcDeref | StandardOperation::NativeRcDeref),
+            args,
+            ..
+        } if args.as_slice() == [expected_recv] => Some(&mut args[0]),
+        OpKind::NativeRc(rc) => match &mut rc.action {
+            mires_jir_ssa::repr::NativeRcAction::Deref { recv } if *recv == expected_recv => {
+                Some(recv)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `op` is a read-only `Call(StandardOperation::RcDeref | NativeRcDeref, [ptr_val])` or
+/// `OpKind::NativeRc(NativeRcAction::Deref { recv: ptr_val })` on an immutable `&Rc<T>` /
+/// `&Arc<T>` reference (including link-time erased transparent wrappers around `Rc`/`Arc`, for
+/// both `rcfree` direct `RcDeref` and Tier-2 `NativeRcDeref`), returning a baseline immutable
+/// reference `&T`.
+fn is_readonly_rc_or_native_rc_deref(
+    func: &Func,
+    table: &TypeTable,
+    op: &Op,
+    ptr_val: ValueId,
+    ptr_pointee: TypeId,
+) -> bool {
+    let Some((recv, is_legacy_rc_deref)) = readonly_rc_deref_recv(&op.kind) else {
+        return false;
     };
+    if recv != ptr_val {
+        return false;
+    }
     let Some(pt_desc) = peeled_desc(table, ptr_pointee) else {
         return false;
     };
@@ -5762,11 +5802,11 @@ fn rematerialize_non_escaping_view_derefs(
                             raw.blocks[bb].plain_ops[s.deref_oi].kind = OpKind::Deref(fresh_v);
                         }
                         RematLeafKind::RcDeref => {
-                            if let OpKind::Call { args, .. } =
-                                &mut raw.blocks[bb].plain_ops[s.deref_oi].kind
-                            {
-                                debug_assert_eq!(args.as_slice(), &[s.orig_leaf_ptr]);
-                                args[0] = fresh_v;
+                            if let Some(recv) = readonly_rc_deref_recv_mut(
+                                &mut raw.blocks[bb].plain_ops[s.deref_oi].kind,
+                                s.orig_leaf_ptr,
+                            ) {
+                                *recv = fresh_v;
                             } else {
                                 unreachable!("invariant: audited RcDeref leaf op kind changed");
                             }
@@ -9813,43 +9853,25 @@ fn rematerialize_non_escaping_slot_offsets(
                         });
                         cur_ptr = next_val;
                     }
-                    match &mut raw.blocks[bb].plain_ops[use_oi].kind {
-                        OpKind::Deref(p) if *p == old_ptr => *p = cur_ptr,
-                        OpKind::Call {
-                            semantic:
-                                CallSemantic::Standard(
-                                    StandardOperation::RcDeref | StandardOperation::NativeRcDeref,
-                                ),
-                            args,
-                            ..
-                        } if args.as_slice() == [old_ptr] => {
-                            args[0] = cur_ptr;
-                        }
-                        OpKind::NativeRc(rc)
-                            if matches!(
-                                rc.action,
-                                mires_jir_ssa::repr::NativeRcAction::Deref { recv }
-                                    if recv == old_ptr
-                            ) =>
-                        {
-                            if let mires_jir_ssa::repr::NativeRcAction::Deref { recv } =
-                                &mut rc.action
-                            {
-                                *recv = cur_ptr;
+                    let use_kind = &mut raw.blocks[bb].plain_ops[use_oi].kind;
+                    if let Some(recv) = readonly_rc_deref_recv_mut(use_kind, old_ptr) {
+                        *recv = cur_ptr;
+                    } else {
+                        match use_kind {
+                            OpKind::Deref(p) if *p == old_ptr => *p = cur_ptr,
+                            OpKind::StoreThrough { ptr, .. } if *ptr == old_ptr => {
+                                *ptr = cur_ptr;
                             }
+                            OpKind::BorrowView {
+                                root: Root::Value(p),
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(p),
+                                ..
+                            } if *p == old_ptr => *p = cur_ptr,
+                            _ => unreachable!("invariant: audited Offset use op kind changed"),
                         }
-                        OpKind::StoreThrough { ptr, .. } if *ptr == old_ptr => {
-                            *ptr = cur_ptr;
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Value(p),
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: Root::Value(p),
-                            ..
-                        } if *p == old_ptr => *p = cur_ptr,
-                        _ => unreachable!("invariant: audited Offset use op kind changed"),
                     }
                     raw.blocks[bb].plain_ops.splice(use_oi..use_oi, prefix);
                 }
@@ -17506,5 +17528,602 @@ mod tests {
             func.blocks[join_bb].plain_ops.is_empty(),
             "dead empty-path DropGlue::None in join_bb must be stripped when cold_agg sinks"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test pinning OpKind::NativeRc(NativeRcAction::Deref) rematerialization in Mode A, direct Mode B, and transparent-derived Mode B"
+    )]
+    fn rematerializes_view_derefs_for_lowered_native_rc_deref_op() {
+        use mires_jir_ssa::repr::{
+            Carrier, CarrierPolicy, NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape,
+            NativeRcTier, ValueId,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, FieldIdx, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate,
+            StructMeta, TransparentField,
+        };
+
+        const NODE_INNER: TypeId = TypeId(30);
+        const REF_INNER: TypeId = TypeId(31);
+        const RC_INNER: TypeId = TypeId(32);
+        const NODE_WRAP: TypeId = TypeId(33);
+        const REF_NODE_SLOT: TypeId = TypeId(34);
+        const REF_RC_SLOT: TypeId = TypeId(35);
+        const SLICE_NODE: TypeId = TypeId(36);
+        const REF_SLICE_NODE: TypeId = TypeId(37);
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_size = interns.intern_str("size");
+        let s_rc = interns.intern_str("Rc");
+        let s_node = interns.intern_str("Node");
+        let s_cb = interns.intern_str("cb");
+        let s_other = interns.intern_str("other");
+
+        interns.types.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        let mut bool_js = JsFacts::plain(BOOL);
+        bool_js.is_freeze = true;
+        interns.types.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: bool_js,
+        });
+        let mut usize_js = JsFacts::plain(USIZE);
+        usize_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        usize_js.is_freeze = true;
+        interns.types.insert(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: usize_js,
+        });
+        let mut inner_js = JsFacts::plain(NODE_INNER);
+        inner_js.is_indirect = true;
+        inner_js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: NODE_INNER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 701,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_size),
+                        ty: USIZE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: inner_js,
+        });
+        let mut ref_inner_js = JsFacts::plain(REF_INNER);
+        ref_inner_js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(TypeDescriptor {
+            id: REF_INNER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: NODE_INNER,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_inner_js,
+        });
+        let mut rc_js = JsFacts::plain(RC_INNER);
+        rc_js.is_indirect = false;
+        rc_js.needs_clone = false;
+        interns.types.insert(TypeDescriptor {
+            id: RC_INNER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 702,
+                },
+                args: vec![NODE_INNER],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: rc_js,
+        });
+        let mut node_js = JsFacts::plain(NODE_WRAP);
+        node_js.peeled = RC_INNER;
+        node_js.is_indirect = false;
+        node_js.needs_clone = false;
+        node_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: RC_INNER,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: NODE_WRAP,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 703,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: RC_INNER,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: node_js,
+        });
+        let mut ref_node_js = JsFacts::plain(REF_NODE_SLOT);
+        ref_node_js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: REF_NODE_SLOT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: NODE_WRAP,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_node_js,
+        });
+        let mut ref_rc_js = JsFacts::plain(REF_RC_SLOT);
+        ref_rc_js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: REF_RC_SLOT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: RC_INNER,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ref_rc_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: SLICE_NODE,
+            name: None,
+            kind: TypeKind::Slice(NODE_WRAP),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts::plain(SLICE_NODE),
+        });
+        let mut ref_slice_js = JsFacts::plain(REF_SLICE_NODE);
+        ref_slice_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.types.insert(TypeDescriptor {
+            id: REF_SLICE_NODE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_NODE,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: ref_slice_js,
+        });
+
+        let item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+        let native_rc_deref = |recv: ValueId| {
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    handle_ty: Some(RC_INNER),
+                    pointee_ty: NODE_INNER,
+                    pointee: NativeRcPointeeShape::Sized,
+                    tier: NativeRcTier::Counted {
+                        needs_raw_map: false,
+                        count_observed: false,
+                    },
+                    drop_is_noop: false,
+                    ephemeral_weak: false,
+                },
+                action: NativeRcAction::Deref { recv },
+            }))
+        };
+
+        // 1. Mode B (direct leaf): hot lowered `OpKind::NativeRc(NativeRcAction::Deref)` in
+        //    `entry`, escaping `&Node` slot view only in guarded `then_bb`.
+        {
+            let mut b = FuncBuilder::new(
+                item(960),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![REF_SLICE_NODE, USIZE, USIZE],
+                    result: USIZE,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let then_bb = b.block();
+            let join_bb = b.block();
+            let slice = b.param(REF_SLICE_NODE, O);
+            let idx = b.param(USIZE, O);
+            let from = b.param(USIZE, O);
+
+            let child_slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: false,
+                },
+                REF_NODE_SLOT,
+                O,
+            );
+            let inner_ref = b.op(entry, native_rc_deref(child_slot), REF_INNER, O);
+            let inner_val = b.op(entry, OpKind::Deref(inner_ref), NODE_INNER, O);
+            let sz = b.op(
+                entry,
+                OpKind::Field {
+                    base: inner_val,
+                    variant: None,
+                    field: 0,
+                },
+                USIZE,
+                O,
+            );
+            let cond = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: sz,
+                    r: from,
+                    ty: USIZE,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, then_bb)],
+                    default: BlockTarget::bare(join_bb),
+                },
+            );
+            let _ = b.op(
+                then_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(961),
+                        link_name: s_cb,
+                    },
+                    args: vec![child_slot],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT,
+                O,
+            );
+            b.terminate(then_bb, RTerm::Goto(BlockTarget::bare(join_bb)));
+            b.terminate(join_bb, RTerm::Return(Some(sz)));
+
+            let mut func = b.finish();
+            func.verify_carriers(&interns.types, rc_policy)
+                .expect("pre verify");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "Mode B direct OpKind::NativeRc(Deref) must remat BorrowView and sink original"
+            );
+            func.verify_carriers(&interns.types, rc_policy)
+                .expect("post verify");
+            let deref_pos = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .position(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::NativeRc(rc)
+                            if matches!(rc.action, NativeRcAction::Deref { .. })
+                    )
+                })
+                .expect("NativeRc::Deref stays in entry");
+            let OpKind::NativeRc(rc) = &func.blocks[entry].plain_ops[deref_pos].kind else {
+                unreachable!();
+            };
+            let NativeRcAction::Deref { recv } = rc.action else {
+                unreachable!();
+            };
+            assert_ne!(
+                recv, child_slot,
+                "NativeRc::Deref receiver must be rewritten to fresh rematerialized BorrowView"
+            );
+            assert!(
+                deref_pos > 0
+                    && func.blocks[entry].plain_ops[deref_pos - 1].result == Some(recv)
+                    && matches!(
+                        func.blocks[entry].plain_ops[deref_pos - 1].kind,
+                        OpKind::BorrowView { .. }
+                    ),
+                "rematerialized BorrowView must immediately precede NativeRc::Deref"
+            );
+            assert!(
+                func.blocks[then_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(child_slot)
+                        && matches!(op.kind, OpKind::BorrowView { .. })),
+                "original escaping child_slot BorrowView must sink into guarded then_bb"
+            );
+        }
+
+        // 2. Mode B (transparent-derived leaf): `&Node` -> `&Rc<NodeInner>` transparent
+        //    `BorrowView` -> `OpKind::NativeRc(Deref)` in `entry`, escaping `&Node` in `then_bb`.
+        {
+            let mut b = FuncBuilder::new(
+                item(962),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![REF_SLICE_NODE, USIZE, USIZE],
+                    result: USIZE,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let then_bb = b.block();
+            let join_bb = b.block();
+            let slice = b.param(REF_SLICE_NODE, O);
+            let idx = b.param(USIZE, O);
+            let from = b.param(USIZE, O);
+
+            let child_slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: false,
+                },
+                REF_NODE_SLOT,
+                O,
+            );
+            let rc_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(child_slot),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RC_INNER,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_RC_SLOT,
+                O,
+            );
+            let inner_ref = b.op(entry, native_rc_deref(rc_ref), REF_INNER, O);
+            let inner_val = b.op(entry, OpKind::Deref(inner_ref), NODE_INNER, O);
+            let sz = b.op(
+                entry,
+                OpKind::Field {
+                    base: inner_val,
+                    variant: None,
+                    field: 0,
+                },
+                USIZE,
+                O,
+            );
+            let cond = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: sz,
+                    r: from,
+                    ty: USIZE,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, then_bb)],
+                    default: BlockTarget::bare(join_bb),
+                },
+            );
+            let _ = b.op(
+                then_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(963),
+                        link_name: s_cb,
+                    },
+                    args: vec![child_slot],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT,
+                O,
+            );
+            b.terminate(then_bb, RTerm::Goto(BlockTarget::bare(join_bb)));
+            b.terminate(join_bb, RTerm::Return(Some(sz)));
+
+            let mut func = b.finish();
+            func.verify_carriers(&interns.types, rc_policy)
+                .expect("pre verify");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "Mode B transparent-derived OpKind::NativeRc(Deref) must remat and sink"
+            );
+            func.verify_carriers(&interns.types, rc_policy)
+                .expect("post verify");
+            let deref_pos = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .position(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::NativeRc(rc)
+                            if matches!(rc.action, NativeRcAction::Deref { .. })
+                    )
+                })
+                .expect("NativeRc::Deref stays in entry");
+            let OpKind::NativeRc(rc) = &func.blocks[entry].plain_ops[deref_pos].kind else {
+                unreachable!();
+            };
+            let NativeRcAction::Deref { recv } = rc.action else {
+                unreachable!();
+            };
+            assert_ne!(
+                recv, rc_ref,
+                "derived NativeRc::Deref receiver must point to rematerialized combined BorrowView"
+            );
+            assert!(
+                deref_pos > 0
+                    && func.blocks[entry].plain_ops[deref_pos - 1].result == Some(recv)
+                    && matches!(
+                        &func.blocks[entry].plain_ops[deref_pos - 1].kind,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        } if *r == slice && path.len() == 3
+                    ),
+                "rematerialized BorrowView must fold transparent field projection directly onto slice"
+            );
+            assert!(
+                func.blocks[then_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(child_slot)
+                        && matches!(op.kind, OpKind::BorrowView { .. })),
+                "original escaping child_slot BorrowView must sink into guarded then_bb"
+            );
+        }
+
+        // 3. Mode A (purely non-escaping Slot view): separated from its `OpKind::NativeRc(Deref)`
+        //    by an intervening call, so fast-fuse moves/splices `BorrowView` right before the leaf.
+        {
+            let mut b = FuncBuilder::new(
+                item(964),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![REF_SLICE_NODE, USIZE],
+                    result: USIZE,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let slice = b.param(REF_SLICE_NODE, O);
+            let idx = b.param(USIZE, O);
+
+            let child_slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: false,
+                },
+                REF_NODE_SLOT,
+                O,
+            );
+            let _ = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(965),
+                        link_name: s_other,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT,
+                O,
+            );
+            let inner_ref = b.op(entry, native_rc_deref(child_slot), REF_INNER, O);
+            let inner_val = b.op(entry, OpKind::Deref(inner_ref), NODE_INNER, O);
+            let sz = b.op(
+                entry,
+                OpKind::Field {
+                    base: inner_val,
+                    variant: None,
+                    field: 0,
+                },
+                USIZE,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(sz)));
+
+            let mut func = b.finish();
+            func.verify_carriers(&interns.types, rc_policy)
+                .expect("pre verify");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "Mode A non-escaping Slot BorrowView must fast-fuse adjacent to NativeRc::Deref"
+            );
+            func.verify_carriers(&interns.types, rc_policy)
+                .expect("post verify");
+            let deref_pos = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .position(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::NativeRc(rc)
+                            if matches!(rc.action, NativeRcAction::Deref { .. })
+                    )
+                })
+                .expect("NativeRc::Deref present");
+            assert!(
+                deref_pos >= 2
+                    && matches!(
+                        func.blocks[entry].plain_ops[deref_pos - 1].kind,
+                        OpKind::BorrowView { .. }
+                    )
+                    && matches!(func.blocks[entry].plain_ops[0].kind, OpKind::Call { .. }),
+                "Slot BorrowView must move past intervening call right before NativeRc::Deref"
+            );
+        }
     }
 }

@@ -11449,3 +11449,237 @@ fn downward_loop_rejects_unbounded_backedge_through_single_pred_block_param() {
         "unbounded backedge through a 1-pred block param must NOT elide bounds check"
     );
 }
+
+#[test]
+fn infeasible_dead_loop_does_not_emit_unverifiable_numeric_witness_and_allows_switch_fold() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(251);
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::unknown(true),
+        js: JsFacts::plain(BOOL),
+    });
+
+    // Regression (`minisearch` cfg#1): a dead outer loop guarded by `0 > p1` (where `zero = x - x`)
+    // contains an inner counted loop `i = 0; while i < len { assert(i < len); i += 1 }`.
+    // In Round 0 `p1` is bottom so `i` gets `[0, 0]`, then in Round 1 `0 > p1` makes the inner
+    // backedge infeasible, leaving `i` at `[0, 0]`. `prove()` must fail closed on infeasible
+    // blocks so it neither emits an unverifiable `Numeric(0, 1)` witness nor blocks Phase 2 from
+    // folding the dead `0 > p1` switch to `Goto(exit)`. Meanwhile a reachable sibling loop still
+    // eliminates its bounds check cleanly.
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let live_hdr = b.block();
+    let live_body = b.block();
+    let dead_outer_hdr = b.block();
+    let dead_inner_pre = b.block();
+    let dead_inner_hdr = b.block();
+    let dead_inner_body = b.block();
+    let dead_outer_latch = b.block();
+    let exit = b.block();
+
+    let x = b.param(U32, NO_ORIGIN);
+    let slice = b.param(REF_SLICE, NO_ORIGIN);
+    let len = metadata(&mut b, entry, slice);
+    let c0 = constant(&mut b, entry, 0);
+    let c1 = constant(&mut b, entry, 1);
+    let zero = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: x,
+            r: x,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(live_hdr, vec![c0])));
+
+    // Reachable sibling loop: bounds check MUST still elide and verify.
+    let live_i = b.block_param(live_hdr, U32, NO_ORIGIN);
+    let p1 = b.block_param(dead_outer_hdr, U32, NO_ORIGIN);
+    let live_cond = b.op(
+        live_hdr,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: len,
+            r: live_i,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        live_hdr,
+        RTerm::Switch {
+            scrut: live_cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::new(
+                0,
+                BlockTarget::new(dead_outer_hdr, vec![c0]),
+            )],
+            default: BlockTarget::bare(live_body),
+        },
+    );
+    let live_chk = b.op(
+        live_body,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: live_i,
+            r: len,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.effect(
+        live_body,
+        OpKind::Assert {
+            cond: live_chk,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len,
+                index: live_i,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    let live_next = b.op(
+        live_body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: live_i,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        live_body,
+        RTerm::Goto(BlockTarget::new(live_hdr, vec![live_next])),
+    );
+
+    // Dead outer loop: `zero > p1` (`0 > p1`) is always false.
+    let dead_cond = b.op(
+        dead_outer_hdr,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: zero,
+            r: p1,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        dead_outer_hdr,
+        RTerm::Switch {
+            scrut: dead_cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(dead_inner_pre),
+        },
+    );
+    b.terminate(
+        dead_inner_pre,
+        RTerm::Goto(BlockTarget::new(dead_inner_hdr, vec![c0])),
+    );
+
+    let dead_i = b.block_param(dead_inner_hdr, U32, NO_ORIGIN);
+    let dead_inner_cond = b.op(
+        dead_inner_hdr,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: len,
+            r: dead_i,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        dead_inner_hdr,
+        RTerm::Switch {
+            scrut: dead_inner_cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, dead_outer_latch)],
+            default: BlockTarget::bare(dead_inner_body),
+        },
+    );
+    let dead_chk = b.op(
+        dead_inner_body,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: dead_i,
+            r: len,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.effect(
+        dead_inner_body,
+        OpKind::Assert {
+            cond: dead_chk,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len,
+                index: dead_i,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    let dead_i_next = b.op(
+        dead_inner_body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: dead_i,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        dead_inner_body,
+        RTerm::Goto(BlockTarget::new(dead_inner_hdr, vec![dead_i_next])),
+    );
+    let p1_next = b.op(
+        dead_outer_latch,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: p1,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        dead_outer_latch,
+        RTerm::Goto(BlockTarget::new(dead_outer_hdr, vec![p1_next])),
+    );
+    b.terminate(exit, RTerm::Return(Some(c0)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("pre verify");
+    let mut ws = WitnessBatch::new();
+    let stats = run(&mut func, &tbl, &mut ws);
+    func.verify(&tbl).expect("post verify");
+    ws.check(&func, &tbl)
+        .expect("strict witness check must pass with zero failures");
+    assert_eq!(
+        stats.asserts_removed, 1,
+        "only the reachable sibling loop bounds check should be eliminated (not the dead loop)"
+    );
+    assert!(
+        matches!(&func.blocks[dead_outer_hdr].term, RTerm::Goto(t) if t.block == exit),
+        "skipping dead-block BCE must allow Phase 2 to fold the infeasible `0 > p1` switch to Goto(exit)"
+    );
+}

@@ -4783,6 +4783,11 @@ fn std_op_requires_bytes(
     }
 }
 
+fn is_str_or_char_needle_ty(table: &TypeTable, ty: TypeId) -> bool {
+    crate::lower::bstr::is_str_pointer(table, ty)
+        || matches!(value::kind(table, ty), Some(TypeKind::Char))
+}
+
 /// Standard operations intercepted completely at the call site in `HostUtf16` mode (their Rust
 /// fallback bodies are never entered when lowered in `HostUtf16`), plus pure-ASCII-returning
 /// constructors whose wire representation is identical in `Bytes` and `HostUtf16`.
@@ -4824,16 +4829,10 @@ fn is_host_native_intercepted_op(
         | S::EncodeUtf16Next
         | S::EncodeUtf16SizeHint
         | S::EncodeUtf16Count
-        | S::VecFromEncodeUtf16
-        | S::VecExtendEncodeUtf16
         | S::StrEqIgnoreAsciiCase
         | S::StrTrimAscii
         | S::StrTrimAsciiStart
         | S::StrTrimAsciiEnd
-        | S::StrReplace
-        | S::StrReplacen
-        | S::StrSplitOnce
-        | S::StrRsplitOnce
         | S::StrChars
         | S::CharsNext
         | S::CharsNextBack
@@ -4856,12 +4855,50 @@ fn is_host_native_intercepted_op(
         | S::StrTrimStart
         | S::StrTrimEnd
         | S::StrIsAscii
+        | S::StrLen => true,
+        // `lower_vec_from_encode_utf16` and `lower_vec_extend_encode_utf16` only intercept when
+        // the destination `Vec<u16>` uses `NativeVec`; otherwise they fall back to the direct Rust
+        // `from_iter` / `spec_extend` callee, which MUST stay coupled to the caller's string region
+        // so a `HostUtf16` `EncodeUtf16<'_>` is never decoded as UTF-8 bytes.
+        S::VecFromEncodeUtf16 => {
+            native_vec_enabled
+                && args.len() == 1
+                && result.is_some_and(|r| {
+                    crate::analysis::heap::global_vec_elem_ty(types, func.values[r].ty).is_some()
+                })
+        }
+        S::VecExtendEncodeUtf16 => {
+            native_vec_enabled
+                && args.len() == 2
+                && value::pointee_of(types, func.values[args[0]].ty).is_some_and(|vt| {
+                    crate::analysis::heap::global_vec_elem_ty(types, vt).is_some()
+                })
+        }
+        // `lower_str_replace` only intercepts `&str` and `char` patterns (not `&[char]` or closures).
+        S::StrReplace => {
+            args.len() == 3
+                && crate::lower::bstr::is_str_pointer(types, func.values[args[0]].ty)
+                && is_str_or_char_needle_ty(types, func.values[args[1]].ty)
+                && crate::lower::bstr::is_str_pointer(types, func.values[args[2]].ty)
+        }
+        S::StrReplacen => {
+            args.len() == 4
+                && crate::lower::bstr::is_str_pointer(types, func.values[args[0]].ty)
+                && is_str_or_char_needle_ty(types, func.values[args[1]].ty)
+                && crate::lower::bstr::is_str_pointer(types, func.values[args[2]].ty)
+        }
+        // `bstr_ops` / `str_needle_expr` only intercepts `&str` and `char` needles.
+        S::StrSplitOnce
+        | S::StrRsplitOnce
         | S::StrStartsWith
         | S::StrEndsWith
         | S::StrContains
         | S::StrStripPrefix
-        | S::StrStripSuffix
-        | S::StrLen => true,
+        | S::StrStripSuffix => {
+            args.len() == 2
+                && crate::lower::bstr::is_str_pointer(types, func.values[args[0]].ty)
+                && is_str_or_char_needle_ty(types, func.values[args[1]].ty)
+        }
         // Pure-ASCII `String` constructors take zero string inputs and return only ASCII text
         // (`""`, decimal digits, `"true"`/`"false"`, float text), which is wire-identical in
         // `Bytes` and `HostUtf16` even if the call falls back to its stdlib body.
@@ -12740,7 +12777,7 @@ fn compute_host_str_fn_env_digest(
     non_fn_digest: mires_object::jir::hash::Hash128,
 ) -> mires_object::jir::hash::Hash128 {
     let mut h = mires_object::jir::hash::Hasher128::new();
-    h.write(b"mires.host_str.fn_env.v4\0");
+    h.write(b"mires.host_str.fn_env.v5\0");
     h.write(&[
         u8::from(native_vec_enabled),
         u8::from(host_str_debug_verbose()),
@@ -31235,7 +31272,7 @@ mod tests {
     fn bytes_caller_propagates_bytes_downward_to_intercepted_str_op_callees() {
         use std::num::NonZeroU64;
 
-        let (mut interns, _t_unit, _t_u32, _t_bool, _t_str, t_ref_str, _t_string) =
+        let (mut interns, _t_unit, _t_u32, _t_bool, t_ref_str, _t_string, _t_ref_mut_string) =
             mk_str_interns();
         let nz4 = NonZeroU64::new(4).unwrap();
         let t_char = TypeId(20);
@@ -32876,5 +32913,269 @@ mod tests {
                 "user or non-hash link name must NOT match: {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn vec_encode_utf16_and_non_str_pattern_ops_fail_closed_when_not_intercepted() {
+        use std::num::NonZeroU64;
+
+        use mires_object::jir::types::{
+            HeapAllocator, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate,
+            StructMeta,
+        };
+
+        let mut interns = Interns::new();
+        let t_u16 = TypeId(2);
+        let t_char = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_vec_u16 = TypeId(6);
+        let t_ref_mut_vec_u16 = TypeId(7);
+        let t_enc = TypeId(8);
+        let t_pred = TypeId(9);
+        let t_bool = TypeId(10);
+        let t_string = TypeId(11);
+
+        let mk = |id: TypeId, kind: TypeKind, size: u64, indirect: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                is_indirect: indirect,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        interns.types.insert(mk(
+            t_u16,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            2,
+            false,
+        ));
+        interns.types.insert(mk(t_char, TypeKind::Char, 4, false));
+        interns.types.insert(mk(t_bool, TypeKind::Bool, 1, false));
+        let mut str_d = mk(t_str, TypeKind::Str, 0, true);
+        str_d.layout = LayoutFacts::unknown(false);
+        interns.types.insert(str_d);
+        let mut ref_str_d = mk(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            8,
+            false,
+        );
+        ref_str_d.js.shape = JsShape::Pointer(PointerForm::Str);
+        interns.types.insert(ref_str_d);
+
+        let sym_vec = interns.intern_str("Vec");
+        interns.types.insert(mk(
+            t_vec_u16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: vec![t_u16],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+        ));
+        let mut ref_mut_vec_d = mk(
+            t_ref_mut_vec_u16,
+            TypeKind::Reference {
+                pointee: t_vec_u16,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        ref_mut_vec_d.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(ref_mut_vec_d);
+
+        let sym_enc = interns.intern_str("EncodeUtf16");
+        interns.types.insert(mk(
+            t_enc,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_enc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+        let sym_pred = interns.intern_str("CharPred");
+        interns.types.insert(mk(
+            t_pred,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 102,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_pred,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            0,
+            false,
+        ));
+        let sym_string = interns.intern_str("String");
+        interns.types.insert(mk(
+            t_string,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 103,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_string,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+        ));
+
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 777,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_enc, t_ref_mut_vec_u16, t_ref_str, t_char, t_pred, t_bool],
+                result: t_vec_u16,
+                abi: AbiSignature {
+                    parameters: 6,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_enc = fb.param(t_enc, OriginId(0));
+        let p_vec = fb.param(t_ref_mut_vec_u16, OriginId(0));
+        let p_str = fb.param(t_ref_str, OriginId(0));
+        let p_char = fb.param(t_char, OriginId(0));
+        let p_pred = fb.param(t_pred, OriginId(0));
+        let p_bool = fb.param(t_bool, OriginId(0));
+        let r_vec = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Copy(p_enc),
+            t_vec_u16,
+            OriginId(0),
+        );
+        let r_str = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Copy(p_str),
+            t_string,
+            OriginId(0),
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r_vec)));
+        let func = fb.finish();
+
+        // 1. `VecFromEncodeUtf16` and `VecExtendEncodeUtf16` MUST require `native_vec_enabled`.
+        assert!(is_host_native_intercepted_op(
+            StandardOperation::VecFromEncodeUtf16,
+            &[p_enc],
+            Some(r_vec),
+            &func,
+            &interns,
+            true,
+        ));
+        assert!(!is_host_native_intercepted_op(
+            StandardOperation::VecFromEncodeUtf16,
+            &[p_enc],
+            Some(r_vec),
+            &func,
+            &interns,
+            false,
+        ));
+        assert!(is_host_native_intercepted_op(
+            StandardOperation::VecExtendEncodeUtf16,
+            &[p_vec, p_enc],
+            None,
+            &func,
+            &interns,
+            true,
+        ));
+        assert!(!is_host_native_intercepted_op(
+            StandardOperation::VecExtendEncodeUtf16,
+            &[p_vec, p_enc],
+            None,
+            &func,
+            &interns,
+            false,
+        ));
+
+        // 2. `StrContains` / `StrReplace` intercept `&str`/`char` needles, NOT custom Pattern types.
+        assert!(is_host_native_intercepted_op(
+            StandardOperation::StrContains,
+            &[p_str, p_char],
+            Some(p_bool),
+            &func,
+            &interns,
+            true,
+        ));
+        assert!(!is_host_native_intercepted_op(
+            StandardOperation::StrContains,
+            &[p_str, p_pred],
+            Some(p_bool),
+            &func,
+            &interns,
+            true,
+        ));
+        assert!(is_host_native_intercepted_op(
+            StandardOperation::StrReplace,
+            &[p_str, p_str, p_str],
+            Some(r_str),
+            &func,
+            &interns,
+            true,
+        ));
+        assert!(!is_host_native_intercepted_op(
+            StandardOperation::StrReplace,
+            &[p_str, p_pred, p_str],
+            Some(r_str),
+            &func,
+            &interns,
+            true,
+        ));
     }
 }

@@ -735,7 +735,7 @@ impl Analysis {
 
     /// Bottom check: returns true when any active path fact at `block` is contradicted by current
     /// intervals (e.g. `if i > q { q = i }` on Round 0 when `i = [0, 0]` and `q = [2, 2]`).
-    fn edge_is_infeasible(&self, block: RBlockId, active: ActiveFacts<'_>) -> bool {
+    pub(super) fn edge_is_infeasible(&self, block: RBlockId, active: ActiveFacts<'_>) -> bool {
         for &index in active.facts {
             let fact = &self.facts[index];
             let x_iv = match fact.x {
