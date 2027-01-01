@@ -5315,8 +5315,7 @@ impl ThinLtoMissRunner<'_> {
                 item_index: &work.item_index,
                 drop_glue: &work.drop_glue_index,
                 native_string_enabled: work.eff_heap.snapshot.heap.native_string_enabled(),
-                native_vec_enabled: work.eff_heap.snapshot.heap.native_vec_enabled()
-                    && !work.eff_heap.snapshot.heap.has_disqualified_vecs(),
+                native_vec_enabled: work.eff_heap.snapshot.heap.all_global_vecs_are_native(),
                 string_capacity_observed: work.eff_heap.snapshot.heap.string_capacity_observed(),
             };
             if let (Some(cache), Some(d)) = (post_o_cache, post_o_digests.as_mut()) {

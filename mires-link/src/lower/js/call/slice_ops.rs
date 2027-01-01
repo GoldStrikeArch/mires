@@ -1166,12 +1166,9 @@ impl JsCx<'_> {
             TypeKind::Adt {
                 kind: AdtKind::Struct { meta, .. },
                 ..
-            } if self.heap().native_vec_enabled()
-                && (meta.candidate == StructCandidate::Vec(HeapAllocator::Global)
-                    || meta.boundary_kind == StructBoundaryKind::Vec(HeapAllocator::Global))
-                && self.heap().is_native_vec_ty(table, peeled)
-                && !self.heap().is_bare_arr_vec(table, peeled)
-                && self.soa_vec_layout(peeled).is_none() =>
+            } if (meta.candidate == StructCandidate::Vec(HeapAllocator::Global)
+                || meta.boundary_kind == StructBoundaryKind::Vec(HeapAllocator::Global))
+                && self.vec_tier(peeled).is_wrapped_native() =>
             {
                 vec!["buf".to_owned(), "len".to_owned()]
             }

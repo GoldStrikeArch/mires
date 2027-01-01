@@ -65,6 +65,7 @@ impl InterceptedOpPolicy {
     pub(crate) const FAT_STR: u8 = 1 << 4;
     pub(crate) const SKIP_FAST_STR_HOOKS: u8 = 1 << 5;
     pub(crate) const NATIVE_RC: u8 = 1 << 6;
+    pub(crate) const ALL_VECS_NATIVE: u8 = 1 << 7;
 
     /// Pre-heap baseline policy: all Tier-A native heap/string/vec/rc hooks disabled, `fat_str = false`.
     pub(crate) const fn baseline() -> Self {
@@ -79,7 +80,8 @@ impl InterceptedOpPolicy {
                 | Self::NATIVE_STRING
                 | Self::NATIVE_VEC
                 | Self::NATIVE_RC
-                | Self::SKIP_FAST_STR_HOOKS,
+                | Self::SKIP_FAST_STR_HOOKS
+                | Self::ALL_VECS_NATIVE,
         }
     }
 
@@ -118,6 +120,12 @@ impl InterceptedOpPolicy {
         self.has(Self::NATIVE_VEC)
     }
 
+    /// True iff `native_vec` is enabled AND zero `Vec<T, Global>` types were per-type disqualified.
+    #[inline]
+    pub(crate) const fn all_global_vecs_are_native(self) -> bool {
+        self.has(Self::ALL_VECS_NATIVE)
+    }
+
     #[inline]
     pub(crate) const fn native_rc(self) -> bool {
         self.has(Self::NATIVE_RC)
@@ -134,7 +142,7 @@ impl InterceptedOpPolicy {
     }
 
     /// Policy derived from a computed [`HeapPlan`] and active `fat_str` mode.
-    pub(crate) const fn from_heap(heap: &HeapPlan, fat_str: bool) -> Self {
+    pub(crate) fn from_heap(heap: &HeapPlan, fat_str: bool) -> Self {
         let typed_heap = heap.typed_heap_enabled();
         Self::baseline()
             .with_flag(Self::TYPED_HEAP, typed_heap)
@@ -144,6 +152,7 @@ impl InterceptedOpPolicy {
             .with_flag(Self::NATIVE_RC, heap.native_rc_enabled())
             .with_flag(Self::FAT_STR, fat_str)
             .with_flag(Self::SKIP_FAST_STR_HOOKS, typed_heap && !fat_str)
+            .with_flag(Self::ALL_VECS_NATIVE, heap.all_global_vecs_are_native())
     }
 
     /// Returns a copy with `typed_heap` and `rc_alloc_slice` set to `enabled`, keeping

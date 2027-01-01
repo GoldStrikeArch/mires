@@ -761,29 +761,30 @@ impl<'a> JsCx<'a> {
             if matches!(val, Expr::Array(_)) {
                 return Some(val.clone());
             }
-            if !self.heap().is_native_vec_ty(self.table, peeled) {
-                return None;
-            }
-            if self.heap().is_bare_arr_vec(self.table, peeled) {
-                return Some(val.clone());
-            }
-            return Some(if matches!(val, Expr::Ident(_)) {
-                jsast::object_of(vec![
-                    ("buf", jsast::member(val.clone(), "buf")),
-                    ("len", jsast::member(val.clone(), "len")),
-                ])
-            } else {
-                jsast::call(
-                    jsast::arrow(
-                        vec!["$cv".to_owned()],
+            return match self.direct_vec_tier(peeled) {
+                crate::plan::vec_repr::VecTier::Baseline => None,
+                crate::plan::vec_repr::VecTier::Native { bare: true, .. } => Some(val.clone()),
+                crate::plan::vec_repr::VecTier::Native { bare: false, .. }
+                | crate::plan::vec_repr::VecTier::Soa { .. } => {
+                    Some(if matches!(val, Expr::Ident(_)) {
                         jsast::object_of(vec![
-                            ("buf", jsast::member(jsast::id("$cv"), "buf")),
-                            ("len", jsast::member(jsast::id("$cv"), "len")),
-                        ]),
-                    ),
-                    vec![val.clone()],
-                )
-            });
+                            ("buf", jsast::member(val.clone(), "buf")),
+                            ("len", jsast::member(val.clone(), "len")),
+                        ])
+                    } else {
+                        jsast::call(
+                            jsast::arrow(
+                                vec!["$cv".to_owned()],
+                                jsast::object_of(vec![
+                                    ("buf", jsast::member(jsast::id("$cv"), "buf")),
+                                    ("len", jsast::member(jsast::id("$cv"), "len")),
+                                ]),
+                            ),
+                            vec![val.clone()],
+                        )
+                    })
+                }
+            };
         }
         if policy == value::ClonePolicy::Size
             || desc.candidate() != RepresentationCandidate::None
@@ -810,12 +811,7 @@ impl<'a> JsCx<'a> {
         };
         let has_native_vec_field = fields.iter().any(|f| {
             let fp = self.table.peeled(f.ty);
-            fp == f.ty
-                && self.table.get(fp).is_some_and(|fd| {
-                    fd.candidate() == RepresentationCandidate::Vec
-                        && fd.allocator() == AllocatorIdentity::Global
-                })
-                && self.heap().is_native_vec_ty(self.table, fp)
+            fp == f.ty && self.direct_vec_tier(fp).is_native_or_soa()
         });
         if !has_native_vec_field {
             return None;
@@ -836,27 +832,24 @@ impl<'a> JsCx<'a> {
                     read
                 } else {
                     let fp = self.table.peeled(field.ty);
-                    let is_direct_nvec = fp == field.ty
-                        && self.table.get(fp).is_some_and(|fd| {
-                            fd.candidate() == RepresentationCandidate::Vec
-                                && fd.allocator() == AllocatorIdentity::Global
-                        })
-                        && self.heap().is_native_vec_ty(self.table, fp);
-                    if is_direct_nvec {
-                        if self.heap().is_bare_arr_vec(self.table, fp) {
-                            read
-                        } else {
-                            jsast::object_of(vec![
-                                ("buf", jsast::member(read.clone(), "buf")),
-                                ("len", jsast::member(read, "len")),
-                            ])
+                    match (fp == field.ty).then(|| self.direct_vec_tier(fp)) {
+                        Some(crate::plan::vec_repr::VecTier::Native { bare: true, .. }) => read,
+                        Some(
+                            crate::plan::vec_repr::VecTier::Native { bare: false, .. }
+                            | crate::plan::vec_repr::VecTier::Soa { .. },
+                        ) => jsast::object_of(vec![
+                            ("buf", jsast::member(read.clone(), "buf")),
+                            ("len", jsast::member(read, "len")),
+                        ]),
+                        Some(crate::plan::vec_repr::VecTier::Baseline) | None => {
+                            if let Some(inner) =
+                                self.try_clone_vec_aware(field.ty, &read, policy, depth + 1)
+                            {
+                                inner
+                            } else {
+                                self.clone_value_with_policy(field.ty, read, policy)
+                            }
                         }
-                    } else if let Some(inner) =
-                        self.try_clone_vec_aware(field.ty, &read, policy, depth + 1)
-                    {
-                        inner
-                    } else {
-                        self.clone_value_with_policy(field.ty, read, policy)
                     }
                 };
                 entries.push((key, cloned));

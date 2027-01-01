@@ -1317,7 +1317,7 @@ fn compute_partition_abi_env_key(
 ) -> Option<(Hash128, bool)> {
     let items = &work.slice.items;
     let mut env_hasher = Hasher128::new();
-    env_hasher.write(b"mires.daemon.part_abi.v5\0");
+    env_hasher.write(b"mires.daemon.part_abi.v6\0");
     env_hasher.write(&exe_fingerprint().to_bytes());
     env_hasher.write(&opts_digest.to_bytes());
     env_hasher.write(&[
@@ -1330,6 +1330,7 @@ fn compute_partition_abi_env_key(
         u8::from(op_policy.rc_alloc_slice()),
         u8::from(op_policy.native_string()),
         u8::from(op_policy.native_vec()),
+        u8::from(op_policy.all_global_vecs_are_native()),
         u8::from(op_policy.fat_str()),
         u8::from(op_policy.skip_fast_str_hooks()),
         u8::from(op_policy.native_rc()),

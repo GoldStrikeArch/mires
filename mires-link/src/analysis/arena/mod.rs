@@ -3153,7 +3153,7 @@ fn is_skipped_stdlib_hook(
     if native_bodies.contains_key(&item.name) {
         return true;
     }
-    if heap.native_vec_enabled()
+    if heap.all_global_vecs_are_native()
         && !item.linkage.is_root()
         && !item.linkage.is_exported()
         && (item.debug_path.starts_with("alloc::raw_vec::")
@@ -3167,14 +3167,7 @@ fn is_skipped_stdlib_hook(
                 return true;
             }
         }
-        if matches!(sem, BodySemantic::DropGlue { .. })
-            && heap.native_vec_enabled()
-            && heap::is_noop_global_vec_drop_glue(
-                Some(item),
-                heap.native_string_enabled(),
-                heap.native_vec_enabled(),
-            )
-        {
+        if matches!(sem, BodySemantic::DropGlue { .. }) && heap.skips_drop_glue(Some(item)) {
             return true;
         }
     }

@@ -40,8 +40,9 @@ pub(crate) use classify::{
     collection_value_ty, deref_collection_kind, drop_glue_collection_kind_of,
     entry_unboxed_scalarization_supported, get_mut_unboxed_ssa_supported, is_default_random_state,
     is_fieldless_structural_eq_enum, is_str_pair_key_map, is_u16_ty, is_u8_ty,
-    key_ty_is_adaptive_str, native_vec_string_field, required_value_drop_ty_with_rcfree,
-    ty_is_obj_id_raw_ptr_eligible, ty_is_simple_tagged_enum_key, val_ty_supports_unboxed_mut_ref,
+    key_ty_is_adaptive_str, native_vec_string_field, native_vec_string_field_with_ty,
+    required_value_drop_ty_with_rcfree, ty_is_obj_id_raw_ptr_eligible,
+    ty_is_simple_tagged_enum_key, val_ty_supports_unboxed_mut_ref,
     value_is_provably_non_undefined_with_indirect, BaselineStringLayout, PackedTupleSpec,
 };
 pub(crate) use collection::{

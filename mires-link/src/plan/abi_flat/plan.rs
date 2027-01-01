@@ -2597,7 +2597,7 @@ impl AbiPlan {
                         non_call_named: &call_scan.non_call_named,
                         ineligible: &call_scan.ineligible,
                         pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                        native_vec_enabled: op_policy.native_vec(),
+                        native_vec_enabled: op_policy.all_global_vecs_are_native(),
                         layout: if chunked {
                             ZeroOffsetLayoutMode::Chunked
                         } else {

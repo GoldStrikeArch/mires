@@ -2648,8 +2648,7 @@ impl<'a> JsCx<'a> {
         if dynamic_witness::enabled()
             && variant.is_none()
             && crate::analysis::heap::is_vec_len_field(table, self.interns, base_ty, field)
-            && (self.soa_vec_layout(base_ty).is_some()
-                || self.heap().is_native_vec_ty(table, base_ty))
+            && self.vec_tier(base_ty).is_native_or_soa()
         {
             let base_expr = self.expr_of(base)?;
             let mut stmts = if self.originates_from_raw_deref(base)? {
@@ -2665,19 +2664,25 @@ impl<'a> JsCx<'a> {
                 descriptor.key,
             ));
             stmts.extend(self.write_place(target, descriptor.ty, val_atom.into_expr())?);
-            if let Some(layout) = self.soa_vec_layout(base_ty) {
-                if let Some(check) = super::super::soa::emit_soa_vec_invariant_check(
-                    layout,
-                    &base_bound,
-                    false,
-                    "SoA Vec set_len invariant violated",
-                ) {
-                    stmts.push(check);
+            match self.vec_tier(base_ty) {
+                crate::plan::vec_repr::VecTier::Soa { layout, .. } => {
+                    if let Some(check) = super::super::soa::emit_soa_vec_invariant_check(
+                        layout,
+                        &base_bound,
+                        false,
+                        "SoA Vec set_len invariant violated",
+                    ) {
+                        stmts.push(check);
+                    }
                 }
-            } else if let Some(check) =
-                self.emit_native_vec_set_len_check(base, base_ty, &base_bound)
-            {
-                stmts.push(check);
+                crate::plan::vec_repr::VecTier::Native { .. } => {
+                    if let Some(check) =
+                        self.emit_native_vec_set_len_check(base, base_ty, &base_bound)
+                    {
+                        stmts.push(check);
+                    }
+                }
+                crate::plan::vec_repr::VecTier::Baseline => {}
             }
             return Ok(stmts);
         }

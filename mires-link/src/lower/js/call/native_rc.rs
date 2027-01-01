@@ -3570,15 +3570,13 @@ impl JsCx<'_> {
             ));
         };
         let vec_ty = self.ty_of(v_arg)?;
-        if !self.heap().is_native_vec_ty(self.table, vec_ty)
-            || self.soa_vec_layout(vec_ty).is_some()
-        {
+        let crate::plan::vec_repr::VecTier::Native { bare: is_bare, .. } = self.vec_tier(vec_ty)
+        else {
             return Err(decline(
                 OpClass::Call,
                 "NativeRcFromVec requires a non-SoA NativeVec source",
             ));
-        }
-        let is_bare = self.is_bare_arr_vec(vec_ty);
+        };
         let v_expr = self.expr_of(v_arg)?;
         let mut prelude = Vec::new();
         let v_ref = self.bind_ident_or_temp(v_expr, &mut prelude);

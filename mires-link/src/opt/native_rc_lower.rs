@@ -555,7 +555,7 @@ fn extract_native_rc_action(
             if !matches!(pointee, NativeRcPointeeShape::Slice { .. }) {
                 return None;
             }
-            if !ctx.plans.heap.is_native_vec_ty(ctx.table, vec_ty) || is_soa_vec_ty(ctx, vec_ty) {
+            if !ctx.plans.vec_tier(ctx.table, vec_ty).is_native() {
                 return None;
             }
             Some(ExtractedAction {
@@ -1002,16 +1002,6 @@ fn is_baseline_unit_value(func: &Func, table: &TypeTable, val: ValueId) -> bool 
             table.get(table.peeled(def.ty)).map(|d| &d.kind),
             Some(TypeKind::Tuple(elems)) if elems.is_empty()
         )
-}
-
-fn is_soa_vec_ty(ctx: &LowerPlanCtx<'_>, vec_ty: TypeId) -> bool {
-    let Some(soa) = ctx.plans.soa else {
-        return false;
-    };
-    let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(ctx.table, vec_ty) else {
-        return false;
-    };
-    soa.get(ctx.table, ctx.table.peeled(elem_ty)).is_some()
 }
 
 fn callee_is_rc_cell_op(ctx: &LowerPlanCtx<'_>, callee: &RCallee) -> bool {

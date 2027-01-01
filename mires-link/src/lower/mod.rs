@@ -213,6 +213,43 @@ impl<'a> WholeProgramPlans<'a> {
     pub fn nested_clone(&self) -> NestedClone {
         NestedClone::from_plans(self.heap, self.repr)
     }
+
+    /// Resolves the authoritative [`crate::plan::vec_repr::VecTier`] for `vec_ty` (peeling
+    /// transparent wrappers), enforcing `Baseline` -> `Soa` -> `Native` precedence.
+    #[inline]
+    #[must_use]
+    pub fn vec_tier(
+        &self,
+        table: &crate::jir::TypeTable,
+        vec_ty: crate::jir::TypeId,
+    ) -> crate::plan::vec_repr::VecTier<'a> {
+        crate::plan::vec_repr::VecTier::resolve(table, self.heap, self.soa, vec_ty)
+    }
+
+    /// Resolves the authoritative [`crate::plan::vec_repr::VecTier`] strictly for a direct
+    /// (unpeeled) `alloc::vec::Vec<T, Global>`.
+    #[inline]
+    #[must_use]
+    pub fn direct_vec_tier(
+        &self,
+        table: &crate::jir::TypeTable,
+        ty: crate::jir::TypeId,
+    ) -> crate::plan::vec_repr::VecTier<'a> {
+        crate::plan::vec_repr::VecTier::resolve_direct(table, self.heap, self.soa, ty)
+    }
+
+    /// Resolves the full authoritative [`crate::plan::vec_repr::VecRepr`] for `vec_ty` (peeling
+    /// transparent wrappers), including its [`crate::plan::vec_repr::NativeVecStorage`].
+    #[inline]
+    #[must_use]
+    pub fn vec_repr(
+        &self,
+        table: &crate::jir::TypeTable,
+        interns: &crate::jir::interns::Interns,
+        vec_ty: crate::jir::TypeId,
+    ) -> crate::plan::vec_repr::VecRepr<'a> {
+        crate::plan::vec_repr::VecRepr::resolve(table, interns, self.heap, self.soa, vec_ty)
+    }
 }
 
 /// Link-time call-target overrides for one native-version caller.

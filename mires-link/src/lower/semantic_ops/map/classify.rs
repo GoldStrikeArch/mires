@@ -738,11 +738,11 @@ pub(super) enum KeyLowering {
     },
 }
 
-pub(crate) fn native_vec_string_field(
+pub(crate) fn native_vec_string_field_with_ty(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
-) -> Option<String> {
+) -> Option<(String, TypeId)> {
     let desc = table.get(ty)?;
     if desc.candidate() != RepresentationCandidate::String
         || desc.allocator() != AllocatorIdentity::Global
@@ -759,10 +759,18 @@ pub(crate) fn native_vec_string_field(
         && vector.allocator() == AllocatorIdentity::Global
         && element_is_byte
     {
-        Some(vec_key)
+        Some((vec_key, vec_ty))
     } else {
         None
     }
+}
+
+pub(crate) fn native_vec_string_field(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<String> {
+    native_vec_string_field_with_ty(table, interns, ty).map(|(key, _)| key)
 }
 
 pub(crate) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {

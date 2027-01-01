@@ -194,9 +194,6 @@ fn is_identity_marshal_from_js_call(cx: &JsCx<'_>, op: &Op) -> bool {
 /// Whether `mires.host.vecarr` can lower directly to `__rt.nv_to_arr` on a JS-Array-backed
 /// `NativeVec<T, Global>` whose elements need no string boundary conversion.
 fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
-    if !cx.heap().native_vec_enabled() {
-        return false;
-    }
     let OpKind::Call { args, .. } = &op.kind else {
         return false;
     };
@@ -206,20 +203,19 @@ fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
     let Ok(vec_ty) = cx.ty_of(*vec_id) else {
         return false;
     };
-    if !cx.heap().is_native_vec_ty(cx.table, vec_ty) || cx.soa_vec_layout(vec_ty).is_some() {
-        return false;
+    match cx.vec_repr(vec_ty) {
+        crate::plan::vec_repr::VecRepr::Native {
+            elem_ty,
+            storage: crate::plan::vec_repr::NativeVecStorage::JsArray { bare: false, .. },
+            ..
+        } => {
+            crate::analysis::heap::native_vec_ta_kind(cx.table, cx.interns, elem_ty).is_none()
+                && !crate::lower::bstr::reaches_str(cx.table, elem_ty)
+        }
+        crate::plan::vec_repr::VecRepr::Baseline
+        | crate::plan::vec_repr::VecRepr::Soa { .. }
+        | crate::plan::vec_repr::VecRepr::Native { .. } => false,
     }
-    let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(cx.table, vec_ty) else {
-        return false;
-    };
-    let Some(elem_desc) = cx.table.get(elem_ty) else {
-        return false;
-    };
-    if elem_desc.layout.is_zst() {
-        return false;
-    }
-    crate::analysis::heap::native_vec_ta_kind(cx.table, cx.interns, elem_ty).is_none()
-        && !crate::lower::bstr::reaches_str(cx.table, elem_ty)
 }
 
 /// Resolves `(HostIntrinsic, args)` from either `OpKind::Call` (via `family`) or `OpKind::Host`.

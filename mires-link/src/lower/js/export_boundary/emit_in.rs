@@ -2,7 +2,7 @@
 
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
-use mires_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{FieldDescriptor, TypeId, TypeKind, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::classify::{
@@ -322,13 +322,7 @@ impl MarshalEmitter<'_, '_> {
             vec![HostStrExpr::from_host(expr).encode_to_bytes().into_expr()],
         );
 
-        let use_native_vec = self.cx.heap.native_vec_enabled()
-            && vec_ty_opt.is_none_or(|vt| {
-                self.cx
-                    .table
-                    .get(self.cx.table.peeled(vt))
-                    .is_none_or(|d| d.allocator() != AllocatorIdentity::Custom)
-            });
+        let use_native_vec = self.cx.string_uses_native_vec(vec_ty_opt);
 
         let b_name = self.fresh("b");
         let b_id = jsast::id(b_name.clone());
@@ -380,7 +374,7 @@ impl MarshalEmitter<'_, '_> {
     ) -> Expr {
         let (info, elem_size, elem_align) = self.vec_elem_layout(elem_ty);
         let policy = self.input_policy();
-        let native = self.cx.heap.native_vec_enabled() && is_global;
+        let native = self.cx.is_native_vec(vec_ty, is_global);
         if !policy.check_shape && native {
             return self.native_vec_js_to_rust(expr, info);
         }
@@ -790,8 +784,7 @@ impl MarshalEmitter<'_, '_> {
                 Some(TypeKind::Tuple(elems)) if elems.len() == 2
             );
         if !self.input_policy().check_shape
-            && self.cx.heap.native_vec_enabled()
-            && info.is_global
+            && self.cx.is_native_vec(info.vec_ty, info.is_global)
             && pair_is_plain_tuple
         {
             return self.native_map_entries_js_to_rust(expr, info, string_key);
@@ -936,8 +929,7 @@ impl MarshalEmitter<'_, '_> {
 
     fn set_entries_js_to_rust(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
         if !self.input_policy().check_shape
-            && self.cx.heap.native_vec_enabled()
-            && info.is_global
+            && self.cx.is_native_vec(info.vec_ty, info.is_global)
             && !self.cx.table.is_zst(info.elem_ty)
         {
             return self.native_set_entries_js_to_rust(expr, info);

@@ -1069,42 +1069,58 @@ impl JsCx<'_> {
         };
         let v_ty = self.ty_of(*v_arg)?;
         let v = self.expr_of(*v_arg)?;
-        if !self.heap().is_native_vec_ty(self.table, v_ty) {
-            if *elem_utf16_str {
-                return Err(decline(
-                    OpClass::Call,
-                    "Rc::from(Vec) UTF-16 inline lowering requires NativeVec backing for source Vec",
-                ));
-            }
-            let mut prelude = Vec::new();
-            let v_ref = self.bind_ident_or_temp(v, &mut prelude);
-            let len_expr = jsast::member(v_ref.clone(), "len");
-            let target = if *elem_zst {
-                ptr::fat_slice(jsast::num(*elem_align as f64), jsast::num(0), len_expr)
-            } else {
-                let Some(raw_pt) = self.baseline_vec_raw_ptr_pointee(v_ty) else {
+        let is_bare = match self.vec_tier(v_ty) {
+            crate::plan::vec_repr::VecTier::Baseline => {
+                if *elem_utf16_str {
                     return Err(decline(
                         OpClass::Call,
-                        "Rc::from(Vec) baseline fallback could not resolve Vec raw pointer field",
+                        "Rc::from(Vec) UTF-16 inline lowering requires NativeVec backing for source Vec",
                     ));
+                }
+                let mut prelude = Vec::new();
+                let v_ref = self.bind_ident_or_temp(v, &mut prelude);
+                let len_expr = jsast::member(v_ref.clone(), "len");
+                let target = if *elem_zst {
+                    ptr::fat_slice(jsast::num(*elem_align as f64), jsast::num(0), len_expr)
+                } else {
+                    let Some(raw_pt) = self.baseline_vec_raw_ptr_pointee(v_ty) else {
+                        return Err(decline(
+                            OpClass::Call,
+                            "Rc::from(Vec) baseline fallback could not resolve Vec raw pointer field",
+                        ));
+                    };
+                    let raw_ptr =
+                        jsast::member(jsast::member(jsast::member(v_ref, "buf"), "inner"), "ptr");
+                    let elem_ptr = self.cast_pointer(raw_pt, *elem_ty, raw_ptr)?;
+                    let mut sfp_args = vec![elem_ptr, len_expr];
+                    if let Some(mires_object::jir::types::TypeKind::Integer {
+                        signed,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    }) = value::kind(self.table, self.table.peeled(*elem_ty))
+                    {
+                        sfp_args.push(jsast::num(if *signed { -1.0 } else { 1.0 }));
+                    }
+                    shim_call(ShimHelper::SliceFromParts, sfp_args)
                 };
-                let raw_ptr =
-                    jsast::member(jsast::member(jsast::member(v_ref, "buf"), "inner"), "ptr");
-                let elem_ptr = self.cast_pointer(raw_pt, *elem_ty, raw_ptr)?;
-                shim_call(ShimHelper::SliceFromParts, vec![elem_ptr, len_expr])
-            };
-            return Ok(Some(Lowered::Value(
-                prelude,
-                wrap_rc_target(inline.rc_direct, target),
-            )));
-        }
+                return Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, target),
+                )));
+            }
+            crate::plan::vec_repr::VecTier::Soa { .. } => {
+                return Err(decline(
+                    OpClass::Call,
+                    "Rc::from(Vec) inline lowering requires a non-SoA NativeVec source",
+                ));
+            }
+            crate::plan::vec_repr::VecTier::Native { bare, .. } => bare,
+        };
         if *elem_utf16_str {
             return Ok(Some(Lowered::value(wrap_rc_target(
                 inline.rc_direct,
                 jsast::member(v, "buf"),
             ))));
         }
-        let is_bare = self.is_bare_arr_vec(v_ty);
         let mut prelude = Vec::new();
         let v_ref = self.bind_ident_or_temp(v, &mut prelude);
         let buf = if *elem_zst {

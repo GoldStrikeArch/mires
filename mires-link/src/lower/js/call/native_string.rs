@@ -905,9 +905,7 @@ impl JsCx<'_> {
                     NativeStrResult::Typed(res_ty) => {
                         self.heap().is_native_vec_ty(self.table, res_ty)
                     }
-                    NativeStrResult::Unused => {
-                        self.heap().native_vec_enabled() && !self.heap().has_disqualified_vecs()
-                    }
+                    NativeStrResult::Unused => self.heap().all_global_vecs_are_native(),
                 };
                 let helper = if vec_is_native {
                     ShimHelper::NstrIntoNvec

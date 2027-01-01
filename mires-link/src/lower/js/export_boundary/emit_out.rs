@@ -3,9 +3,7 @@
 
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
-use mires_object::jir::types::{
-    AllocatorIdentity, EnumRepr, FieldDescriptor, TypeId, VariantDescriptor,
-};
+use mires_object::jir::types::{EnumRepr, FieldDescriptor, TypeId, VariantDescriptor};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::classify::{
@@ -172,13 +170,7 @@ impl MarshalEmitter<'_, '_> {
 
         let (vec_key, vec_ty_opt, _) = string_vec_field(self.cx.table, self.cx.interns, str_ty);
         let vec_expr = jsast::member(expr, vec_key);
-        let use_native_vec = self.cx.heap.native_vec_enabled()
-            && vec_ty_opt.is_none_or(|vt| {
-                self.cx
-                    .table
-                    .get(self.cx.table.peeled(vt))
-                    .is_none_or(|d| d.allocator() != AllocatorIdentity::Custom)
-            });
+        let use_native_vec = self.cx.string_uses_native_vec(vec_ty_opt);
 
         let decode = |buf: Expr, off: Expr, len: Expr| -> Expr {
             ByteStrExpr::from_slice_parts(buf, off, len)
@@ -285,7 +277,7 @@ impl MarshalEmitter<'_, '_> {
     ) -> Expr {
         let is_zst = self.cx.table.is_zst(elem_ty);
         let elem_needs = !is_zst && self.needs_rust_to_js_value(elem_ty);
-        let native = self.cx.heap.native_vec_enabled() && is_global;
+        let native = self.cx.is_native_vec(vec_ty, is_global);
         let ta_kind = (!is_zst)
             .then(|| {
                 crate::analysis::heap::native_vec_ta_kind(self.cx.table, self.cx.interns, elem_ty)
@@ -541,7 +533,7 @@ impl MarshalEmitter<'_, '_> {
             .get(info.pair_ty)
             .and_then(|d| d.js.transparent)
             .is_some();
-        let native = self.cx.heap.native_vec_enabled() && info.is_global;
+        let native = self.cx.is_native_vec(info.vec_ty, info.is_global);
 
         self.iife_block("me", expr, |this, v_id| {
             let out_name = this.fresh("out");
@@ -613,7 +605,7 @@ impl MarshalEmitter<'_, '_> {
     fn set_entries_rust_to_js(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
         let elem_is_bstr_str = is_str_ref_ty(self.cx.table, info.elem_ty);
         let elem_is_zst = self.cx.table.is_zst(info.elem_ty);
-        let native = self.cx.heap.native_vec_enabled() && info.is_global;
+        let native = self.cx.is_native_vec(info.vec_ty, info.is_global);
 
         self.iife_block("se", expr, |this, v_id| {
             let out_name = this.fresh("out");
@@ -668,8 +660,8 @@ impl MarshalEmitter<'_, '_> {
         let key_is_zst = self.cx.table.is_zst(map.key_ty);
         let key_is_bstr_str = is_str_ref_ty(self.cx.table, map.key_ty);
         let val_is_zst = is_set || self.cx.table.is_zst(map.val_ty);
-        let keys_native = self.cx.heap.native_vec_enabled() && map.keys_is_global;
-        let vals_native = self.cx.heap.native_vec_enabled() && map.vals_is_global;
+        let keys_native = self.cx.is_native_vec(map.keys_vec_ty, map.keys_is_global);
+        let vals_native = self.cx.is_native_vec(map.vals_vec_ty, map.vals_is_global);
 
         self.iife_block(prefix, expr, |this, root_id| {
             let out_name = this.fresh("out");

@@ -2075,6 +2075,12 @@ impl HeapPlan {
                         return true;
                     }
                 }
+                if let TypeKind::Adt { def, .. } = &peeled_desc.kind {
+                    if self.boxed_defs.contains(def) || self.raw_field_projected_defs.contains(def)
+                    {
+                        return true;
+                    }
+                }
             }
             let bk = cur_desc.map_or(peeled_desc.boundary_kind(), |d| d.boundary_kind());
             let cand = cur_desc.map_or(peeled_desc.candidate(), |d| d.candidate());
@@ -2319,6 +2325,25 @@ impl HeapPlan {
         self.ext().is_none_or(|e| {
             !e.vec_internally_accessed.is_empty() || !e.vec_from_raw_disqualified.is_empty()
         })
+    }
+
+    /// Whether `native_vec_enabled()` is active AND zero `Vec<T, Global>` types were per-type
+    /// disqualified (for whole-program gates that do not inspect a specific `Vec` `TypeId`).
+    #[inline]
+    pub fn all_global_vecs_are_native(&self) -> bool {
+        self.native_vec_enabled() && !self.has_disqualified_vecs()
+    }
+
+    /// Resolves the authoritative [`crate::plan::vec_repr::VecTier`] for `vec_ty` (peeling
+    /// transparent wrappers) under this heap plan and optional [`crate::plan::soa_vec::SoaPlan`].
+    #[inline]
+    pub fn vec_tier<'a>(
+        &self,
+        table: &TypeTable,
+        soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+        vec_ty: TypeId,
+    ) -> crate::plan::vec_repr::VecTier<'a> {
+        crate::plan::vec_repr::VecTier::resolve(table, self, soa, vec_ty)
     }
 
     /// Whether any `Vec<T, Global>` failed Tier-A-only `from_raw_parts` verification (requiring
@@ -2772,6 +2797,18 @@ impl HeapPlan {
 
     pub fn with_bare_arr_vec_types(mut self, types: BTreeSet<TypeId>) -> Self {
         self.bare_arr_vec_types = types;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_vec_internally_accessed(mut self, types: BTreeSet<TypeId>) -> Self {
+        self.ensure_test_ext().vec_internally_accessed = TrackedSet::from_parts(false, types);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_utf16_str(mut self, enabled: bool) -> Self {
+        self.set_utf16_str_enabled(enabled);
         self
     }
 

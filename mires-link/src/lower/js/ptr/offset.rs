@@ -2264,13 +2264,14 @@ impl<'a> JsCx<'a> {
         let Some(vec_ty) = value::pointee_of(self.table, self.func.values[*vec_arg].ty) else {
             return false;
         };
-        if !self.heap().is_native_vec_ty(self.table, vec_ty) {
-            return false;
-        }
-        let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(self.table, vec_ty) else {
-            return false;
-        };
-        !self.table.is_zst(elem_ty) && !self.is_utf16_str_slice_ty(elem_ty)
+        matches!(
+            self.vec_tier(vec_ty),
+            crate::plan::vec_repr::VecTier::Native {
+                zst: false,
+                utf16_str: false,
+                ..
+            } | crate::plan::vec_repr::VecTier::Soa { .. }
+        )
     }
 
     /// Pushes all incoming edge arguments for a non-entry block parameter `v` onto `work`.

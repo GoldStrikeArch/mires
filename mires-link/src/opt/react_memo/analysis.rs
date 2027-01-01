@@ -18,8 +18,7 @@ use mires_object::index_vec::IndexVec;
 
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::heap::{
-    global_vec_elem_ty, is_global_vec_ty, is_unsafe_cell_descriptor,
-    ty_effectively_needs_drop_for_heap, HeapPlan,
+    is_global_vec_ty, is_unsafe_cell_descriptor, ty_effectively_needs_drop_for_heap, HeapPlan,
 };
 use crate::analysis::intrinsic::IntrinsicTable;
 use crate::item::{ItemKind, JsName, LinkItem};
@@ -708,10 +707,9 @@ pub(super) fn classify_eq_class_with_rcfree(
                 };
             }
             if desc.candidate() == RepresentationCandidate::Vec {
-                if !heap.native_vec_enabled() || !is_global_vec_ty(types, ty) {
-                    return EqClass::Opaque;
-                }
-                let Some(elem_ty) = global_vec_elem_ty(types, ty) else {
+                let crate::plan::vec_repr::VecTier::Native { elem_ty, .. } =
+                    heap.vec_tier(types, None, ty)
+                else {
                     return EqClass::Opaque;
                 };
                 if (!types.is_zst(elem_ty)
@@ -3725,4 +3723,89 @@ pub(super) fn is_raw_js_slot_storable_with_rcfree(
         && !is_host_handle_like(types, ty)
         && is_deeply_freeze_with_rcfree(interns, heap, ty, committed_rcfree, MAX_EQ_DEPTH)
         && !ty_needs_effective_drop(types, heap, committed_rcfree, ty)
+}
+
+#[cfg(test)]
+mod vec_repr_tests {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{
+        AdtKind, HeapAllocator, IntWidth, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    use super::*;
+
+    #[test]
+    fn per_type_disqualified_vec_classifies_opaque_while_sibling_stays_native_vec() {
+        let mut interns = Interns::default();
+        let nz1 = NonZeroU64::new(1).expect("nz1");
+        let nz4 = NonZeroU64::new(4).expect("nz4");
+        let u8_ty = TypeId(0);
+        let i32_ty = TypeId(1);
+        let vec_u8 = TypeId(2);
+        let vec_i32 = TypeId(3);
+        let s_vec = interns.intern_str("Vec");
+
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(u8_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: i32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(i32_ty),
+        });
+        for (id, elem) in [(vec_u8, u8_ty), (vec_i32, i32_ty)] {
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = true;
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: Some(s_vec),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 10,
+                    },
+                    args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..Default::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, nz4),
+                js,
+            });
+        }
+
+        let heap = HeapPlan::default()
+            .with_native_vec(true)
+            .with_vec_internally_accessed(BTreeSet::from([vec_u8]));
+        assert_eq!(eq_class_of(&interns, &heap, vec_u8), EqClass::Opaque);
+        assert_eq!(
+            eq_class_of(&interns, &heap, vec_i32),
+            EqClass::NativeVec(i32_ty)
+        );
+    }
 }

@@ -3297,7 +3297,16 @@ pub(super) fn collect_unowned_vec_consumers(
                         record_vecs(ty, out_types);
                     }
                 }
-                OpKind::NativeMap(_) => {
+                OpKind::NativeMap(m) => {
+                    m.action.for_each_use(|u| {
+                        if let Some(ty) = func.ty(u) {
+                            record_vecs(ty, out_types);
+                        }
+                    });
+                    record_vecs(m.meta.key_ty, out_types);
+                    if let Some(val_ty) = m.meta.val_ty() {
+                        record_vecs(val_ty, out_types);
+                    }
                     if let Some(ty) = op.result.and_then(|r| func.ty(r)) {
                         record_vecs(ty, out_types);
                     }

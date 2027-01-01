@@ -8,8 +8,10 @@
 
 use crate::jir::decline::OpClass;
 use crate::lower::semantic_ops::map::{
-    is_adaptive_str_map_meta, is_u16_ty, is_u8_ty, native_vec_string_field, BaselineStringLayout,
+    is_adaptive_str_map_meta, is_u16_ty, is_u8_ty, native_vec_string_field_with_ty,
+    BaselineStringLayout,
 };
+use crate::plan::vec_repr::VecTier;
 use crate::ptr;
 use mires_jir_ssa::repr::{
     NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage, Op,
@@ -658,39 +660,44 @@ impl<'a> JsCx<'a> {
                 let primary = self.expr_of(val)?;
                 if self.heap().native_string_enabled() {
                     Ok(jsast::member(primary, "s"))
-                } else if self.heap().native_vec_enabled() {
-                    let peeled_k = self.table.peeled(meta.key_ty);
-                    let vec_key = native_vec_string_field(self.table, self.interns, peeled_k)
-                        .ok_or_else(|| {
-                            decline(OpClass::Statement, "missing String vec field for NativeMap")
-                        })?;
-                    let vec_expr = self.bind_if_complex(jsast::member(primary, vec_key), prelude);
-                    Ok(shim_call(
-                        ShimHelper::BstrOf,
-                        vec![
-                            jsast::member(vec_expr.clone(), "buf"),
-                            jsast::num(0),
-                            jsast::member(vec_expr, "len"),
-                        ],
-                    ))
                 } else {
                     let peeled_k = self.table.peeled(meta.key_ty);
-                    let layout = BaselineStringLayout::of(self.table, self.interns, peeled_k)
-                        .ok_or_else(|| {
+                    let native_vec_field =
+                        native_vec_string_field_with_ty(self.table, self.interns, peeled_k)
+                            .and_then(|(vec_key, vec_ty)| match self.vec_tier(vec_ty) {
+                                VecTier::Native { bare, .. } => Some((vec_key, bare)),
+                                VecTier::Baseline | VecTier::Soa { .. } => None,
+                            });
+                    if let Some((vec_key, bare)) = native_vec_field {
+                        let vec_expr =
+                            self.bind_if_complex(jsast::member(primary, vec_key), prelude);
+                        let (buf, len) = if bare {
+                            (vec_expr.clone(), jsast::member(vec_expr, "length"))
+                        } else {
+                            (
+                                jsast::member(vec_expr.clone(), "buf"),
+                                jsast::member(vec_expr, "len"),
+                            )
+                        };
+                        Ok(shim_call(ShimHelper::BstrOf, vec![buf, jsast::num(0), len]))
+                    } else {
+                        let layout = BaselineStringLayout::of(self.table, self.interns, peeled_k)
+                            .ok_or_else(|| {
                             decline(OpClass::Statement, "missing baseline String layout")
                         })?;
-                    let k_ref = self.bind_if_complex(primary, prelude);
-                    let ptr_expr =
-                        self.bind_if_complex(layout.member(k_ref.clone(), &layout.ptr), prelude);
-                    let len_expr = layout.member(k_ref, &layout.len);
-                    Ok(shim_call(
-                        ShimHelper::BstrOf,
-                        vec![
-                            ptr::slot_buf(ptr_expr.clone()),
-                            ptr::slot_off(ptr_expr),
-                            len_expr,
-                        ],
-                    ))
+                        let k_ref = self.bind_if_complex(primary, prelude);
+                        let ptr_expr = self
+                            .bind_if_complex(layout.member(k_ref.clone(), &layout.ptr), prelude);
+                        let len_expr = layout.member(k_ref, &layout.len);
+                        Ok(shim_call(
+                            ShimHelper::BstrOf,
+                            vec![
+                                ptr::slot_buf(ptr_expr.clone()),
+                                ptr::slot_off(ptr_expr),
+                                len_expr,
+                            ],
+                        ))
+                    }
                 }
             }
             NativeMapKey::U16SliceRef { val } => {
@@ -704,37 +711,46 @@ impl<'a> JsCx<'a> {
             }
             NativeMapKey::OwnedU16Vec { val, .. } => {
                 let primary = self.expr_of(val)?;
-                if self.utf16_str_enabled() && self.heap().native_vec_enabled() {
-                    Ok(jsast::member(primary, "buf"))
-                } else if self.heap().native_vec_enabled() {
-                    let v_ref = self.bind_if_complex(primary, prelude);
-                    Ok(shim_call(
-                        ShimHelper::U16Key,
-                        vec![
-                            jsast::member(v_ref.clone(), "buf"),
-                            jsast::num(0),
-                            jsast::member(v_ref, "len"),
-                        ],
-                    ))
-                } else {
-                    let peeled_k = self.table.peeled(meta.key_ty);
-                    let layout =
-                        BaselineStringLayout::of_vec(self.table, self.interns, peeled_k, is_u16_ty)
-                            .ok_or_else(|| {
-                                decline(OpClass::Statement, "missing baseline Vec<u16> layout")
-                            })?;
-                    let k_ref = self.bind_if_complex(primary, prelude);
-                    let ptr_expr =
-                        self.bind_if_complex(layout.member(k_ref.clone(), &layout.ptr), prelude);
-                    let len_expr = layout.member(k_ref, &layout.len);
-                    Ok(shim_call(
-                        ShimHelper::U16Key,
-                        vec![
-                            ptr::slot_buf(ptr_expr.clone()),
-                            ptr::slot_off(ptr_expr),
-                            len_expr,
-                        ],
-                    ))
+                match self.vec_tier(meta.key_ty) {
+                    VecTier::Native {
+                        utf16_str: true, ..
+                    } => Ok(jsast::member(primary, "buf")),
+                    VecTier::Native { bare, .. } => {
+                        let v_ref = self.bind_if_complex(primary, prelude);
+                        let (buf, len) = if bare {
+                            (v_ref.clone(), jsast::member(v_ref, "length"))
+                        } else {
+                            (
+                                jsast::member(v_ref.clone(), "buf"),
+                                jsast::member(v_ref, "len"),
+                            )
+                        };
+                        Ok(shim_call(ShimHelper::U16Key, vec![buf, jsast::num(0), len]))
+                    }
+                    VecTier::Baseline | VecTier::Soa { .. } => {
+                        let peeled_k = self.table.peeled(meta.key_ty);
+                        let layout = BaselineStringLayout::of_vec(
+                            self.table,
+                            self.interns,
+                            peeled_k,
+                            is_u16_ty,
+                        )
+                        .ok_or_else(|| {
+                            decline(OpClass::Statement, "missing baseline Vec<u16> layout")
+                        })?;
+                        let k_ref = self.bind_if_complex(primary, prelude);
+                        let ptr_expr = self
+                            .bind_if_complex(layout.member(k_ref.clone(), &layout.ptr), prelude);
+                        let len_expr = layout.member(k_ref, &layout.len);
+                        Ok(shim_call(
+                            ShimHelper::U16Key,
+                            vec![
+                                ptr::slot_buf(ptr_expr.clone()),
+                                ptr::slot_off(ptr_expr),
+                                len_expr,
+                            ],
+                        ))
+                    }
                 }
             }
             NativeMapKey::U8SliceRef { val } => {
@@ -744,35 +760,43 @@ impl<'a> JsCx<'a> {
             }
             NativeMapKey::OwnedU8Vec { val, .. } => {
                 let primary = self.expr_of(val)?;
-                if self.heap().native_vec_enabled() {
-                    let v_ref = self.bind_if_complex(primary, prelude);
-                    Ok(shim_call(
-                        ShimHelper::BstrOf,
-                        vec![
-                            jsast::member(v_ref.clone(), "buf"),
-                            jsast::num(0),
-                            jsast::member(v_ref, "len"),
-                        ],
-                    ))
-                } else {
-                    let peeled_k = self.table.peeled(meta.key_ty);
-                    let layout =
-                        BaselineStringLayout::of_vec(self.table, self.interns, peeled_k, is_u8_ty)
-                            .ok_or_else(|| {
-                                decline(OpClass::Statement, "missing baseline Vec<u8> layout")
-                            })?;
-                    let k_ref = self.bind_if_complex(primary, prelude);
-                    let ptr_expr =
-                        self.bind_if_complex(layout.member(k_ref.clone(), &layout.ptr), prelude);
-                    let len_expr = layout.member(k_ref, &layout.len);
-                    Ok(shim_call(
-                        ShimHelper::BstrOf,
-                        vec![
-                            ptr::slot_buf(ptr_expr.clone()),
-                            ptr::slot_off(ptr_expr),
-                            len_expr,
-                        ],
-                    ))
+                match self.vec_tier(meta.key_ty) {
+                    VecTier::Native { bare, .. } => {
+                        let v_ref = self.bind_if_complex(primary, prelude);
+                        let (buf, len) = if bare {
+                            (v_ref.clone(), jsast::member(v_ref, "length"))
+                        } else {
+                            (
+                                jsast::member(v_ref.clone(), "buf"),
+                                jsast::member(v_ref, "len"),
+                            )
+                        };
+                        Ok(shim_call(ShimHelper::BstrOf, vec![buf, jsast::num(0), len]))
+                    }
+                    VecTier::Baseline | VecTier::Soa { .. } => {
+                        let peeled_k = self.table.peeled(meta.key_ty);
+                        let layout = BaselineStringLayout::of_vec(
+                            self.table,
+                            self.interns,
+                            peeled_k,
+                            is_u8_ty,
+                        )
+                        .ok_or_else(|| {
+                            decline(OpClass::Statement, "missing baseline Vec<u8> layout")
+                        })?;
+                        let k_ref = self.bind_if_complex(primary, prelude);
+                        let ptr_expr = self
+                            .bind_if_complex(layout.member(k_ref.clone(), &layout.ptr), prelude);
+                        let len_expr = layout.member(k_ref, &layout.len);
+                        Ok(shim_call(
+                            ShimHelper::BstrOf,
+                            vec![
+                                ptr::slot_buf(ptr_expr.clone()),
+                                ptr::slot_off(ptr_expr),
+                                len_expr,
+                            ],
+                        ))
+                    }
                 }
             }
         }

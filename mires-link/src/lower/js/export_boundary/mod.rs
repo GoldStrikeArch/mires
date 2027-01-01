@@ -64,6 +64,30 @@ pub struct BoundaryCx<'a> {
 }
 
 impl BoundaryCx<'_> {
+    /// Per-type `NativeVec` gate for a `Vec<T, Global>` crossing a JS export/marshal boundary.
+    ///
+    /// Fails closed to baseline (`false`) when `is_global` is false, `native_vec_enabled()` is
+    /// off, extended heap facts are absent, or `vec_ty` was per-type disqualified.
+    #[inline]
+    pub(super) fn is_native_vec(&self, vec_ty: TypeId, is_global: bool) -> bool {
+        is_global && self.heap.is_native_vec_ty(self.table, vec_ty)
+    }
+
+    /// Per-type `NativeVec` gate for the inner `Vec<u8, Global>` field of a non-`NativeString`
+    /// `alloc::string::String` crossing a JS export/marshal boundary.
+    #[inline]
+    pub(super) fn string_uses_native_vec(&self, vec_ty_opt: Option<TypeId>) -> bool {
+        match vec_ty_opt {
+            Some(vt) => {
+                self.heap.is_native_vec_ty(self.table, vt)
+                    && self.table.get(self.table.peeled(vt)).is_none_or(|d| {
+                        d.allocator() != mires_object::jir::types::AllocatorIdentity::Custom
+                    })
+            }
+            None => self.heap.all_global_vecs_are_native(),
+        }
+    }
+
     #[inline]
     pub(super) fn str_ref_in(&self, expr: Expr) -> Expr {
         match self.str_repr {

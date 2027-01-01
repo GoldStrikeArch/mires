@@ -766,17 +766,18 @@ impl<'a> JsCx<'a> {
                 jsast::object_of(vec![("s", jsast::string(""))])
             });
         }
-        if self.heap().is_native_vec_ty(table, ty)
-            && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
-        {
-            if let Some(layout) = self.soa_vec_layout(ty) {
+        match self.direct_vec_tier(ty) {
+            crate::plan::vec_repr::VecTier::Soa { layout, .. } => {
                 return Ok(super::soa::empty_vec_expr(layout));
             }
-            if let Some(empty) =
-                value::empty_native_vec_expr_for_heap(table, self.interns, ty, self.heap())
-            {
-                return Ok(empty);
+            crate::plan::vec_repr::VecTier::Native { .. } => {
+                if let Some(empty) =
+                    value::empty_native_vec_expr_for_heap(table, self.interns, ty, self.heap())
+                {
+                    return Ok(empty);
+                }
             }
+            crate::plan::vec_repr::VecTier::Baseline => {}
         }
         if let Some(layout) = self.pod_flat_layout(ty) {
             return self.pod_flat_aggregate_expr(fields, ty, layout, depth);

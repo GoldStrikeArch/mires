@@ -7939,3 +7939,86 @@ fn zst_fixed_arrays_in_json_codec_emit_arrays_and_validate_in_node() {
     );
     run_node_script(&script);
 }
+
+#[test]
+fn export_boundary_respects_per_type_vec_disqualification() {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::types::{AdtKind, HeapAllocator, IntWidth, StructCandidate, StructMeta};
+
+    let mut interns = Interns::default();
+    let nz1 = NonZeroU64::new(1).expect("nz1");
+    let nz4 = NonZeroU64::new(4).expect("nz4");
+    let u8_ty = TypeId(0);
+    let i32_ty = TypeId(1);
+    let vec_u8 = TypeId(2);
+    let vec_i32 = TypeId(3);
+    let s_vec = interns.intern_str("Vec");
+
+    interns.intern_type(TypeDescriptor {
+        id: u8_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, nz1),
+        js: JsFacts::plain(u8_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: i32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(i32_ty),
+    });
+    for (id, elem) in [(vec_u8, u8_ty), (vec_i32, i32_ty)] {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..Default::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js,
+        });
+    }
+
+    let heap = HeapPlan::default()
+        .with_native_vec(true)
+        .with_vec_internally_accessed(BTreeSet::from([vec_u8]));
+    let cx = BoundaryCx {
+        table: &interns.types,
+        interns: &interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+
+    assert!(!cx.is_native_vec(vec_u8, true));
+    assert!(cx.is_native_vec(vec_i32, true));
+    assert!(!cx.is_native_vec(vec_i32, false));
+    assert!(!cx.string_uses_native_vec(Some(vec_u8)));
+    assert!(!cx.string_uses_native_vec(None));
+    assert!(cx.string_uses_native_vec(Some(vec_i32)));
+}

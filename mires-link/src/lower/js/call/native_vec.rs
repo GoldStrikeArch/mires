@@ -13,6 +13,7 @@ use mires_object::jir::types::{
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::opt::dynamic_witness::{self, WitnessPass};
+use crate::plan::vec_repr::{NativeVecStorage, VecRepr};
 
 use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt, TA_COPY_LOOP_MAX};
 use super::super::{value, JsCx, Res};
@@ -73,28 +74,6 @@ pub(in super::super) fn resolve_vec_call_target(
             Ok(value::pointee_of(cx.table, arg_ty))
         }
     }
-}
-
-/// Exhaustive backing storage representation for a universal flat `Vec<T, Global>`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NativeVecStorage {
-    /// Zero-sized element (`{ buf: undefined, len }`, capacity = `u32::MAX`).
-    Zst,
-    /// Lossless UTF-16 JS `string` backing (`Utf16StrPlan`: `{ buf: string, len }`, `buf.length === len`).
-    Utf16Str,
-    /// Numeric ES2018 TypedArray (`{ buf: new <TA>(cap), len }`; never needs drop or tracking).
-    TypedArray(TypedArrayKind),
-    /// Plain JavaScript `Array` (`{ buf, len }` or bare JS `Array` `arr` when `bare == true`).
-    JsArray {
-        /// Packed-array invariant (`buf.length === len`, grows via `.push`, shrinks via `.length`).
-        packed: bool,
-        /// Wrapper-erased bare JS `Array` (`arr` directly instead of `{ buf: arr, len }`; implies `packed`).
-        bare: bool,
-        /// Whether indirect slot pointees require `__rt.nv_box_track_*` registration.
-        tracked: bool,
-        /// Whether popped elements require clearing the vacated slot to `undefined` for GC.
-        needs_drop: bool,
-    },
 }
 
 /// Inline direct `rc_counted` (`GcBox1`) element drop metadata for `Vec::clear` / `Vec::truncate`
@@ -183,14 +162,16 @@ struct NativeVecInfo {
 
 impl NativeVecInfo {
     fn from_vec_ty(cx: &JsCx<'_>, vec_ty: TypeId) -> Option<Self> {
-        let table = cx.table;
-        let heap = cx.heap();
-        if !heap.is_native_vec_ty(table, vec_ty) {
+        let VecRepr::Native {
+            vec_ty,
+            elem_ty,
+            storage,
+        } = cx.vec_repr(vec_ty)
+        else {
             return None;
-        }
-        let elem_ty = crate::analysis::heap::global_vec_elem_ty(table, vec_ty)?;
+        };
+        let table = cx.table;
         let elem_desc = table.get(elem_ty)?;
-        let is_zst = elem_desc.layout.is_zst();
         let elem_size = elem_desc.layout.size().unwrap_or(0);
         let align = elem_desc.layout.align().unwrap_or(1).max(1);
         let min_cap: u64 = if elem_size == 1 {
@@ -204,38 +185,6 @@ impl NativeVecInfo {
             .checked_div(elem_size)
             .unwrap_or(4_294_967_295);
         let peeled_elem = table.peeled(elem_ty);
-        let storage = if is_zst {
-            NativeVecStorage::Zst
-        } else if cx.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_ty(table, elem_ty) {
-            NativeVecStorage::Utf16Str
-        } else if heap.is_smi_arr_vec(table, vec_ty) {
-            // Promoted recursive/Rc-ADT `Vec<i32>` / `Vec<u32>`: dense `PACKED_SMI_ELEMENTS` JS
-            // `Array` (no `new Array(n)`, grows via `.push`, clones via `.slice()`).
-            let bare = cx.soa_vec_layout(vec_ty).is_none() && heap.is_bare_arr_vec(table, vec_ty);
-            NativeVecStorage::JsArray {
-                packed: true,
-                bare,
-                tracked: false,
-                needs_drop: false,
-            }
-        } else if let Some(kind) = TypedArrayKind::from_native_vec_elem(table, cx.interns, elem_ty)
-        {
-            NativeVecStorage::TypedArray(kind)
-        } else {
-            let packed = heap.is_packed_arr_vec(table, vec_ty);
-            let bare = packed
-                && cx.soa_vec_layout(vec_ty).is_none()
-                && heap.is_bare_arr_vec(table, vec_ty);
-            let tracked = heap.needs_box_tracking(table, elem_ty)
-                && table.is_indirect(peeled_elem)
-                && value::is_slot_pointee(table, peeled_elem);
-            NativeVecStorage::JsArray {
-                packed,
-                bare,
-                tracked,
-                needs_drop: elem_desc.layout.needs_drop(),
-            }
-        };
         Some(Self {
             vec_ty,
             elem_ty,
@@ -274,7 +223,7 @@ impl NativeVecInfo {
 
     #[inline]
     const fn is_bare(&self) -> bool {
-        matches!(self.storage, NativeVecStorage::JsArray { bare: true, .. })
+        self.storage.is_bare_array()
     }
 
     #[inline]
@@ -15145,6 +15094,7 @@ assert.strictEqual(v7.buf.length, 1);
         });
         let mut vec_js = JsFacts::plain(vec_pair);
         vec_js.is_indirect = true;
+        vec_js.needs_clone = true;
         interns.intern_type(TypeDescriptor {
             id: vec_pair,
             name: Some(s_vec),
@@ -15309,10 +15259,29 @@ assert.strictEqual(v7.buf.length, 1);
             },
         );
 
-        let info = NativeVecInfo::from_vec_ty(&cx, vec_pair).expect("native vec info");
         assert!(
-            !info.is_bare(),
-            "SoaVec-committed Vec MUST NOT set bare=true even when present in bare_arr_vec_types"
+            cx.vec_repr(vec_pair).is_soa(),
+            "SoaVec-committed Vec MUST resolve to VecRepr::Soa even when present in bare_arr_vec_types"
+        );
+        assert!(
+            !cx.is_bare_arr_vec(vec_pair),
+            "SoaVec-committed Vec MUST NOT be treated as bare_arr_vec even when present in bare_arr_vec_types"
+        );
+        assert!(
+            NativeVecInfo::from_vec_ty(&cx, vec_pair).is_none(),
+            "SoaVec-committed Vec MUST NOT enter flat NativeVecInfo lowering"
+        );
+        // Regression guard for `emit/ops.rs::try_clone_vec_aware`: an SoA-committed Vec whose
+        // `TypeId` also appears in `HeapPlan::bare_arr_vec_types` MUST shallow-copy its
+        // `{ buf, len }` wrapper rather than returning bare identity `v`.
+        let cloned_js = jsast::expr_to_string(&cx.clone_value_for_heap(
+            vec_pair,
+            jsast::id("v"),
+            value::ClonePolicy::Speed,
+        ));
+        assert!(
+            cloned_js.contains("buf:") && cloned_js.contains("len:"),
+            "SoaVec + bare_arr_vec coexistence must shallow-copy {{ buf, len }}, got: {cloned_js}"
         );
         let dummy_op = Op {
             result: None,

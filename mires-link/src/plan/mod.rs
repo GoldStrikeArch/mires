@@ -17,3 +17,4 @@ pub mod pod_flat;
 pub mod rc_cell;
 pub(crate) mod smi_fields;
 pub mod soa_vec;
+pub mod vec_repr;

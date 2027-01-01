@@ -887,22 +887,24 @@ fn clone_native_vec_inline(
     plans: FlatPlans<'_>,
     value: Expr,
 ) -> Expr {
+    if matches!(value, Expr::Array(_)) {
+        return value;
+    }
+    if let Some(heap) = plans.heap.filter(|h| h.native_vec_enabled()) {
+        // Authoritative post-Phase-O `VecTier`: enforces `Soa` > `bare` precedence identically to
+        // `zero.rs`, `ops.rs`, and `call/native_vec.rs`.
+        return match crate::plan::vec_repr::VecTier::resolve(table, heap, plans.soa, peeled_ty) {
+            crate::plan::vec_repr::VecTier::Native { bare: true, .. } => value,
+            crate::plan::vec_repr::VecTier::Soa { .. }
+            | crate::plan::vec_repr::VecTier::Native { bare: false, .. }
+            | crate::plan::vec_repr::VecTier::Baseline => clone_vec_boxed_expr(value),
+        };
+    }
     let is_soa = plans.soa.is_some_and(|soa| {
         crate::analysis::heap::global_vec_elem_ty(table, peeled_ty)
             .is_some_and(|e| soa.get(table, e).is_some())
     });
-    if matches!(value, Expr::Array(_)) {
-        value
-    } else if is_soa {
-        clone_vec_boxed_expr(value)
-    } else if let Some(heap) = plans.heap.filter(|h| h.native_vec_enabled()) {
-        // Authoritative post-Phase-O `HeapPlan`: matches `zero.rs` and `call/native_vec.rs`.
-        if heap.is_bare_arr_vec(table, peeled_ty) {
-            value
-        } else {
-            clone_vec_boxed_expr(value)
-        }
-    } else if !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
+    if is_soa || !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
         clone_vec_boxed_expr(value)
     } else {
         clone_once(value, "$cv", |v| {

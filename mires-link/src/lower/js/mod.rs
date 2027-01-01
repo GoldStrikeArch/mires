@@ -1962,17 +1962,34 @@ impl<'a> LowerEnv<'a> {
         self.plans.heap()
     }
 
+    /// Resolves the authoritative [`crate::plan::vec_repr::VecTier`] for `vec_ty` (peeling
+    /// transparent wrappers), enforcing `Baseline` -> `Soa` -> `Native` precedence.
+    #[inline]
+    pub(crate) fn vec_tier(&self, vec_ty: TypeId) -> crate::plan::vec_repr::VecTier<'a> {
+        self.plans.vec_tier(self.table, vec_ty)
+    }
+
+    /// Resolves the authoritative [`crate::plan::vec_repr::VecTier`] strictly for a direct
+    /// (unpeeled) `alloc::vec::Vec<T, Global>`.
+    #[inline]
+    pub(crate) fn direct_vec_tier(&self, ty: TypeId) -> crate::plan::vec_repr::VecTier<'a> {
+        self.plans.direct_vec_tier(self.table, ty)
+    }
+
+    /// Resolves the full authoritative [`crate::plan::vec_repr::VecRepr`] for `vec_ty` (peeling
+    /// transparent wrappers), including [`crate::plan::vec_repr::NativeVecStorage`].
+    #[inline]
+    pub(crate) fn vec_repr(&self, vec_ty: TypeId) -> crate::plan::vec_repr::VecRepr<'a> {
+        self.plans.vec_repr(self.table, self.interns, vec_ty)
+    }
+
     /// Whether `vec_ty` lowers as a bare JS `Array` (`[]`, `.length`) rather than `{ buf, len }`.
     ///
-    /// Always `false` for `SoaVecPlan`-committed vectors because SoA wraps its column buffers in
-    /// `{ buf: { f0, ... }, len }`.
+    /// Always `false` for `SoaPlan`-committed vectors because [`crate::plan::vec_repr::VecTier`]
+    /// enforces `Soa` precedence over `bare_arr_vec_types`.
     #[inline]
     pub(super) fn is_bare_arr_vec(&self, vec_ty: TypeId) -> bool {
-        let is_soa = self.plans.soa.is_some_and(|s| {
-            crate::analysis::heap::global_vec_elem_ty(self.table, vec_ty)
-                .is_some_and(|e| s.get(self.table, e).is_some())
-        });
-        !is_soa && self.heap().is_bare_arr_vec(self.table, vec_ty)
+        self.vec_tier(vec_ty).is_bare_array()
     }
 
     /// Whether whole-program lossless UTF-16 JS-string container lowering (`Utf16StrPlan`) is active.

@@ -505,22 +505,27 @@ pub fn empty_native_vec_expr_for_heap(
     vec_ty: TypeId,
     heap: &crate::analysis::heap::HeapPlan,
 ) -> Option<Expr> {
-    if heap.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_vec_ty(table, vec_ty) {
-        return Some(jsast::object_of(vec![
+    match crate::plan::vec_repr::VecTier::resolve(table, heap, None, vec_ty) {
+        crate::plan::vec_repr::VecTier::Native {
+            utf16_str: true, ..
+        } => Some(jsast::object_of(vec![
             ("buf", jsast::string("")),
             ("len", jsast::num(0)),
-        ]));
+        ])),
+        crate::plan::vec_repr::VecTier::Native { bare: true, .. } => Some(jsast::array(Vec::new())),
+        crate::plan::vec_repr::VecTier::Native { packed: true, .. } => {
+            Some(jsast::object_of(vec![
+                ("buf", jsast::array(Vec::new())),
+                ("len", jsast::num(0)),
+            ]))
+        }
+        crate::plan::vec_repr::VecTier::Native { .. } => {
+            empty_native_vec_expr(table, interns, vec_ty)
+        }
+        crate::plan::vec_repr::VecTier::Baseline | crate::plan::vec_repr::VecTier::Soa { .. } => {
+            None
+        }
     }
-    if heap.is_bare_arr_vec(table, vec_ty) {
-        return Some(jsast::array(Vec::new()));
-    }
-    if heap.is_packed_arr_vec(table, vec_ty) {
-        return Some(jsast::object_of(vec![
-            ("buf", jsast::array(Vec::new())),
-            ("len", jsast::num(0)),
-        ]));
-    }
-    empty_native_vec_expr(table, interns, vec_ty)
 }
 
 pub(in crate::lower::js) fn zero_value_for_heap_plan_with_flat_plans(
@@ -641,23 +646,30 @@ impl ZeroCx<'_> {
                 jsast::object_of(vec![("s", jsast::string(""))])
             });
         }
-        if native_vec
-            && heap.is_none_or(|h| h.is_native_vec_ty(table, ty))
-            && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
-        {
-            if let Some(soa) = plans.soa {
-                if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
-                    if let Some(layout) = soa.get(table, elem_ty) {
+        if native_vec {
+            if let Some(h) = heap {
+                match crate::plan::vec_repr::VecTier::resolve_direct(table, h, plans.soa, ty) {
+                    crate::plan::vec_repr::VecTier::Soa { layout, .. } => {
                         return Some(super::super::soa::empty_vec_expr(layout));
                     }
+                    crate::plan::vec_repr::VecTier::Native { .. } => {
+                        if let Some(empty) = empty_native_vec_expr_for_heap(table, interns, ty, h) {
+                            return Some(empty);
+                        }
+                    }
+                    crate::plan::vec_repr::VecTier::Baseline => {}
                 }
-            }
-            let empty = match heap {
-                Some(h) => empty_native_vec_expr_for_heap(table, interns, ty, h),
-                None => empty_native_vec_expr(table, interns, ty),
-            };
-            if let Some(empty) = empty {
-                return Some(empty);
+            } else if crate::analysis::heap::is_direct_global_vec_ty(table, ty) {
+                if let Some(soa) = plans.soa {
+                    if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
+                        if let Some(layout) = soa.get(table, elem_ty) {
+                            return Some(super::super::soa::empty_vec_expr(layout));
+                        }
+                    }
+                }
+                if let Some(empty) = empty_native_vec_expr(table, interns, ty) {
+                    return Some(empty);
+                }
             }
         }
         if let Some(inner) = descriptor.js.transparent {

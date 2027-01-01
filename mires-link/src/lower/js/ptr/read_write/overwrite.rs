@@ -418,18 +418,16 @@ impl<'a> JsCx<'a> {
             } else {
                 Some(vec![jsast::PropName::from_static("s")])
             }
-        } else if self.heap().is_native_vec_ty(self.table, peeled)
-            && crate::analysis::heap::is_direct_global_vec_ty(self.table, peeled)
-        {
-            if self.is_bare_arr_vec(peeled) || self.soa_vec_layout(peeled).is_some() {
-                return Err((target, value));
-            }
-            Some(vec![
-                jsast::PropName::from_static("buf"),
-                jsast::PropName::from_static("len"),
-            ])
         } else {
-            None
+            match self.direct_vec_tier(peeled) {
+                crate::plan::vec_repr::VecTier::Native { bare: false, .. } => Some(vec![
+                    jsast::PropName::from_static("buf"),
+                    jsast::PropName::from_static("len"),
+                ]),
+                crate::plan::vec_repr::VecTier::Native { bare: true, .. }
+                | crate::plan::vec_repr::VecTier::Soa { .. } => return Err((target, value)),
+                crate::plan::vec_repr::VecTier::Baseline => None,
+            }
         };
         if let Some(keys) = flat_keys {
             self.emit_overwrite_struct_keys(target, value, keys, &mut stmts);
