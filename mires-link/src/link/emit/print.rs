@@ -10,8 +10,6 @@ use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{prologue, ItemKind, JsName, LinkItem, Linkage};
 use crate::jslex::TokenKind;
 use crate::opts::{Opts, RuntimeMode};
-#[cfg(test)]
-use crate::runtime_emit::BoxSymMode;
 
 use super::super::classes::{synthesize_classes, ExportWireName};
 use super::super::SHIM_NAMESPACE;
@@ -20,6 +18,8 @@ use super::emitted::{
     byte_balanced_indexed_item_chunks, byte_balanced_item_chunks, ClientReexport, EmittedItem,
     PreparedItems, PrintedUnit, Unit, UnitDest,
 };
+#[cfg(test)]
+use super::runtime::LocalRuntimeSpecialization;
 use super::runtime::{
     check_non_inline_wasm_bindgen_members, prepare_inline_runtime,
     should_include_devtools_formatters, InlineRuntime, InlineRuntimeTails,
@@ -147,7 +147,7 @@ pub(in super::super) fn print_units_with_opts(
         units,
         wide_byte_views,
         crate::analysis::heap::World2Mode::Off,
-        InlineRuntime::Local(BoxSymMode::NonEnumerable),
+        InlineRuntime::Local(LocalRuntimeSpecialization::CONSERVATIVE),
     )
 }
 
@@ -341,7 +341,7 @@ pub(in super::super) fn print_units(
                 InlineRuntime::Shared(shared) => {
                     shared.collect(dcx, unit_members, &prepared.as_refs(), &tails)
                 }
-                InlineRuntime::Local(box_sym_mode) => {
+                InlineRuntime::Local(local_spec) => {
                     let mut tails = InlineRuntimeTails {
                         wide_bv_js: &mut wide_bv_js,
                         classes_js: &mut classes_js,
@@ -351,7 +351,7 @@ pub(in super::super) fn print_units(
                     prepare_inline_runtime(
                         dcx,
                         opts,
-                        *box_sym_mode,
+                        *local_spec,
                         units.len() == 1 && unit.exports.is_empty(),
                         unit_members,
                         harvested_item_idents.take(),

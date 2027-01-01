@@ -306,6 +306,9 @@ impl ElisionPlan {
             .map(|knob| {
                 let value = match knob {
                     RuntimeKnob::FastSym => matches!(box_sym_mode, BoxSymMode::FastDirect),
+                    RuntimeKnob::BoxChildProxyGuard => {
+                        has(ShimHelper::Overwrite) && !options.elide_box_child_proxy_guard
+                    }
                     RuntimeKnob::HasW => has_w,
                     RuntimeKnob::BvHasSk => bv_has_sk,
                     RuntimeKnob::BvHasScale => has(ShimHelper::Scale),

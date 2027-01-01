@@ -1930,3 +1930,35 @@ test("nv_zeroed_arr_p, nv_zeroed_arr, and arr_repeat fill dense own slots across
   assert.throws(() => rt.nv_zeroed_arr_p(5000, 4999, null), /capacity overflow/);
   assert.throws(() => rt.nv_zeroed_arr(5000, 8, 4999, null), /capacity overflow/);
 });
+
+test("overwrite preserves tracked child identity without Proxy traps, and slice_from_parts preserves $s when byte===0", () => {
+  const rt = makeRuntime();
+  assert.strictEqual(rt._box_child_proxy_guard, true);
+
+  let proxyTraps = 0;
+  const hostile = new Proxy({ k: 1 }, {
+    get(t, p, r) {
+      proxyTraps++;
+      return Reflect.get(t, p, r);
+    },
+  });
+  const child = { x: 10, y: 20 };
+  const parent = { sub: child, host: hostile };
+  rt._track_field(parent, "sub", 0, 16);
+
+  const replacementHost = { k: 2 };
+  rt.overwrite(parent, { sub: { x: 99, y: 100 }, host: replacementHost });
+  assert.strictEqual(proxyTraps, 0, "overwrite must not invoke get traps on untracked Proxy children");
+  assert.strictEqual(parent.sub, child, "tracked child identity must be preserved in place");
+  assert.strictEqual(child.x, 99);
+  assert.strictEqual(child.y, 100);
+  assert.strictEqual(parent.host, replacementHost);
+
+  const scaledBuf = [{ a: 1 }, { a: 2 }];
+  const scaledPtr = { $b: scaledBuf, $o: 0, $s: 16 };
+  const sl = rt.slice_from_parts(scaledPtr, 2, 0);
+  assert.strictEqual(sl.$b, scaledBuf);
+  assert.strictEqual(sl.$o, 0);
+  assert.strictEqual(sl.$l, 2);
+  assert.strictEqual(sl.$s, 16);
+});

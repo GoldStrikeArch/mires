@@ -148,31 +148,6 @@ globalThis.__rt.overwrite = (target, value) => {
     target.set(value);
     return target;
   }
-  const recurseTracked = (oldChild, newChild, key) => {
-    if (
-      oldChild !== newChild &&
-      oldChild !== null &&
-      newChild !== null &&
-      typeof oldChild === "object" &&
-      typeof newChild === "object" &&
-      globalThis.__rt._boxes !== null
-    ) {
-      const slot = globalThis.__rt._boxes.peek_child(oldChild);
-      if (
-        slot !== undefined &&
-        slot.$b === target &&
-        slot.$o === key &&
-        !(oldChild instanceof Map) &&
-        !(oldChild instanceof Set) &&
-        !(newChild instanceof Map) &&
-        !(newChild instanceof Set)
-      ) {
-        globalThis.__rt.overwrite(oldChild, newChild);
-        return true;
-      }
-    }
-    return false;
-  };
   if (Array.isArray(target)) {
     if (globalThis.__rt._element_view_of !== null) {
       const ev = globalThis.__rt._element_view_of.get(target);
@@ -190,7 +165,7 @@ globalThis.__rt.overwrite = (target, value) => {
     if (old > n) target.length = n;
     const common = old < n ? old : n;
     for (let i = 0; i < common; i++) {
-      if (!recurseTracked(target[i], value[i], i)) target[i] = value[i];
+      if (!_overwrite_child(target, target[i], value[i], i)) target[i] = value[i];
     }
     for (let i = common; i < n; i++) target.push(value[i]);
     return target;
@@ -205,10 +180,35 @@ globalThis.__rt.overwrite = (target, value) => {
     if (!hasOwn.call(value, key)) continue;
     if (key === "__proto__") {
       globalThis.__rt._set_prop(target, key, value[key]);
-    } else if (!recurseTracked(target[key], value[key], key)) {
+    } else if (!_overwrite_child(target, target[key], value[key], key)) {
       target[key] = value[key];
     }
   }
   return target;
 };
+function _overwrite_child(target, oldChild, newChild, key) {
+  if (
+    globalThis.__rt._boxes !== null &&
+    oldChild !== newChild &&
+    oldChild !== null &&
+    newChild !== null &&
+    typeof oldChild === "object" &&
+    typeof newChild === "object"
+  ) {
+    const slot = globalThis.__rt._boxes.peek_child(oldChild);
+    if (
+      slot !== undefined &&
+      slot.$b === target &&
+      slot.$o === key &&
+      !(oldChild instanceof Map) &&
+      !(oldChild instanceof Set) &&
+      !(newChild instanceof Map) &&
+      !(newChild instanceof Set)
+    ) {
+      globalThis.__rt.overwrite(oldChild, newChild);
+      return true;
+    }
+  }
+  return false;
+}
 

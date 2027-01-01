@@ -1034,7 +1034,7 @@ fn select_box_sym_mode_enables_fast_direct_only_when_no_aggregate_escapes() {
         &[scalar_unit],
         false,
         crate::analysis::heap::World2Mode::Off,
-        InlineRuntime::Local(scalar_mode),
+        InlineRuntime::Local(super::LocalRuntimeSpecialization::from_box_sym(scalar_mode)),
     );
     assert!(
         printed[0].text.contains("const $rt__fast_sym = true;"),
@@ -1060,7 +1060,7 @@ fn select_box_sym_mode_enables_fast_direct_only_when_no_aggregate_escapes() {
         &[scalar_unit_min],
         false,
         crate::analysis::heap::World2Mode::Off,
-        InlineRuntime::Local(scalar_mode),
+        InlineRuntime::Local(super::LocalRuntimeSpecialization::from_box_sym(scalar_mode)),
     );
     assert!(
         printed_min[0].text.contains("Symbol(\"mires.box\")")
@@ -1088,7 +1088,7 @@ fn select_box_sym_mode_enables_fast_direct_only_when_no_aggregate_escapes() {
         &[agg_unit],
         false,
         crate::analysis::heap::World2Mode::Off,
-        InlineRuntime::Local(agg_mode),
+        InlineRuntime::Local(super::LocalRuntimeSpecialization::from_box_sym(agg_mode)),
     );
     assert!(
         printed_agg[0].text.contains("const $rt__fast_sym = false;"),
@@ -1109,7 +1109,7 @@ fn select_box_sym_mode_enables_fast_direct_only_when_no_aggregate_escapes() {
         &[agg_unit_min],
         false,
         crate::analysis::heap::World2Mode::Off,
-        InlineRuntime::Local(agg_mode),
+        InlineRuntime::Local(super::LocalRuntimeSpecialization::from_box_sym(agg_mode)),
     );
     assert!(
         printed_agg_min[0].text.contains("Object.defineProperty"),
@@ -4015,4 +4015,202 @@ fn preserved_lex_facts_match_recomputed_across_renames_and_static_let_to_var() {
         invalidated.iter().all(|item| item.lex_facts.is_none()),
         "renaming `__rt` must invalidate preserved ItemLexFacts"
     );
+}
+
+#[test]
+fn select_local_runtime_specialization_elides_proxy_guard_only_on_closed_world_entries() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::SynthesizedItem;
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Call, Callee, DefinitionId, DirectItemRef, FnBody, ItemId,
+        LocalId, Place, Signature, Terminator, Unwind,
+    };
+    use mires_object::jir::types::{
+        AdtKind, IntWidth, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind,
+        TypeDescriptor,
+    };
+    use mires_object::jir::Interns;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    let mut interns = Interns::default();
+    let u32_ty = TypeId(1);
+    let nz4 = NonZeroU64::new(4).expect("nonzero");
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(u32_ty),
+    });
+    let host_ty = TypeId(2);
+    let host_name = interns.intern_str("JsValue");
+    let rawfromjs_section = interns.intern_str("mires.host.rawfromjs");
+    let helper_link = interns.intern_str("rawfromjs_helper");
+    interns.types.insert(TypeDescriptor {
+        id: host_ty,
+        name: Some(host_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 42,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: host_name,
+                fields: Default::default(),
+                meta: mires_object::jir::types::StructMeta {
+                    boundary_kind: StructBoundaryKind::HostAny,
+                    ..Default::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(host_ty),
+    });
+    let interns = Arc::new(interns);
+
+    let mk_fn =
+        |name: &str,
+         args: Vec<TypeId>,
+         result: TypeId,
+         exported: bool,
+         blocks: IndexVec<mires_object::jir::semantic::BlockId, BasicBlock>| {
+            let mut item =
+                make_exported_link_fn(name.to_owned(), format!("function {name}() {{}}\n"));
+            if !exported {
+                item.linkage = Linkage::internal();
+            }
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                signature: Signature {
+                    arguments: args,
+                    result,
+                    abi: AbiSignature::default(),
+                },
+                locals: Default::default(),
+                blocks,
+                semantic: BodySemantic::Ordinary,
+            });
+            item.jir = crate::item::LinkJir::from_decoded(
+                crate::jir::ItemSummary::synthetic_available(JsName::new(name.to_owned()), None),
+                body,
+                crate::jir::OriginTable::empty(host_name),
+                Arc::clone(&interns),
+            );
+            item
+        };
+
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed))
+        .with_runtime(RuntimeDelivery::Inline);
+
+    // 1. Pure scalar direct entry -> FastDirect AND elide_box_child_proxy_guard == true.
+    let scalar_entry = mk_fn("bench_run", vec![u32_ty], u32_ty, true, IndexVec::new());
+    let spec_scalar = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesSafe,
+    );
+    assert_eq!(spec_scalar.box_sym_mode, BoxSymMode::FastDirect);
+    assert!(spec_scalar.elide_box_child_proxy_guard);
+
+    // 2. Direct entry accepting an opaque host handle -> FastDirect, but proxy guard MUST stay on.
+    let host_entry = mk_fn("take_host", vec![host_ty], u32_ty, true, IndexVec::new());
+    let spec_host = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&host_entry],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesSafe,
+    );
+    assert_eq!(spec_host.box_sym_mode, BoxSymMode::FastDirect);
+    assert!(!spec_host.elide_box_child_proxy_guard);
+
+    // 3. ExternImport present -> FastDirect still allowed, but proxy guard MUST stay on.
+    let mut ext_import = make_exported_link_fn(
+        "ext_mod".to_owned(),
+        "import { ext_fn } from './ext.mjs';\n".to_owned(),
+    );
+    ext_import.kind = ItemKind::Import;
+    ext_import.linkage = Linkage::internal();
+    ext_import.synthesized = Some(SynthesizedItem::ExternImport {
+        exported_name: "ext_fn".to_owned(),
+        module: "./ext.mjs".to_owned(),
+    });
+    let spec_import = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry, &ext_import],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesSafe,
+    );
+    assert_eq!(spec_import.box_sym_mode, BoxSymMode::FastDirect);
+    assert!(!spec_import.elide_box_child_proxy_guard);
+
+    // 4. Internal fn returning a host object via `mires.host.rawfromjs` -> FastDirect still
+    //    allowed (`host_call_may_expose_box_sym` permits opaque host handles), but proxy guard
+    //    MUST stay on because the returned handle could be a user JS Proxy.
+    let mut host_blocks = IndexVec::new();
+    host_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        cleanup: false,
+        terminator: Terminator::Call(Call {
+            callee: Callee::Direct(DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 9,
+                    },
+                    instantiation: 0,
+                },
+                link_name: helper_link,
+            }),
+            arguments: Vec::new(),
+            destination: Place {
+                local: LocalId(0),
+                projection: Vec::new(),
+                ty: host_ty,
+            },
+            target: None,
+            unwind: Unwind::Continue,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: rawfromjs_section,
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 9,
+                },
+                helpers: Vec::new(),
+            }),
+            track_caller: mires_object::jir::CallerLocation::NotTracked,
+        }),
+    });
+    let host_caller = mk_fn("helper", vec![], u32_ty, false, host_blocks);
+    let spec_host_call = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry, &host_caller],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesSafe,
+    );
+    assert_eq!(spec_host_call.box_sym_mode, BoxSymMode::FastDirect);
+    assert!(!spec_host_call.elide_box_child_proxy_guard);
 }

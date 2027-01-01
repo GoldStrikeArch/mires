@@ -56,7 +56,7 @@ use dedup_items::{
 use emit::print_units_with_opts;
 use emit::{
     build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks, print_units,
-    select_box_sym_mode_with_prescan, shim_import, stub_missing_checked,
+    select_local_runtime_specialization_with_prescan, shim_import, stub_missing_checked,
     stub_missing_checked_with_live, Unit, UnitDest,
 };
 use facades::{byte_string_facades, js_export_facades};
@@ -1241,7 +1241,7 @@ enum FinalizedEmitPlan<'a> {
         layout: Vec<FinalizedStep>,
         stubs: Vec<EmittedItem>,
         test_main: Option<&'a str>,
-        box_sym_mode: crate::runtime_emit::BoxSymMode,
+        local_runtime_spec: emit::LocalRuntimeSpecialization,
         /// Retained only when `--js-opt-report` is requested so `report::write` can inspect
         /// pre-emit `LinkItem` metadata; `None` in normal builds so all JIR is dropped upfront.
         report_table: Option<BTreeMap<JsName, LinkItem>>,
@@ -2076,12 +2076,12 @@ impl<'a> LoweredProgram<'a> {
         ) && opts.use_dev_modules()
             && opts.optimization_report().is_none();
 
-        let mut precomputed_box_sym = if is_single
+        let mut precomputed_local_spec = if is_single
             && !is_dev_esm
             && opts.optimization_report().is_none()
             && self.conflicts.is_none()
         {
-            Some(compute_box_sym_mode(
+            Some(compute_local_runtime_specialization(
                 &opts,
                 &self.table,
                 &self.reachable,
@@ -2210,8 +2210,8 @@ impl<'a> LoweredProgram<'a> {
                         },
                     };
                 }
-                let box_sym_mode = precomputed_box_sym.take().unwrap_or_else(|| {
-                    compute_box_sym_mode(
+                let local_runtime_spec = precomputed_local_spec.take().unwrap_or_else(|| {
+                    compute_local_runtime_specialization(
                         &opts,
                         &self.table,
                         &self.reachable,
@@ -2250,7 +2250,7 @@ impl<'a> LoweredProgram<'a> {
                         layout,
                         stubs,
                         test_main: unit_test_main,
-                        box_sym_mode,
+                        local_runtime_spec,
                         report_table,
                         reachable: self.reachable,
                         parent_idx: self.parent_idx,
@@ -2264,21 +2264,21 @@ impl<'a> LoweredProgram<'a> {
     }
 }
 
-fn compute_box_sym_mode(
+fn compute_local_runtime_specialization(
     opts: &Opts,
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     test_main: Option<&str>,
     prescan: BoxSymPrescan,
-) -> crate::runtime_emit::BoxSymMode {
+) -> emit::LocalRuntimeSpecialization {
     if !opts.is_optimized() {
-        return crate::runtime_emit::BoxSymMode::NonEnumerable;
+        return emit::LocalRuntimeSpecialization::CONSERVATIVE;
     }
     let items: Vec<&LinkItem> = reachable
         .iter()
         .filter_map(|name| table.get(name))
         .collect();
-    select_box_sym_mode_with_prescan(opts, 1, &items, false, test_main, prescan)
+    select_local_runtime_specialization_with_prescan(opts, 1, &items, false, test_main, prescan)
 }
 
 fn finalize_single_unit_layout(
@@ -2761,7 +2761,7 @@ impl FinalizedProgram<'_> {
                 layout,
                 stubs,
                 test_main,
-                box_sym_mode,
+                local_runtime_spec,
                 report_table,
                 reachable,
                 parent_idx,
@@ -2788,7 +2788,7 @@ impl FinalizedProgram<'_> {
                         std::slice::from_ref(&unit),
                         lane_run.wide_byte_views(),
                         lane_run.world2_mode(),
-                        emit::InlineRuntime::Local(box_sym_mode),
+                        emit::InlineRuntime::Local(local_runtime_spec),
                     )
                 });
                 let deployment = crate::profile::time("link.manifest", || {

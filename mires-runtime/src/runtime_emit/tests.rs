@@ -2853,6 +2853,7 @@ fn bv_enable_modular_pruning_drops_unused_subsystems() {
         box_sym_mode: BoxSymMode::FastDirect,
         elide_window_slots: true,
         elide_signed_byte_views: false,
+        elide_box_child_proxy_guard: false,
         include_devtools_formatters: false,
     };
     let opts_no_sign = RuntimeBundleOptions {
@@ -3651,6 +3652,133 @@ if (chunks.$l !== 2 || chunks.$b[0][0] !== 10 || chunks.$b[0][1] !== 20 || chunk
     assert!(
         out.status.success(),
         "node bstr_of/chunk_slice elision check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn box_child_proxy_guard_elides_weakset_when_overwrite_dead_or_closed_world() {
+    let set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| (*s).to_owned()).collect() };
+
+    // 1. Default conservative options with `overwrite` + `_track_field` + `box`: retains `new WeakSet()`.
+    let guarded = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["overwrite", "_track_field", "box"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_box_child_proxy_guard: false,
+            ..Default::default()
+        },
+    )
+    .expect("emit guarded overwrite + _track_field");
+    assert!(
+        guarded.source.contains("new WeakSet"),
+        "default overwrite + _track_field must retain WeakSet proxy guard:\n{}",
+        guarded.source
+    );
+
+    // 2. Without `overwrite`, even conservative options prune the WeakSet proxy guard.
+    let no_overwrite = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["_track_field", "box"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_box_child_proxy_guard: false,
+            ..Default::default()
+        },
+    )
+    .expect("emit _track_field without overwrite");
+    assert!(
+        !no_overwrite.source.contains("new WeakSet"),
+        "_track_field without overwrite must prune _box_tracked WeakSet:\n{}",
+        no_overwrite.source
+    );
+
+    // 3. Closed-world (`elide_box_child_proxy_guard: true`) with `overwrite` + `_track_field` + `box`:
+    //    prunes `new WeakSet` while preserving recursive in-place child overwrite in Node.
+    let closed_world = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["overwrite", "_track_field", "box"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_box_child_proxy_guard: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit closed-world overwrite + _track_field");
+    assert!(
+        !closed_world.source.contains("new WeakSet"),
+        "closed-world overwrite + _track_field must prune WeakSet:\n{}",
+        closed_world.source
+    );
+
+    let script_closed = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["overwrite", "_track_field", "box"]),
+        RuntimeFormat::Script,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_box_child_proxy_guard: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit script closed-world");
+    assert!(
+        script_closed
+            .source
+            .contains("globalThis.__rt._box_child_proxy_guard = false;"),
+        "Script mode with elide_box_child_proxy_guard must emit false knob:\n{}",
+        script_closed.source
+    );
+
+    let dir = temp_dir("box-child-proxy-guard-elision");
+    fs::write(dir.join("guarded.mjs"), &guarded.source).expect("write guarded.mjs");
+    fs::write(dir.join("closed.mjs"), &closed_world.source).expect("write closed.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        r#"
+import * as guarded from './guarded.mjs';
+import * as closed from './closed.mjs';
+
+let traps = 0;
+const proxy = new Proxy({ k: 1 }, {
+  get(t, p, r) { traps++; return Reflect.get(t, p, r); }
+});
+const gChild = { x: 1 };
+const gParent = { sub: gChild, host: proxy };
+guarded._track_field(gParent, 'sub', 0, 8);
+guarded.overwrite(gParent, { sub: { x: 42 }, host: { k: 2 } });
+if (traps !== 0) throw new Error('guarded overwrite triggered Proxy trap: ' + traps);
+if (gParent.sub !== gChild || gChild.x !== 42) throw new Error('guarded recursive overwrite failed');
+
+const cChild = { x: 7 };
+const cParent = { sub: cChild, n: 1 };
+closed._track_field(cParent, 'sub', 0, 8);
+closed.overwrite(cParent, { sub: { x: 99 }, n: 2 });
+if (cParent.sub !== cChild || cChild.x !== 99 || cParent.n !== 2) {
+  throw new Error('closed-world recursive overwrite failed');
+}
+"#,
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node box_child_proxy_guard check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

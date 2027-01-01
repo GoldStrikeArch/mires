@@ -564,6 +564,11 @@ fn render_script_shim(
             Some(RuntimeKnob::FastSym) if plan.knob_value(RuntimeKnob::FastSym) => {
                 lines.push("globalThis.__rt._fast_sym = true;");
             }
+            Some(RuntimeKnob::BoxChildProxyGuard)
+                if !plan.knob_value(RuntimeKnob::BoxChildProxyGuard) =>
+            {
+                lines.push("globalThis.__rt._box_child_proxy_guard = false;");
+            }
             Some(RuntimeKnob::HasW) if !plan.knob_value(RuntimeKnob::HasW) => {
                 lines.push("globalThis.__rt._has_w = false;");
             }

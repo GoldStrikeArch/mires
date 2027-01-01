@@ -283,6 +283,9 @@ macro_rules! define_runtime_knobs {
 define_runtime_knobs! {
     /// `_fast_sym`: direct symbol property assignment for `_boxes` and `_offset0_of`.
     FastSym => ("_fast_sym", false),
+    /// `_box_child_proxy_guard`: WeakSet guard in `_boxes.peek_child` / `_box_set_obj` preventing
+    /// `Proxy` `get` traps on untracked child objects during `__rt.overwrite`.
+    BoxChildProxyGuard => ("_box_child_proxy_guard", true),
     /// `_has_w`: `$w` array-window slot dispatch.
     HasW => ("_has_w", true),
     /// `_bv_has_sk`: wide-byte-view scalar/POD-byte view support.
@@ -335,6 +338,10 @@ pub struct RuntimeBundleOptions {
     /// `slice_from_parts(..., -1)`, `byte_slice_ref(..., true)`, `thin(..., true)`, or
     /// `scale_scalar(..., true)`) can be requested. Defaults to `false` (conservative).
     pub elide_signed_byte_views: bool,
+    /// Elide the `_box_tracked` `WeakSet` guard in `_box_set_obj` and `_boxes.peek_child` when
+    /// whole-program analysis proves no external host JS object or user `Proxy` can enter Rust
+    /// storage. Defaults to `false` (conservative).
+    pub elide_box_child_proxy_guard: bool,
     /// Include [`DEVTOOLS_FORMATTERS_MEMBER`] to install Mires custom formatters on
     /// `globalThis.devtoolsFormatters` at runtime load. Defaults to `false` so release and
     /// minimal shims emit 0 bytes of DevTools formatter code.
@@ -409,6 +416,7 @@ pub fn emit_inline_direct_prelude_with_box_sym(
             box_sym_mode,
             elide_window_slots: false,
             elide_signed_byte_views: false,
+            elide_box_child_proxy_guard: false,
             include_devtools_formatters: false,
         },
     )

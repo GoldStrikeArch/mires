@@ -1448,7 +1448,7 @@ pub(super) fn write_chunks(input: WriteChunksInput<'_>) -> Option<(PrintedUnit, 
         lane.wide_byte_views(),
         lane.world2_mode(),
         runtime.as_mut().map_or(
-            InlineRuntime::Local(crate::runtime_emit::BoxSymMode::NonEnumerable),
+            InlineRuntime::Local(super::emit::LocalRuntimeSpecialization::CONSERVATIVE),
             InlineRuntime::Shared,
         ),
     );

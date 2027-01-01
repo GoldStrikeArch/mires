@@ -58,6 +58,7 @@ fn hash_runtime_bundle_options(hasher: &mut Hasher128, options: RuntimeBundleOpt
         box_sym_tag,
         u8::from(options.elide_window_slots),
         u8::from(options.elide_signed_byte_views),
+        u8::from(options.elide_box_child_proxy_guard),
         u8::from(options.include_devtools_formatters),
     ]);
 }
@@ -183,10 +184,37 @@ pub(super) struct InlineRuntimeTails<'a> {
     pub(super) test_main_js: Option<&'a str>,
 }
 
+/// Whole-program local-runtime specialization facts derived from JIR items before `EmittedItem`
+/// drops JIR payloads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in super::super) struct LocalRuntimeSpecialization {
+    /// Symbol property definition mode for `_boxes` and `_offset0_of`.
+    pub(in super::super) box_sym_mode: BoxSymMode,
+    /// `true` iff whole-program analysis proves no external host JS object or user `Proxy` can
+    /// enter Rust storage, allowing `_boxes.peek_child` / `_box_set_obj` to elide the
+    /// `_box_tracked` `WeakSet` guard.
+    pub(in super::super) elide_box_child_proxy_guard: bool,
+}
+
+impl LocalRuntimeSpecialization {
+    pub(in super::super) const CONSERVATIVE: Self = Self {
+        box_sym_mode: BoxSymMode::NonEnumerable,
+        elide_box_child_proxy_guard: false,
+    };
+
+    #[cfg(test)]
+    pub(in super::super) const fn from_box_sym(box_sym_mode: BoxSymMode) -> Self {
+        Self {
+            box_sym_mode,
+            elide_box_child_proxy_guard: false,
+        }
+    }
+}
+
 /// A local prelude can specialize box symbols. Modules exchanging pointers or allocations
 /// need the same symbols and heap tables, even with the runtime bundled into the output.
 pub(in super::super) enum InlineRuntime<'a> {
-    Local(BoxSymMode),
+    Local(LocalRuntimeSpecialization),
     Shared(&'a mut SharedRuntime),
 }
 
@@ -1399,6 +1427,174 @@ fn resolve_entry_boundary<'a>(
     None
 }
 
+fn ty_may_carry_host_object(interns: &crate::jir::Interns, root_ty: TypeId) -> bool {
+    use mires_object::jir::types::{AdtKind, BoundaryKind, PinnedBoundary};
+
+    let table = &interns.types;
+    let mut visited = BTreeSet::new();
+    let mut worklist = vec![root_ty];
+    while let Some(ty) = worklist.pop() {
+        if table.is_zst(ty) || !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = table.get(ty) else {
+            return true;
+        };
+        if desc.boundary() == PinnedBoundary::Host {
+            return true;
+        }
+        match desc.boundary_kind() {
+            BoundaryKind::HostAny
+            | BoundaryKind::JsString
+            | BoundaryKind::JsObject
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::Opaque
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback
+            | BoundaryKind::HostBox
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries => return true,
+            BoundaryKind::None
+            | BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::Option
+            | BoundaryKind::Result
+            | BoundaryKind::Box
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::BTreeMap
+            | BoundaryKind::StdHashSet
+            | BoundaryKind::BTreeSet => {}
+        }
+        if let Some(transparent) = desc.js.transparent {
+            worklist.push(transparent.ty);
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. } => {}
+            TypeKind::Opaque | TypeKind::Foreign(_) => return true,
+            TypeKind::Pattern(inner)
+            | TypeKind::Slice(inner)
+            | TypeKind::Reference { pointee: inner, .. }
+            | TypeKind::RawPointer { pointee: inner, .. } => {
+                worklist.push(*inner);
+            }
+            TypeKind::Tuple(elems) => {
+                worklist.extend(elems.iter().copied());
+            }
+            TypeKind::Array { element, length } => {
+                if *length != 0 {
+                    worklist.push(*element);
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                worklist.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                worklist.extend(coro.upvars.iter().copied());
+                for saved in &coro.saved_locals {
+                    worklist.push(saved.ty);
+                }
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                worklist.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Opaque => return true,
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for field in fields {
+                            worklist.push(field.ty);
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for variant in variants {
+                            for field in &variant.fields {
+                                worklist.push(field.ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn body_may_introduce_host_proxy(
+    body_ref: crate::item::BodyRef<'_>,
+    interns: Option<&crate::jir::Interns>,
+) -> bool {
+    match body_ref {
+        crate::item::BodyRef::EvictedFn(header) => {
+            if header.has_host_block_or_extern || !header.boundary_host_helpers.is_empty() {
+                return true;
+            }
+            if header.boundary_call_tys.is_empty() {
+                return false;
+            }
+            let Some(interns) = interns else {
+                return true;
+            };
+            header
+                .boundary_call_tys
+                .iter()
+                .any(|&ty| ty_may_carry_host_object(interns, ty))
+        }
+        crate::item::BodyRef::Decoded(body) => {
+            let Some(fn_body) = body.as_fn() else {
+                return false;
+            };
+            for block in &fn_body.blocks {
+                let mires_object::jir::semantic::Terminator::Call(call) = &block.terminator else {
+                    continue;
+                };
+                let is_host_or_foreign = matches!(call.semantic, CallSemantic::Host(_))
+                    || matches!(
+                        call.callee,
+                        mires_object::jir::semantic::Callee::Foreign { .. }
+                    );
+                if !is_host_or_foreign {
+                    continue;
+                }
+                let Some(interns) = interns else {
+                    return true;
+                };
+                if is_js_getrandom_bytes_call(interns, call) {
+                    continue;
+                }
+                if matches!(
+                    call.semantic,
+                    CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
+                ) {
+                    return true;
+                }
+                if ty_may_carry_host_object(interns, call.destination.ty)
+                    || call
+                        .arguments
+                        .iter()
+                        .any(|arg| ty_may_carry_host_object(interns, arg.ty))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// ThinLTO-aware counterpart to `select_box_sym_mode`, evaluated during `LoweredProgram::finalize`
 /// before `LinkItem -> EmittedItem` drops JIR bodies and type tables.
 ///
@@ -1407,6 +1603,7 @@ fn resolve_entry_boundary<'a>(
 /// JIR body scanning (already aggregated across cache-hit and cache-miss partitions) while still
 /// checking non-shim `Import` items and verifying every exported, root, or `test_main` entry
 /// point's boundary signature (failing closed if any entry lacks `fn_signature` or `interns`).
+#[cfg(test)]
 pub(in super::super) fn select_box_sym_mode_with_prescan(
     opts: &Opts,
     total_units: usize,
@@ -1415,6 +1612,27 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
     test_main: Option<&str>,
     prescan: super::super::BoxSymPrescan,
 ) -> BoxSymMode {
+    select_local_runtime_specialization_with_prescan(
+        opts,
+        total_units,
+        items,
+        has_extra_exports,
+        test_main,
+        prescan,
+    )
+    .box_sym_mode
+}
+
+/// Selects both [`BoxSymMode`] and `elide_box_child_proxy_guard` in a single pass over live
+/// [`LinkItem`]s before `LoweredProgram::finalize` drops JIR payloads.
+pub(in super::super) fn select_local_runtime_specialization_with_prescan(
+    opts: &Opts,
+    total_units: usize,
+    items: &[&LinkItem],
+    has_extra_exports: bool,
+    test_main: Option<&str>,
+    prescan: super::super::BoxSymPrescan,
+) -> LocalRuntimeSpecialization {
     if !opts.is_optimized()
         || total_units != 1
         || has_extra_exports
@@ -1429,25 +1647,29 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                 has_extra_exports
             ),
         );
-        return BoxSymMode::NonEnumerable;
+        return LocalRuntimeSpecialization::CONSERVATIVE;
     }
     let skip_body_scan = prescan == super::super::BoxSymPrescan::BodiesSafe;
     let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
     let mut saw_verified_entry = false;
+    let mut no_host_proxy = true;
     for &item in items {
-        if item.kind == ItemKind::Import
-            && item.name.as_str() != SHIM_NAMESPACE
-            && !matches!(
+        if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
+            no_host_proxy = false;
+            if !matches!(
                 item.synthesized,
                 Some(mires_object::item::SynthesizedItem::ExternImport { .. })
-            )
-        {
-            box_sym_trace("non_shim_import", item.name.as_str());
-            return BoxSymMode::NonEnumerable;
+            ) {
+                box_sym_trace("non_shim_import", item.name.as_str());
+                return LocalRuntimeSpecialization::CONSERVATIVE;
+            }
         }
-        if !skip_body_scan {
-            if let Some(body_ref) = item.jir.body_ref() {
-                let interns = item.jir.interns();
+        if let Some(body_ref) = item.jir.body_ref() {
+            let interns = item.jir.interns();
+            if no_host_proxy && body_may_introduce_host_proxy(body_ref, interns) {
+                no_host_proxy = false;
+            }
+            if !skip_body_scan {
                 let body_needs_non_enum = match body_ref {
                     crate::item::BodyRef::EvictedFn(header) => {
                         let marshal_bad = marshal_semantic_needs_box_sym_non_enum(
@@ -1477,7 +1699,7 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                 };
                 if body_needs_non_enum {
                     box_sym_trace("body_needs_non_enum", item.name.as_str());
-                    return BoxSymMode::NonEnumerable;
+                    return LocalRuntimeSpecialization::CONSERVATIVE;
                 }
             }
         }
@@ -1490,7 +1712,7 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
         }
         if item.kind != ItemKind::Fn {
             box_sym_trace("non_fn_entry", item.name.as_str());
-            return BoxSymMode::NonEnumerable;
+            return LocalRuntimeSpecialization::CONSERVATIVE;
         }
         if item.linkage.is_exported()
             && matches!(
@@ -1499,16 +1721,16 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
             )
         {
             box_sym_trace("class_export", item.name.as_str());
-            return BoxSymMode::NonEnumerable;
+            return LocalRuntimeSpecialization::CONSERVATIVE;
         }
         let Some((fn_sig, interns, entry_kind)) =
             resolve_entry_boundary(opts, items, item, &mut by_name)
         else {
-            return BoxSymMode::NonEnumerable;
+            return LocalRuntimeSpecialization::CONSERVATIVE;
         };
         if fn_sig.abi.spread.is_some() {
             box_sym_trace("spread_abi_entry", item.name.as_str());
-            return BoxSymMode::NonEnumerable;
+            return LocalRuntimeSpecialization::CONSERVATIVE;
         }
         let all_safe = match entry_kind {
             EntryBoundaryKind::WrappedJsExport { boundary_checks } => {
@@ -1525,10 +1747,33 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                         ),
                     );
                 }
+                if no_host_proxy {
+                    let args_no_host_proxy = if boundary_checks {
+                        fn_sig
+                            .arguments
+                            .iter()
+                            .all(|&arg_ty| !ty_may_carry_host_object(interns, arg_ty))
+                    } else {
+                        fn_sig
+                            .arguments
+                            .iter()
+                            .all(|&arg_ty| is_box_sym_safe_scalar(&interns.types, arg_ty))
+                    };
+                    if !args_no_host_proxy {
+                        no_host_proxy = false;
+                    }
+                }
                 args_ok && ret_ok
             }
             EntryBoundaryKind::StrFacade => {
                 let types = &interns.types;
+                if no_host_proxy
+                    && !fn_sig.arguments.iter().all(|&ty| {
+                        is_box_sym_safe_scalar(types, ty) || is_shared_str_ref_ty(types, ty)
+                    })
+                {
+                    no_host_proxy = false;
+                }
                 fn_sig
                     .arguments
                     .iter()
@@ -1543,6 +1788,14 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
             }
             EntryBoundaryKind::Direct => {
                 let types = &interns.types;
+                if no_host_proxy
+                    && !fn_sig
+                        .arguments
+                        .iter()
+                        .all(|&ty| is_box_sym_safe_scalar(types, ty))
+                {
+                    no_host_proxy = false;
+                }
                 fn_sig
                     .arguments
                     .iter()
@@ -1570,15 +1823,18 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                     ),
                 );
             }
-            return BoxSymMode::NonEnumerable;
+            return LocalRuntimeSpecialization::CONSERVATIVE;
         }
         saw_verified_entry = true;
     }
     if saw_verified_entry {
-        BoxSymMode::FastDirect
+        LocalRuntimeSpecialization {
+            box_sym_mode: BoxSymMode::FastDirect,
+            elide_box_child_proxy_guard: no_host_proxy,
+        }
     } else {
         box_sym_trace("no_verified_entry", "0 entries");
-        BoxSymMode::NonEnumerable
+        LocalRuntimeSpecialization::CONSERVATIVE
     }
 }
 
@@ -1628,7 +1884,7 @@ fn inline_members(
 pub(super) fn prepare_inline_runtime(
     dcx: &Sink,
     opts: &Opts,
-    box_sym_mode: BoxSymMode,
+    local_spec: LocalRuntimeSpecialization,
     whole_program: bool,
     members: BTreeSet<String>,
     precollected_item_idents: Option<BTreeSet<String>>,
@@ -1654,9 +1910,10 @@ pub(super) fn prepare_inline_runtime(
     let minify_runtime = opts.minify() != crate::opts::MinifyMode::Off;
     let bundle_options = RuntimeBundleOptions {
         minify: minify_runtime,
-        box_sym_mode,
+        box_sym_mode: local_spec.box_sym_mode,
         elide_window_slots,
         elide_signed_byte_views,
+        elide_box_child_proxy_guard: whole_program && local_spec.elide_box_child_proxy_guard,
         include_devtools_formatters,
     };
     if minify_runtime {

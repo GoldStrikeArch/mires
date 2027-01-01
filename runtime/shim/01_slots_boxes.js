@@ -13,6 +13,13 @@
 // aggregate can be boxed). Specialized by `mires-runtime` under `BoxSymMode::FastDirect`.
 globalThis.__rt._fast_sym = false;
 
+// Guard `_boxes.peek_child` behind a `WeakSet` (`_box_tracked`) populated in
+// `_box_set_obj` so `__rt.overwrite` never invokes a user JS `Proxy` `get` trap
+// on untracked children. Specialized to `false` by `mires-runtime` when
+// `__rt.overwrite` is unreachable or whole-program analysis proves no external
+// host JS object / `Proxy` can enter Rust storage.
+globalThis.__rt._box_child_proxy_guard = true;
+
 globalThis.__rt._boxes = {
   get: (k) => {
     if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
@@ -32,7 +39,9 @@ globalThis.__rt._boxes = {
     return k[_box_sym];
   },
   peek_child: (k) => {
-    if (_box_tracked === null || !_box_tracked.has(k)) return undefined;
+    if (globalThis.__rt._box_child_proxy_guard) {
+      if (_box_tracked === null || !_box_tracked.has(k)) return undefined;
+    }
     if (_box_fb !== null) {
       const fv = _box_fb.get(k);
       if (fv !== undefined) return fv;
@@ -78,14 +87,16 @@ function _box_get_fb(k) {
 }
 function _box_set_obj(k, v) {
   "use strict";
-  if (
-    v !== undefined &&
-    v !== null &&
-    v.$b !== undefined &&
-    !(_has_boxed && globalThis.__rt._boxed.has(v.$b))
-  ) {
-    if (_box_tracked === null) _box_tracked = new WeakSet();
-    _box_tracked.add(k);
+  if (globalThis.__rt._box_child_proxy_guard) {
+    if (
+      v !== undefined &&
+      v !== null &&
+      v.$b !== undefined &&
+      !(_has_boxed && globalThis.__rt._boxed.has(v.$b))
+    ) {
+      if (_box_tracked === null) _box_tracked = new WeakSet();
+      _box_tracked.add(k);
+    }
   }
   if (globalThis.__rt._fast_sym) {
     try {
@@ -483,6 +494,17 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
   return _slice_from_parts_slow(p, len, byte);
 };
 function _slice_from_parts_slow(p, len, byte) {
+  if (
+    byte === 0 &&
+    p !== null &&
+    typeof p === "object" &&
+    p.$s !== undefined &&
+    p.$fp === undefined &&
+    p.$b !== null &&
+    typeof p.$b === "object"
+  ) {
+    return { $b: p.$b, $o: p.$o, $l: len, $s: p.$s };
+  }
   const isByte = byte !== undefined && byte !== 0;
   if (p === undefined) {
     let buf = globalThis.__rt._dangling_bufs[0];

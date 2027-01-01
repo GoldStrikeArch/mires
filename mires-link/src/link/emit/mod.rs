@@ -33,7 +33,8 @@ pub(crate) use runtime::{
     source_may_construct_window_slot, source_may_use_signed_byte_views,
 };
 pub(super) use runtime::{
-    select_box_sym_mode_with_prescan, shim_import, InlineRuntime, SharedRuntime,
+    select_local_runtime_specialization_with_prescan, shim_import, InlineRuntime,
+    LocalRuntimeSpecialization, SharedRuntime,
 };
 pub(super) use stubs::{insert_weak_fallbacks, stub_missing_checked_with_live};
 pub(crate) use stubs::{is_namer_name, is_weak_getrandom_fallback, stub_missing_checked};
