@@ -364,6 +364,15 @@ fn build_reshape_to_tail_iife(
     )
 }
 
+/// One step in a reverse zero-offset prefix unprojection chain (innermost-to-outermost).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReversePrefixStep {
+    /// Zero-offset struct or tuple field key (`"field"` or tuple index).
+    Field(FieldKey),
+    /// Element `0` of a fixed-size array (`[E; N]` -> `E`).
+    ArrayElem0,
+}
+
 impl<'a> JsCx<'a> {
     /// True iff `from_pointee -> to_pointee` is a non-slice 1-byte single-field struct-to-scalar
     /// cast (e.g. `*mut Align1<u8> -> *mut u8` / `*mut AtomicU8 -> *mut u8`) that qualifies for
@@ -1505,13 +1514,19 @@ impl<'a> JsCx<'a> {
         self.try_cast_post_byte_aggregate_ptr(&cast, value)
     }
 
-    pub(super) fn zero_offset_chain_expr(&mut self, chain: &[FieldKey]) -> Res<Expr> {
+    pub(super) fn zero_offset_chain_expr(&mut self, chain: &[ReversePrefixStep]) -> Res<Expr> {
         if let [single] = chain {
-            return self.field_key_expr(*single);
+            return match *single {
+                ReversePrefixStep::Field(k) => self.field_key_expr(k),
+                ReversePrefixStep::ArrayElem0 => Ok(Expr::Null),
+            };
         }
         let mut items = Vec::with_capacity(chain.len());
-        for &key in chain {
-            items.push(self.field_key_expr(key)?);
+        for &step in chain {
+            items.push(match step {
+                ReversePrefixStep::Field(k) => self.field_key_expr(k)?,
+                ReversePrefixStep::ArrayElem0 => Expr::Null,
+            });
         }
         Ok(self.hoist_ptr_const("$pk", jsast::array(items)))
     }
@@ -1519,7 +1534,7 @@ impl<'a> JsCx<'a> {
     fn cast_zero_offset_field_ptr(
         &mut self,
         cast: &AggregateCastPair,
-        chain: &[FieldKey],
+        chain: &[ReversePrefixStep],
         value: Expr,
     ) -> Res<Expr> {
         let AggregateCastPair {
@@ -2109,7 +2124,7 @@ impl<'a> JsCx<'a> {
         &self,
         aggregate: TypeId,
         target: TypeId,
-    ) -> Option<Vec<FieldKey>> {
+    ) -> Option<Vec<ReversePrefixStep>> {
         let table = self.table;
         if table.crosses_transparent_union(aggregate) {
             return None;
@@ -2122,9 +2137,26 @@ impl<'a> JsCx<'a> {
             return None;
         }
         let mut chain = Vec::new();
+        let mut has_field = false;
         for _ in 0..CAST_DEPTH {
             if self.pod_flat_layout(cur).is_some() {
                 return None;
+            }
+            if let Some((element, length)) = self.flat_array_shape(cur) {
+                if !has_field || length == 0 || table.is_zst(element) {
+                    return None;
+                }
+                chain.push(ReversePrefixStep::ArrayElem0);
+                let next = table.peeled(element);
+                if next == target_peeled {
+                    chain.reverse();
+                    return Some(chain);
+                }
+                if size_of(table, next)? < target_size {
+                    return None;
+                }
+                cur = next;
+                continue;
             }
             let desc = table.get(cur)?;
             if desc.candidate().is_special_repr() {
@@ -2153,7 +2185,8 @@ impl<'a> JsCx<'a> {
             {
                 return None;
             }
-            chain.push(first.key);
+            has_field = true;
+            chain.push(ReversePrefixStep::Field(first.key));
             let next = table.peeled(first.ty);
             if next == target_peeled {
                 chain.reverse();

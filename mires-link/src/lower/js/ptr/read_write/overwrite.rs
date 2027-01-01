@@ -4,7 +4,7 @@ use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
 use mires_object::jir::types::{
     AdtKind, EnumRepr, FieldDescriptor, RepresentationCandidate, SpecializedEnumRepr,
-    TypeDescriptor, TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
+    TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor, WireEnumRepr,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -51,6 +51,19 @@ impl<'a> JsCx<'a> {
                 "mutating a `&mut str` is not supported by mires".to_owned(),
             ))]);
         }
+        let custom_tag_key = table
+            .get(table.peeled(pointee))
+            .and_then(|d| d.tag_key())
+            .and_then(|id| self.interns.str(id))
+            .filter(|s| !s.is_empty() && *s != value::TAG)
+            .map(ToOwned::to_owned);
+        let overwrite_call = |target: Expr, value: Expr| {
+            let mut args = vec![target, value];
+            if let Some(tk) = custom_tag_key {
+                args.push(Expr::Str(tk));
+            }
+            jsast::expr_stmt(shim_call(ShimHelper::Overwrite, args))
+        };
         if self.opts.is_optimized()
             || self.byte_layout_union_size(pointee).is_some()
             || self.flat_i64_array_info(pointee).is_some()
@@ -61,16 +74,10 @@ impl<'a> JsCx<'a> {
         {
             match self.try_inline_overwrite(pointee, target, value) {
                 Ok(stmts) => Ok(stmts),
-                Err((target, value)) => Ok(vec![jsast::expr_stmt(shim_call(
-                    ShimHelper::Overwrite,
-                    vec![target, value],
-                ))]),
+                Err((target, value)) => Ok(vec![overwrite_call(target, value)]),
             }
         } else {
-            Ok(vec![jsast::expr_stmt(shim_call(
-                ShimHelper::Overwrite,
-                vec![target, value],
-            ))])
+            Ok(vec![overwrite_call(target, value)])
         }
     }
 
@@ -179,6 +186,9 @@ impl<'a> JsCx<'a> {
         }
         let keys = if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, pointee))
         {
+            if self.flat_fields_entry_needs_box_tracking(entry) {
+                return Err(Box::new((base, key, value)));
+            }
             let Some(keys) = flat_fields_entry_prop_keys(entry) else {
                 return Err(Box::new((base, key, value)));
             };
@@ -207,9 +217,7 @@ impl<'a> JsCx<'a> {
             if fields.is_empty() || fields.len() > 12 {
                 return Err(Box::new((base, key, value)));
             }
-            if fields.iter().any(|f| {
-                table.is_indirect(f.ty) && self.heap().ty_needs_field_box_tracking(table, f.ty)
-            }) {
+            if fields.iter().any(|f| self.field_needs_box_tracking(f.ty)) {
                 return Err(Box::new((base, key, value)));
             }
             let Some(keys) = self.collect_struct_prop_keys(peeled, fields.as_slice()) else {
@@ -306,8 +314,13 @@ impl<'a> JsCx<'a> {
         let Some(desc) = table.get(peeled) else {
             return Err((target, value));
         };
-        if self.byte_layout_union_size(peeled).is_some() {
+        if self.byte_layout_union_size(peeled).is_some()
+            && !crosses_transparent_union_wrapper(table, pointee)
+        {
             return Ok(self.overwrite_byte_layout_union_stmts(target, value));
+        }
+        if table.crosses_transparent_union(pointee) {
+            return Err((target, value));
         }
         if self.flat_i64_array_info(peeled).is_some() {
             return Ok(vec![jsast::expr_stmt(jsast::method_call(
@@ -320,6 +333,9 @@ impl<'a> JsCx<'a> {
             return Ok(self.soa_overwrite_cols_stmts(layout, length, target, value));
         }
         if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, pointee)) {
+            if self.flat_fields_entry_needs_box_tracking(entry) {
+                return Err((target, value));
+            }
             let Some(keys) = flat_fields_entry_prop_keys(entry) else {
                 return Err((target, value));
             };
@@ -362,10 +378,10 @@ impl<'a> JsCx<'a> {
                 self.try_inline_overwrite_enum(peeled, desc, variants.as_slice(), target, value)
             }
             TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 8 => {
-                if elems.iter().any(|&elem| {
-                    self.table.is_indirect(elem)
-                        && self.heap().ty_needs_field_box_tracking(self.table, elem)
-                }) {
+                if elems
+                    .iter()
+                    .any(|&elem| self.field_needs_box_tracking(elem))
+                {
                     return Err((target, value));
                 }
                 let mut stmts = Vec::new();
@@ -469,10 +485,7 @@ impl<'a> JsCx<'a> {
         if !candidate_safe || fields.is_empty() || fields.len() > 12 {
             return Err((target, value));
         }
-        if fields.iter().any(|f| {
-            self.table.is_indirect(f.ty)
-                && self.heap().ty_needs_field_box_tracking(self.table, f.ty)
-        }) {
+        if fields.iter().any(|f| self.field_needs_box_tracking(f.ty)) {
             return Err((target, value));
         }
         let Some(keys) = self.collect_struct_prop_keys(peeled, fields) else {
@@ -480,6 +493,59 @@ impl<'a> JsCx<'a> {
         };
         self.emit_overwrite_struct_keys(target, value, keys, &mut stmts);
         Ok(stmts)
+    }
+
+    fn field_needs_box_tracking(&self, ty: TypeId) -> bool {
+        self.heap().ty_needs_field_box_tracking(self.table, ty)
+    }
+
+    fn flat_fields_entry_needs_box_tracking(
+        &self,
+        entry: &crate::plan::flat_fields::FlatFieldsEntry,
+    ) -> bool {
+        match entry {
+            crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                self.field_needs_box_tracking(arr.elem_ty)
+            }
+            crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                st.fields.iter().any(|f| match f {
+                    crate::plan::flat_fields::FlatStructField::Zst
+                    | crate::plan::flat_fields::FlatStructField::UnboxedString { .. } => false,
+                    crate::plan::flat_fields::FlatStructField::Direct { ty, .. } => {
+                        self.field_needs_box_tracking(*ty)
+                    }
+                    crate::plan::flat_fields::FlatStructField::FlatArray { elem_ty, .. } => {
+                        self.field_needs_box_tracking(*elem_ty)
+                    }
+                    crate::plan::flat_fields::FlatStructField::FlatStruct { leaves, .. } => leaves
+                        .iter()
+                        .any(|leaf| self.field_needs_box_tracking(leaf.ty)),
+                })
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn aggregate_children_need_box_tracking(&self, peeled: TypeId) -> bool {
+        let table = self.table;
+        let Some(desc) = table.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => fields.iter().any(|f| self.field_needs_box_tracking(f.ty)),
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => variants
+                .iter()
+                .any(|v| v.fields.iter().any(|f| self.field_needs_box_tracking(f.ty))),
+            TypeKind::Tuple(elems) => elems.iter().any(|&e| self.field_needs_box_tracking(e)),
+            TypeKind::Array { element, .. } => self.field_needs_box_tracking(*element),
+            _ => false,
+        }
     }
 
     fn try_inline_overwrite_enum(
@@ -491,11 +557,10 @@ impl<'a> JsCx<'a> {
         value: Expr,
     ) -> Result<Vec<Stmt>, (Expr, Expr)> {
         let table = self.table;
-        if variants.iter().any(|v| {
-            v.fields.iter().any(|f| {
-                table.is_indirect(f.ty) && self.heap().ty_needs_field_box_tracking(table, f.ty)
-            })
-        }) {
+        if variants
+            .iter()
+            .any(|v| v.fields.iter().any(|f| self.field_needs_box_tracking(f.ty)))
+        {
             return Err((target, value));
         }
         let mut stmts = Vec::new();
@@ -1078,6 +1143,36 @@ impl<'a> JsCx<'a> {
         stmts.push(jsast::if_else(guard, fast, slow));
         stmts
     }
+}
+
+/// Whether peeling transparent wrappers from `ty` crosses a transparent `union`
+/// (such as `MaybeUninit<T>`), as distinct from `ty` merely peeling through
+/// transparent structs down to a non-transparent multi-field `union` (such as a
+/// `ByteLayoutUnion`).
+fn crosses_transparent_union_wrapper(table: &TypeTable, ty: TypeId) -> bool {
+    if !table.crosses_transparent_union(ty) {
+        return false;
+    }
+    let mut cur = ty;
+    for _ in 0..16 {
+        let Some(desc) = table.get(cur) else {
+            return true;
+        };
+        let Some(tf) = desc.js.transparent else {
+            return cur != table.peeled(ty);
+        };
+        if matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            }
+        ) {
+            return true;
+        }
+        cur = tf.ty;
+    }
+    true
 }
 
 /// Collects the ordered JS property keys for a committed [`crate::plan::flat_fields::FlatFieldsEntry`]
@@ -1730,5 +1825,702 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies H4 transparent-union guard (preserving ByteLayoutUnion) and NullNiche box-tracking checks across overwrite and slot-put"
+    )]
+    fn try_inline_overwrite_declines_maybe_uninit_and_null_niche_tracked_fields() {
+        use mires_object::jir::types::{
+            EnumMeta, EnumTagLayout, FieldIdx, SpecializedEnumRepr, TransparentField,
+            VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let s_unit = interns.intern_str("unit");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        let s_x = interns.intern_str("x");
+        let s_opt = interns.intern_str("opt");
+        let s_tag = interns.intern_str("tag");
+        let s_val = interns.intern_str("value");
+        let s_uninit = interns.intern_str("uninit");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_flat = interns.intern_str("FlatStruct");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let s_md = interns.intern_str("ManuallyDrop");
+        let s_pod = interns.intern_str("Pod4");
+        let s_tracked = interns.intern_str("Tracked");
+        let s_outer = interns.intern_str("Outer");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_u8 = TypeId(3);
+        let t_u8x4 = TypeId(4);
+        let t_u32x4 = TypeId(5);
+        let t_flat = TypeId(6);
+        let t_mu_flat = TypeId(7);
+        let t_md_mu_flat = TypeId(8);
+        let t_mu_u32x4 = TypeId(9);
+        let t_pod4 = TypeId(10);
+        let t_mu_pod4 = TypeId(11);
+        let t_tracked = TypeId(12);
+        let t_opt_tracked = TypeId(13);
+        let t_outer = TypeId(14);
+        let t_tuple = TypeId(15);
+        let t_enum_holder = TypeId(16);
+
+        let def_tracked = DefinitionId {
+            crate_id: 2,
+            local_hash: 912,
+        };
+        let def_opt = DefinitionId {
+            crate_id: 1,
+            local_hash: 913,
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: Some(s_unit),
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        let mut u32_js = JsFacts::plain(t_u32);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        let mut u8_js = JsFacts::plain(t_u8);
+        u8_js.byte_element = true;
+        u8_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W8,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: u8_js,
+        });
+        let mut u8x4_js = JsFacts::plain(t_u8x4);
+        u8x4_js.is_indirect = true;
+        u8x4_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_u8x4,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u8,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(1).unwrap()),
+            js: u8x4_js,
+        });
+        let mut u32x4_js = JsFacts::plain(t_u32x4);
+        u32x4_js.is_indirect = true;
+        u32x4_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_u32x4,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u32,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(4).unwrap()),
+            js: u32x4_js,
+        });
+
+        let mut flat_js = JsFacts::plain(t_flat);
+        flat_js.is_indirect = true;
+        flat_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_flat,
+            name: Some(s_flat),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 906,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_flat,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_a),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_b),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: flat_js,
+        });
+
+        // `MaybeUninit<FlatStruct>`
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_flat,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 907,
+                },
+                args: vec![t_flat],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_uninit),
+                            ty: t_unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: t_flat,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: true,
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(1),
+                    ty: t_flat,
+                }),
+                peeled: t_flat,
+                ..JsFacts::plain(t_mu_flat)
+            },
+        });
+
+        // `ManuallyDrop<MaybeUninit<FlatStruct>>`
+        interns.intern_type(TypeDescriptor {
+            id: t_md_mu_flat,
+            name: Some(s_md),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 908,
+                },
+                args: vec![t_mu_flat],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_md,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: t_mu_flat,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: true,
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_mu_flat,
+                }),
+                peeled: t_flat,
+                ..JsFacts::plain(t_md_mu_flat)
+            },
+        });
+
+        // `MaybeUninit<[u32; 4]>`
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_u32x4,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 907,
+                },
+                args: vec![t_u32x4],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_uninit),
+                            ty: t_unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: t_u32x4,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: true,
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(1),
+                    ty: t_u32x4,
+                }),
+                peeled: t_u32x4,
+                ..JsFacts::plain(t_mu_u32x4)
+            },
+        });
+
+        // Real non-transparent multi-field POD `ByteLayoutUnion`: `union Pod4 { a: u32, b: [u8; 4] }`
+        interns.intern_type(TypeDescriptor {
+            id: t_pod4,
+            name: Some(s_pod),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 910,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::C,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_pod,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_a),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_b),
+                            ty: t_u8x4,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: true,
+                crosses_transparent_union: true,
+                transparent: None,
+                peeled: t_pod4,
+                ..JsFacts::plain(t_pod4)
+            },
+        });
+
+        // `MaybeUninit<Pod4>` (transparent union wrapping a ByteLayoutUnion)
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_pod4,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 907,
+                },
+                args: vec![t_pod4],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_uninit),
+                            ty: t_unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: t_pod4,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: true,
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(1),
+                    ty: t_pod4,
+                }),
+                peeled: t_pod4,
+                ..JsFacts::plain(t_mu_pod4)
+            },
+        });
+
+        // `Tracked { x: u32 }` (indirect & boxed in HeapPlan)
+        let mut tracked_js = JsFacts::plain(t_tracked);
+        tracked_js.is_indirect = true;
+        tracked_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_tracked,
+            name: Some(s_tracked),
+            kind: TypeKind::Adt {
+                def: def_tracked,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_tracked,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_x),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: tracked_js,
+        });
+
+        // `NullNiche Option<Tracked>`: `is_indirect = false`, payload `Tracked` is indirect & boxed!
+        let mut opt_js = JsFacts::plain(t_opt_tracked);
+        opt_js.is_indirect = false;
+        opt_js.needs_clone = true;
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_tracked,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_opt,
+                args: vec![t_tracked],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_tracked,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: opt_js,
+        });
+        interns.types.set_specialized_enum_repr(
+            t_opt_tracked,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+
+        // `Outer { tag: u32, opt: Option<Tracked> }`
+        let mut outer_js = JsFacts::plain(t_outer);
+        outer_js.is_indirect = true;
+        outer_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_outer,
+            name: Some(s_outer),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 914,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_tag),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_opt),
+                            ty: t_opt_tracked,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: outer_js,
+        });
+
+        // `(u32, Option<Tracked>)`
+        let mut tuple_js = JsFacts::plain(t_tuple);
+        tuple_js.is_indirect = true;
+        tuple_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_tuple,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_u32, t_opt_tracked]),
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: tuple_js,
+        });
+
+        // `enum Holder { A(Option<Tracked>), B(u32) }` (`IntTag`)
+        let mut holder_js = JsFacts::plain(t_enum_holder);
+        holder_js.is_indirect = true;
+        holder_js.needs_clone = true;
+        holder_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: t_enum_holder,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 916,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_a,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_opt_tracked,
+                                offset: 4,
+                            }]),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_b,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: holder_js,
+        });
+        interns.types.set_specialized_enum_repr(
+            t_enum_holder,
+            SpecializedEnumRepr::IntTag { fieldless: false },
+        );
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 920,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: t_unit,
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let summary =
+            ItemSummary::synthetic_available(JsName::new("test_h4".to_owned()), Some(item_id));
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let plan = crate::lower::plan::Plan::default();
+        let items = crate::lower::js::host::ItemIndex::default();
+        let vtables = crate::lower::js::unsize::VtableIndex::default();
+
+        // HeapPlan where ONLY `Tracked` is boxed (NOT `Option<Tracked>` or `Outer`!).
+        let tracked_heap = crate::analysis::heap::HeapPlan::default()
+            .with_no_boxes()
+            .with_boxed_defs(crate::analysis::heap::TrackedSet::from_parts(
+                false,
+                BTreeSet::from([def_tracked]),
+            ));
+        let tracked_plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            heap: &tracked_heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = super::super::super::JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &tracked_plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        // Part (a): transparent union wrappers decline `try_inline_overwrite`, while plain
+        // `FlatStruct` and non-transparent `Pod4` (`ByteLayoutUnion`) continue to inline.
+        assert!(
+            cx.try_inline_overwrite(t_flat, jsast::id("dst"), jsast::id("src"))
+                .is_ok(),
+            "plain FlatStruct must inline overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_mu_flat, jsast::id("dst"), jsast::undefined())
+                .is_err(),
+            "MaybeUninit<FlatStruct> must decline try_inline_overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_md_mu_flat, jsast::id("dst"), jsast::undefined())
+                .is_err(),
+            "ManuallyDrop<MaybeUninit<FlatStruct>> must decline try_inline_overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_mu_u32x4, jsast::id("dst"), jsast::undefined())
+                .is_err(),
+            "MaybeUninit<[u32; 4]> must decline try_inline_overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_mu_pod4, jsast::id("dst"), jsast::undefined())
+                .is_err(),
+            "MaybeUninit<Pod4> must decline try_inline_overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_pod4, jsast::id("dst"), jsast::id("src"))
+                .is_ok(),
+            "non-transparent ByteLayoutUnion Pod4 must keep inline overwrite fast path"
+        );
+
+        // Part (b): `NullNiche Option<Tracked>` has `is_indirect == false`, yet requires field
+        // box tracking on `Outer`, `(u32, Option<Tracked>)`, `Holder`, `aggregate_children_need_box_tracking`,
+        // and `try_inline_slot_struct_put`.
+        assert!(
+            !interns.types.is_indirect(t_opt_tracked),
+            "precondition: NullNiche Option<Tracked> must be direct (is_indirect == false)"
+        );
+        assert!(
+            cx.heap()
+                .ty_needs_field_box_tracking(&interns.types, t_opt_tracked),
+            "precondition: NullNiche Option<Tracked> must need field box tracking"
+        );
+        assert!(
+            cx.aggregate_children_need_box_tracking(t_outer),
+            "aggregate_children_need_box_tracking must detect direct NullNiche Option<Tracked> child"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_outer, jsast::id("dst"), jsast::id("src"))
+                .is_err(),
+            "Outer struct with NullNiche Option<Tracked> must decline try_inline_overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_tuple, jsast::id("dst"), jsast::id("src"))
+                .is_err(),
+            "tuple with NullNiche Option<Tracked> must decline try_inline_overwrite"
+        );
+        assert!(
+            cx.try_inline_overwrite(t_enum_holder, jsast::id("dst"), jsast::id("src"))
+                .is_err(),
+            "enum with NullNiche Option<Tracked> field must decline try_inline_overwrite"
+        );
+        let outer_lit = jsast::object_of(vec![("tag", jsast::num(1)), ("opt", jsast::id("o"))]);
+        assert!(
+            cx.try_inline_slot_struct_put(
+                t_outer,
+                jsast::id("buf"),
+                jsast::num(0),
+                outer_lit,
+                false,
+                mires_runtime::rt_helper::ShimHelper::Put,
+            )
+            .is_err(),
+            "Outer struct with NullNiche Option<Tracked> must decline try_inline_slot_struct_put"
+        );
+
+        // Positive control: with `with_no_boxes()`, `Outer` inlines cleanly.
+        let no_box_heap = crate::analysis::heap::HeapPlan::default().with_no_boxes();
+        let no_box_plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            heap: &no_box_heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_nobox = super::super::super::JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &no_box_plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(
+            cx_nobox
+                .try_inline_overwrite(t_outer, jsast::id("dst"), jsast::id("src"))
+                .is_ok(),
+            "Outer with no boxed types must still inline overwrite"
+        );
     }
 }

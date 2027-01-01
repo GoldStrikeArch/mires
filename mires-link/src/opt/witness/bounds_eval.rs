@@ -917,7 +917,7 @@ fn refine_signed_bounds_from_dominators(
         for op in cx.func.blocks[b].all_ops() {
             if let OpKind::Assert { cond, expected, .. } = &op.kind {
                 if let Some(OpKind::Binary { op: bop, l, r, ty }) = cx.def_kind(cx.peel(*cond)) {
-                    observe_cmp(b, *expected, *bop, *l, *r, *ty, lo, hi);
+                    observe_cmp(block, *expected, *bop, *l, *r, *ty, lo, hi);
                 }
             }
         }
@@ -928,7 +928,7 @@ fn refine_signed_bounds_from_dominators(
                     {
                         for pol in cx.established_polarities(b, *scrut) {
                             if let GuardPolarity::Bool(expected) = pol {
-                                observe_cmp(b, expected, *bop, *l, *r, *ty, lo, hi);
+                                observe_cmp(block, expected, *bop, *l, *r, *ty, lo, hi);
                             }
                         }
                     }
@@ -937,6 +937,63 @@ fn refine_signed_bounds_from_dominators(
         }
         cur = cx.cfg().doms.idom[b];
     }
+}
+
+fn expand_signed_loop_backedges(
+    cx: &WitnessCheckCx<'_>,
+    pblk: RBlockId,
+    p: ValueId,
+    backedges: Vec<(RBlockId, ValueId)>,
+) -> Vec<(RBlockId, RBlockId, ValueId)> {
+    let mut flat_backedges: Vec<(RBlockId, RBlockId, ValueId)> = Vec::new();
+    let mut work: Vec<(RBlockId, RBlockId, ValueId)> = backedges
+        .into_iter()
+        .map(|(pr, arg)| (pr, pblk, arg))
+        .collect();
+    let mut seen_merges: BTreeSet<ValueId> = BTreeSet::new();
+    let mut expansions = 0usize;
+    while let Some((pr, edge_target, arg)) = work.pop() {
+        let ap = cx.peel(arg);
+        if same_ssa_value(cx, ap, p, 0) {
+            continue;
+        }
+        if expansions < 16 {
+            if let Some((mpblk, mpos)) = cx.def_use().param_site(ap).filter(|(b, _)| b.0 != 0) {
+                let mpreds: Vec<RBlockId> = cx.cfg().preds[mpblk]
+                    .iter()
+                    .copied()
+                    .filter(|&mpr| cx.cfg().doms.is_reachable(mpr))
+                    .collect();
+                if !mpreds.is_empty()
+                    && !mpreds
+                        .iter()
+                        .any(|&mpr| cx.cfg().doms.dominates(mpblk, mpr))
+                    && seen_merges.insert(ap)
+                {
+                    expansions += 1;
+                    let mut ok = true;
+                    let mut arms = Vec::new();
+                    for mpr in mpreds {
+                        for (t, args) in cx.func.blocks[mpr].term.edges() {
+                            if t == mpblk {
+                                if let Some(&ma) = args.get(mpos) {
+                                    arms.push((mpr, mpblk, ma));
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if ok && !arms.is_empty() {
+                        work.extend(arms);
+                        continue;
+                    }
+                }
+            }
+        }
+        flat_backedges.push((pr, edge_target, arg));
+    }
+    flat_backedges
 }
 
 fn witness_signed_param_bounds(
@@ -991,10 +1048,11 @@ fn witness_signed_param_bounds(
     if !cx.cfg().doms.dominates(pblk, block) {
         return None;
     }
-    let max_signed = if from_bits >= 128 {
-        i128::MAX
+    let (min_signed, max_signed) = if from_bits >= 128 {
+        (i128::MIN, i128::MAX)
     } else {
-        (1i128 << (from_bits - 1)) - 1
+        let half = 1i128 << (from_bits - 1);
+        (-half, half - 1)
     };
     let mut entry: Option<(i128, i128)> = None;
     let mut backedges: Vec<(RBlockId, ValueId)> = Vec::new();
@@ -1008,7 +1066,14 @@ fn witness_signed_param_bounds(
             if is_back {
                 backedges.push((pr, arg));
             } else {
-                let ab = witness_signed_bounds_at(cx, pr, arg, from_bits, depth + 1, Some(p))?;
+                let mut ab = witness_signed_bounds_at(cx, pr, arg, from_bits, depth + 1, Some(p))?;
+                let edge_b =
+                    signed_bounds_from_switch_edge(cx, pr, pblk, arg, from_bits, depth + 1);
+                let ilo = ab.0.max(edge_b.0);
+                let ihi = ab.1.min(edge_b.1);
+                if ilo <= ihi {
+                    ab = (ilo, ihi);
+                }
                 entry = Some(match entry {
                     None => ab,
                     Some((lo, hi)) => (lo.min(ab.0), hi.max(ab.1)),
@@ -1016,17 +1081,33 @@ fn witness_signed_param_bounds(
             }
         }
     }
-    let (entry_lo, mut hi_bound) = entry?;
+    let (mut lo_bound, mut hi_bound) = entry?;
     if backedges.is_empty() {
         return None;
     }
-    for (pr, arg) in backedges {
+    // Expand backedge arguments through acyclic inner-merge `BlockParam`s (keeping each arm's
+    // true CFG target `edge_target` for `signed_bounds_from_switch_edge`).
+    let flat_backedges = expand_signed_loop_backedges(cx, pblk, p, backedges);
+    let signed_p_bounds_on_edge = |pr: RBlockId, edge_target: RBlockId| -> (i128, i128) {
+        let (mut plo, mut phi) = witness_signed_bounds_at(cx, pr, p, from_bits, depth + 1, Some(p))
+            .unwrap_or((min_signed, max_signed));
+        let (elo, ehi) =
+            signed_bounds_from_switch_edge(cx, pr, edge_target, p, from_bits, depth + 1);
+        let ilo = plo.max(elo);
+        let ihi = phi.min(ehi);
+        if ilo <= ihi {
+            plo = ilo;
+            phi = ihi;
+        }
+        (plo, phi)
+    };
+    for (pr, edge_target, arg) in flat_backedges {
         if same_ssa_value(cx, arg, p, 0) {
             continue;
         }
-        // Upward signed step `p + k` (`k >= 1`) with dominating upper bound `p <= guard_hi`
-        // preventing signed overflow (`guard_hi + k <= max_signed`).
         let ap = cx.peel(arg);
+        // Case 1: upward signed step `p + k` (`k >= 1`) with dominating upper bound `p <= guard_hi`
+        // preventing signed overflow (`guard_hi + k <= max_signed`).
         let add_pair = match cx.def_kind(ap) {
             Some(OpKind::Binary {
                 op: BinaryOp::Add | BinaryOp::AddUnchecked,
@@ -1049,25 +1130,92 @@ fn witness_signed_param_bounds(
             },
             _ => None,
         };
-        let (l, r) = add_pair?;
-        let step_val = if same_ssa_value(cx, l, p, 0) {
-            r
-        } else if same_ssa_value(cx, r, p, 0) {
-            l
-        } else {
-            return None;
+        if let Some((l, r)) = add_pair {
+            let step_val = if same_ssa_value(cx, l, p, 0) {
+                Some(r)
+            } else if same_ssa_value(cx, r, p, 0) {
+                Some(l)
+            } else {
+                None
+            };
+            if let Some(step_val) = step_val {
+                let step = const_signed(step_val)
+                    .or_else(|| {
+                        witness_signed_bounds_at(cx, pr, step_val, from_bits, depth + 1, Some(p))
+                            .and_then(|(s_lo, s_hi)| (s_lo >= 1).then_some(s_hi))
+                    })
+                    .filter(|&k| k >= 1);
+                if let Some(step) = step {
+                    let (_, guard_hi) = signed_p_bounds_on_edge(pr, edge_target);
+                    if let Some(next_hi) = guard_hi.checked_add(step).filter(|&s| s <= max_signed) {
+                        hi_bound = hi_bound.max(next_hi);
+                        continue;
+                    }
+                }
+            }
+        }
+        // Case 2: downward signed step `p - k` (`k >= 1`) with dominating lower bound `p >= guard_lo`
+        // preventing signed underflow (`guard_lo - k >= min_signed`).
+        let sub_pair = match cx.def_kind(ap) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            }) if cx.table.int_info(*ty) == Some((true, from_bits)) => Some((*l, *r)),
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            }) => match cx.def_kind(cx.peel(*base)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) if cx.table.int_info(*ty) == Some((true, from_bits)) => Some((*l, *r)),
+                _ => None,
+            },
+            _ => None,
         };
-        let step = const_signed(step_val)
-            .or_else(|| {
-                witness_signed_bounds_at(cx, pr, step_val, from_bits, depth + 1, Some(p))
-                    .and_then(|(s_lo, s_hi)| (s_lo >= 1).then_some(s_hi))
-            })
-            .filter(|&k| k >= 1)?;
-        let (_, guard_hi) = witness_signed_bounds_at(cx, pr, p, from_bits, depth + 1, Some(p))?;
-        let next_hi = guard_hi.checked_add(step).filter(|&s| s <= max_signed)?;
-        hi_bound = hi_bound.max(next_hi);
+        if let Some((l, r)) = sub_pair {
+            if same_ssa_value(cx, l, p, 0) {
+                let step_bounds = const_signed(r)
+                    .map(|k| (k, k))
+                    .or_else(|| witness_signed_bounds_at(cx, pr, r, from_bits, depth + 1, Some(p)))
+                    .filter(|&(s_lo, _)| s_lo >= 1);
+                if let Some((step_lo, step_hi)) = step_bounds {
+                    let (guard_lo, guard_hi) = signed_p_bounds_on_edge(pr, edge_target);
+                    if let Some(next_lo) =
+                        guard_lo.checked_sub(step_hi).filter(|&s| s >= min_signed)
+                    {
+                        lo_bound = lo_bound.min(next_lo);
+                        if guard_hi < max_signed {
+                            hi_bound = hi_bound.max(guard_hi.saturating_sub(step_lo));
+                        } else {
+                            hi_bound = max_signed;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        // Case 3: constant or independently-bounded backedge (e.g. reset to `1`).
+        let mut ab = witness_signed_bounds_at(cx, pr, arg, from_bits, depth + 1, Some(p))?;
+        let edge_b = signed_bounds_from_switch_edge(cx, pr, edge_target, arg, from_bits, depth + 1);
+        let ilo = ab.0.max(edge_b.0);
+        let ihi = ab.1.min(edge_b.1);
+        if ilo <= ihi {
+            ab = (ilo, ihi);
+        }
+        if ab == (min_signed, max_signed) {
+            return None;
+        }
+        lo_bound = lo_bound.min(ab.0);
+        hi_bound = hi_bound.max(ab.1);
     }
-    (entry_lo <= hi_bound).then_some((entry_lo, hi_bound))
+    (lo_bound <= hi_bound && (lo_bound > min_signed || hi_bound < max_signed))
+        .then_some((lo_bound, hi_bound))
 }
 
 fn signed_bounds_from_switch_edge(
@@ -1108,7 +1256,7 @@ fn signed_bounds_from_switch_edge(
     let expected = match entering.as_slice() {
         [Some(0)] => Some(false),
         [Some(1)] => Some(true),
-        [None] if cases.iter().all(|c| c.value == 0) => Some(true),
+        [None] if !cases.is_empty() && cases.iter().all(|c| c.value == 0) => Some(true),
         [None] if is_bool_scrut && !cases.is_empty() && cases.iter().all(|c| c.value == 1) => {
             Some(false)
         }
@@ -3434,7 +3582,7 @@ fn bounds_from_dominators_and_ne(
     while let Some(b) = cur {
         for op in cx.func.blocks[b].all_ops() {
             if let OpKind::Assert { cond, expected, .. } = &op.kind {
-                observe_cmp(b, *cond, *expected, &mut dom);
+                observe_cmp(block, *cond, *expected, &mut dom);
             }
         }
         if b.0 != 0 {
@@ -3450,7 +3598,7 @@ fn bounds_from_dominators_and_ne(
                     if matches!(cx.def_kind(cx.peel(*scrut)), Some(OpKind::Binary { .. })) {
                         for pol in pols {
                             if let GuardPolarity::Bool(expected) = pol {
-                                observe_cmp(b, *scrut, expected, &mut dom);
+                                observe_cmp(block, *scrut, expected, &mut dom);
                             }
                         }
                     } else {
@@ -3529,7 +3677,7 @@ fn bounds_from_switch_edge(
             let expected = match entering.as_slice() {
                 [Some(0)] => Some(false),
                 [Some(1)] => Some(true),
-                [None] if cases.iter().all(|c| c.value == 0) => Some(true),
+                [None] if !cases.is_empty() && cases.iter().all(|c| c.value == 0) => Some(true),
                 [None]
                     if is_bool_scrut && !cases.is_empty() && cases.iter().all(|c| c.value == 1) =>
                 {
@@ -3859,12 +4007,17 @@ fn witness_loop_param_lower_bound(
     }
 
     // Expand backedge arguments through acyclic inner-merge `BlockParam`s (e.g. `phi(p, v)`
-    // where pass-through arms return `p` and update arms produce a value `>= 1`).
-    let mut flat_backedges: Vec<(RBlockId, ValueId)> = Vec::new();
-    let mut work: Vec<(RBlockId, ValueId)> = backedges;
+    // where pass-through arms return `p` and update arms produce a value `>= 1`). Keep each
+    // arm's true CFG target (`mpblk` vs `pblk`) so `bounds_from_switch_edge` queries the actual
+    // switch edge rather than a sibling edge directly targeting `pblk`.
+    let mut flat_backedges: Vec<(RBlockId, RBlockId, ValueId)> = Vec::new();
+    let mut work: Vec<(RBlockId, RBlockId, ValueId)> = backedges
+        .into_iter()
+        .map(|(pr, arg)| (pr, pblk, arg))
+        .collect();
     let mut seen_merges: BTreeSet<ValueId> = BTreeSet::new();
     let mut expansions = 0usize;
-    while let Some((pr, arg)) = work.pop() {
+    while let Some((pr, edge_target, arg)) = work.pop() {
         let ap = cx.peel(arg);
         if same_ssa_value(cx, ap, p, 0) {
             continue;
@@ -3889,7 +4042,7 @@ fn witness_loop_param_lower_bound(
                         for (t, args) in cx.func.blocks[mpr].term.edges() {
                             if t == mpblk {
                                 if let Some(&ma) = args.get(mpos) {
-                                    arms.push((mpr, ma));
+                                    arms.push((mpr, mpblk, ma));
                                 } else {
                                     ok = false;
                                 }
@@ -3903,7 +4056,7 @@ fn witness_loop_param_lower_bound(
                 }
             }
         }
-        flat_backedges.push((pr, arg));
+        flat_backedges.push((pr, edge_target, arg));
     }
 
     let eval_skip_p = EvalCx {
@@ -3911,7 +4064,7 @@ fn witness_loop_param_lower_bound(
         ..eval
     };
     let mut floor = init_lo;
-    for (pr, arg) in flat_backedges {
+    for (pr, edge_target, arg) in flat_backedges {
         if same_ssa_value(cx, arg, p, 0) {
             continue;
         }
@@ -3958,8 +4111,8 @@ fn witness_loop_param_lower_bound(
                 }
             }
         }
-        // Case 4: backedge arg itself has a dominating or edge-guarded lower bound on `pr -> pblk`.
-        let edge_lo = bounds_from_switch_edge(eval_skip_p, pr, pblk, arg, bits, depth + 1).0;
+        // Case 4: backedge arg itself has a dominating or edge-guarded lower bound on `pr -> edge_target`.
+        let edge_lo = bounds_from_switch_edge(eval_skip_p, pr, edge_target, arg, bits, depth + 1).0;
         let blk_lo =
             witness_bounds_at_depth(eval_skip_p, pr, arg, depth + 1).map_or(0, |(alo, _)| alo);
         let alo = edge_lo.max(blk_lo);
@@ -4022,12 +4175,16 @@ fn witness_loop_param_upper_bound(
     // Expand backedge arguments through acyclic inner-merge `BlockParam`s (e.g. an outer loop
     // carried `best_len` updated via `phi(best_len, inner_match_len)`). Any leaf equal to `p`
     // itself is an inductive pass-through (`p <= bound`); every non-self leaf must satisfy the
-    // bound independently or via a bounded step from `p`.
-    let mut flat_backedges: Vec<(RBlockId, ValueId)> = Vec::new();
-    let mut work: Vec<(RBlockId, ValueId)> = backedges;
+    // bound independently or via a bounded step from `p`. Preserve each arm's true CFG target
+    // (`mpblk` vs `pblk`) so switch-edge bounds query the arm's actual edge.
+    let mut flat_backedges: Vec<(RBlockId, RBlockId, ValueId)> = Vec::new();
+    let mut work: Vec<(RBlockId, RBlockId, ValueId)> = backedges
+        .into_iter()
+        .map(|(pr, arg)| (pr, pblk, arg))
+        .collect();
     let mut seen_merges: BTreeSet<ValueId> = BTreeSet::new();
     let mut expansions = 0usize;
-    while let Some((pr, arg)) = work.pop() {
+    while let Some((pr, edge_target, arg)) = work.pop() {
         let ap = cx.peel(arg);
         if same_ssa_value(cx, ap, p, 0) {
             continue;
@@ -4052,7 +4209,7 @@ fn witness_loop_param_upper_bound(
                         for (t, args) in cx.func.blocks[mpr].term.edges() {
                             if t == mpblk {
                                 if let Some(&ma) = args.get(mpos) {
-                                    arms.push((mpr, ma));
+                                    arms.push((mpr, mpblk, ma));
                                 } else {
                                     ok = false;
                                 }
@@ -4066,12 +4223,12 @@ fn witness_loop_param_upper_bound(
                 }
             }
         }
-        flat_backedges.push((pr, arg));
+        flat_backedges.push((pr, edge_target, arg));
     }
 
     let mut req_headroom: u128 = 0;
     let mut ne_upper_caps: Vec<u128> = Vec::new();
-    for (pr, arg) in flat_backedges {
+    for (pr, edge_target, arg) in flat_backedges {
         if same_ssa_value(cx, arg, p, 0) {
             continue;
         }
@@ -4103,7 +4260,7 @@ fn witness_loop_param_upper_bound(
         }
         // Self-bounded backedge arg (e.g. `(pos + stride) & mask`, `x % k`, `u8 as usize`, LUT, or
         // edge-guarded `arg < c`) independently bounds the backedge without assuming `p`'s bound.
-        let edge_hi = bounds_from_switch_edge(eval_skip_p, pr, pblk, arg, bits, depth + 1).1;
+        let edge_hi = bounds_from_switch_edge(eval_skip_p, pr, edge_target, arg, bits, depth + 1).1;
         let blk_hi =
             witness_bounds_at_depth(eval_skip_p, pr, arg, depth + 1).map_or(max, |(_, h)| h);
         let self_hi = edge_hi.min(blk_hi);

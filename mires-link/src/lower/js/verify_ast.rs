@@ -2537,7 +2537,7 @@ impl<'a> AstVerifier<'a> {
         let expanded_eff = if local_vals.is_empty() {
             None
         } else {
-            let expanded = subst_expr_bounded(&eff_cond, &local_vals, 4);
+            let expanded = subst_expr_bounded(&eff_cond, &local_vals, 12);
             (expanded != eff_cond).then_some(expanded)
         };
         for (name, init) in &mut live.hoisted.init {
@@ -4513,7 +4513,7 @@ fn numeric_bound_implies(cond: &Expr, guard: &Expr) -> bool {
 
 fn subst_expr_bounded(expr: &Expr, local_vals: &BTreeMap<String, Expr>, max_steps: usize) -> Expr {
     let mut cur = expr.clone();
-    let mut budget = 64;
+    let mut budget = 256;
     for _ in 0..max_steps {
         if budget == 0 {
             break;
@@ -4525,6 +4525,64 @@ fn subst_expr_bounded(expr: &Expr, local_vals: &BTreeMap<String, Expr>, max_step
         cur = next;
     }
     cur
+}
+
+fn expr_equiv_under_local_vals(
+    a: &Expr,
+    b: &Expr,
+    local_vals: &BTreeMap<String, Expr>,
+    depth: usize,
+) -> bool {
+    if norm_expr_equiv(a, b) {
+        return true;
+    }
+    match (a, b) {
+        (
+            Expr::Binary(op1 @ (BinOp::StrictEq | BinOp::StrictNe | BinOp::Eq | BinOp::Ne), l1, r1),
+            Expr::Binary(op2, l2, r2),
+        ) if op1 == op2 => {
+            (expr_equiv_under_local_vals(l1, l2, local_vals, depth)
+                && expr_equiv_under_local_vals(r1, r2, local_vals, depth))
+                || (expr_equiv_under_local_vals(l1, r2, local_vals, depth)
+                    && expr_equiv_under_local_vals(r1, l2, local_vals, depth))
+        }
+        (Expr::Binary(op1, l1, r1), Expr::Binary(op2, l2, r2)) if op1 == op2 => {
+            expr_equiv_under_local_vals(l1, l2, local_vals, depth)
+                && expr_equiv_under_local_vals(r1, r2, local_vals, depth)
+        }
+        (Expr::Unary(op1, x1), Expr::Unary(op2, x2)) if op1 == op2 => {
+            expr_equiv_under_local_vals(x1, x2, local_vals, depth)
+        }
+        (Expr::Member(o1, p1), Expr::Member(o2, p2)) if p1 == p2 => {
+            expr_equiv_under_local_vals(o1, o2, local_vals, depth)
+        }
+        (Expr::Index(o1, k1), Expr::Index(o2, k2)) => {
+            expr_equiv_under_local_vals(o1, o2, local_vals, depth)
+                && expr_equiv_under_local_vals(k1, k2, local_vals, depth)
+        }
+        _ => {
+            if depth == 0 || local_vals.is_empty() {
+                return false;
+            }
+            if let Expr::Ident(id) = a {
+                if let Some(rhs) = local_vals.get(id) {
+                    let nrhs = normalize_bool_expr(rhs);
+                    if expr_equiv_under_local_vals(&nrhs, b, local_vals, depth - 1) {
+                        return true;
+                    }
+                }
+            }
+            if let Expr::Ident(id) = b {
+                if let Some(rhs) = local_vals.get(id) {
+                    let nrhs = normalize_bool_expr(rhs);
+                    if expr_equiv_under_local_vals(a, &nrhs, local_vals, depth - 1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
 }
 
 fn single_expr_implies_guard(norm_c: &Expr, norm_g: &Expr) -> bool {
@@ -4560,6 +4618,9 @@ fn cond_implies_single_guard(
     if local_vals.is_empty() {
         return false;
     }
+    if expr_equiv_under_local_vals(&norm_c, &norm_g, local_vals, 8) {
+        return true;
+    }
     let subst_c1 = normalize_bool_expr(&subst_expr_one_step(cond, local_vals));
     if single_expr_implies_guard(&subst_c1, &norm_g) {
         return true;
@@ -4570,8 +4631,8 @@ fn cond_implies_single_guard(
     {
         return true;
     }
-    let subst_cn = normalize_bool_expr(&subst_expr_bounded(cond, local_vals, 4));
-    let subst_gn = normalize_bool_expr(&subst_expr_bounded(guard, local_vals, 4));
+    let subst_cn = normalize_bool_expr(&subst_expr_bounded(cond, local_vals, 12));
+    let subst_gn = normalize_bool_expr(&subst_expr_bounded(guard, local_vals, 12));
     single_expr_implies_guard(&subst_cn, &subst_gn)
         || single_expr_implies_guard(&subst_cn, &norm_g)
         || single_expr_implies_guard(&norm_c, &subst_gn)
@@ -6939,6 +7000,104 @@ mod tests {
             e,
             AstVerifyError::MissingCounterWriteback { name, .. } if name == "$lp_0"
         )));
+    }
+
+    #[test]
+    fn hoisted_init_accepts_deep_iterator_chain_promoted_loop_guard() {
+        // Deep iterator chain (`$lp_0 = $v4.pos`, `$v4 = $v3.it`, ..., `$v1 = self.iter`):
+        // `if ($v4.pos !== $hp_0)` paired with `if ($lp_0 === $hp_0) break;` must discharge
+        // regardless of how many local-alias hops precede `$v4`.
+        let deep_chain_promoted_ok = jsast::function(
+            "deep_chain_promoted_guarded_ok",
+            vec!["self".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("$v1".to_owned(), None),
+                    ("$v2".to_owned(), None),
+                    ("$v3".to_owned(), None),
+                    ("$v4".to_owned(), None),
+                    ("$hp_0".to_owned(), None),
+                    ("$hp_1".to_owned(), None),
+                    ("$hb_0".to_owned(), None),
+                    ("$ho_0".to_owned(), None),
+                    ("$lp_0".to_owned(), None),
+                    ("acc".to_owned(), Some(jsast::num(0.0))),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$v1"),
+                    jsast::member(jsast::id("self"), "iter"),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$v2"),
+                    jsast::member(jsast::id("$v1"), "iter"),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$v3"),
+                    jsast::member(jsast::id("$v2"), "iter"),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$v4"),
+                    jsast::member(jsast::id("$v3"), "it"),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$hp_0"),
+                    jsast::member(jsast::id("$v4"), "end"),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$hp_1"),
+                    jsast::member(jsast::id("$v4"), "ptr"),
+                ),
+                jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(jsast::id("$v4"), "pos"),
+                        jsast::id("$hp_0"),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$hb_0"),
+                            jsast::member(jsast::id("$hp_1"), "$b"),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("$ho_0"),
+                            jsast::member(jsast::id("$hp_1"), "$o"),
+                        ),
+                    ],
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$lp_0"),
+                    jsast::member(jsast::id("$v4"), "pos"),
+                ),
+                Stmt::LoopForever(vec![
+                    jsast::if_(
+                        jsast::binary(BinOp::StrictEq, jsast::id("$lp_0"), jsast::id("$hp_0")),
+                        vec![Stmt::Break(None)],
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("acc"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::id("acc"),
+                            jsast::index(
+                                jsast::id("$hb_0"),
+                                jsast::binary(BinOp::Add, jsast::id("$ho_0"), jsast::id("$lp_0")),
+                            ),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("$lp_0"),
+                        jsast::binary(BinOp::Add, jsast::id("$lp_0"), jsast::num(1.0)),
+                    ),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("$v4"), "pos"),
+                    jsast::id("$lp_0"),
+                ),
+                jsast::ret(jsast::id("acc")),
+            ],
+        );
+        verify_hoisted(&deep_chain_promoted_ok, None, None)
+            .expect("deep iterator chain `$lp_0 = $v4.pos` guarded hoist must verify");
     }
 
     #[test]

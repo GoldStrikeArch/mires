@@ -439,7 +439,7 @@ define_runtime_registry! {
         Ilogb => ("ilogb", PURE, false, arity!(1)),
         Ilogbf => ("ilogbf", PURE, false, arity!(1)),
         Strlen => ("strlen", READ_DIVERGE, true, arity!(1)),
-        Overwrite => ("overwrite", READ_WRITE, true, arity!(2)),
+        Overwrite => ("overwrite", READ_WRITE, true, arity!(2..=3)),
         Put => ("_put", WRITE, true, arity!(3..=4)),
         PutTracked => ("_put_tracked", WRITE_ALLOC, true, arity!(3)),
         TrackElem => ("_track_elem", READ_WRITE_ALLOC, true, arity!(3)),

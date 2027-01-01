@@ -9,8 +9,8 @@ use mires_object::jir::semantic::{
     CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, StandardOperation,
 };
 use mires_object::jir::types::{
-    AdtKind, EnumRepr, FieldKey, IntRepr, PointerForm, RepresentationCandidate, TypeId, TypeKind,
-    TypeTable,
+    AdtKind, EnumRepr, FieldKey, IntRepr, IntWidth, PointerForm, RepresentationCandidate, TypeId,
+    TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -57,6 +57,9 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
         return Some(BareSwapAccess::FlatBytes(layout.len));
     }
     if let Some(entry) = cx.flat_fields_plan().and_then(|p| p.get(table, pointee)) {
+        if flat_fields_entry_needs_box_tracking(table, cx.heap(), entry) {
+            return None;
+        }
         let raw_keys: Vec<String> = match entry {
             crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => arr.keys.clone(),
             crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
@@ -128,9 +131,10 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             if !candidate_safe || fields.is_empty() || fields.len() > 12 {
                 return None;
             }
-            if fields.iter().any(|f| {
-                table.is_indirect(f.ty) && cx.heap().ty_needs_field_box_tracking(table, f.ty)
-            }) {
+            if fields
+                .iter()
+                .any(|f| bare_swap_field_needs_box_tracking(table, cx.heap(), f.ty))
+            {
                 return None;
             }
             let mut keys: Vec<jsast::PropName> = Vec::with_capacity(fields.len());
@@ -174,9 +178,9 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             ) =>
         {
             if variants.iter().any(|v| {
-                v.fields.iter().any(|f| {
-                    table.is_indirect(f.ty) && cx.heap().ty_needs_field_box_tracking(table, f.ty)
-                })
+                v.fields
+                    .iter()
+                    .any(|f| bare_swap_field_needs_box_tracking(table, cx.heap(), f.ty))
             }) {
                 return None;
             }
@@ -245,14 +249,50 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             }
         }
         TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 12 => {
-            if elems.iter().any(|&et| {
-                table.is_indirect(et) && cx.heap().ty_needs_field_box_tracking(table, et)
-            }) {
+            if elems
+                .iter()
+                .any(|&et| bare_swap_field_needs_box_tracking(table, cx.heap(), et))
+            {
                 return None;
             }
             Some(BareSwapAccess::Indices(elems.len()))
         }
         _ => None,
+    }
+}
+
+fn bare_swap_field_needs_box_tracking(
+    table: &mires_object::jir::TypeTable,
+    heap: &crate::analysis::heap::HeapPlan,
+    ty: TypeId,
+) -> bool {
+    heap.ty_needs_field_box_tracking(table, ty)
+}
+
+fn flat_fields_entry_needs_box_tracking(
+    table: &mires_object::jir::TypeTable,
+    heap: &crate::analysis::heap::HeapPlan,
+    entry: &crate::plan::flat_fields::FlatFieldsEntry,
+) -> bool {
+    match entry {
+        crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+            heap.ty_needs_field_box_tracking(table, arr.elem_ty)
+        }
+        crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+            st.fields.iter().any(|f| match f {
+                crate::plan::flat_fields::FlatStructField::Zst
+                | crate::plan::flat_fields::FlatStructField::UnboxedString { .. } => false,
+                crate::plan::flat_fields::FlatStructField::Direct { ty, .. } => {
+                    heap.ty_needs_field_box_tracking(table, *ty)
+                }
+                crate::plan::flat_fields::FlatStructField::FlatArray { elem_ty, .. } => {
+                    heap.ty_needs_field_box_tracking(table, *elem_ty)
+                }
+                crate::plan::flat_fields::FlatStructField::FlatStruct { leaves, .. } => leaves
+                    .iter()
+                    .any(|leaf| heap.ty_needs_field_box_tracking(table, leaf.ty)),
+            })
+        }
     }
 }
 
@@ -3046,6 +3086,8 @@ impl Intrinsic<'_, '_> {
             vec![dst, byte, count, fresh]
         } else if let Some(template) = self.byte_array_zero_template(peeled) {
             vec![dst, byte, count, template]
+        } else if let Some(pattern_fn) = self.byte_aggregate_pattern_fn(peeled) {
+            vec![dst, byte, count, pattern_fn]
         } else {
             let Some(zero) = self.cx.zero_value_for_heap_plan(peeled, self.cx.heap()) else {
                 return vec![jsast::expr_stmt(
@@ -3081,6 +3123,137 @@ impl Intrinsic<'_, '_> {
             return None;
         }
         byte_array_zero_template_inner(table, ty, 0)
+    }
+
+    /// Synthesizes a `($b) => ...` pattern factory for unpadded aggregates whose non-ZST leaves
+    /// are all 1-byte scalars (`u8`, `i8`, `bool`), so `__rt.write_bytes` writes exact per-field
+    /// signedness without runtime guessing (fixing `(i8, i8)` and `dev` `struct BytePair`).
+    fn byte_aggregate_pattern_fn(&self, ty: TypeId) -> Option<Expr> {
+        let table = self.cx.table;
+        if self.cx.pod_flat_layout(ty).is_some()
+            || self
+                .cx
+                .flat_fields_plan()
+                .and_then(|p| p.get(table, ty))
+                .is_some()
+            || self.cx.soa_array_layout(ty).is_some()
+        {
+            return None;
+        }
+        let body = self.byte_aggregate_pattern_expr(ty, 0)?;
+        Some(jsast::arrow(vec!["$b".to_owned()], body))
+    }
+
+    fn byte_aggregate_pattern_expr(&self, ty: TypeId, depth: u8) -> Option<Expr> {
+        if depth > 8 {
+            return None;
+        }
+        let table = self.cx.table;
+        let peeled = table.peeled(ty);
+        if table.is_zst(peeled) {
+            return Some(jsast::undefined());
+        }
+        let desc = table.get(peeled)?;
+        if desc.candidate().is_special_repr() {
+            return None;
+        }
+        match &desc.kind {
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            } => Some(jsast::id("$b")),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            } => Some(jsast::binary(
+                BinOp::Shr,
+                jsast::binary(BinOp::Shl, jsast::id("$b"), jsast::num(24.0)),
+                jsast::num(24.0),
+            )),
+            TypeKind::Bool => Some(jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("$b"), jsast::num(0.0)),
+                jsast::boolean(false),
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id("$b"), jsast::num(1.0)),
+                    jsast::boolean(true),
+                    jsast::id("$b"),
+                ),
+            )),
+            TypeKind::Array { element, length } => {
+                let len = usize::try_from(*length).ok()?;
+                let elem_peeled = table.peeled(*element);
+                if matches!(
+                    table.get(elem_peeled).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W8,
+                    })
+                ) {
+                    return Some(jsast::method_call(
+                        jsast::new(jsast::id("Uint8Array"), vec![jsast::num(len as f64)]),
+                        "fill",
+                        vec![jsast::id("$b")],
+                    ));
+                }
+                if matches!(
+                    table.get(elem_peeled).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: true,
+                        width: IntWidth::W8,
+                    })
+                ) {
+                    let s = jsast::binary(
+                        BinOp::Shr,
+                        jsast::binary(BinOp::Shl, jsast::id("$b"), jsast::num(24.0)),
+                        jsast::num(24.0),
+                    );
+                    return Some(jsast::method_call(
+                        jsast::new(jsast::id("Int8Array"), vec![jsast::num(len as f64)]),
+                        "fill",
+                        vec![s],
+                    ));
+                }
+                if len > 64 {
+                    return None;
+                }
+                let mut elems = Vec::with_capacity(len);
+                for _ in 0..len {
+                    elems.push(self.byte_aggregate_pattern_expr(*element, depth + 1)?);
+                }
+                Some(jsast::array(elems))
+            }
+            TypeKind::Tuple(elems) => {
+                let total = desc.layout.size()?;
+                let mut sum = 0u64;
+                let mut out = Vec::with_capacity(elems.len());
+                for &et in elems {
+                    let esz = table.get(table.peeled(et))?.layout.size()?;
+                    sum = sum.checked_add(esz)?;
+                    out.push(self.byte_aggregate_pattern_expr(et, depth + 1)?);
+                }
+                (sum == total).then_some(jsast::array(out))
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                let total = desc.layout.size()?;
+                let mut sum = 0u64;
+                let mut entries = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let fsz = table.get(table.peeled(f.ty))?.layout.size()?;
+                    sum = sum.checked_add(fsz)?;
+                    let k = value::key_name(self.cx.interns, f.key)?;
+                    if k == "__proto__" {
+                        return None;
+                    }
+                    let expr = self.byte_aggregate_pattern_expr(f.ty, depth + 1)?;
+                    entries.push((k, expr));
+                }
+                (sum == total && !entries.is_empty()).then_some(jsast::object(entries))
+            }
+            _ => None,
+        }
     }
 
     /// `raw_eq(a, b)`: whether the two pointees have the same bytes.

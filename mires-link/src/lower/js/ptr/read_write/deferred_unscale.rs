@@ -148,6 +148,10 @@ impl<'a> JsCx<'a> {
             .run()
     }
 
+    pub(in super::super) fn is_deferred_unscale_scalar(&mut self, start: ValueId) -> bool {
+        self.deferred_unscale_scalar_info(start).is_some()
+    }
+
     pub(super) fn deferred_unscale_scalar_info(
         &mut self,
         start: ValueId,

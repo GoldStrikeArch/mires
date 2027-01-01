@@ -23,6 +23,7 @@ globalThis.__rt.offset_from = (a, b, es) => {
     a.$pr === undefined && b.$pr === undefined &&
     a.$w === undefined && b.$w === undefined &&
     a.$s === undefined && b.$s === undefined &&
+    a.$es === undefined && b.$es === undefined &&
     a.$bo === undefined && b.$bo === undefined
   ) {
     return a.$o === b.$o ? 0 : a.$o - b.$o;
@@ -33,6 +34,15 @@ globalThis.__rt.offset_from = (a, b, es) => {
   if (typeof b === "number" && globalThis.__rt._live_addrs !== null && b >= 4096) {
     b = globalThis.__rt.resolve_addr(b);
   }
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    if (typeof a !== "number" && typeof b === "number" && (b | 0) < 0) {
+      const ra = globalThis.__rt._w2.recover_addr(a);
+      if (ra !== 0) a = ra;
+    } else if (typeof b !== "number" && typeof a === "number" && (a | 0) < 0) {
+      const rb = globalThis.__rt._w2.recover_addr(b);
+      if (rb !== 0) b = rb;
+    }
+  }
   if (typeof a === "number" || typeof b === "number") {
     return es > 1 ? Math.trunc((a - b) / es) : a - b;
   }
@@ -42,8 +52,10 @@ globalThis.__rt.offset_from = (a, b, es) => {
   if (
     a.$b === b.$b &&
     typeof a.$o === "number" && typeof b.$o === "number" &&
+    a.$pr === undefined && b.$pr === undefined &&
     a.$w === undefined && b.$w === undefined &&
     a.$s === undefined && b.$s === undefined &&
+    a.$es === undefined && b.$es === undefined &&
     a.$bo === undefined && b.$bo === undefined
   ) {
     return a.$o === b.$o ? 0 : a.$o - b.$o;
@@ -52,9 +64,17 @@ globalThis.__rt.offset_from = (a, b, es) => {
     if (p.$pr !== undefined) {
       const base = unwrap(p.$pr, p.$ps !== undefined ? p.$ps : hintEs);
       const baseOff = base.inB ? base.off : base.off * base.elemEs;
-      const curEs = p.$s !== undefined ? 1 : (p.$es !== undefined ? p.$es : (es > 0 ? es : 1));
-      const extra = typeof p.$o === "number" ? p.$o * curEs : 0;
+      const extra = p.$s !== undefined && typeof p.$o === "number" ? p.$o : 0;
       return { buf: base.buf, off: baseOff + extra, w: 1, inB: true, elemEs: base.elemEs };
+    }
+    if (p.$b === undefined && !("$b" in p)) {
+      return {
+        buf: p,
+        off: 0,
+        w: 1,
+        inB: true,
+        elemEs: hintEs !== undefined ? hintEs : (es > 0 ? es : 1),
+      };
     }
     let w = p.$w !== undefined ? p.$w : 1;
     let buf = p.$b;
@@ -62,7 +82,11 @@ globalThis.__rt.offset_from = (a, b, es) => {
     let inB = p.$s !== undefined;
     let elemEs = p.$s !== undefined
       ? p.$s
-      : (p.$es !== undefined ? p.$es : (hintEs !== undefined ? hintEs : (es > 0 ? es : 1)));
+      : (p.$es !== undefined
+          ? (w > 1 ? p.$es / w : p.$es)
+          : (hintEs !== undefined
+              ? (w > 1 ? hintEs / w : hintEs)
+              : (es > 0 ? (w > 1 ? es / w : es) : 1)));
     if (p.$bo !== undefined) {
       off = p.$bo;
       w = 1;
@@ -229,6 +253,7 @@ globalThis.__rt.offset_from = (a, b, es) => {
         if (ev !== undefined) {
           const evEs = ev.es !== undefined ? ev.es : elemEs;
           off = inB ? ev.off * evEs + off : ev.off + off;
+          elemEs = evEs;
           buf = ev.buf;
           continue;
         }
@@ -240,6 +265,7 @@ globalThis.__rt.offset_from = (a, b, es) => {
               const evEs = bev.es !== undefined ? bev.es : elemEs;
               off = inB ? bev.off * evEs + off : bev.off + off * bev.n;
               if (!inB) w = bev.n;
+              elemEs = evEs;
               buf = bev.buf;
               continue;
             }
@@ -315,6 +341,20 @@ globalThis.__rt.offset_from = (a, b, es) => {
     if (ca.buf === cb.buf) {
       ua = ca;
       ub = cb;
+    } else if (
+      ((_has_boxed && globalThis.__rt._boxed.has(ca.buf)) ||
+        (Array.isArray(ca.buf) && ca.buf.length === 1 && ca.off === 0)) &&
+      ca.buf[0] === cb.buf && cb.buf !== null && typeof cb.buf === "object" && cb.inB
+    ) {
+      ua = { buf: cb.buf, off: ca.inB ? ca.off : ca.off * ca.elemEs, w: 1, inB: true, elemEs: ca.elemEs };
+      ub = cb;
+    } else if (
+      ((_has_boxed && globalThis.__rt._boxed.has(cb.buf)) ||
+        (Array.isArray(cb.buf) && cb.buf.length === 1 && cb.off === 0)) &&
+      cb.buf[0] === ca.buf && ca.buf !== null && typeof ca.buf === "object" && ca.inB
+    ) {
+      ua = ca;
+      ub = { buf: ca.buf, off: cb.inB ? cb.off : cb.off * cb.elemEs, w: 1, inB: true, elemEs: cb.elemEs };
     }
   }
   if (ua.buf !== ub.buf) {
@@ -330,18 +370,28 @@ globalThis.__rt.offset_from = (a, b, es) => {
       }
     }
     if (aHeld === ub.buf && (Array.isArray(ub.buf) || ArrayBuffer.isView(ub.buf))) {
-      ua = { buf: ub.buf, off: a.$o * ub.buf.length, w: ub.w };
+      ua = { buf: ub.buf, off: a.$o * ub.buf.length, w: ub.w, inB: false, elemEs: ub.elemEs };
     } else if (bHeld === ua.buf && (Array.isArray(ua.buf) || ArrayBuffer.isView(ua.buf))) {
-      ub = { buf: ua.buf, off: b.$o * ua.buf.length, w: ua.w };
+      ub = { buf: ua.buf, off: b.$o * ua.buf.length, w: ua.w, inB: false, elemEs: ua.elemEs };
+    } else if (
+      ((_has_boxed && globalThis.__rt._boxed.has(ua.buf)) ||
+        (Array.isArray(ua.buf) && ua.buf.length === 1 && ua.off === 0)) &&
+      ua.buf[0] === ub.buf && ub.buf !== null && typeof ub.buf === "object" && ub.inB
+    ) {
+      ua = { buf: ub.buf, off: ua.inB ? ua.off : ua.off * ua.elemEs, w: 1, inB: true, elemEs: ua.elemEs };
+    } else if (
+      ((_has_boxed && globalThis.__rt._boxed.has(ub.buf)) ||
+        (Array.isArray(ub.buf) && ub.buf.length === 1 && ub.off === 0)) &&
+      ub.buf[0] === ua.buf && ua.buf !== null && typeof ua.buf === "object" && ua.inB
+    ) {
+      ub = { buf: ua.buf, off: ub.inB ? ub.off : ub.off * ub.elemEs, w: 1, inB: true, elemEs: ub.elemEs };
     }
   }
   if (ua.buf === ub.buf) {
     if (ua.off === ub.off && ua.inB === ub.inB) return 0;
-    if (ua.inB || ub.inB) {
-      const aStep = ua.w > 1 ? (es > 0 ? es / ua.w : ua.elemEs) : (es > 0 ? es : ua.elemEs);
-      const bStep = ub.w > 1 ? (es > 0 ? es / ub.w : ub.elemEs) : (es > 0 ? es : ub.elemEs);
-      const aB = ua.inB ? ua.off : ua.off * aStep;
-      const bB = ub.inB ? ub.off : ub.off * bStep;
+    if (ua.inB || ub.inB || (es > 0 && (ua.elemEs !== es || ub.elemEs !== es))) {
+      const aB = ua.inB ? ua.off : ua.off * ua.elemEs;
+      const bB = ub.inB ? ub.off : ub.off * ub.elemEs;
       return es > 1 ? Math.trunc((aB - bB) / es) : aB - bB;
     }
     const w = ua.w > 1 ? ua.w : ub.w;
@@ -1114,11 +1164,26 @@ globalThis.__rt.offset = (p, count, size) => {
     return (base + Math.imul(count, p.$s !== undefined ? 1 : size)) >>> 0;
   }
   if (p.$fp !== undefined) {
+    const m = _fp_meta !== null ? _fp_meta.get(p) : undefined;
     const nextBo = p.$bo + Math.imul(count, p.$s !== undefined ? 1 : size);
-    if (nextBo === 0) return { $b: p.$fp, $o: p.$fk };
-    const out = { $b: undefined, $fp: p.$fp, $fk: p.$fk, $bo: nextBo };
-    if (p.$s !== undefined) out.$s = p.$s;
-    return out;
+    if (nextBo === 0) {
+      const out = { $b: p.$fp, $o: p.$fk };
+      if (m !== undefined) {
+        if (m.f) out.$f = 1;
+        if (m.bo !== undefined) out.$bo = m.bo;
+        if (m.ps !== undefined) out.$ps = m.ps;
+      }
+      return out;
+    }
+    return _mk_fp(
+      p.$fp,
+      p.$fk,
+      nextBo,
+      p.$s,
+      m !== undefined ? m.bo : undefined,
+      m !== undefined ? m.ps : undefined,
+      m !== undefined ? m.f : false,
+    );
   }
   if (
     globalThis.__rt._unscale_refuse_of !== null &&
@@ -1143,7 +1208,11 @@ globalThis.__rt.offset = (p, count, size) => {
   }
   if (p.$pr !== undefined) {
     if (count === 0) return p;
-    if (globalThis.__rt._pod_elem_view_of !== null && globalThis.__rt._pod_elem_view_of.has(p.$b) && typeof p.$o === "number") {
+    if (
+      typeof p.$o === "number" &&
+      ((globalThis.__rt._pod_elem_view_of !== null && globalThis.__rt._pod_elem_view_of.has(p.$b)) ||
+        (p.$ps === undefined && (ArrayBuffer.isView(p.$b) || Array.isArray(p.$b))))
+    ) {
       return { $b: p.$b, $o: p.$o + count };
     }
     throw __rt.abort_error(new Error(
@@ -2156,7 +2225,9 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
   }
   let value = byte;
   if (zero !== undefined) {
-    if (byte !== 0) {
+    if (typeof zero === "function") {
+      value = zero(byte & 255);
+    } else if (byte !== 0) {
       const filled = _write_bytes_pattern(dst, byte, zero, es);
       if (filled === undefined) {
         throw __rt.abort_error(new Error(
@@ -2349,16 +2420,6 @@ function _write_bytes_pattern(dst, byte, zero, es) {
         }
       }
     }
-    if (es !== undefined && es === zero.length) {
-      let allZeroNum = true;
-      for (let i = 0; i < zero.length; i++) {
-        if (zero[i] !== 0) {
-          allZeroNum = false;
-          break;
-        }
-      }
-      if (allZeroNum) return new Array(zero.length).fill(ub);
-    }
   }
   return undefined;
 }
@@ -2406,7 +2467,11 @@ function _write_bytes_fill(buf, off, n, value) {
   if (ArrayBuffer.isView(value)) {
     for (let i = 0; i < n; i++) {
       const cur = buf[off + i];
-      if (ArrayBuffer.isView(cur) && cur.length === value.length) {
+      if (
+        ArrayBuffer.isView(cur) &&
+        Object.prototype.toString.call(cur) === Object.prototype.toString.call(value) &&
+        cur.length === value.length
+      ) {
         cur.set(value);
       } else if (
         Array.isArray(cur) &&
@@ -2423,7 +2488,12 @@ function _write_bytes_fill(buf, off, n, value) {
   if (Array.isArray(value)) {
     for (let i = 0; i < n; i++) {
       const cur = buf[off + i];
-      if (ArrayBuffer.isView(cur) && !(cur instanceof DataView) && cur.length === value.length) {
+      if (
+        ArrayBuffer.isView(cur) &&
+        !(cur instanceof DataView) &&
+        cur.BYTES_PER_ELEMENT === 1 &&
+        cur.length === value.length
+      ) {
         cur.set(value);
       } else if (
         Array.isArray(cur) &&

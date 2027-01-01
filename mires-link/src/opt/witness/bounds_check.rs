@@ -1722,7 +1722,9 @@ fn check_min_param_step(
                 let positive = match (!many).then_some(only_edge).flatten() {
                     Some(Some(0)) => Some(false),
                     Some(Some(1)) => Some(true),
-                    Some(None) if cases.iter().all(|c| c.value == 0) => Some(true),
+                    Some(None) if !cases.is_empty() && cases.iter().all(|c| c.value == 0) => {
+                        Some(true)
+                    }
                     Some(None)
                         if is_bool && !cases.is_empty() && cases.iter().all(|c| c.value == 1) =>
                     {

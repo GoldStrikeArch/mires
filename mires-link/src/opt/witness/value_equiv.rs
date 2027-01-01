@@ -1621,6 +1621,25 @@ pub(super) fn same_ssa_value(
     if depth >= 6 {
         return false;
     }
+    if matches!(
+        cx.def_kind(pa),
+        Some(OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        })
+    ) || matches!(
+        cx.def_kind(pb),
+        Some(OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        })
+    ) {
+        let ra = resolve_pure_slice_len(cx, pa);
+        let rb = resolve_pure_slice_len(cx, pb);
+        if (ra != pa || rb != pb) && same_ssa_value(cx, ra, rb, depth + 1) {
+            return true;
+        }
+    }
     match (cx.def_kind(pa), cx.def_kind(pb)) {
         (
             Some(OpKind::Unary { op: op1, v: v1, .. }),

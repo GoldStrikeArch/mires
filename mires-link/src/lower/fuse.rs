@@ -3164,6 +3164,19 @@ impl<'a> Inliner<'a> {
                         )
                     })
             }
+            OpKind::NativeMap(nm) => {
+                if !nm.action.is_mutating() {
+                    return false;
+                }
+                let map_op = nm.action.map_operand();
+                let mut used_non_map = false;
+                nm.action.for_each_use(&mut |u| {
+                    if u == value && Some(u) != map_op {
+                        used_non_map = true;
+                    }
+                });
+                used_non_map
+            }
             _ => false,
         }
     }

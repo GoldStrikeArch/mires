@@ -1580,26 +1580,20 @@ globalThis.__rt._bv_enable = (() => {
         if (bv !== undefined) {
           const s = bv.size;
           if (bv.key !== undefined && bv.pr === undefined) {
-            return s !== undefined
-              ? { $b: undefined, $fp: bv.buf, $fk: bv.key, $bo: p.$o, $s: s }
-              : { $b: undefined, $fp: bv.buf, $fk: bv.key, $bo: p.$o };
+            return _mk_fp(bv.buf, bv.key, p.$o, s, bv.bo, bv.ps, false);
           }
           const buf = bv.buf;
           if (buf !== null && typeof buf === "object" && globalThis.__rt._boxes !== null) {
             const slot = globalThis.__rt._boxes.get(buf);
             if (slot !== undefined && slot.$f === 1) {
-              return s !== undefined
-                ? { $b: undefined, $fp: slot.$b, $fk: slot.$o, $bo: p.$o, $s: s }
-                : { $b: undefined, $fp: slot.$b, $fk: slot.$o, $bo: p.$o };
+              return _mk_fp(slot.$b, slot.$o, p.$o, s, slot.$bo, slot.$ps, true);
             }
             if (_has_boxed && globalThis.__rt._boxed.has(buf)) {
               const held = buf[0];
               if (held !== null && typeof held === "object") {
                 const hslot = globalThis.__rt._boxes.get(held);
                 if (hslot !== undefined && hslot.$f === 1) {
-                  return s !== undefined
-                    ? { $b: undefined, $fp: hslot.$b, $fk: hslot.$o, $bo: p.$o, $s: s }
-                    : { $b: undefined, $fp: hslot.$b, $fk: hslot.$o, $bo: p.$o };
+                  return _mk_fp(hslot.$b, hslot.$o, p.$o, s, hslot.$bo, hslot.$ps, true);
                 }
               }
             }
@@ -2088,7 +2082,7 @@ globalThis.__rt._bv_enable = (() => {
         }
         if (bv.key !== undefined) {
           if (p.$o < 0 && bv.pr === undefined) {
-            return { $b: undefined, $fp: bv.buf, $fk: bv.key, $bo: p.$o };
+            return _mk_fp(bv.buf, bv.key, p.$o, undefined, bv.bo, bv.ps, false);
           }
           if (p.$o !== 0) {
             if (refuseView !== undefined && typeof p.$o === "number") {

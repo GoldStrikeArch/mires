@@ -6453,3 +6453,434 @@ fn local_bounded_vec_coinductive_greatest_fixpoint_accepts_mutual_cycle_and_reje
         }
     }
 }
+
+#[test]
+fn bounds_from_switch_edge_rejects_empty_cases_and_uses_query_block_for_transitive_guards() {
+    const U32: TypeId = TypeId(491);
+    const BOOL: TypeId = TypeId(492);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 491,
+        },
+        instantiation: 0,
+    };
+
+    // 1. Transitive dominating guard: B0->B1 establishes `x <= y`, B1->B2 establishes `y < 27`,
+    //    so at B2 `x < 27` holds (previously missed because `observe_cmp` queried `y` at B1).
+    let mut b = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32, U32],
+            result: U32,
+        },
+    );
+    let b0 = FuncBuilder::ENTRY;
+    let b1 = b.block();
+    let b2 = b.block();
+    let b_exit = b.block();
+    let x = b.param(U32, OriginId(0));
+    let y = b.param(U32, OriginId(0));
+    let c27 = b.op(
+        b0,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 27,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let le = b.op(
+        b0,
+        OpKind::Binary {
+            op: BinaryOp::Le,
+            l: x,
+            r: y,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        b0,
+        RTerm::Switch {
+            scrut: le,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: b_exit,
+                    args: vec![],
+                },
+            }],
+            default: BlockTarget {
+                block: b1,
+                args: vec![],
+            },
+        },
+    );
+    let lt = b.op(
+        b1,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: y,
+            r: c27,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        b1,
+        RTerm::Switch {
+            scrut: lt,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: b_exit,
+                    args: vec![],
+                },
+            }],
+            default: BlockTarget {
+                block: b2,
+                args: vec![],
+            },
+        },
+    );
+    b.terminate(b2, RTerm::Return(Some(x)));
+    b.terminate(b_exit, RTerm::Return(Some(y)));
+    let f = b.finish();
+    f.verify(&tbl).expect("transitive guard func verifies");
+    let w = [AnchoredWitness::BoundsRemoved {
+        block: b2,
+        index: x,
+        length: c27,
+        fact: BoundsFact::Numeric(NumericBound {
+            index_hi: 26,
+            length_lo: 27,
+        }),
+    }];
+    assert!(
+        check_anchored(&w, &f, &tbl).is_ok(),
+        "transitive B0->B1 (x <= y) + B1->B2 (y < 27) must certify x <= 26 at B2"
+    );
+
+    // 2. Empty `cases: []` Switch must NEVER treat `default` as proving `scrut == true` (S1).
+    let mut b_empty = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32],
+            result: U32,
+        },
+    );
+    let e0 = FuncBuilder::ENTRY;
+    let e1 = b_empty.block();
+    let e_merge = b_empty.block();
+    let ex = b_empty.param(U32, OriginId(0));
+    let ec0 = b_empty.op(
+        e0,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let ec10 = b_empty.op(
+        e0,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 10,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let elt = b_empty.op(
+        e0,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: ex,
+            r: ec10,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b_empty.terminate(
+        e0,
+        RTerm::Switch {
+            scrut: elt,
+            scrut_ty: BOOL,
+            cases: vec![],
+            default: BlockTarget {
+                block: e_merge,
+                args: vec![ex],
+            },
+        },
+    );
+    let ep = b_empty.block_param(e_merge, U32, OriginId(0));
+    b_empty.terminate(
+        e_merge,
+        RTerm::Goto(BlockTarget {
+            block: e1,
+            args: vec![],
+        }),
+    );
+    b_empty.terminate(e1, RTerm::Return(Some(ec0)));
+    let f_empty = b_empty.finish();
+    f_empty.verify(&tbl).expect("empty switch func verifies");
+    let w_empty = [AnchoredWitness::BoundsRemoved {
+        block: e1,
+        index: ep,
+        length: ec10,
+        fact: BoundsFact::Numeric(NumericBound {
+            index_hi: 9,
+            length_lo: 10,
+        }),
+    }];
+    assert!(
+        check_anchored(&w_empty, &f_empty, &tbl).is_err(),
+        "empty Switch cases MUST NOT fabricate a `scrut == true` bound on default edge"
+    );
+}
+
+fn build_signed_loop_trampoline_fixture(
+    i32_ty: TypeId,
+    u32_ty: TypeId,
+    bool_ty: TypeId,
+    guarded_sub: bool,
+) -> (Func, [AnchoredWitness; 1]) {
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 3,
+            local_hash: 493,
+        },
+        instantiation: 0,
+    };
+    let mut b = FuncBuilder::new(
+        item,
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![i32_ty],
+            result: u32_ty,
+        },
+    );
+    let b0 = FuncBuilder::ENTRY;
+    let (b_loop, b_use, b_sub_chk) = (b.block(), b.block(), b.block());
+    let (b_sub, b_reset, b_tramp, b_exit) = (b.block(), b.block(), b.block(), b.block());
+    let c_i32 = |b: &mut FuncBuilder, blk: RBlockId, bits: u128| {
+        b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: IntWidth::W32,
+            }),
+            i32_ty,
+            OriginId(0),
+        )
+    };
+    let c_u32 = |b: &mut FuncBuilder, blk: RBlockId, bits: u128| {
+        b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            OriginId(0),
+        )
+    };
+    let init = b.param(i32_ty, OriginId(0));
+    let i0 = c_i32(&mut b, b0, 0);
+    let gt0 = b.op(
+        b0,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: init,
+            r: i0,
+            ty: i32_ty,
+        },
+        bool_ty,
+        OriginId(0),
+    );
+    b.terminate(
+        b0,
+        RTerm::Switch {
+            scrut: gt0,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: b_exit,
+                    args: vec![],
+                },
+            }],
+            default: BlockTarget {
+                block: b_loop,
+                args: vec![init],
+            },
+        },
+    );
+    let p = b.block_param(b_loop, i32_ty, OriginId(0));
+    let i8 = c_i32(&mut b, b_loop, 8);
+    let gt8 = b.op(
+        b_loop,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: p,
+            r: i8,
+            ty: i32_ty,
+        },
+        bool_ty,
+        OriginId(0),
+    );
+    b.terminate(
+        b_loop,
+        RTerm::Switch {
+            scrut: gt8,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: b_use,
+                    args: vec![],
+                },
+            }],
+            default: BlockTarget {
+                block: b_sub_chk,
+                args: vec![],
+            },
+        },
+    );
+    let idx = b.op(
+        b_use,
+        OpKind::Cast {
+            kind: mires_object::jir::semantic::CastKind::IntToInt,
+            v: p,
+            from: i32_ty,
+            to: u32_ty,
+        },
+        u32_ty,
+        OriginId(0),
+    );
+    let len10 = c_u32(&mut b, b_use, 10);
+    b.terminate(b_use, RTerm::Return(Some(idx)));
+    let i_guard = c_i32(&mut b, b_sub_chk, if guarded_sub { 9 } else { 1 });
+    let gt_g = b.op(
+        b_sub_chk,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: p,
+            r: i_guard,
+            ty: i32_ty,
+        },
+        bool_ty,
+        OriginId(0),
+    );
+    b.terminate(
+        b_sub_chk,
+        RTerm::Switch {
+            scrut: gt_g,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: b_reset,
+                    args: vec![],
+                },
+            }],
+            default: BlockTarget {
+                block: b_sub,
+                args: vec![],
+            },
+        },
+    );
+    let i_step = c_i32(&mut b, b_sub, if guarded_sub { 9 } else { 10 });
+    let p_sub = b.op(
+        b_sub,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: p,
+            r: i_step,
+            ty: i32_ty,
+        },
+        i32_ty,
+        OriginId(0),
+    );
+    b.terminate(
+        b_sub,
+        RTerm::Goto(BlockTarget {
+            block: b_tramp,
+            args: vec![p_sub],
+        }),
+    );
+    let i1 = c_i32(&mut b, b_reset, 1);
+    b.terminate(
+        b_reset,
+        RTerm::Goto(BlockTarget {
+            block: b_tramp,
+            args: vec![i1],
+        }),
+    );
+    let tp = b.block_param(b_tramp, i32_ty, OriginId(0));
+    b.terminate(
+        b_tramp,
+        RTerm::Goto(BlockTarget {
+            block: b_loop,
+            args: vec![tp],
+        }),
+    );
+    let u0 = c_u32(&mut b, b_exit, 0);
+    b.terminate(b_exit, RTerm::Return(Some(u0)));
+    let w = [AnchoredWitness::BoundsRemoved {
+        block: b_use,
+        index: idx,
+        length: len10,
+        fact: BoundsFact::Numeric(NumericBound {
+            index_hi: 8,
+            length_lo: 10,
+        }),
+    }];
+    (b.finish(), w)
+}
+
+#[test]
+fn signed_loop_param_downward_guarded_step_through_merge_trampoline() {
+    const I32: TypeId = TypeId(493);
+    const U32: TypeId = TypeId(494);
+    const BOOL: TypeId = TypeId(495);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(I32, true, 32));
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let (f_ok, w_ok) = build_signed_loop_trampoline_fixture(I32, U32, BOOL, true);
+    f_ok.verify(&tbl).expect("guarded signed loop verifies");
+    assert!(
+        check_anchored(&w_ok, &f_ok, &tbl).is_ok(),
+        "guarded downward signed loop step (p > 9 => p - 9 >= 1) + reset 1 must certify p as u32 <= 8"
+    );
+
+    let (f_bad, w_bad) = build_signed_loop_trampoline_fixture(I32, U32, BOOL, false);
+    f_bad.verify(&tbl).expect("unguarded signed loop verifies");
+    assert!(
+        check_anchored(&w_bad, &f_bad, &tbl).is_err(),
+        "unguarded downward signed step (p >= 9 => p - 10 can be -1!) MUST fail closed"
+    );
+}

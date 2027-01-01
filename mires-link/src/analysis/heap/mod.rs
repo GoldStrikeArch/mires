@@ -2042,9 +2042,6 @@ impl HeapPlan {
         if !self.any_boxed() {
             return false;
         }
-        if self.boxed_defs.is_all() || self.boxed_non_adt_keys.is_all() {
-            return true;
-        }
         let mut seen = BTreeSet::new();
         let mut stack = vec![ty];
         while let Some(cur) = stack.pop() {
@@ -2059,6 +2056,14 @@ impl HeapPlan {
             let Some(peeled_desc) = table.get(peeled) else {
                 return true;
             };
+            if table.is_zst(peeled)
+                && !matches!(
+                    peeled_desc.kind,
+                    TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Dynamic { .. }
+                )
+            {
+                continue;
+            }
             // Only indirect slot-pointee types can ever have a `_boxes` entry or require
             // parent-slot `_track_field` / `_track_elem` metadata on themselves (lockstep with
             // `boxes::BoxedSet::record`). Checking unparameterized `DefinitionId` on direct,

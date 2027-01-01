@@ -128,7 +128,7 @@ globalThis.__rt._set_prop = (obj, k, v) => {
 // and a later read of the *new* variant's field would find a stale value. So
 // the old keys go first. An array (a tuple, an array, a closure environment)
 // truncates instead, since `delete` cannot remove its `length`.
-globalThis.__rt.overwrite = (target, value) => {
+globalThis.__rt.overwrite = (target, value, tagKey) => {
   if (target === value) return target;
   if (target instanceof Map) {
     target.clear();
@@ -183,23 +183,36 @@ globalThis.__rt.overwrite = (target, value) => {
     return target;
   }
   const hasOwn = Object.prototype.hasOwnProperty;
-  const tagChanged =
-    hasOwn.call(target, "TAG") && hasOwn.call(value, "TAG") && target.TAG !== value.TAG;
+  const tk = tagKey !== undefined ? tagKey : "TAG";
+  let tagChanged =
+    hasOwn.call(target, tk) && hasOwn.call(value, tk) && target[tk] !== value[tk];
   for (const key in target) {
     if (hasOwn.call(target, key) && !hasOwn.call(value, key)) {
+      tagChanged = true;
       _detach_child(target, target[key], key);
       delete target[key];
+    }
+  }
+  if (!tagChanged) {
+    for (const key in value) {
+      if (hasOwn.call(value, key) && !hasOwn.call(target, key)) {
+        tagChanged = true;
+        break;
+      }
     }
   }
   for (const key in value) {
     if (!hasOwn.call(value, key)) continue;
     const nv = value[key];
-    if (key === "__proto__") {
-      globalThis.__rt._set_prop(target, key, nv);
-    } else if (!_overwrite_child(target, target[key], nv, key, tagChanged)) {
-      _detach_child(target, target[key], key);
+    const ov = hasOwn.call(target, key) ? target[key] : undefined;
+    if (!_overwrite_child(target, ov, nv, key, tagChanged)) {
+      _detach_child(target, ov, key);
       _detach_child(value, nv, key);
-      target[key] = nv;
+      if (key === "__proto__") {
+        globalThis.__rt._set_prop(target, key, nv);
+      } else {
+        target[key] = nv;
+      }
     }
   }
   return target;

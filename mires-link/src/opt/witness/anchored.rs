@@ -1701,8 +1701,17 @@ impl<'a> WitnessCheckCx<'a> {
                         {
                             true
                         }
-                        VecContainerBase::Value(_) => {
-                            !witness_type_may_contain_vec(self.table, cty, tr.has_inner_deref())
+                        VecContainerBase::Value(v) => {
+                            (!tr.has_inner_deref()
+                                && self
+                                    .def_use()
+                                    .param_site(self.peel(v))
+                                    .is_some_and(|(blk, _)| blk.0 == 0))
+                                || !witness_type_may_contain_vec(
+                                    self.table,
+                                    cty,
+                                    tr.has_inner_deref(),
+                                )
                         }
                         _ => {
                             self.is_non_escaped_cell(*cell)
@@ -2232,7 +2241,7 @@ impl<'a> WitnessCheckCx<'a> {
         match entering.as_slice() {
             [Some(0)] => out.push(GuardPolarity::Bool(false)),
             [Some(1)] => out.push(GuardPolarity::Bool(true)),
-            [None] if cases.iter().all(|case| case.value == 0) => {
+            [None] if !cases.is_empty() && cases.iter().all(|case| case.value == 0) => {
                 out.push(GuardPolarity::Bool(true));
             }
             [None]

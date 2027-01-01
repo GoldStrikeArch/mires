@@ -560,25 +560,48 @@ globalThis.__rt._w2_enable = (() => {
     }
     if (p === null || typeof p !== "object") return 0;
     let cur = p;
+    let extraBytes = 0;
     while (cur !== null && typeof cur === "object" && (cur.$pr !== undefined || cur.$pv !== undefined)) {
-      cur = cur.$pv !== undefined ? cur.$pv : cur.$pr;
+      if (cur.$pv !== undefined) {
+        if (typeof cur.$o === "number" && typeof cur.$po === "number" && cur.$o !== cur.$po) {
+          extraBytes += cur.$o - cur.$po;
+        }
+        cur = cur.$pv;
+      } else {
+        if (cur.$s !== undefined && typeof cur.$o === "number") {
+          extraBytes += cur.$o;
+        }
+        cur = cur.$pr;
+      }
+    }
+    if (typeof cur === "number") {
+      return (cur | 0) < 0 ? ((cur + extraBytes) >>> 0) : 0;
     }
     if (cur === null || typeof cur !== "object") return 0;
     if (typeof cur.$b === "number") {
-      const a = (cur.$b + (typeof cur.$o === "number" ? cur.$o : 0)) >>> 0;
+      if ((cur.$b | 0) >= 0) return 0;
+      const step = cur.$s !== undefined ? 1 : (cur.$es !== undefined ? cur.$es : 1);
+      const a = (cur.$b + (typeof cur.$o === "number" ? cur.$o * step : 0) + extraBytes) >>> 0;
       return (a | 0) < 0 ? a : 0;
     }
     let buf = cur.$b;
     let byteOff = typeof cur.$o === "number" ? cur.$o : 0;
-    let scale = cur.$s !== undefined ? 1 : (cur.$es !== undefined ? cur.$es : 1);
+    let inB = cur.$s !== undefined;
+    let scale = inB ? 1 : (cur.$es !== undefined ? cur.$es : 1);
     while (buf != null && typeof buf === "object") {
       if (buf[_w2_buf] === 1) {
-        return (W2_BASE + byteOff * scale) >>> 0;
+        return (W2_BASE + (inB ? byteOff : byteOff * scale) + extraBytes) >>> 0;
+      }
+      if (ab !== null && ArrayBuffer.isView(buf) && buf.buffer === ab) {
+        const bpe = buf.BYTES_PER_ELEMENT || 1;
+        const stride = bpe > 1 ? bpe : scale;
+        return (W2_BASE + buf.byteOffset + (inB ? byteOff : byteOff * stride) + extraBytes) >>> 0;
       }
       if (globalThis.__rt._pod_unbyte_of !== null) {
         const ub = globalThis.__rt._pod_unbyte_of.get(buf);
         if (ub !== undefined) {
-          byteOff = ub.off + byteOff * ub.size;
+          byteOff = ub.off + (inB ? byteOff : byteOff * ub.size);
+          inB = true;
           scale = 1;
           buf = ub.buf;
           continue;
@@ -587,7 +610,8 @@ globalThis.__rt._w2_enable = (() => {
       if (globalThis.__rt._scalar_view_of !== null) {
         const sc = globalThis.__rt._scalar_view_of.get(buf);
         if (sc !== undefined) {
-          byteOff = sc.phase + byteOff * sc.size;
+          byteOff = sc.phase + (inB ? byteOff : byteOff * sc.size);
+          inB = true;
           scale = 1;
           buf = sc.buf;
           continue;
@@ -603,21 +627,93 @@ globalThis.__rt._w2_enable = (() => {
       if (globalThis.__rt._pod_view_of !== null) {
         const pv = globalThis.__rt._pod_view_of.get(buf);
         if (pv !== undefined) {
-          byteOff = (pv.off || 0) + byteOff * (pv.size || 1);
+          byteOff = (pv.off || 0) + (inB ? byteOff : byteOff * (pv.size || 1));
+          inB = true;
           scale = 1;
           buf = pv.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._pod_unelem_of !== null) {
+        const pub = globalThis.__rt._pod_unelem_of.get(buf);
+        if (pub !== undefined) {
+          const subEs =
+            pub.buf != null && ArrayBuffer.isView(pub.buf) && pub.buf.BYTES_PER_ELEMENT
+              ? pub.buf.BYTES_PER_ELEMENT
+              : (pub.count > 0 ? scale / pub.count : scale);
+          if (inB) {
+            byteOff = pub.off * subEs + byteOff;
+          } else {
+            byteOff = pub.off + byteOff * pub.count;
+            scale = subEs;
+          }
+          buf = pub.buf;
+          continue;
+        }
+      }
+      if (globalThis.__rt._chunk_view_of !== null) {
+        const cv = globalThis.__rt._chunk_view_of.get(buf);
+        if (cv !== undefined) {
+          const cvEs = cv.es !== undefined ? cv.es : (cv.width > 0 ? scale / cv.width : scale);
+          if (inB) {
+            byteOff = cv.off * cvEs + byteOff;
+          } else {
+            byteOff = cv.off + byteOff * cv.width;
+            scale = cvEs;
+          }
+          buf = cv.buf;
           continue;
         }
       }
       if (globalThis.__rt._element_view_of !== null) {
         const ev = globalThis.__rt._element_view_of.get(buf);
         if (ev !== undefined) {
-          byteOff = ev.off + byteOff;
+          const evEs = ev.es !== undefined ? ev.es : scale;
+          if (inB) {
+            byteOff = ev.off * evEs + byteOff;
+          } else {
+            byteOff = ev.off + byteOff;
+            scale = evEs;
+          }
           buf = ev.buf;
           continue;
         }
+        if (_has_boxed && globalThis.__rt._boxed.has(buf)) {
+          const held = buf[0];
+          if (held !== null && typeof held === "object") {
+            const bev = globalThis.__rt._element_view_of.get(held);
+            if (bev !== undefined) {
+              const evEs = bev.es !== undefined ? bev.es : scale;
+              if (inB) {
+                byteOff = bev.off * evEs + byteOff;
+              } else {
+                byteOff = bev.off + byteOff * bev.n;
+                scale = evEs;
+              }
+              buf = bev.buf;
+              continue;
+            }
+          }
+        }
       }
       if (globalThis.__rt._bv !== null) {
+        const bv = globalThis.__rt._bv.get_bv(buf);
+        if (bv !== undefined) {
+          if (bv.pr !== undefined) {
+            const base = recoverAddr(bv.pr);
+            return base !== 0 ? (base + (inB ? byteOff : byteOff * scale) + extraBytes) >>> 0 : 0;
+          }
+          if (bv.key !== undefined) {
+            if (typeof bv.key !== "number") break;
+            byteOff = bv.key * bv.size + (inB ? byteOff : byteOff * scale);
+          } else {
+            byteOff = (bv.bo || 0) + (inB ? byteOff : byteOff * scale);
+          }
+          inB = true;
+          scale = 1;
+          buf = bv.buf;
+          continue;
+        }
         const u = globalThis.__rt._bv.unwrap_buf(buf);
         if (u !== buf) {
           buf = u;

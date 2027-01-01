@@ -713,7 +713,15 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
         ? globalThis.__rt._boxes.get(fval)
         : undefined;
     if (fslot !== undefined && fslot.$f === 1 && fslot.$bo !== undefined && fslot.$bo === -fb.$bo) {
-      const parentSlot = globalThis.__rt._boxes.get(fb.$fp) || { $b: [fb.$fp], $o: 0 };
+      let parentSlot = globalThis.__rt._boxes.get(fb.$fp);
+      if (parentSlot === undefined) {
+        const b = [fb.$fp];
+        if (globalThis.__rt._boxed !== null) {
+          globalThis.__rt._boxed.add(b);
+          _has_boxed = true;
+        }
+        parentSlot = { $b: b, $o: 0 };
+      }
       p = parentSlot;
     }
   }

@@ -649,6 +649,15 @@ impl RawPtrExpr {
         }
         SlotExpr(shim_call(ShimHelper::Thin, args))
     }
+
+    /// Re-keys an erased pointer into a 1-element array `[T; 1]` slot via `__rt.thin(p, size, 2)`
+    /// so `_thin_slow` preserves the `[T; 1]` array container rather than unwrapping to element 0.
+    pub(in super::super) fn thin_arr1(self, size: u64) -> SlotExpr {
+        SlotExpr(shim_call(
+            ShimHelper::Thin,
+            vec![self.0, jsast::num(size as f64), jsast::num(2.0)],
+        ))
+    }
 }
 
 #[expect(

@@ -713,7 +713,7 @@ fn extract_one_item_resolved_into(
     }
     match item.kind {
         ItemKind::Vtable => extract_vtable_into(item, summary),
-        ItemKind::Static => extract_static_into(name, item, summary),
+        ItemKind::Static => extract_static_into(name, item, items, summary),
         ItemKind::Fn => extract_fn_into(name, item, items, func_opt, roots, skip, summary),
         ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
     }
@@ -746,7 +746,12 @@ fn extract_vtable_into(item: &LinkItem, summary: &mut PtrWorldPartitionSummary) 
     }
 }
 
-fn extract_static_into(name: &JsName, item: &LinkItem, summary: &mut PtrWorldPartitionSummary) {
+fn extract_static_into(
+    name: &JsName,
+    item: &LinkItem,
+    items: &BTreeMap<JsName, LinkItem>,
+    summary: &mut PtrWorldPartitionSummary,
+) {
     let snode = PtrNode::Static {
         name_hash: static_name_hash(name.as_str()),
     };
@@ -792,7 +797,213 @@ fn extract_static_into(name: &JsName, item: &LinkItem, summary: &mut PtrWorldPar
         }
         ControlFlow::<()>::Continue(())
     });
-    wire_static_const_fn_ptrs(&sb.init, sb.ty, interns, summary);
+    wire_static_const_fn_ptrs(&sb.init, sb.ty, interns, items, summary);
+}
+
+fn summary_connect_fn_own_sig(
+    fn_item: ItemId,
+    target_table: &TypeTable,
+    sig_args: &[TypeId],
+    sig_ret: TypeId,
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let mut own_memo = BTreeMap::new();
+    let sh = types::sig_types_structural_hash(target_table, sig_args, sig_ret);
+    for (pi, &arg_ty) in sig_args.iter().enumerate() {
+        if ty_may_carry_ptr(target_table, arg_ty, &mut own_memo) {
+            if let Ok(idx) = u16::try_from(pi) {
+                summary.add_edge(
+                    PtrNode::FnParam {
+                        item: fn_item,
+                        param_idx: idx,
+                    },
+                    PtrNode::IndirectSig {
+                        sig_hash: sh,
+                        slot: IndirectSlot::Param(idx),
+                    },
+                );
+            }
+        }
+    }
+    if ty_may_carry_ptr(target_table, sig_ret, &mut own_memo) {
+        summary.add_edge(
+            PtrNode::FnRet { item: fn_item },
+            PtrNode::IndirectSig {
+                sig_hash: sh,
+                slot: IndirectSlot::Ret,
+            },
+        );
+    }
+}
+
+fn summary_taint_fn_item_opaque(
+    fn_item: ItemId,
+    target_table: &TypeTable,
+    sig_args: &[TypeId],
+    sig_ret: TypeId,
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let mut own_memo = BTreeMap::new();
+    for (pi, &arg_ty) in sig_args.iter().enumerate() {
+        if ty_may_carry_ptr(target_table, arg_ty, &mut own_memo) {
+            if let Ok(idx) = u16::try_from(pi) {
+                summary.add_edge(
+                    PtrNode::FnParam {
+                        item: fn_item,
+                        param_idx: idx,
+                    },
+                    PtrNode::OpaqueExternal,
+                );
+            }
+        }
+    }
+    if ty_may_carry_ptr(target_table, sig_ret, &mut own_memo) {
+        summary.add_edge(PtrNode::FnRet { item: fn_item }, PtrNode::OpaqueExternal);
+    }
+}
+
+fn wire_static_const_fn_ref(
+    fref: &mires_object::jir::DirectItemRef,
+    cur_ty_opt: Option<TypeId>,
+    interns: &Interns,
+    items: &BTreeMap<JsName, LinkItem>,
+    memo: &mut BTreeMap<TypeId, bool>,
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let table = &interns.types;
+    let own_sig = interns
+        .str(fref.link_name)
+        .and_then(|n| items.fn_sig_by_name(n, table))
+        .or_else(|| items.fn_sig_by_id(fref.item, table));
+    if let Some((ft, fa, fr)) = own_sig {
+        summary_connect_fn_own_sig(fref.item, ft, fa, fr, summary);
+    }
+    let matched_fn_ty = cur_ty_opt
+        .and_then(|cur_ty| table.get(table.peeled(cur_ty)))
+        .and_then(|d| match &d.kind {
+            TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. } => interns.sig(*sig),
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => None,
+        });
+    if let Some(call_sig) = matched_fn_ty {
+        let call_sh = types::sig_structural_hash(table, call_sig);
+        let mut own_memo = BTreeMap::new();
+        let max_params = own_sig
+            .map_or(0, |(_, fa, _)| fa.len())
+            .max(call_sig.inputs.len());
+        for pi in 0..max_params {
+            let Ok(idx) = u16::try_from(pi) else { break };
+            let call_carries = call_sig
+                .inputs
+                .get(pi)
+                .is_some_and(|&t| ty_may_carry_ptr(table, t, memo));
+            match own_sig {
+                Some((ft, fa, _)) => {
+                    let own_carries = fa
+                        .get(pi)
+                        .is_some_and(|&t| ty_may_carry_ptr(ft, t, &mut own_memo));
+                    match (own_carries, call_carries) {
+                        (true, true) => summary.add_edge(
+                            PtrNode::FnParam {
+                                item: fref.item,
+                                param_idx: idx,
+                            },
+                            PtrNode::IndirectSig {
+                                sig_hash: call_sh,
+                                slot: IndirectSlot::Param(idx),
+                            },
+                        ),
+                        (true, false) => summary.add_edge(
+                            PtrNode::FnParam {
+                                item: fref.item,
+                                param_idx: idx,
+                            },
+                            PtrNode::OpaqueExternal,
+                        ),
+                        (false, true) => summary.add_edge(
+                            PtrNode::IndirectSig {
+                                sig_hash: call_sh,
+                                slot: IndirectSlot::Param(idx),
+                            },
+                            PtrNode::OpaqueExternal,
+                        ),
+                        (false, false) => {}
+                    }
+                }
+                None => {
+                    if call_carries {
+                        summary.add_edge(
+                            PtrNode::FnParam {
+                                item: fref.item,
+                                param_idx: idx,
+                            },
+                            PtrNode::IndirectSig {
+                                sig_hash: call_sh,
+                                slot: IndirectSlot::Param(idx),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let call_ret_carries = ty_may_carry_ptr(table, call_sig.output, memo);
+        match own_sig {
+            Some((ft, _, fr)) => {
+                let own_ret_carries = ty_may_carry_ptr(ft, fr, &mut own_memo);
+                match (own_ret_carries, call_ret_carries) {
+                    (true, true) => summary.add_edge(
+                        PtrNode::FnRet { item: fref.item },
+                        PtrNode::IndirectSig {
+                            sig_hash: call_sh,
+                            slot: IndirectSlot::Ret,
+                        },
+                    ),
+                    (true, false) => summary
+                        .add_edge(PtrNode::FnRet { item: fref.item }, PtrNode::OpaqueExternal),
+                    (false, true) => summary.add_edge(
+                        PtrNode::IndirectSig {
+                            sig_hash: call_sh,
+                            slot: IndirectSlot::Ret,
+                        },
+                        PtrNode::OpaqueExternal,
+                    ),
+                    (false, false) => {}
+                }
+            }
+            None => {
+                if call_ret_carries {
+                    summary.add_edge(
+                        PtrNode::FnRet { item: fref.item },
+                        PtrNode::IndirectSig {
+                            sig_hash: call_sh,
+                            slot: IndirectSlot::Ret,
+                        },
+                    );
+                }
+            }
+        }
+    } else if let Some((ft, fa, fr)) = own_sig {
+        // Static holds a function pointer inside an untyped/union/transmuted slot:
+        // fail closed so World-2 pointers cannot cross an untracked signature.
+        summary_taint_fn_item_opaque(fref.item, ft, fa, fr, summary);
+    }
 }
 
 /// Connects any function references embedded inside a static initializer to the `IndirectSig`
@@ -801,6 +1012,7 @@ fn wire_static_const_fn_ptrs(
     init: &ConstTree,
     root_ty: TypeId,
     interns: &Interns,
+    items: &BTreeMap<JsName, LinkItem>,
     summary: &mut PtrWorldPartitionSummary,
 ) {
     let table = &interns.types;
@@ -808,6 +1020,19 @@ fn wire_static_const_fn_ptrs(
     let mut stack: Vec<(&ConstTree, Option<TypeId>, u8)> = vec![(init, Some(root_ty), 0)];
     while let Some((cur_tree, cur_ty_opt, depth)) = stack.pop() {
         if depth > 24 {
+            let _ = visit_const_tree_refs(cur_tree, &mut |cref| {
+                if let ConstTreeRef::Global(GlobalReference::Function(fref)) = cref {
+                    let own_sig = interns
+                        .str(fref.link_name)
+                        .and_then(|n| items.fn_sig_by_name(n, table))
+                        .or_else(|| items.fn_sig_by_id(fref.item, table));
+                    if let Some((ft, fa, fr)) = own_sig {
+                        summary_connect_fn_own_sig(fref.item, ft, fa, fr, summary);
+                        summary_taint_fn_item_opaque(fref.item, ft, fa, fr, summary);
+                    }
+                }
+                ControlFlow::<()>::Continue(())
+            });
             continue;
         }
         match cur_tree {
@@ -815,40 +1040,7 @@ fn wire_static_const_fn_ptrs(
                 target: GlobalReference::Function(fref),
                 ..
             } => {
-                if let Some(cur_ty) = cur_ty_opt {
-                    if let Some(TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. }) =
-                        table.get(table.peeled(cur_ty)).map(|d| &d.kind)
-                    {
-                        if let Some(call_sig) = interns.sig(*sig) {
-                            let call_sh = types::sig_structural_hash(table, call_sig);
-                            for (pi, &arg_ty) in call_sig.inputs.iter().enumerate() {
-                                if ty_may_carry_ptr(table, arg_ty, &mut memo) {
-                                    if let Ok(idx) = u16::try_from(pi) {
-                                        summary.add_edge(
-                                            PtrNode::FnParam {
-                                                item: fref.item,
-                                                param_idx: idx,
-                                            },
-                                            PtrNode::IndirectSig {
-                                                sig_hash: call_sh,
-                                                slot: IndirectSlot::Param(idx),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            if ty_may_carry_ptr(table, call_sig.output, &mut memo) {
-                                summary.add_edge(
-                                    PtrNode::FnRet { item: fref.item },
-                                    PtrNode::IndirectSig {
-                                        sig_hash: call_sh,
-                                        slot: IndirectSlot::Ret,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+                wire_static_const_fn_ref(fref, cur_ty_opt, interns, items, &mut memo, summary);
             }
             ConstTree::Aggregate(fields) => {
                 if let Some(cur_ty) = cur_ty_opt {

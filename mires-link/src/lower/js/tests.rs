@@ -15558,11 +15558,20 @@ assert.strictEqual(alias.x, 11);
 assert.strictEqual(alias.y, 77);
 "#
     );
-    let run = std::process::Command::new("node")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .expect("node must run");
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("node")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(script.as_bytes())
+        .expect("write script to node stdin");
+    let run = child.wait_with_output().expect("node must run");
     assert!(
         run.status.success(),
         "Node.js execution failed:\nstdout:\n{}\nstderr:\n{}\njs:\n{js}",

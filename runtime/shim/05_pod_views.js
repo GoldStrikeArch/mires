@@ -987,33 +987,37 @@ globalThis.__rt._extract_field_back = (p) => {
         if (raw !== undefined && raw.view === pb) fv = raw;
       }
       if (fv !== undefined) {
-        return s !== undefined
-          ? { $b: undefined, $fp: fv.obj, $fk: fv.key, $bo: p.$o, $s: s }
-          : { $b: undefined, $fp: fv.obj, $fk: fv.key, $bo: p.$o };
+        return _mk_fp(fv.obj, fv.key, p.$o, s, fv.bo, fv.ps, fv.f);
       }
     }
     if (globalThis.__rt._bv !== null && globalThis.__rt._bv.field_back !== undefined) {
       const hit = globalThis.__rt._bv.field_back(p);
       if (hit !== undefined) {
-        return s !== undefined && hit.$s === undefined
-          ? { $b: undefined, $fp: hit.$fp, $fk: hit.$fk, $bo: hit.$bo, $s: s }
-          : hit;
+        if (s !== undefined && hit.$s === undefined) {
+          const hm = _fp_meta !== null ? _fp_meta.get(hit) : undefined;
+          return _mk_fp(
+            hit.$fp,
+            hit.$fk,
+            hit.$bo,
+            s,
+            hm !== undefined ? hm.bo : undefined,
+            hm !== undefined ? hm.ps : undefined,
+            hm !== undefined ? hm.f : false,
+          );
+        }
+        return hit;
       }
     }
     const slot = globalThis.__rt._boxes.get(p.$b);
     if (slot !== undefined && slot.$f === 1) {
-      return s !== undefined
-        ? { $b: undefined, $fp: slot.$b, $fk: slot.$o, $bo: p.$o, $s: s }
-        : { $b: undefined, $fp: slot.$b, $fk: slot.$o, $bo: p.$o };
+      return _mk_fp(slot.$b, slot.$o, p.$o, s, slot.$bo, slot.$ps, true);
     }
     if (globalThis.__rt._boxed.has(p.$b)) {
       const held = p.$b[0];
       if (held !== null && typeof held === "object") {
         const hslot = globalThis.__rt._boxes.get(held);
         if (hslot !== undefined && hslot.$f === 1) {
-          return s !== undefined
-            ? { $b: undefined, $fp: hslot.$b, $fk: hslot.$o, $bo: p.$o, $s: s }
-            : { $b: undefined, $fp: hslot.$b, $fk: hslot.$o, $bo: p.$o };
+          return _mk_fp(hslot.$b, hslot.$o, p.$o, s, hslot.$bo, hslot.$ps, true);
         }
       }
     }
@@ -4111,7 +4115,7 @@ globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
 // Only the record knows which, so it is asked rather than guessed from the type,
 // the same way `unwindow` is.
 globalThis.__rt.thin = (p, size, signed) => {
-  if (p && typeof p === "object" && p.$s === undefined && p.$es === undefined && p.$fp === undefined) {
+  if (p && typeof p === "object" && !p.$s && !p.$es && p.$fp === undefined) {
     const b = p.$b;
     if (
       b && typeof b === "object" &&
@@ -4129,7 +4133,7 @@ globalThis.__rt.thin = (p, size, signed) => {
       (globalThis.__rt._offset0_of === null || globalThis.__rt._offset0_of.get(p) === undefined)
     ) {
       const boxed = globalThis.__rt.box(p);
-      return size === 1 ? _thin_field1(boxed) : boxed;
+      if (!boxed.$es && !boxed.$s) return size === 1 ? _thin_field1(boxed) : boxed;
     }
   }
   return _thin_slow(p, size, signed);
@@ -4166,19 +4170,90 @@ function _thin_slow(p, size, signed) {
       else return addr;
     } else return addr;
   }
+  if (
+    size === 1 && p.$b !== null && typeof p.$b === "object" &&
+    typeof p.$o === "number" && p.$pr === undefined && p.$pv === undefined &&
+    globalThis.__rt._pod_unbyte_of !== null
+  ) {
+    const ub = globalThis.__rt._pod_unbyte_of.get(p.$b);
+    if (ub !== undefined && (p.$s !== undefined || (p.$es !== undefined && p.$es > 1))) {
+      const slot = { $b: ub.buf, $o: ub.off + (p.$s !== undefined ? p.$o : p.$o * ub.size) };
+      if (signed === true && globalThis.__rt._bv !== null && globalThis.__rt._bv.sign_slice !== undefined) {
+        return globalThis.__rt._bv.sign_slice(slot);
+      }
+      return slot;
+    }
+  }
   // A byte view: key it back, which throws unless the offset lands on an element.
   // No zero factory: a byte view is never a fresh block, so no retype can happen
   // here and there is nothing to fill.
   if (globalThis.__rt._op !== null && p.$s !== undefined) return size === 1 ? p : globalThis.__rt.unscale(p, size, null);
   if (globalThis.__rt._bv !== null) {
-    const hit = globalThis.__rt._bv.thin(p, size, !!signed, globalThis.__rt._unscale_refuse_view);
+    const hit = globalThis.__rt._bv.thin(p, size, signed === true, globalThis.__rt._unscale_refuse_view);
     if (hit !== undefined) return hit;
   }
+  const isArr1 = signed === 2;
+  const thinByteOf = (buf, off, es) => {
+    if (es === 1) return { $b: buf, $o: off };
+    if (globalThis.__rt._pod_unbyte_of !== null && buf !== null && typeof buf === "object") {
+      const ub = globalThis.__rt._pod_unbyte_of.get(buf);
+      if (ub !== undefined) {
+        const slot = { $b: ub.buf, $o: ub.off + off * ub.size };
+        if (signed === true && globalThis.__rt._bv !== null && globalThis.__rt._bv.sign_slice !== undefined) {
+          return globalThis.__rt._bv.sign_slice(slot);
+        }
+        return slot;
+      }
+    }
+    const kind = _ta_scalar_kind(buf);
+    if (kind !== undefined && globalThis.__rt._bv !== null) {
+      const hit = globalThis.__rt._bv.thin(
+        { $b: buf, $o: off, $es: es, $sk: kind },
+        1,
+        signed === true,
+        globalThis.__rt._unscale_refuse_view,
+      );
+      if (hit !== undefined) return hit;
+    }
+    return { $b: buf, $o: off * es, $s: es };
+  };
   // Already a slot -- including the provenance-less record `_named` reports on,
   // which stays as it is so that the operation that cannot answer says so.
   if ("$b" in p) {
-    if (p.$es !== undefined && size > 1 && p.$es === size && p.$pr === undefined && p.$pv === undefined) {
-      return p.$w !== undefined ? { $b: p.$b, $o: p.$o, $w: p.$w } : { $b: p.$b, $o: p.$o };
+    if (p.$es !== undefined && p.$pr === undefined && p.$pv === undefined && p.$s === undefined) {
+      if (size > 1 && p.$es === size) {
+        return p.$w !== undefined ? { $b: p.$b, $o: p.$o, $w: p.$w } : { $b: p.$b, $o: p.$o };
+      }
+      if (size === 1 && p.$es > 1 && typeof p.$o === "number") {
+        if (p.$w !== undefined && ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
+          return thinByteOf(p.$b, p.$o, p.$b.BYTES_PER_ELEMENT);
+        }
+        if (p.$w === undefined) {
+          return thinByteOf(p.$b, p.$o, p.$es);
+        }
+      }
+      if (
+        size > 0 && size < p.$es && p.$es % size === 0 &&
+        p.$w === undefined && typeof p.$o === "number" &&
+        Array.isArray(p.$b) && p.$b.length > 0
+      ) {
+        let curBuf = p.$b;
+        let curOff = p.$o;
+        let curEs = p.$es;
+        while (curEs > size && Array.isArray(curBuf) && curBuf.length > 0) {
+          const el = curBuf[0];
+          const n = Array.isArray(el) || (ArrayBuffer.isView(el) && !(el instanceof DataView))
+            ? el.length
+            : 0;
+          if (n <= 0 || curEs % n !== 0 || curEs / n < size) break;
+          curBuf = globalThis.__rt._flatten_view(curBuf, n);
+          curOff *= n;
+          curEs /= n;
+        }
+        if (curEs === size) {
+          return { $b: curBuf, $o: curOff };
+        }
+      }
     }
     if (globalThis.__rt._blocks !== null && p.$b !== undefined && p.$b !== null && p.$es === undefined) {
       const block = globalThis.__rt._blk_get(p.$b);
@@ -4217,24 +4292,10 @@ function _thin_slow(p, size, signed) {
   // A bare aggregate: check erased array element views (`_element_view_of`), TypedArrays,
   // erased bare arrays (`$ae`), and recorded offset-0 strict prefix chains (`_offset0_of`)
   // before boxing as a single aggregate slot.
-  const thinByteOf = (buf, off, es) => {
-    if (es === 1) return { $b: buf, $o: off };
-    const kind = _ta_scalar_kind(buf);
-    if (kind !== undefined && globalThis.__rt._bv !== null) {
-      const hit = globalThis.__rt._bv.thin(
-        { $b: buf, $o: off, $es: es, $sk: kind },
-        1,
-        !!signed,
-        globalThis.__rt._unscale_refuse_view,
-      );
-      if (hit !== undefined) return hit;
-    }
-    return { $b: buf, $o: off * es, $s: es };
-  };
   if (globalThis.__rt._element_view_of !== null) {
     const ev = globalThis.__rt._element_view_of.get(p);
     if (ev !== undefined && ev.es !== undefined && ev.es > 0) {
-      if (size === ev.es) return { $b: ev.buf, $o: ev.off };
+      if (size === ev.es && !(isArr1 && ev.n === 1)) return { $b: ev.buf, $o: ev.off };
       if (size === 1 && ev.es > 1) return thinByteOf(ev.buf, ev.off, ev.es);
       if (ev.n > 1 && size === ev.n * ev.es && !(ev.es === 1 && p instanceof Uint8Array)) {
         return { $b: ev.buf, $o: ev.off, $w: ev.n };
@@ -4243,13 +4304,26 @@ function _thin_slow(p, size, signed) {
   }
   if (ArrayBuffer.isView(p) && !(p instanceof DataView)) {
     const es = p.BYTES_PER_ELEMENT;
-    if (size === es) return { $b: p, $o: 0 };
+    if (size === es) {
+      if (isArr1) {
+        if (p.length > 1) return { $b: p, $o: 0, $w: 1 };
+      } else {
+        return { $b: p, $o: 0 };
+      }
+    }
     if (size === 1 && es > 1) return thinByteOf(p, 0, es);
   }
   if (Array.isArray(p) && _erased_arr_es !== null) {
     const aes = _erased_arr_es.get(p);
     if (aes !== undefined && aes > 0) {
-      if (size === aes) return { $b: p, $o: 0 };
+      if (size === aes) {
+        const innerIsArr = p.length > 0 && (Array.isArray(p[0]) || ArrayBuffer.isView(p[0]));
+        if (isArr1 && !innerIsArr) {
+          if (p.length > 1) return { $b: p, $o: 0, $w: 1 };
+        } else {
+          return { $b: p, $o: 0 };
+        }
+      }
       if (size === 1 && aes > 1) return thinByteOf(p, 0, aes);
     }
   }
@@ -4274,6 +4348,17 @@ function _thin_slow(p, size, signed) {
     }
   }
   const boxed = globalThis.__rt.box(p);
+  if (
+    boxed !== p &&
+    (boxed.$es !== undefined ||
+      boxed.$s !== undefined ||
+      boxed.$pr !== undefined ||
+      boxed.$pv !== undefined ||
+      boxed.$fp !== undefined ||
+      (_has_views && boxed.$b && typeof boxed.$b === "object" && boxed.$b[globalThis.__rt._view_sym] !== undefined))
+  ) {
+    return _thin_slow(boxed, size, signed);
+  }
   if (size === 1 && (typeof boxed.$o === "string" || boxed.$f === 1)) {
     return _thin_field1(boxed);
   }
@@ -4568,6 +4653,6 @@ globalThis.__rt.unwindow = (p, width) => {
     const ev = globalThis.__rt._element_view_of.get(held);
     if (ev !== undefined) return { $b: ev.buf, $o: ev.off };
   }
-  return { $b: held, $o: 0 };
+  return p.$pr !== undefined ? { $b: held, $o: 0, $pr: p } : { $b: held, $o: 0 };
 };
 

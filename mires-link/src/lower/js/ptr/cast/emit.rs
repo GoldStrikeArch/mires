@@ -532,16 +532,20 @@ impl<'a> JsCx<'a> {
             // Restore its units just as a sized `aggregate_raw_ptr` does, rather than treating it as a reference.
             return Ok(match size_of(table, to) {
                 Some(size) => {
-                    let signed_byte = matches!(
-                        value::kind(table, to),
-                        Some(TypeKind::Integer {
-                            signed: true,
-                            width: IntWidth::W8,
-                        })
-                    );
-                    RawPtrExpr::from_expr(value)
-                        .thin(size, signed_byte)
-                        .into_expr()
+                    if self.flat_array_shape(to).is_some_and(|(_, len)| len == 1) {
+                        RawPtrExpr::from_expr(value).thin_arr1(size).into_expr()
+                    } else {
+                        let signed_byte = matches!(
+                            value::kind(table, to),
+                            Some(TypeKind::Integer {
+                                signed: true,
+                                width: IntWidth::W8,
+                            })
+                        );
+                        RawPtrExpr::from_expr(value)
+                            .thin(size, signed_byte)
+                            .into_expr()
+                    }
                 }
                 None => self.ref_to_raw(to, value),
             });
