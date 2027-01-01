@@ -14,6 +14,7 @@
  * Options:
  *   --seed <N>            Starting seed (default: 0)
  *   --dialect <mode>      Generator dialect: mixed|runtime|built (default: mixed)
+ *   --family <name>       Program family: all|core|rc|aliasing|unsize|traits (default: all)
  *   --profiles <csv>      Profiles to check (default: dev,release-fast,release-speed,release-size,release-speed-mir-inline)
  *   --miri                Also run `cargo miri run` oracle when miri component is installed
  *   --emi-seed <spec>     Forward MIRES_EMI_SEED=<spec> into cargo-mires builds (compose MIR + EMI)
@@ -51,6 +52,8 @@ const CARGO_MIRES = path.join(
   process.platform === 'win32' ? 'cargo-mires.exe' : 'cargo-mires',
 );
 
+const VALID_FAMILIES = ['all', 'core', 'rc', 'aliasing', 'unsize', 'traits'];
+
 const DEFAULT_PROFILES = [
   'dev',
   'release-fast',
@@ -80,6 +83,7 @@ Rustlantis-style #![feature(custom_mir)] MIR differential fuzzer runner.
 Options:
   --seed <N>            Starting seed (default: 0)
   --dialect <mode>      Generator dialect: mixed|runtime|built (default: mixed)
+  --family <name>       Program family: all|core|rc|aliasing|unsize|traits (default: all)
   --profiles <csv>      Profiles (default: ${DEFAULT_PROFILES.join(',')})
   --miri                Also validate generated MIR under \`cargo miri run\` if installed
   --emi-seed <spec>     Forward MIRES_EMI_SEED=<spec> into cargo-mires builds
@@ -97,6 +101,7 @@ function parseArgs(argv) {
     count: 20,
     startSeed: 0,
     dialect: 'mixed',
+    family: 'all',
     profiles: [...DEFAULT_PROFILES],
     miri: false,
     emiSeed: null,
@@ -126,6 +131,8 @@ function parseArgs(argv) {
       opts.startSeed = Number.parseInt(eqVal('--seed') ?? next(), 10);
     } else if (a === '--dialect' || eqVal('--dialect') !== null) {
       opts.dialect = (eqVal('--dialect') ?? next()).trim();
+    } else if (a === '--family' || eqVal('--family') !== null) {
+      opts.family = (eqVal('--family') ?? next()).trim();
     } else if (a === '--profiles' || eqVal('--profiles') !== null) {
       opts.profiles = (eqVal('--profiles') ?? next())
         .split(',')
@@ -159,6 +166,9 @@ function parseArgs(argv) {
   }
   if (!['mixed', 'runtime', 'built'].includes(opts.dialect)) {
     throw new Error(`invalid --dialect '${opts.dialect}'; expected mixed|runtime|built`);
+  }
+  if (!VALID_FAMILIES.includes(opts.family)) {
+    throw new Error(`invalid --family '${opts.family}'; expected ${VALID_FAMILIES.join('|')}`);
   }
   if (opts.profiles.length === 0) {
     throw new Error('--profiles must select at least one profile');
@@ -522,6 +532,19 @@ async function shrinkMismatch(seedDir, origPath, failingProf, devAgreed, targetR
   return { shrunkPath: origPath, predScript, summary: `shrink skipped (${res.stderr.slice(0, 120)})` };
 }
 
+function formatReproCmd(seed, opts, failingProf) {
+  const parts = [
+    'node scripts/fuzz/run-custom-mir.mjs 1',
+    `--seed ${seed}`,
+    `--dialect ${opts.dialect}`,
+    `--family ${opts.family}`,
+    `--profiles ${failingProf}`,
+  ];
+  if (opts.emiSeed) parts.push(`--emi-seed ${JSON.stringify(opts.emiSeed)}`);
+  parts.push('--no-shrink --keep');
+  return parts.join(' ');
+}
+
 function formatBisectRepro(casePath, failingProf, emiSeed) {
   const envPrefix = emiSeed ? `MIRES_EMI_SEED=${JSON.stringify(emiSeed)} ` : '';
   const prof = failingProf === 'release-speed-mir-inline' ? 'release-speed' : failingProf;
@@ -596,7 +619,7 @@ async function main() {
   try {
     await prewarmSysroots(opts.profiles);
     console.log(
-      `==> custom-mir fuzz: seeds ${opts.startSeed}..${opts.startSeed + opts.count - 1} (${opts.count} seeds), dialect=${opts.dialect}, profiles=[${opts.profiles.join(',')}], miri=${useMiri}, emiSeed=${opts.emiSeed ?? 'off'}, jobs=${opts.jobs}`,
+      `==> custom-mir fuzz: seeds ${opts.startSeed}..${opts.startSeed + opts.count - 1} (${opts.count} seeds), dialect=${opts.dialect}, family=${opts.family}, profiles=[${opts.profiles.join(',')}], miri=${useMiri}, emiSeed=${opts.emiSeed ?? 'off'}, jobs=${opts.jobs}`,
     );
 
     const queue = Array.from({ length: opts.count }, (_, idx) => opts.startSeed + idx);
@@ -610,13 +633,13 @@ async function main() {
 
         const gen = await execAsync(
           process.execPath,
-          [GEN_SCRIPT, String(seed), '--dialect', opts.dialect],
+          [GEN_SCRIPT, String(seed), '--dialect', opts.dialect, '--family', opts.family],
           REPO_ROOT,
         );
         if (!gen.ok) {
           rejected += 1;
-          failures.push(`seed ${seed}: generator error: ${gen.stderr}`);
-          console.error(`  REJECT   s${seed} generator error`);
+          failures.push(`seed ${seed} (family=${opts.family}): generator error: ${gen.stderr}`);
+          console.error(`  REJECT   s${seed} (family=${opts.family}) generator error`);
           continue;
         }
         const code = gen.stdout;
@@ -627,7 +650,10 @@ async function main() {
         const native = await runDualNative(code, path.join(seedDir, 'native'), useMiri, miriTargetDir);
         if (native.status !== 'ok') {
           rejected += 1;
-          failures.push(`seed ${seed} (${axesLine}): ${native.status}: ${native.detail}`);
+          const reproCmd = formatReproCmd(seed, opts, opts.profiles[0]);
+          failures.push(
+            `seed ${seed} (${axesLine}): ${native.status}: ${native.detail}\n    repro: ${reproCmd}`,
+          );
           console.error(`  REJECT   s${seed} (${axesLine}) ${native.status}`);
           continue;
         }
@@ -665,8 +691,9 @@ async function main() {
 
         if (compileErr) {
           rejected += 1;
+          const reproCmd = formatReproCmd(seed, opts, compileErr.prof);
           const bisectCmd = formatBisectRepro(origPath, compileErr.prof, opts.emiSeed);
-          const msg = `seed ${seed} (${axesLine}) [${compileErr.prof}] compile error: ${compileErr.detail}\n    bisect: ${bisectCmd}`;
+          const msg = `seed ${seed} (${axesLine}) [${compileErr.prof}] compile error: ${compileErr.detail}\n    repro: ${reproCmd}\n    bisect: ${bisectCmd}`;
           failures.push(msg);
           console.error(`  REJECT   ${msg}`);
         } else if (firstMismatch) {
@@ -692,8 +719,9 @@ async function main() {
               shrunkNote += ` -> saved ${path.relative(REPO_ROOT, dest)}`;
             }
           }
+          const reproCmd = formatReproCmd(seed, opts, firstMismatch.prof);
           const bisectCmd = formatBisectRepro(finalCasePath, firstMismatch.prof, opts.emiSeed);
-          const msg = `seed ${seed} (${axesLine}) [${firstMismatch.prof}]: ${firstMismatch.detail}${shrunkNote}\n    bisect: ${bisectCmd}`;
+          const msg = `seed ${seed} (${axesLine}) [${firstMismatch.prof}]: ${firstMismatch.detail}${shrunkNote}\n    repro: ${reproCmd}\n    bisect: ${bisectCmd}`;
           failures.push(msg);
           console.error(`  MISMATCH ${msg}`);
         } else {
@@ -709,7 +737,7 @@ async function main() {
     const secs = ((Date.now() - startMs) / 1000).toFixed(1);
     console.log('\n================================================================');
     console.log(
-      `custom-mir fuzz seeds ${opts.startSeed}..${opts.startSeed + opts.count - 1} (${secs}s): ${agreed} agreed, ${mismatched} mismatched, ${rejected} rejected`,
+      `custom-mir fuzz seeds ${opts.startSeed}..${opts.startSeed + opts.count - 1} (family=${opts.family}, dialect=${opts.dialect}, ${secs}s): ${agreed} agreed, ${mismatched} mismatched, ${rejected} rejected`,
     );
     console.log('================================================================');
     if (failures.length > 0) {

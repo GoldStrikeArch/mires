@@ -37,8 +37,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/check.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/check.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
           bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh scripts/incremental-rebuild-e2e.sh
           shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh scripts/incremental-rebuild-e2e.sh
 
@@ -223,6 +223,9 @@ jobs:
     timeout-minutes: 30
     env:
       MIRES_WITNESS_CHECK: "1"
+      # Note: do NOT set MIRES_WITNESS_STRICT here because it forces disk-cache bypass and
+      # stderr witness summaries, which breaks ThinLTO stage2 disk-cache and daemon unit tests.
+      # Strict witness zero-failure enforcement runs across all oracle/e2e/fuzz jobs below.
       # Bound Linux linker/rustc peak RAM across the 1M+ LOC `mires-link` unit-test binary while
       # preserving file:line backtraces on test failures.
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
@@ -291,8 +294,10 @@ jobs:
         run: node scripts/fuzz/run-standalone.mjs 30 --seed 0 --verify-tiers --no-shrink -j 4
       - name: Deterministic compiler swarm smoke (standalone + core, 2 configs/fixture)
         run: node scripts/swarm-test.mjs --corpus both --fast --seed 1 --configs 2 -j 4 --json build/fuzz/swarm-ci.json
-      - name: Custom-MIR differential fuzz smoke (10 deterministic seeds)
-        run: node scripts/fuzz/run-custom-mir.mjs 10 --seed 0 --profiles dev,release-speed,release-size --no-shrink -j 4
+      - name: Deterministic IR-EMI smoke (standalone, 1 seed/fixture)
+        run: node scripts/emi-fuzz.mjs --corpus standalone --seed 1 --seeds 1 --profiles release-speed --no-bisect -j 4 --json build/fuzz/emi-ci.json
+      - name: Custom-MIR differential fuzz smoke (16 deterministic seeds, all families)
+        run: node scripts/fuzz/run-custom-mir.mjs 16 --seed 0 --family all --profiles dev,release-speed,release-size --no-shrink -j 4
       - name: Grammar-directed no_std AST differential fuzz smoke (Node)
         run: bash scripts/fuzz/run.sh 12 --ast --all-profiles --no-shrink -j 4
       - name: Grammar-directed std AST differential fuzz smoke (Node)
@@ -453,8 +458,8 @@ jobs:
         run: node oracle/run-bench.mjs --only toml,serde_json,dioxus --profiles release-fast --no-wasm --engines node --warmup 1 --samples 1 --witness 1 --assert-zero-witness-failures
       - name: Run incremental edit-then-rebuild & daemon parity E2E suite
         run: bash scripts/incremental-rebuild-e2e.sh
-      - name: Run ThinLTO warm-daemon vs clean-build parity oracle
-        run: node oracle/run-thinlto-warm-parity.mjs --profiles release-speed,release-fast
+      - name: Run ThinLTO warm-daemon vs clean-build parity oracle + multi-CGU edit fuzzer smoke
+        run: node oracle/run-thinlto-warm-parity.mjs --profiles release-speed,release-fast --fuzz --seeds 2 --steps 4 --seed 1
       - run: cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 
   compiler-e2e-dx:

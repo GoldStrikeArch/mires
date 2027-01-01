@@ -25,6 +25,7 @@ export MIRES_WITNESS_CHECK=1
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+export MIRES_WITNESS_STRICT=1
 node --test scripts/native-values.test.mjs scripts/host-future-driver.test.mjs \
     scripts/runtime-*.test.mjs \
     packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs \

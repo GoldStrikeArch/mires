@@ -114,30 +114,40 @@ jobs:
           echo "Rotating swarm seed: --seed $swarm_seed (run_number=$RUN_NUMBER)"
           node scripts/swarm-test.mjs --corpus both --fast --seed "$swarm_seed" --configs 4 -j 4 --json build/fuzz/swarm-nightly.json
 
-      - name: Prepare library-matrix references and run rotating matrix swarm fuzzer (3 configs/workload)
+      - name: Prepare library-matrix references and run rotating matrix swarm fuzzer (all 37 ports slice, 3 configs/workload)
         env:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           npm ci --ignore-scripts && npm ci --prefix experiments/library-matrix --ignore-scripts && node experiments/library-matrix/tools/prepare-references.mjs
           swarm_seed=$(( 1 + (RUN_NUMBER % 1000) ))
-          echo "Rotating matrix swarm seed: --seed $swarm_seed (run_number=$RUN_NUMBER)"
-          node scripts/swarm-test.mjs --corpus matrix --seed "$swarm_seed" --configs 3 -j 4 --json build/fuzz/swarm-matrix-nightly.json
+          echo "Rotating matrix swarm seed: --seed $swarm_seed (matrix-scope=all, max-ports=12, run_number=$RUN_NUMBER)"
+          node scripts/swarm-test.mjs --corpus matrix --matrix-scope all --max-ports 12 --seed "$swarm_seed" --configs 3 -j 4 --json build/fuzz/swarm-matrix-nightly.json
 
-      - name: Run rotating EMI metamorphic fuzzer (all corpora, 2 seeds/fixture)
+      - name: Run rotating EMI metamorphic fuzzer (all corpora + all 37 ports slice, 2 seeds/fixture)
         env:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           emi_seed=$(( 1 + (RUN_NUMBER % 1000) * 2 ))
-          echo "Rotating EMI seed: --seed $emi_seed (run_number=$RUN_NUMBER)"
-          node scripts/emi-fuzz.mjs --corpus all --seed "$emi_seed" --seeds 2 --profiles release-speed,release-size -j 4 --json build/fuzz/emi-nightly.json
+          echo "Rotating EMI seed: --seed $emi_seed (matrix-scope=all, max-ports=10, run_number=$RUN_NUMBER)"
+          node scripts/emi-fuzz.mjs --corpus all --matrix-scope all --max-ports 10 --seed "$emi_seed" --seeds 2 --profiles release-speed,release-size -j 4 --json build/fuzz/emi-nightly.json
 
-      - name: Run rotating custom-MIR differential fuzzer (40 seeds across all 5 profiles)
+      - name: Run rotating custom-MIR differential fuzzer (80 seeds all families + 20-seed composed MIR+EMI)
         env:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
-          start_seed=$(( (RUN_NUMBER % 500) * 40 ))
-          echo "Rotating custom-MIR seed window: --seed $start_seed (count=40, run_number=$RUN_NUMBER)"
-          node scripts/fuzz/run-custom-mir.mjs 40 --seed "$start_seed" --profiles dev,release-fast,release-speed,release-size,release-speed-mir-inline -j 4
+          start_seed=$(( (RUN_NUMBER % 500) * 80 ))
+          emi_seed=$(( 1 + (RUN_NUMBER % 1000) ))
+          echo "Rotating custom-MIR seed window: --seed $start_seed (count=80 + 20 MIR+EMI with emi_seed=$emi_seed, family=all, run_number=$RUN_NUMBER)"
+          node scripts/fuzz/run-custom-mir.mjs 80 --seed "$start_seed" --family all --profiles dev,release-fast,release-speed,release-size,release-speed-mir-inline -j 4
+          node scripts/fuzz/run-custom-mir.mjs 20 --seed "$start_seed" --family all --emi-seed "$emi_seed" --profiles release-speed,release-size -j 4
+
+      - name: Run rotating ThinLTO warm-vs-clean multi-CGU edit fuzzer (8 seeds x 5 steps)
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          thinlto_seed=$(( 1 + (RUN_NUMBER % 1000) * 8 ))
+          echo "Rotating ThinLTO edit fuzz seed: --seed $thinlto_seed (seeds=8, steps=5, run_number=$RUN_NUMBER)"
+          node oracle/run-thinlto-warm-parity.mjs --profiles release-speed,release-fast --fuzz-only --seeds 8 --steps 5 --seed "$thinlto_seed"
 
       - name: Run shipped-config smoke (no witness, fast_dev + release-fast)
         run: |

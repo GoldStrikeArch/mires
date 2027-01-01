@@ -14,6 +14,7 @@ usage: scripts/fast-gate.sh [options]
 Options:
   --base <ref>       Git ref to diff against (default: origin/main if present, else HEAD~1)
   --all              Run every fast bucket regardless of diff
+  --pre-merge        Run the mandatory pre-merge compiler gate locally
   --no-fuzz          Skip the fast differential fuzz smoke
   --no-oracle        Skip the fast crates oracle check when CLI/std changed
   -j, --jobs <N>     Parallel worker count for fuzz smoke (default: 4)
@@ -24,6 +25,7 @@ EOF
 
 base_ref=""
 run_all=0
+run_pre_merge=0
 run_fuzz=1
 run_oracle=1
 jobs=4
@@ -41,6 +43,10 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--all)
 		run_all=1
+		shift
+		;;
+	--pre-merge)
+		run_pre_merge=1
 		shift
 		;;
 	--no-fuzz)
@@ -96,6 +102,39 @@ start_ts=$(date +%s)
 step() {
 	printf '\n==> [fast-gate] %s\n' "$1"
 }
+
+if [ "$run_pre_merge" -eq 1 ]; then
+	unset CARGO_INCREMENTAL
+	echo "==> [fast-gate] mode=pre-merge jobs=$jobs"
+
+	step "node scripts/build-shim.mjs --check"
+	node scripts/build-shim.mjs --check
+
+	step "cargo fmt --all --check"
+	cargo fmt --all --check
+
+	step "cargo clippy --workspace --all-targets -- -D warnings"
+	cargo clippy --workspace --all-targets -- -D warnings
+
+	step "bash scripts/build.sh --locked"
+	bash scripts/build.sh --locked
+
+	step "cargo test --locked -p mires-link --lib (MIRES_WITNESS_CHECK=1)"
+	MIRES_WITNESS_CHECK=1 cargo test --locked -p mires-link --lib
+
+	step "Fast differential oracle (dev,release-speed)"
+	MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1 node oracle/run-oracle.mjs --tier fast --profiles dev,release-speed
+
+	step "ThinLTO warm-daemon vs clean-build parity + multi-CGU edit fuzz smoke"
+	MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1 node oracle/run-thinlto-warm-parity.mjs --profiles release-speed,release-fast --fuzz --seeds 2 --steps 4 --seed 1
+
+	step "Standalone deterministic compiler swarm smoke (2 configs/fixture, jobs=$jobs)"
+	MIRES_WITNESS_CHECK=1 MIRES_WITNESS_STRICT=1 node scripts/swarm-test.mjs --corpus standalone --fast --seed 1 --configs 2 -j "$jobs"
+
+	elapsed=$(($(date +%s) - start_ts))
+	printf '\n==> [fast-gate] pre-merge PASS in %ds\n' "$elapsed"
+	exit 0
+fi
 
 contains_item() {
 	local needle=$1 item

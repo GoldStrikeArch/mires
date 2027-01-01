@@ -41,7 +41,7 @@ verify_base() {
 verify_base
 libs=diff,minisearch,lz-string,jmespath
 if [[ "$mode" = --full ]]; then
-	libs+=,pilot,fflate,marked,earcut,noble-hashes,long,big-js,d3-hierarchy,ky
+	libs+=,pilot,fflate,marked,earcut,noble-hashes,long,big-js,d3-hierarchy,ky,rbush,alien-signals,d3-force,immutable,tanstack-table,dagre,yjs,acorn,excalidraw,prosemirror,xterm,zod
 fi
 # Fail fast before expensive compiler and port builds if benchmark sources changed.
 node "$matrix/perf/workloads.mjs" --preflight-sources "$base" "$mode" "$libs"

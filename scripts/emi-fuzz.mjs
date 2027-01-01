@@ -13,7 +13,7 @@
  * (falling back to `--pass emi` when `all:none` still fails).
  */
 
-import { execFile, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync,
@@ -22,6 +22,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -33,13 +34,20 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const MATRIX_DIR = path.join(REPO_ROOT, 'experiments', 'library-matrix');
+const BENCH_DIR = path.join(REPO_ROOT, 'oracle', 'bench');
+const FINGERPRINTJS_DIR = path.join(REPO_ROOT, 'experiments', 'fingerprintjs-rust');
+const MATRIX_CANONICAL_PATH = path.join(MATRIX_DIR, 'tools', 'lib', 'canonical.mjs');
+const MATRIX_REACT_VIEWS_DIR = path.join(MATRIX_DIR, 'node_modules', 'react-dom', 'matrix');
+const MATRIX_REACT_ENTRY_PATH = path.join(MATRIX_DIR, 'node_modules', 'react-dom', 'matrix-entry.mjs');
 const STANDALONE_CASES_DIR = path.join(REPO_ROOT, 'oracle', 'standalone-diff', 'cases');
 const CORE_TESTS_DIR = path.join(REPO_ROOT, 'examples', 'core-tests');
 const BISECT_FN_SCRIPT = path.join(SCRIPT_DIR, 'bisect-fn.mjs');
 const COMPILE_CORE_SCRIPT = path.join(SCRIPT_DIR, 'compile_core.sh');
 const RUN_ESM_SCRIPT = path.join(SCRIPT_DIR, 'run-esm.sh');
 
-export const ALL_PORTS = ['chess-perft', 'fflate', 'zod', 'acorn'];
+export const FAST_PORTS = ['chess-perft', 'fflate', 'zod', 'acorn'];
+export const EXTRA_PORTS = ['chess-perft', 'dioxus', 'leptos', 'fingerprintjs'];
+export const MATRIX_SCOPES = ['fast', 'node', 'all'];
 export const DEFAULT_PROFILES = ['dev', 'release-speed', 'release-size', 'release-fast'];
 const KNOWN_CORPORA = ['standalone', 'core', 'ports', 'all'];
 const KNOWN_PROFILES = new Set([
@@ -49,6 +57,72 @@ const KNOWN_PROFILES = new Set([
   'release-size',
   'release-speed-mir-inline',
 ]);
+
+let cachedMatrixCatalog = null;
+
+export function loadMatrixCatalog() {
+  if (cachedMatrixCatalog) return cachedMatrixCatalog;
+  const manifestPath = path.join(MATRIX_DIR, 'matrix.json');
+  const raw = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const libraries = raw.libraries ?? {};
+  const ports = raw.ports ?? {};
+  const rustLibs = Object.keys(libraries).filter(
+    (id) => Array.isArray(ports[id]) && ports[id].includes('rust'),
+  );
+  const nodeLibs = rustLibs.filter(
+    (id) => Array.isArray(libraries[id]?.environments) && libraries[id].environments.includes('node'),
+  );
+  const browserLibs = rustLibs.filter((id) => !nodeLibs.includes(id));
+  const runtimeGlobals = raw.languages?.rust?.runtimeGlobals ?? [];
+  cachedMatrixCatalog = {
+    libraries,
+    rustLibs,
+    nodeLibs,
+    browserLibs,
+    runtimeGlobals,
+  };
+  return cachedMatrixCatalog;
+}
+
+export function resolveMatrixScope(scope = 'fast') {
+  const catalog = loadMatrixCatalog();
+  if (scope === 'fast') {
+    return [...FAST_PORTS];
+  }
+  if (scope === 'node') {
+    return [...catalog.nodeLibs, ...EXTRA_PORTS];
+  }
+  if (scope === 'all') {
+    return [...catalog.rustLibs, ...EXTRA_PORTS];
+  }
+  throw new Error(`invalid --matrix-scope '${scope}'; expected one of: ${MATRIX_SCOPES.join(', ')}`);
+}
+
+export const ALL_PORTS = resolveMatrixScope('all');
+
+function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function deterministicSamplePorts(ports, maxPorts, seed) {
+  if (maxPorts === null || maxPorts === undefined || maxPorts >= ports.length) {
+    return [...ports];
+  }
+  const copy = [...ports];
+  const rng = mulberry32(((seed >>> 0) ^ 0x9e3779b9) >>> 0);
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rng() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, maxPorts);
+}
 
 function printHelp() {
   console.log(`Usage: node scripts/emi-fuzz.mjs [options]
@@ -60,7 +134,11 @@ MIRES_EMI_SEED seeds and asserts byte-identical output and zero witness failures
 
 Options:
   --corpus <standalone|core|ports|all>  Target corpus (default: all)
-  --ports <csv>                         Ports subset (default: ${ALL_PORTS.join(',')})
+  --matrix-scope <fast|node|all>        Ports scope when --ports is omitted (default: fast=${FAST_PORTS.join(',')};
+                                        node=all 26 Node-eligible matrix ports + chess-perft,dioxus,leptos,fingerprintjs;
+                                        all=all 37 matrix ports + chess-perft,dioxus,leptos,fingerprintjs)
+  --max-ports <M>                       Deterministically shuffle & sample M ports using --seed
+  --ports <csv>                         Explicit ports subset (accepts any of the ${ALL_PORTS.length} ports)
   --profiles <csv>                      Profiles to test (default: ${DEFAULT_PROFILES.join(',')})
   --seed <N>                            Starting EMI seed (default: 1)
   --seeds <K>                           Number of EMI seeds per target (default: 3)
@@ -87,7 +165,11 @@ function splitCsv(raw) {
 function parseArgs(argv) {
   const opts = {
     corpus: 'all',
-    ports: [...ALL_PORTS],
+    matrixScope: 'fast',
+    matrixScopeExplicit: false,
+    maxPorts: null,
+    ports: [...FAST_PORTS],
+    portsExplicit: false,
     profiles: [...DEFAULT_PROFILES],
     seed: 1,
     seeds: 3,
@@ -121,8 +203,14 @@ function parseArgs(argv) {
       opts.help = true;
     } else if (arg === '--corpus' || eqVal('--corpus') !== null) {
       opts.corpus = eqVal('--corpus') ?? next();
+    } else if (arg === '--matrix-scope' || eqVal('--matrix-scope') !== null) {
+      opts.matrixScope = eqVal('--matrix-scope') ?? next();
+      opts.matrixScopeExplicit = true;
+    } else if (arg === '--max-ports' || eqVal('--max-ports') !== null) {
+      opts.maxPorts = Number.parseInt(eqVal('--max-ports') ?? next(), 10);
     } else if (arg === '--ports' || eqVal('--ports') !== null) {
       opts.ports = splitCsv(eqVal('--ports') ?? next());
+      opts.portsExplicit = true;
     } else if (arg === '--profiles' || eqVal('--profiles') !== null) {
       opts.profiles = splitCsv(eqVal('--profiles') ?? next());
     } else if (arg === '--seed' || eqVal('--seed') !== null) {
@@ -155,9 +243,21 @@ function parseArgs(argv) {
   if (!KNOWN_CORPORA.includes(opts.corpus)) {
     throw new Error(`invalid --corpus '${opts.corpus}'; expected one of: ${KNOWN_CORPORA.join(', ')}`);
   }
-  for (const p of opts.ports) {
-    if (!ALL_PORTS.includes(p)) {
-      throw new Error(`unknown port '${p}'; expected one of: ${ALL_PORTS.join(', ')}`);
+  if (!MATRIX_SCOPES.includes(opts.matrixScope)) {
+    throw new Error(`invalid --matrix-scope '${opts.matrixScope}'; expected one of: ${MATRIX_SCOPES.join(', ')}`);
+  }
+  if (opts.maxPorts !== null && (!Number.isInteger(opts.maxPorts) || opts.maxPorts < 1)) {
+    throw new Error('--max-ports must be a positive integer');
+  }
+  const knownPorts = new Set(ALL_PORTS);
+  if (opts.portsExplicit) {
+    if (opts.ports.length === 0) {
+      throw new Error('--ports must select at least one port');
+    }
+    for (const p of opts.ports) {
+      if (!knownPorts.has(p)) {
+        throw new Error(`unknown port '${p}'; expected one of: ${ALL_PORTS.join(', ')}`);
+      }
     }
   }
   if (opts.profiles.length === 0) {
@@ -183,6 +283,21 @@ function parseArgs(argv) {
   return opts;
 }
 
+export function selectPorts(opts) {
+  let pool;
+  if (opts.portsExplicit) {
+    pool = [...opts.ports];
+  } else if (opts.matrixScopeExplicit) {
+    pool = resolveMatrixScope(opts.matrixScope);
+  } else if ((opts.only ?? []).length > 0) {
+    pool = resolveMatrixScope('all');
+  } else {
+    pool = [...FAST_PORTS];
+  }
+  const filtered = pool.filter((w) => matchesOnly(w, opts.only ?? []));
+  return deterministicSamplePorts(filtered, opts.maxPorts ?? null, opts.seed ?? 1);
+}
+
 function formatEmiSpec(seedNum, opts) {
   const parts = [seedNum === 0 ? 's0' : String(seedNum)];
   if (opts.emiRate !== null) parts.push(`rate=${opts.emiRate}`);
@@ -197,6 +312,57 @@ function matchesOnly(name, onlyList) {
 
 function sha256Text(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function summarizeCompileStderr(stderr, maxLen = 1200) {
+  const trimmed = stderr.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const lines = trimmed.split('\n');
+  const interesting = lines.filter((line) =>
+    /error:|RecordedWitnessError|\[witness\]|panicked at|cannot lower/i.test(line),
+  );
+  if (interesting.length > 0) {
+    const joined = interesting.slice(-8).join('\n');
+    if (joined.length <= maxLen) return joined;
+    return joined.slice(-maxLen);
+  }
+  return trimmed.slice(-maxLen);
+}
+
+function describeCanonicalDiff(baselineStr, actualStr) {
+  try {
+    const left = JSON.parse(baselineStr);
+    const right = JSON.parse(actualStr);
+    if (
+      left &&
+      right &&
+      typeof left === 'object' &&
+      typeof right === 'object' &&
+      !Array.isArray(left) &&
+      !Array.isArray(right)
+    ) {
+      const keys = [...new Set([...Object.keys(left), ...Object.keys(right)])];
+      const diffs = [];
+      for (const key of keys) {
+        const l = JSON.stringify(left[key]);
+        const r = JSON.stringify(right[key]);
+        if (l !== r) {
+          diffs.push({ key, l, r });
+        }
+      }
+      if (diffs.length > 0) {
+        const first = diffs[0];
+        return `${diffs.length} key(s) differed (first=${first.key}: baseline=${String(first.l).slice(0, 140)} vs emi=${String(first.r).slice(0, 140)})`;
+      }
+    }
+  } catch {
+    // Fall through to raw string diff.
+  }
+  let idx = 0;
+  const limit = Math.min(baselineStr.length, actualStr.length);
+  while (idx < limit && baselineStr.charCodeAt(idx) === actualStr.charCodeAt(idx)) idx += 1;
+  const from = Math.max(0, idx - 40);
+  return `diff@${idx}: baseline=${baselineStr.slice(from, idx + 120)} vs emi=${actualStr.slice(from, idx + 120)}`;
 }
 
 function makeBaseEnv(extraEnv = {}) {
@@ -216,22 +382,74 @@ function makeBaseEnv(extraEnv = {}) {
   return env;
 }
 
+function killProcessGroup(pid, signal) {
+  if (!pid) return;
+  try {
+    if (process.platform !== 'win32') {
+      process.kill(-pid, signal);
+    } else {
+      process.kill(pid, signal);
+    }
+  } catch {
+    // Process already exited.
+  }
+}
+
 function execAsync(cmd, args, cwd, extraEnv = {}, timeoutMs = 180_000) {
   return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      { cwd, env: makeBaseEnv(extraEnv), maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs },
-      (err, stdout, stderr) => {
-        resolve({
-          ok: !err,
-          status: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-          killed: Boolean(err && err.killed),
-          stdout: stdout ?? '',
-          stderr: stderr ?? '',
-        });
-      },
-    );
+    const child = spawn(cmd, args, {
+      cwd,
+      env: makeBaseEnv(extraEnv),
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const maxBytes = 64 * 1024 * 1024;
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    let timedOut = false;
+    let settled = false;
+    let killTimer = null;
+
+    const finish = (ok, status, killed, extraErr = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      const stderr = Buffer.concat(errChunks).toString('utf8') + extraErr;
+      resolve({ ok, status, killed, stdout, stderr });
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      if (outLen < maxBytes) {
+        outChunks.push(chunk);
+        outLen += chunk.length;
+      }
+    });
+    child.stderr?.on('data', (chunk) => {
+      if (errLen < maxBytes) {
+        errChunks.push(chunk);
+        errLen += chunk.length;
+      }
+    });
+    child.on('error', (err) => {
+      finish(false, typeof err?.code === 'number' ? err.code : 1, false, `\n${err.message}`);
+    });
+    child.on('close', (code, signal) => {
+      const ok = !timedOut && code === 0 && !signal;
+      const suffix = timedOut ? `\n[emi-fuzz] timed out after ${timeoutMs}ms (killed process group)` : '';
+      finish(ok, typeof code === 'number' ? code : 1, timedOut || Boolean(signal), suffix);
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup(child.pid, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        killProcessGroup(child.pid, 'SIGKILL');
+      }, 2_000);
+    }, timeoutMs);
   });
 }
 
@@ -284,10 +502,68 @@ function cleanLeafFingerprints(targetDir, crateName) {
 }
 
 // ---------------------------------------------------------------------------
-// Ports Staging & Execution (chess-perft, fflate, zod, acorn)
+// Ports Staging & Execution (37 matrix ports + chess-perft, dioxus, leptos, fingerprintjs)
 // ---------------------------------------------------------------------------
 
-function stagePortCrate(workload, workDir) {
+function resolveAcornModulePath() {
+  const candidates = [
+    path.join(REPO_ROOT, 'node_modules', 'acorn', 'dist', 'acorn.mjs'),
+    path.join(MATRIX_DIR, 'node_modules', 'acorn', 'dist', 'acorn.mjs'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return realpathSync(candidate);
+  }
+  return null;
+}
+
+function hydrateLibraryIfNeeded(workload) {
+  if (workload === 'acorn') {
+    const acornLibDir = path.join(MATRIX_DIR, 'libraries', 'acorn');
+    const corpusPath = path.join(acornLibDir, 'corpus.json');
+    const restrictedPath = path.join(acornLibDir, 'restricted', 'acorn.mjs');
+    const makeScript = path.join(acornLibDir, 'corpus', 'make.mjs');
+    const prepareScript = path.join(acornLibDir, 'prepare.mjs');
+    if (!existsSync(corpusPath) && existsSync(makeScript)) {
+      const res = spawnSync(process.execPath, [makeScript], { cwd: acornLibDir, encoding: 'utf8' });
+      if (res.status !== 0 && !existsSync(corpusPath)) {
+        throw new Error(`acorn corpus/make.mjs failed:\n${res.stderr}`);
+      }
+    }
+    if (!existsSync(restrictedPath) && existsSync(prepareScript)) {
+      const res = spawnSync(process.execPath, [prepareScript], { cwd: acornLibDir, encoding: 'utf8' });
+      if (res.status !== 0 && !existsSync(corpusPath)) {
+        throw new Error(`acorn prepare.mjs failed:\n${res.stderr}`);
+      }
+    }
+  } else if (workload === 'excalidraw') {
+    const exDir = path.join(MATRIX_DIR, 'libraries', 'excalidraw');
+    const upstreamPath = path.join(exDir, 'upstream.mjs');
+    const prepareScript = path.join(exDir, 'prepare.mjs');
+    if (!existsSync(upstreamPath) && existsSync(prepareScript)) {
+      const res = spawnSync(process.execPath, [prepareScript], { cwd: exDir, encoding: 'utf8' });
+      if (res.status !== 0 && !existsSync(upstreamPath)) {
+        throw new Error(`excalidraw prepare.mjs failed:\n${res.stderr}`);
+      }
+    }
+  }
+}
+
+function stagePortCrate(workload, workDir, catalog = loadMatrixCatalog()) {
+  if (workload === 'dioxus' || workload === 'leptos') {
+    const pkg = workload === 'dioxus' ? 'bench_dioxus' : 'bench_leptos';
+    return {
+      workload,
+      kind: 'bench',
+      pkg,
+      crateName: pkg,
+      manifestPath: path.join(BENCH_DIR, 'Cargo.toml'),
+      panic: 'abort',
+      react: false,
+      networkGuard: 'blocked',
+      allowedGlobals: catalog.runtimeGlobals,
+    };
+  }
+
   const crateDir = path.join(workDir, 'ports', workload);
   const srcDir = path.join(crateDir, 'src');
   mkdirSync(srcDir, { recursive: true });
@@ -330,12 +606,59 @@ pub fn run_perft(depth: u32) -> f64 {
     );
     return {
       workload,
+      kind: 'chess-perft',
+      pkg: null,
       crateName,
       manifestPath: path.join(crateDir, 'Cargo.toml'),
       panic: 'abort',
+      react: false,
+      networkGuard: 'blocked',
+      allowedGlobals: catalog.runtimeGlobals,
     };
   }
 
+  if (workload === 'fingerprintjs') {
+    const crateName = 'fingerprintjs_rust_boundary';
+    const entryPath = path.join(FINGERPRINTJS_DIR, 'src', 'entry.rs');
+    const frozenPath = path.join(FINGERPRINTJS_DIR, 'oracle', 'frozen.json');
+    const frozen = JSON.parse(readFileSync(frozenPath, 'utf8'));
+    writeFileSync(
+      path.join(crateDir, 'Cargo.toml'),
+      `[package]
+name = "${crateName}"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = ${JSON.stringify(entryPath)}
+crate-type = ["cdylib"]
+
+[dependencies]
+mires = { path = ${JSON.stringify(path.join(REPO_ROOT, 'mires'))} }
+fingerprintjs-rust-experiment = { path = ${JSON.stringify(FINGERPRINTJS_DIR)} }
+`,
+    );
+    return {
+      workload,
+      kind: 'fingerprintjs',
+      pkg: null,
+      crateName,
+      manifestPath: path.join(crateDir, 'Cargo.toml'),
+      panic: 'abort',
+      react: false,
+      networkGuard: 'blocked',
+      allowedGlobals: catalog.runtimeGlobals,
+      frozenSources: frozen.sources,
+    };
+  }
+
+  const libMeta = catalog.libraries[workload];
+  if (!libMeta) {
+    throw new Error(`unknown port '${workload}'`);
+  }
   const portDir = path.join(MATRIX_DIR, 'ports', workload, 'rust');
   const portJson = JSON.parse(readFileSync(path.join(portDir, 'port.json'), 'utf8'));
   const crateName = portJson.crateName || `matrix_${workload.replaceAll('-', '_')}`;
@@ -372,29 +695,43 @@ ${extraDeps}
 `,
   );
 
+  const isNode = Array.isArray(libMeta.environments) && libMeta.environments.includes('node');
+  const react = Boolean(portJson.react);
+  const networkGuard = libMeta.runtimeGuard?.network === 'allowed' ? 'allowed' : 'blocked';
+
+  if (isNode) {
+    hydrateLibraryIfNeeded(workload);
+  } else if (react && !existsSync(MATRIX_REACT_VIEWS_DIR)) {
+    throw new Error(
+      `missing React matrix views for port '${workload}' (${MATRIX_REACT_VIEWS_DIR}); run \`npm ci --ignore-scripts && npm ci --prefix experiments/library-matrix --ignore-scripts && node experiments/library-matrix/tools/prepare-references.mjs\` first.`,
+    );
+  }
+
+  const corpusPath = isNode ? path.resolve(MATRIX_DIR, libMeta.corpus) : null;
+  if (corpusPath && !existsSync(corpusPath)) {
+    throw new Error(
+      `missing corpus for port '${workload}': ${corpusPath}; run \`npm ci --prefix experiments/library-matrix --ignore-scripts && node experiments/library-matrix/tools/prepare-references.mjs\` first.`,
+    );
+  }
+  const normalisationPath =
+    isNode && libMeta.normalisation?.module ? path.resolve(MATRIX_DIR, libMeta.normalisation.module) : null;
+
   return {
     workload,
+    kind: isNode ? 'matrix-node' : 'matrix-browser',
+    pkg: null,
     crateName,
     manifestPath: path.join(crateDir, 'Cargo.toml'),
     panic: 'abort',
+    react,
+    reactViewsDir: react ? realpathSync(MATRIX_REACT_VIEWS_DIR) : null,
+    reactEntryPath: react ? realpathSync(MATRIX_REACT_ENTRY_PATH) : null,
+    networkGuard,
+    allowedGlobals: catalog.runtimeGlobals,
+    corpusPath: corpusPath ? realpathSync(corpusPath) : null,
+    normalisationPath: normalisationPath ? realpathSync(normalisationPath) : null,
+    output: libMeta.output ?? { form: 'json', async: false },
   };
-}
-
-function hydrateAcornCorpusIfNeeded() {
-  const acornLibDir = path.join(MATRIX_DIR, 'libraries', 'acorn');
-  const corpusPath = path.join(acornLibDir, 'corpus.json');
-  const restrictedPath = path.join(acornLibDir, 'restricted', 'acorn.mjs');
-  const prepareScript = path.join(acornLibDir, 'prepare.mjs');
-  if (!existsSync(restrictedPath) && existsSync(prepareScript)) {
-    const res = spawnSync(process.execPath, [prepareScript], {
-      cwd: acornLibDir,
-      encoding: 'utf8',
-    });
-    if (res.status !== 0 && !existsSync(corpusPath)) {
-      throw new Error(`acorn prepare.mjs failed:\n${res.stderr}`);
-    }
-  }
-  return corpusPath;
 }
 
 function portCargoArgs(spec, profile, outDir, targetDir) {
@@ -406,10 +743,12 @@ function portCargoArgs(spec, profile, outDir, targetDir) {
       'build',
       '--manifest-path',
       spec.manifestPath,
+      ...(spec.pkg ? ['-p', spec.pkg] : []),
       '--mires-root',
       REPO_ROOT,
       '--profile',
       cargoProfile,
+      '--no-dev-esm',
       '--panic',
       spec.panic,
       '--ecma-target',
@@ -427,77 +766,430 @@ function portCargoArgs(spec, profile, outDir, targetDir) {
   };
 }
 
-function writePortEvalRunner(runnerPath, workload, mjsPath) {
-  const corpusPath =
-    workload === 'acorn'
-      ? hydrateAcornCorpusIfNeeded()
-      : workload === 'fflate' || workload === 'zod'
-        ? path.join(MATRIX_DIR, 'libraries', workload, 'corpus.json')
-        : null;
+function buildPortEvalRunnerCode(spec, mjsPath) {
+  const realMjs = realpathSync(mjsPath);
   const cfg = {
-    workload,
-    mjsUrl: pathToFileURL(mjsPath).href,
-    corpusPath,
+    workload: spec.workload,
+    kind: spec.kind,
+    mjsPath: realMjs,
+    portUrl: pathToFileURL(realMjs).href,
+    acornModulePath: resolveAcornModulePath(),
+    canonicalPath: spec.kind === 'matrix-node' ? realpathSync(MATRIX_CANONICAL_PATH) : null,
+    corpusPath: spec.corpusPath ?? null,
+    normalisationPath: spec.normalisationPath ?? null,
+    output: spec.output ?? { form: 'json', async: false },
+    react: Boolean(spec.react),
+    reactViewsDir: spec.reactViewsDir ?? null,
+    reactEntryPath: spec.reactEntryPath ?? null,
+    networkGuard: spec.networkGuard ?? 'blocked',
+    allowedGlobals: spec.allowedGlobals ?? [],
+    frozenSources: spec.frozenSources ?? null,
   };
 
-  const code = `
+  return `
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const cfg = ${JSON.stringify(cfg)};
 
-function digestValue(val) {
-  if (val instanceof Uint8Array) {
-    return {
-      kind: 'u8',
-      len: val.length,
-      sha256: createHash('sha256').update(val).digest('hex'),
-    };
+function sha256Text(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// 1. ES module syntax & static/dynamic import validation via acorn.
+const sourceCode = readFileSync(cfg.mjsPath, 'utf8');
+if (cfg.acornModulePath) {
+  const { parse } = await import(pathToFileURL(cfg.acornModulePath).href);
+  const tree = parse(sourceCode, { sourceType: 'module', ecmaVersion: 'latest' });
+  const imports = [];
+  const walk = (node) => {
+    if (!node || typeof node.type !== 'string') return;
+    if (node.type === 'ImportExpression') imports.push('import()');
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(walk);
+      else if (value && typeof value === 'object' && typeof value.type === 'string') walk(value);
+    }
+  };
+  for (const node of tree.body) {
+    if (node.type === 'ImportDeclaration') imports.push(node.source.value);
+    if ((node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') && node.source) {
+      imports.push(node.source.value);
+    }
   }
-  const encoded = JSON.stringify(val, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
-  return {
-    kind: 'json',
-    len: encoded ? encoded.length : 0,
-    sha256: createHash('sha256').update(encoded ?? 'undefined', 'utf8').digest('hex'),
+  walk(tree);
+  const badImports = cfg.react
+    ? imports.filter((spec) => spec === 'import()' || !/^react(-dom)?(\\/|$)/.test(spec))
+    : imports;
+  if (badImports.length > 0) {
+    throw new Error(\`\${cfg.workload}: disallowed ES module imports: [\${badImports.join(', ')}]\`);
+  }
+}
+
+// Preload canonical helpers & corpus before activating runtime guard.
+const canonicalMod = cfg.canonicalPath ? await import(pathToFileURL(cfg.canonicalPath).href) : null;
+const normalise = cfg.normalisationPath
+  ? (await import(pathToFileURL(cfg.normalisationPath).href)).apply
+  : (v) => v;
+const corpus = cfg.corpusPath ? JSON.parse(readFileSync(cfg.corpusPath, 'utf8')) : null;
+
+// 2. Runtime guard (matching library-matrix check-cell.mjs).
+let portPhase = false;
+const moduleLoads = [];
+const networkViolations = [];
+const unhandled = [];
+const GUARD = 'mires runtime guard';
+
+const reactViewsDir = cfg.reactViewsDir ?? null;
+const reactViewPrefix = reactViewsDir ? pathToFileURL(reactViewsDir + path.sep).href : null;
+const reactEntryUrl = cfg.reactEntryPath ? pathToFileURL(cfg.reactEntryPath).href : null;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (portPhase && cfg.react && reactViewsDir && /^react(-dom)?(\\/|$)/.test(specifier)) {
+      const target = path.join(reactViewsDir, \`\${specifier.replace('/', '--')}.mjs\`);
+      return { url: pathToFileURL(target).href, shortCircuit: true };
+    }
+    const resolved = nextResolve(specifier, context);
+    if (portPhase) {
+      const allowedReact =
+        cfg.react &&
+        ((reactEntryUrl && resolved.url === reactEntryUrl) ||
+          (reactViewPrefix && resolved.url.startsWith(reactViewPrefix)));
+      if (resolved.url !== cfg.portUrl && !allowedReact) {
+        moduleLoads.push(\`\${specifier.slice(0, 120)} (resolved \${resolved.url})\`);
+        throw new Error(\`\${GUARD}: disallowed module load '\${specifier}'\`);
+      }
+    }
+    return resolved;
+  },
+});
+
+const internals = ['getBuiltinModule', 'binding', '_linkedBinding', 'dlopen'];
+const originalInternals = Object.fromEntries(internals.map((name) => [name, process[name]]));
+function stubInternals(active) {
+  for (const name of internals) {
+    if (typeof originalInternals[name] !== 'function') continue;
+    process[name] = active
+      ? (arg) => {
+          const rec = \`process.\${name}(\${String(arg?.id ?? arg).slice(0, 80)})\`;
+          moduleLoads.push(rec);
+          throw new Error(\`\${GUARD}: \${rec}\`);
+        }
+      : originalInternals[name];
+  }
+}
+
+process.on('unhandledRejection', (reason) => {
+  unhandled.push(String(reason?.message ?? reason).slice(0, 300));
+});
+process.on('uncaughtException', (err) => {
+  unhandled.push(String(err?.message ?? err).slice(0, 300));
+});
+
+const HOST_INTERNAL = /^@@(?:undici|nodejs)\\./;
+function globalNames() {
+  return new Set([
+    ...Object.getOwnPropertyNames(globalThis),
+    ...Object.getOwnPropertySymbols(globalThis).map((sym) => \`@@\${sym.description ?? ''}\`),
+  ]);
+}
+
+function guardNetwork() {
+  if (cfg.networkGuard === 'allowed') return () => {};
+  const restores = [];
+  const blocked = (name) =>
+    function () {
+      networkViolations.push(name);
+      throw new Error(\`\${GUARD}: \${name} called\`);
+    };
+  const replace = (owner, key, name) => {
+    if (!owner || typeof owner[key] !== 'function') return;
+    const own = Object.prototype.hasOwnProperty.call(owner, key);
+    const orig = owner[key];
+    owner[key] = blocked(name);
+    restores.push(() => {
+      if (own) owner[key] = orig;
+      else delete owner[key];
+    });
+  };
+  replace(globalThis, 'fetch', 'fetch');
+  replace(globalThis, 'XMLHttpRequest', 'XMLHttpRequest');
+  replace(globalThis, 'WebSocket', 'WebSocket');
+  replace(globalThis, 'EventSource', 'EventSource');
+  if (globalThis.navigator) replace(globalThis.navigator, 'sendBeacon', 'navigator.sendBeacon');
+  return () => {
+    for (const restore of restores.reverse()) restore();
   };
 }
 
-const mod = await import(cfg.mjsUrl);
-const results = {};
+let restoreNetwork = () => {};
+let results = {};
 
-if (cfg.workload === 'chess-perft') {
-  const runPerft = mod.runPerft ?? mod.run_perft;
-  if (typeof runPerft !== 'function') {
-    throw new Error('chess-perft bundle missing runPerft / run_perft export');
-  }
-  for (const depth of [1, 2, 3, 4]) {
-    results[\`perft(\${depth})\`] = runPerft(depth);
-  }
-  if (results['perft(4)'] !== 197281) {
-    throw new Error(\`chess-perft perft(4) expected 197281, got \${results['perft(4)']}\`);
-  }
-} else {
-  const runFn = mod.matrixRun ?? mod.matrix_run;
-  if (typeof runFn !== 'function') {
-    throw new Error(\`\${cfg.workload} bundle missing matrixRun / matrix_run export\`);
-  }
-  const corpus = JSON.parse(readFileSync(cfg.corpusPath, 'utf8'));
-  for (const entry of corpus.cases ?? []) {
+try {
+  if (cfg.kind === 'fingerprintjs') {
+    const ssrGlobals = ['window', 'document', 'navigator', 'screen', 'location', 'self'];
+    const savedDescriptors = new Map();
+    for (const name of ssrGlobals) {
+      savedDescriptors.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get() {
+          throw new Error(\`fingerprintjs touched browser global during import: \${name}\`);
+        },
+      });
+    }
+    let mod;
     try {
-      const out = runFn(entry.input);
-      results[entry.id] = { ok: true, value: digestValue(out) };
-    } catch (err) {
-      results[entry.id] = {
-        ok: false,
-        error: String(err && err.message ? err.message : err),
+      portPhase = true;
+      stubInternals(true);
+      mod = await import(cfg.portUrl);
+    } finally {
+      portPhase = false;
+      stubInternals(false);
+      for (const name of ssrGlobals) {
+        const desc = savedDescriptors.get(name);
+        if (desc) Object.defineProperty(globalThis, name, desc);
+        else delete globalThis[name];
+      }
+    }
+
+    const murmur = mod.fpMurmurX64Hash128 ?? mod.fp_murmur_x64_hash128;
+    const hashComp = mod.fpHashComponents ?? mod.fp_hash_components;
+    const debugStr = mod.fpComponentsToDebugString ?? mod.fp_components_to_debug_string;
+    const transformSrc = mod.fpTransformSource ?? mod.fp_transform_source;
+    const fpSources = mod.fpSources ?? mod.fp_sources;
+    for (const [k, fn] of [
+      ['fpMurmurX64Hash128', murmur],
+      ['fpHashComponents', hashComp],
+      ['fpComponentsToDebugString', debugStr],
+      ['fpTransformSource', transformSrc],
+      ['fpSources', fpSources],
+    ]) {
+      if (typeof fn !== 'function') {
+        throw new Error(\`fingerprintjs bundle missing \${k} export\`);
+      }
+    }
+
+    const nonAscii = [...'Hello, world, hi']
+      .map((ch) => String.fromCodePoint(ch.codePointAt(0) + 256))
+      .join('');
+    const goldenMurmur = [
+      ['Hello, world, hi', 0, '9a66b4567d520770dc8eaf9a508ecf1b'],
+      ['Hello, world, h', 0, '4552c6409e0a7bd3b0f9eb318bb35f05'],
+      ['Hello, world, hi!', 0, 'dce3e02d43da4d2374e84e484c566492'],
+      ['Hello, world, hi, Hello, world, hi', 0, 'd49c261c833b671870b471c42df4dbf0'],
+      ['hello', 0, 'cbd8a7b341bd9b025b1e906a48ae1d19'],
+      [nonAscii, 0, '460892d2cab76edff07f62a97e106f6b'],
+    ];
+    const murmurResults = {};
+    for (const [input, seed, want] of goldenMurmur) {
+      const got = murmur(input, seed);
+      if (got !== want) {
+        throw new Error(\`fingerprintjs murmur mismatch for \${JSON.stringify(input)}: got \${got}, expected \${want}\`);
+      }
+      murmurResults[input] = got;
+    }
+    murmurResults.empty_0 = murmur('', 0);
+    murmurResults.seeded_31 = murmur('mires-fingerprint-kernel', 31);
+    murmurResults.seeded_max = murmur('mires-fingerprint-kernel', 0xffffffff);
+    murmurResults.surrogate = murmur('a\\ud800b', 0);
+    if (murmurResults.surrogate !== murmur('a\\ufffdb', 0)) {
+      throw new Error('fingerprintjs unpaired surrogate mismatch');
+    }
+
+    const canonComp = {
+      z: { value: undefined },
+      'b|c:d\\\\e': { value: [1, true] },
+      a: { error: new Error('boom') },
+    };
+    const canonHash = hashComp(canonComp);
+    const canonDirect = murmur('a:error|b\\\\|c\\\\:d\\\\\\\\e:[1,true]|z:undefined', 0);
+    if (canonHash !== canonDirect) {
+      throw new Error(\`fingerprintjs canonical hash mismatch: \${canonHash} !== \${canonDirect}\`);
+    }
+
+    const utf16Comp = { '\\ue000': { value: 1 }, '\\u{10000}': { value: 2 } };
+    const utf16Hash = hashComp(utf16Comp);
+    const utf16Direct = murmur('\\u{10000}:2|\\ue000:1', 0);
+    if (utf16Hash !== utf16Direct) {
+      throw new Error(\`fingerprintjs UTF-16 key sort hash mismatch: \${utf16Hash} !== \${utf16Direct}\`);
+    }
+
+    const err = new Error('deterministic failure');
+    err.name = 'KernelError';
+    err.stack = 'KernelError: deterministic failure\\n    at kernel:1:1';
+    err.code = 42;
+    const richComponents = {
+      platform: { value: 'MacIntel', duration: 1 },
+      languages: { value: [['en-US'], ['en']], duration: 2 },
+      failed: { error: err, duration: 3 },
+      'k:v|x\\\\y': { value: { nested: [1, 2, null, false, 'ok'] }, duration: 4 },
+    };
+    const richHash = hashComp(richComponents);
+    const debugOutput = debugStr(richComponents);
+
+    const transformedVal = transformSrc(
+      () => 21,
+      (v) => v * 2,
+    )();
+    if (transformedVal !== 42) {
+      throw new Error(\`fingerprintjs transformSource mismatch: got \${transformedVal}, expected 42\`);
+    }
+
+    const sourceKeys = Object.keys(fpSources());
+    if (cfg.frozenSources && JSON.stringify(sourceKeys) !== JSON.stringify(cfg.frozenSources)) {
+      throw new Error(
+        \`fingerprintjs sources mismatch: got \${sourceKeys.length} keys, expected \${cfg.frozenSources.length}\`,
+      );
+    }
+
+    results = {
+      murmurResults,
+      canonHash,
+      utf16Hash,
+      richHash,
+      debugOutput,
+      transformedVal,
+      sourceKeys,
+    };
+  } else {
+    restoreNetwork = guardNetwork();
+    const globalsBefore = globalNames();
+    portPhase = true;
+    stubInternals(true);
+
+    const mod = await import(cfg.portUrl);
+
+    if (cfg.kind === 'chess-perft') {
+      const runPerft = mod.runPerft ?? mod.run_perft;
+      if (typeof runPerft !== 'function') {
+        throw new Error('chess-perft bundle missing runPerft / run_perft export');
+      }
+      for (const depth of [1, 2, 3, 4]) {
+        results[\`perft(\${depth})\`] = runPerft(depth);
+      }
+      if (results['perft(4)'] !== 197281) {
+        throw new Error(\`chess-perft perft(4) expected 197281, got \${results['perft(4)']}\`);
+      }
+    } else if (cfg.kind === 'bench') {
+      const benchChecksum = mod.bench_checksum ?? mod.benchChecksum;
+      const benchRun = mod.bench_run ?? mod.benchRun;
+      if (typeof benchChecksum !== 'function' || typeof benchRun !== 'function') {
+        throw new Error(\`\${cfg.workload} bundle missing bench_checksum / bench_run exports\`);
+      }
+      results = {
+        checksum: benchChecksum() >>> 0,
+        batch5: benchRun(5) >>> 0,
       };
+    } else if (cfg.kind === 'matrix-browser') {
+      const runFn = mod.matrixRun ?? mod.matrix_run;
+      if (typeof runFn !== 'function') {
+        throw new Error(\`\${cfg.workload} bundle missing matrixRun / matrix_run export\`);
+      }
+      results = {
+        kind: 'browser-guard',
+        exports: Object.keys(mod).sort(),
+        syntaxOk: true,
+        guardOk: true,
+      };
+    } else if (cfg.kind === 'matrix-node') {
+      const runFn = mod.matrixRun ?? mod.matrix_run;
+      if (typeof runFn !== 'function') {
+        throw new Error(\`\${cfg.workload} bundle missing matrixRun / matrix_run export\`);
+      }
+      const { canonicalText, inputState, isThenable } = canonicalMod;
+      for (const entry of corpus.cases ?? []) {
+        const input = structuredClone(entry.input);
+        let value;
+        let threw = false;
+        let errorChannel = null;
+        let thrownErr = null;
+        try {
+          value = runFn(input);
+        } catch (err) {
+          threw = true;
+          errorChannel = 'sync';
+          thrownErr = err;
+        }
+        if (!threw) {
+          const thenable = isThenable(value);
+          if (thenable !== Boolean(cfg.output.async)) {
+            if (thenable) Promise.resolve(value).catch(() => {});
+            throw new Error(
+              \`\${cfg.workload} \${entry.id}: async contract mismatch (expected async=\${Boolean(cfg.output.async)}, got thenable=\${thenable})\`,
+            );
+          }
+          if (thenable) {
+            try {
+              value = await value;
+            } catch (err) {
+              threw = true;
+              errorChannel = 'async';
+              thrownErr = err;
+            }
+          }
+        }
+        const inputSha256 = sha256Text(inputState(input));
+        if (threw) {
+          results[entry.id] = {
+            ok: false,
+            errorChannel,
+            error: String(thrownErr && thrownErr.message ? thrownErr.message : thrownErr),
+            inputSha256,
+          };
+        } else {
+          const text = canonicalText(normalise(value), cfg.output.form);
+          results[entry.id] = {
+            ok: true,
+            len: text.length,
+            sha256: sha256Text(text),
+            inputSha256,
+          };
+        }
+      }
+    } else {
+      throw new Error(\`unknown port kind: \${cfg.kind}\`);
+    }
+
+    portPhase = false;
+    stubInternals(false);
+    restoreNetwork();
+    restoreNetwork = () => {};
+
+    const allowed = new Set(cfg.allowedGlobals ?? []);
+    const newGlobals = [...globalNames()].filter(
+      (name) => !globalsBefore.has(name) && !allowed.has(name) && !HOST_INTERNAL.test(name),
+    );
+    if (newGlobals.length > 0) {
+      throw new Error(\`\${cfg.workload}: runtime guard leaked globals: [\${newGlobals.join(', ')}]\`);
     }
   }
+} finally {
+  portPhase = false;
+  stubInternals(false);
+  restoreNetwork();
+}
+
+await new Promise((r) => setTimeout(r, 50));
+if (moduleLoads.length > 0) {
+  throw new Error(\`\${cfg.workload}: runtime guard module load violations: \${moduleLoads.join('; ')}\`);
+}
+if (networkViolations.length > 0) {
+  throw new Error(\`\${cfg.workload}: runtime guard network violations: \${networkViolations.join('; ')}\`);
+}
+if (unhandled.length > 0) {
+  throw new Error(\`\${cfg.workload}: unhandled async errors: \${unhandled.join('; ')}\`);
 }
 
 process.stdout.write(JSON.stringify(results));
 `;
-  writeFileSync(runnerPath, code, 'utf8');
+}
+
+function writePortEvalRunner(runnerPath, spec, mjsPath) {
+  writeFileSync(runnerPath, buildPortEvalRunnerCode(spec, mjsPath), 'utf8');
 }
 
 async function buildAndRunPort(spec, profile, outDir, targetDir, runnerDir, opts, emiSpec) {
@@ -508,12 +1200,12 @@ async function buildAndRunPort(spec, profile, outDir, targetDir, runnerDir, opts
   const { args, extraEnv } = portCargoArgs(spec, profile, outDir, targetDir);
   if (emiSpec !== null) extraEnv.MIRES_EMI_SEED = emiSpec;
 
-  const built = await execAsync(opts.cargoMires, args, REPO_ROOT, extraEnv, 240_000);
+  const built = await execAsync(opts.cargoMires, args, REPO_ROOT, extraEnv, 300_000);
   if (!built.ok) {
     return {
       ok: false,
       stage: 'compile',
-      detail: built.stderr.trim().slice(-800),
+      detail: summarizeCompileStderr(built.stderr),
       canonical: null,
     };
   }
@@ -527,13 +1219,15 @@ async function buildAndRunPort(spec, profile, outDir, targetDir, runnerDir, opts
     };
   }
   const runnerPath = path.join(runnerDir, `eval_${spec.workload}.mjs`);
-  writePortEvalRunner(runnerPath, spec.workload, mjsPath);
+  writePortEvalRunner(runnerPath, spec, mjsPath);
   const run = await execAsync(process.execPath, [runnerPath], REPO_ROOT, {}, 180_000);
   if (!run.ok) {
+    const errText = (run.stderr || run.stdout).trim();
+    const isGuard = /runtime guard|disallowed ES module imports|touched browser global/i.test(errText);
     return {
       ok: false,
-      stage: 'runtime',
-      detail: (run.stderr || run.stdout).trim().slice(-600),
+      stage: isGuard ? 'runtime_guard' : 'runtime',
+      detail: errText.slice(-600),
       canonical: null,
     };
   }
@@ -801,8 +1495,11 @@ function buildReproCommand(task, emiSpec, opts) {
     'MIRES_WITNESS_STRICT=1',
     `MIRES_EMI_SEED=${shellQuote(emiSpec)}`,
   ].join(' ');
-  const onlyFlag = `--only ${shellQuote(task.name)}`;
-  return `${envPrefix} node scripts/emi-fuzz.mjs --corpus ${task.corpus} --profiles ${shellQuote(task.profile)} ${onlyFlag} --seed ${task.seedNum} --seeds 1 --no-bisect`;
+  const targetFlag =
+    task.corpus === 'ports'
+      ? `--ports ${shellQuote(task.name)}`
+      : `--only ${shellQuote(task.name)}`;
+  return `${envPrefix} node scripts/emi-fuzz.mjs --corpus ${task.corpus} --profiles ${shellQuote(task.profile)} ${targetFlag} --seed ${task.seedNum} --seeds 1 --no-bisect`;
 }
 
 function writeBisectCheckScript(checkPath, task, baselineCanonical, coreHarness, opts) {
@@ -820,18 +1517,19 @@ function writeBisectCheckScript(checkPath, task, baselineCanonical, coreHarness,
     staged: task.staged ?? null,
     portSpec: task.portSpec ?? null,
     matrixDir: MATRIX_DIR,
+    acornModulePath: resolveAcornModulePath(),
+    canonicalPath: task.portSpec?.kind === 'matrix-node' ? realpathSync(MATRIX_CANONICAL_PATH) : null,
   };
 
   const script = `#!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const cfg = ${JSON.stringify(payload)};
-const tmp = mkdtempSync(path.join(os.tmpdir(), 'mires-emi-bisect-'));
+const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'mires-emi-bisect-')));
 const env = {
   ...process.env,
   MIRES_DAEMON_DISABLE: '1',
@@ -927,6 +1625,7 @@ try {
   } else {
     const outDir = path.join(tmp, 'out');
     const targetDir = path.join(tmp, 'target');
+    mkdirSync(outDir, { recursive: true });
     const isMir = cfg.profile === 'release-speed-mir-inline';
     const cargoProfile = isMir ? 'release-speed' : cfg.profile;
     const ecmaTarget = cargoProfile === 'release-size' ? '2018' : '2020';
@@ -934,10 +1633,12 @@ try {
       'build',
       '--manifest-path',
       cfg.portSpec.manifestPath,
+      ...(cfg.portSpec.pkg ? ['-p', cfg.portSpec.pkg] : []),
       '--mires-root',
       cfg.repoRoot,
       '--profile',
       cargoProfile,
+      '--no-dev-esm',
       '--panic',
       cfg.portSpec.panic,
       '--ecma-target',
@@ -960,33 +1661,45 @@ try {
     });
     if (comp.stderr) process.stderr.write(comp.stderr);
     if (comp.status !== 0) process.exit(1);
-    const mjsUrl = pathToFileURL(path.join(outDir, \`\${cfg.portSpec.crateName}.mjs\`)).href;
-    const mod = await import(mjsUrl);
-    const results = {};
-    if (cfg.portSpec.workload === 'chess-perft') {
-      const runPerft = mod.runPerft ?? mod.run_perft;
-      for (const d of [1, 2, 3, 4]) results[\`perft(\${d})\`] = runPerft(d);
-    } else {
-      const runFn = mod.matrixRun ?? mod.matrix_run;
-      const corpusPath = path.join(cfg.matrixDir, 'libraries', cfg.portSpec.workload, 'corpus.json');
-      const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'));
-      const digestValue = (val) => {
-        if (val instanceof Uint8Array) {
-          return { kind: 'u8', len: val.length, sha256: createHash('sha256').update(val).digest('hex') };
-        }
-        const enc = JSON.stringify(val, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
-        return { kind: 'json', len: enc ? enc.length : 0, sha256: createHash('sha256').update(enc ?? 'undefined', 'utf8').digest('hex') };
-      };
-      for (const entry of corpus.cases ?? []) {
-        try {
-          results[entry.id] = { ok: true, value: digestValue(runFn(entry.input)) };
-        } catch (err) {
-          results[entry.id] = { ok: false, error: String(err && err.message ? err.message : err) };
-        }
-      }
-    }
-    const got = JSON.stringify(results);
-    process.exit(got === cfg.baselineCanonical ? 0 : 1);
+    const mjsPath = path.join(outDir, \`\${cfg.portSpec.crateName}.mjs\`);
+    if (!existsSync(mjsPath)) process.exit(1);
+    const runnerPath = path.join(tmp, 'eval.mjs');
+    const evalTemplate = ${JSON.stringify(
+      task.portSpec
+        ? buildPortEvalRunnerCode(task.portSpec, path.join(REPO_ROOT, 'scripts', 'emi-fuzz.mjs'))
+        : '',
+    )};
+    const realMjs = realpathSync(mjsPath);
+    const patched = evalTemplate.replace(
+      /const cfg = \\{[^\\n]*\\};/,
+      () => 'const cfg = ' + JSON.stringify({
+        workload: cfg.portSpec.workload,
+        kind: cfg.portSpec.kind,
+        mjsPath: realMjs,
+        portUrl: pathToFileURL(realMjs).href,
+        acornModulePath: cfg.acornModulePath,
+        canonicalPath: cfg.canonicalPath,
+        corpusPath: cfg.portSpec.corpusPath ?? null,
+        normalisationPath: cfg.portSpec.normalisationPath ?? null,
+        output: cfg.portSpec.output ?? { form: 'json', async: false },
+        react: Boolean(cfg.portSpec.react),
+        reactViewsDir: cfg.portSpec.reactViewsDir ?? null,
+        reactEntryPath: cfg.portSpec.reactEntryPath ?? null,
+        networkGuard: cfg.portSpec.networkGuard ?? 'blocked',
+        allowedGlobals: cfg.portSpec.allowedGlobals ?? [],
+        frozenSources: cfg.portSpec.frozenSources ?? null,
+      }) + ';',
+    );
+    writeFileSync(runnerPath, patched, 'utf8');
+    const run = spawnSync(process.execPath, [runnerPath], {
+      cwd: cfg.repoRoot,
+      env,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (run.stderr) process.stderr.write(run.stderr);
+    if (run.status !== 0) process.exit(1);
+    process.exit((run.stdout ?? '') === cfg.baselineCanonical ? 0 : 1);
   }
 } finally {
   rmSync(tmp, { recursive: true, force: true });
@@ -1037,7 +1750,8 @@ async function prewarmSysroots(opts, needStandaloneUnwind) {
   const combos = new Set();
   for (const prof of opts.profiles) {
     const cargoProfile = prof === 'release-speed-mir-inline' ? 'release-speed' : prof;
-    combos.add(`${cargoProfile}|abort|minimal`);
+    const defaultFmt = cargoProfile === 'dev' ? 'full' : 'minimal';
+    combos.add(`${cargoProfile}|abort|${defaultFmt}`);
     if (needStandaloneUnwind) {
       combos.add(`${cargoProfile}|unwind|full`);
     }
@@ -1074,10 +1788,11 @@ async function main() {
     process.exit(1);
   }
 
+  const catalog = loadMatrixCatalog();
   const corpora = opts.corpus === 'all' ? ['standalone', 'core', 'ports'] : [opts.corpus];
   const seedList = Array.from({ length: opts.seeds }, (_, idx) => opts.seed + idx);
 
-  const workDir = mkdtempSync(path.join(os.tmpdir(), 'mires-emi-fuzz-'));
+  const workDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'mires-emi-fuzz-')));
   const targetRoot = path.join(workDir, 'targets');
   mkdirSync(targetRoot, { recursive: true });
 
@@ -1091,11 +1806,11 @@ async function main() {
     // Collect work items across requested corpora.
     const items = [];
     let needUnwindSysroot = false;
+    const selectedPorts = corpora.includes('ports') ? selectPorts(opts) : [];
 
     if (corpora.includes('ports')) {
-      for (const workload of opts.ports) {
-        if (!matchesOnly(workload, opts.only)) continue;
-        const portSpec = stagePortCrate(workload, workDir);
+      for (const workload of selectedPorts) {
+        const portSpec = stagePortCrate(workload, workDir, catalog);
         for (const profile of opts.profiles) {
           items.push({ corpus: 'ports', name: workload, profile, portSpec });
         }
@@ -1186,7 +1901,7 @@ async function main() {
           };
           failures.push(failure);
           records.push({ item: itemTag, ok: false, baselineFailed: true });
-          console.error(`  FAIL  ${itemTag} (baseline ${baseline.stage}): ${baseline.detail.slice(0, 200)}`);
+          console.error(`  FAIL  ${itemTag} (baseline ${baseline.stage}): ${baseline.detail}`);
           continue;
         }
 
@@ -1223,7 +1938,7 @@ async function main() {
           const stage = !run.ok ? run.stage : 'output_mismatch';
           const detail = !run.ok
             ? run.detail
-            : `baseline=${baseline.canonical.slice(0, 180)} vs emi=${run.canonical.slice(0, 180)}`;
+            : describeCanonicalDiff(baseline.canonical, run.canonical);
           const taskInfo = { ...item, seedNum };
           const repro = buildReproCommand(taskInfo, emiSpec, opts);
 
@@ -1280,6 +1995,9 @@ async function main() {
       schema: 1,
       timestamp: new Date().toISOString(),
       corpora,
+      matrixScope: opts.portsExplicit ? 'explicit' : opts.matrixScope,
+      maxPorts: opts.maxPorts,
+      selectedPorts,
       profiles: opts.profiles,
       seeds: seedList.map((s) => formatEmiSpec(s, opts)),
       totalItems: items.length,
