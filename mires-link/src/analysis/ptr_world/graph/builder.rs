@@ -6,11 +6,13 @@ use std::ops::ControlFlow;
 
 use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_object::index_vec::Idx;
-use mires_object::jir::interns::{Interns, StrId};
+use mires_object::jir::interns::{Interns, SigId, StrId};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId,
 };
-use mires_object::jir::types::{AdtKind, FieldIdx, TypeId, TypeKind, TypeTable, VariantIdx};
+use mires_object::jir::types::{
+    AdtKind, FieldIdx, SigDescriptor, TypeId, TypeKind, TypeTable, VariantIdx,
+};
 
 use crate::analysis::byte_views::reachable_blocks;
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
@@ -416,34 +418,232 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         }
     }
 
-    fn wire_const_fn_ptrs(&mut self, tree: &ConstTree) {
+    fn wire_const_fn_ptrs(&mut self, tree: &ConstTree, root_ty: Option<TypeId>) {
         let table = self.table();
         let interns = self.interns;
         let items = self.items;
-        let uf = &mut self.uf;
-        let _ = visit_const_tree_refs(tree, &mut |cref| {
-            match cref {
-                ConstTreeRef::Global(GlobalReference::Function(fref)) => {
-                    if let Some(fname) = interns.str(fref.link_name) {
-                        if let Some((target_table, sig_args, sig_ret)) =
-                            items.fn_sig_by_name(fname, table)
-                        {
-                            connect_fn_sig_to_indirect_sig(
-                                fref.item,
-                                target_table,
-                                sig_args,
-                                sig_ret,
-                                uf,
-                            );
+        let mut stack: Vec<(&ConstTree, Option<TypeId>, u8)> = vec![(tree, root_ty, 0)];
+        while let Some((cur_tree, cur_ty_opt, depth)) = stack.pop() {
+            if depth > 24 {
+                let uf = &mut self.uf;
+                let _ = visit_const_tree_refs(cur_tree, &mut |cref| {
+                    if let ConstTreeRef::Global(GlobalReference::Function(fref)) = cref {
+                        let own_sig = interns
+                            .str(fref.link_name)
+                            .and_then(|n| items.fn_sig_by_name(n, table))
+                            .or_else(|| items.fn_sig_by_id(fref.item, table));
+                        if let Some((ft, fa, fr)) = own_sig {
+                            connect_fn_sig_to_indirect_sig(fref.item, ft, fa, fr, uf);
+                            taint_fn_item_opaque(fref.item, ft, fa, fr, uf);
+                        }
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+                continue;
+            }
+            match cur_tree {
+                ConstTree::Global {
+                    target: GlobalReference::Function(fref),
+                    ..
+                } => {
+                    let own_sig = interns
+                        .str(fref.link_name)
+                        .and_then(|n| items.fn_sig_by_name(n, table))
+                        .or_else(|| items.fn_sig_by_id(fref.item, table));
+                    if let Some((ft, fa, fr)) = own_sig {
+                        connect_fn_sig_to_indirect_sig(fref.item, ft, fa, fr, &mut self.uf);
+                    }
+                    if let Some(cur_ty) = cur_ty_opt {
+                        let peeled = table.peeled(cur_ty);
+                        if let Some(desc) = table.get(peeled) {
+                            match &desc.kind {
+                                TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. } => {
+                                    if let Some(call_sig) = interns.sig(*sig) {
+                                        connect_fn_item_to_call_sig(
+                                            fref.item,
+                                            own_sig,
+                                            table,
+                                            call_sig,
+                                            &mut self.uf,
+                                            self.memo,
+                                        );
+                                    }
+                                }
+                                TypeKind::Bool
+                                | TypeKind::Char
+                                | TypeKind::Integer { .. }
+                                | TypeKind::Float(_)
+                                | TypeKind::Str
+                                | TypeKind::Never
+                                | TypeKind::Tuple(_)
+                                | TypeKind::Array { .. }
+                                | TypeKind::Slice(_)
+                                | TypeKind::Reference { .. }
+                                | TypeKind::RawPointer { .. }
+                                | TypeKind::Adt { .. }
+                                | TypeKind::Pattern(_)
+                                | TypeKind::Opaque
+                                | TypeKind::Dynamic { .. }
+                                | TypeKind::Closure { .. }
+                                | TypeKind::CoroutineClosure { .. }
+                                | TypeKind::Coroutine(_)
+                                | TypeKind::Foreign(_) => {
+                                    if let Some((ft, fa, fr)) = own_sig {
+                                        taint_fn_item_opaque(fref.item, ft, fa, fr, &mut self.uf);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                ConstTreeRef::Global(GlobalReference::Static(_) | GlobalReference::Type(_))
-                | ConstTreeRef::StaticAccess(_)
-                | ConstTreeRef::Vtable(_) => {}
+                ConstTree::Aggregate(fields) => {
+                    if let Some(cur_ty) = cur_ty_opt {
+                        if let Some(desc) = table.get(cur_ty) {
+                            if let Some(inner) = desc.js.transparent {
+                                if let TypeKind::Adt {
+                                    kind:
+                                        AdtKind::Struct {
+                                            fields: sfields, ..
+                                        },
+                                    ..
+                                } = &desc.kind
+                                {
+                                    if fields.len() == sfields.len() {
+                                        if let Some(sub) = fields.get(inner.field.as_usize()) {
+                                            stack.push((sub, Some(inner.ty), depth + 1));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let peeled = table.peeled(cur_ty);
+                        if let Some(desc) = table.get(peeled) {
+                            match &desc.kind {
+                                TypeKind::Adt {
+                                    kind:
+                                        AdtKind::Struct {
+                                            fields: sfields, ..
+                                        },
+                                    ..
+                                } if fields.len() == sfields.len() => {
+                                    for (ftree, sf) in fields.iter().zip(sfields) {
+                                        stack.push((ftree, Some(sf.ty), depth + 1));
+                                    }
+                                    continue;
+                                }
+                                TypeKind::Tuple(elems) if fields.len() == elems.len() => {
+                                    for (ftree, &fty) in fields.iter().zip(elems) {
+                                        stack.push((ftree, Some(fty), depth + 1));
+                                    }
+                                    continue;
+                                }
+                                TypeKind::Array { element, .. } => {
+                                    for ftree in fields {
+                                        stack.push((ftree, Some(*element), depth + 1));
+                                    }
+                                    continue;
+                                }
+                                TypeKind::Closure { upvars, .. }
+                                | TypeKind::CoroutineClosure { upvars, .. }
+                                    if fields.len() == upvars.len() =>
+                                {
+                                    for (ftree, &uty) in fields.iter().zip(upvars) {
+                                        stack.push((ftree, Some(uty), depth + 1));
+                                    }
+                                    continue;
+                                }
+                                TypeKind::Adt { .. }
+                                | TypeKind::Tuple(_)
+                                | TypeKind::Closure { .. }
+                                | TypeKind::CoroutineClosure { .. }
+                                | TypeKind::Bool
+                                | TypeKind::Char
+                                | TypeKind::Integer { .. }
+                                | TypeKind::Float(_)
+                                | TypeKind::Str
+                                | TypeKind::Never
+                                | TypeKind::Slice(_)
+                                | TypeKind::Reference { .. }
+                                | TypeKind::RawPointer { .. }
+                                | TypeKind::Pattern(_)
+                                | TypeKind::Opaque
+                                | TypeKind::FnDef { .. }
+                                | TypeKind::FnPtr { .. }
+                                | TypeKind::Dynamic { .. }
+                                | TypeKind::Coroutine(_)
+                                | TypeKind::Foreign(_) => {}
+                            }
+                        }
+                    }
+                    for ftree in fields {
+                        stack.push((ftree, None, depth + 1));
+                    }
+                }
+                ConstTree::Variant { variant, fields } => {
+                    if let Some(cur_ty) = cur_ty_opt {
+                        let peeled = table.peeled(cur_ty);
+                        if let Some(TypeKind::Adt {
+                            kind: AdtKind::Enum { variants, .. },
+                            ..
+                        }) = table.get(peeled).map(|d| &d.kind)
+                        {
+                            if let Some(vdesc) = variants.get(*variant) {
+                                if fields.len() == vdesc.fields.len() {
+                                    for (ftree, sf) in fields.iter().zip(&vdesc.fields) {
+                                        stack.push((ftree, Some(sf.ty), depth + 1));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    for ftree in fields {
+                        stack.push((ftree, None, depth + 1));
+                    }
+                }
+                ConstTree::Reference(inner) => {
+                    let pt = cur_ty_opt.and_then(|ty| value::pointee_of(table, ty));
+                    stack.push((inner, pt, depth + 1));
+                }
+                ConstTree::Slice(elems) => {
+                    let el_ty = cur_ty_opt
+                        .and_then(|ty| value::pointee_of(table, ty))
+                        .and_then(|pt| {
+                            if let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+                                table.get(table.peeled(pt)).map(|d| &d.kind)
+                            {
+                                Some(*e)
+                            } else {
+                                None
+                            }
+                        });
+                    for e in elems {
+                        stack.push((e, el_ty, depth + 1));
+                    }
+                }
+                ConstTree::ConstSlot { elements, .. } => {
+                    let pt = cur_ty_opt.and_then(|ty| value::pointee_of(table, ty));
+                    for e in elements {
+                        stack.push((e, pt, depth + 1));
+                    }
+                }
+                ConstTree::Dyn { data, concrete, .. } => {
+                    stack.push((data, Some(*concrete), depth + 1));
+                }
+                ConstTree::Unit
+                | ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Address(_)
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. }
+                | ConstTree::Global {
+                    target: GlobalReference::Static(_) | GlobalReference::Type(_),
+                    ..
+                } => {}
             }
-            ControlFlow::<()>::Continue(())
-        });
+        }
     }
 
     fn visit_const_slot(
@@ -480,8 +680,9 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         let table = self.table();
         let interns = self.interns;
 
-        // First wire any function-pointer `IndirectSig` edges anywhere in `tree`.
-        self.wire_const_fn_ptrs(tree);
+        // First wire any function-pointer `IndirectSig` edges anywhere in `tree`, preserving
+        // transmuted `FnPtr` target signatures (e.g. `core::fmt::rt::Argument::new_display`).
+        self.wire_const_fn_ptrs(tree, self.func.ty(res));
 
         if !self.value_carries_ptr(res) {
             return;
@@ -1117,7 +1318,15 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     self.uf.union(self.uf.val(v), self.uf.val(res));
                 } else if matches!(kind, CastKind::PointerCoercion) {
                     // `ClosureFnPointer` / `ReifyFnPointer`: connect fn item to `IndirectSig`.
-                    connect_coerced_fn_to_indirect_sig(table, from, self.items, &mut self.uf);
+                    connect_coerced_fn_to_indirect_sig(
+                        table,
+                        from,
+                        to,
+                        self.interns,
+                        self.items,
+                        &mut self.uf,
+                        self.memo,
+                    );
                 }
             }
             CastKind::FnPtrToPtr => {
@@ -1174,6 +1383,53 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     );
                     f.join_byte_view(ComponentByteView::RawByteDerefs);
                 });
+            }
+        }
+        // Connect `FnPtr`/`FnDef` signatures across `transmute` (e.g. `core::fmt::rt::Argument`
+        // transmuting `fn(&T, &mut Formatter) -> Result` to `fn(NonNull<()>, &mut Formatter) -> Result`)
+        // so indirect callers and transmuted callees share one pointer-world component.
+        if table.peeled(from) != table.peeled(to) {
+            self.connect_transmuted_fn_sigs(from, to);
+        }
+    }
+
+    fn connect_transmuted_fn_sigs(&mut self, from: TypeId, to: TypeId) {
+        let table = self.table();
+        let interns = self.interns;
+        let mut from_fns = Vec::new();
+        let mut to_fns = Vec::new();
+        collect_fn_sigs_in_ty(table, from, &mut from_fns);
+        collect_fn_sigs_in_ty(table, to, &mut to_fns);
+        if from_fns.is_empty() && to_fns.is_empty() {
+            return;
+        }
+        for &(item_opt, _) in &from_fns {
+            if let Some(item) = item_opt {
+                if let Some((ft, fa, fr)) = self.items.fn_sig_by_id(item, table) {
+                    connect_fn_sig_to_indirect_sig(item, ft, fa, fr, &mut self.uf);
+                }
+            }
+        }
+        if from_fns.len() == 1 && to_fns.len() == 1 {
+            let (from_item, s1) = from_fns[0];
+            let (_, s2) = to_fns[0];
+            if let (Some(sig1), Some(sig2)) = (interns.sig(s1), interns.sig(s2)) {
+                connect_indirect_sigs(table, sig1, sig2, &mut self.uf, self.memo);
+                if let Some(item) = from_item {
+                    let own = self.items.fn_sig_by_id(item, table);
+                    connect_fn_item_to_call_sig(item, own, table, sig2, &mut self.uf, self.memo);
+                }
+            }
+            return;
+        }
+        for &(item_opt, sid) in from_fns.iter().chain(to_fns.iter()) {
+            if let Some(sig) = interns.sig(sid) {
+                taint_indirect_sig_opaque(table, sig, &mut self.uf, self.memo);
+            }
+            if let Some(item) = item_opt {
+                if let Some((ft, fa, fr)) = self.items.fn_sig_by_id(item, table) {
+                    taint_fn_item_opaque(item, ft, fa, fr, &mut self.uf);
+                }
             }
         }
     }
@@ -1990,8 +2246,11 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                 f.join_byte_view(ComponentByteView::RawByteDerefs);
                 f.set(ComponentFlags::TOUCHES_RAW_BYTES);
                 if both_linear {
+                    f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, f_byte && t_w2_pod);
                     let demands_w2 = if f_w2_pod || t_w2_pod {
-                        ty_is_packed_w2_pod(table, fp) || ty_is_packed_w2_pod(table, tp)
+                        (f_w2_pod && t_byte)
+                            || ty_is_packed_w2_pod(table, fp)
+                            || ty_is_packed_w2_pod(table, tp)
                     } else {
                         true
                     };
@@ -2012,10 +2271,15 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             self.uf.add_flag(node, |f| {
                 f.join_byte_view(ComponentByteView::RawByteDerefs);
                 f.set(ComponentFlags::TOUCHES_RAW_BYTES);
-                f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, f_byte_seq && t_wide);
+                f.set_if(
+                    ComponentFlags::HAS_BYTE_TO_WIDE_CAST,
+                    f_byte_seq && (t_wide || t_w2_pod),
+                );
                 if both_linear {
                     let demands_w2 = if f_w2_pod || t_w2_pod {
-                        ty_is_packed_w2_pod(table, fp) || ty_is_packed_w2_pod(table, tp)
+                        (f_w2_pod && t_byte_seq)
+                            || ty_is_packed_w2_pod(table, fp)
+                            || ty_is_packed_w2_pod(table, tp)
                     } else {
                         t_byte_seq
                     };
@@ -2044,6 +2308,15 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                 f.join_byte_view(ComponentByteView::DirectInline);
             });
         } else {
+            // Pointer-to-fn-ptr cast (`*const fn(A) -> *const fn(B)`): connect indirect signatures.
+            if let (Some(TypeKind::FnPtr { sig: s1 }), Some(TypeKind::FnPtr { sig: s2 })) = (
+                table.get(fp).map(|d| &d.kind),
+                table.get(tp).map(|d| &d.kind),
+            ) {
+                if let (Some(sig1), Some(sig2)) = (self.interns.sig(*s1), self.interns.sig(*s2)) {
+                    connect_indirect_sigs(table, sig1, sig2, &mut self.uf, self.memo);
+                }
+            }
             // Heterogeneous aggregate/unsized pointer coercion or cast.
             if matches!(
                 table.get(tp).map(|d| &d.kind),
@@ -2318,25 +2591,351 @@ fn connect_fn_sig_to_indirect_sig(
     }
 }
 
+fn connect_fn_item_to_call_sig(
+    fn_item: ItemId,
+    own_sig: Option<(&TypeTable, &[TypeId], TypeId)>,
+    call_table: &TypeTable,
+    call_sig: &SigDescriptor,
+    uf: &mut LocalUf,
+    memo: &mut BTreeMap<TypeId, bool>,
+) {
+    let call_sh = sig_structural_hash(call_table, call_sig);
+    let mut own_memo = BTreeMap::new();
+    let max_params = own_sig
+        .map_or(0, |(_, fa, _)| fa.len())
+        .max(call_sig.inputs.len());
+    for pi in 0..max_params {
+        let Ok(idx) = u16::try_from(pi) else { break };
+        let call_carries = call_sig
+            .inputs
+            .get(pi)
+            .is_some_and(|&t| ty_may_carry_ptr(call_table, t, memo));
+        match own_sig {
+            Some((ft, fa, _)) => {
+                let own_carries = fa
+                    .get(pi)
+                    .is_some_and(|&t| ty_may_carry_ptr(ft, t, &mut own_memo));
+                match (own_carries, call_carries) {
+                    (true, true) => {
+                        let a = uf.canonical(PtrNode::FnParam {
+                            item: fn_item,
+                            param_idx: idx,
+                        });
+                        let b = uf.canonical(PtrNode::IndirectSig {
+                            sig_hash: call_sh,
+                            slot: IndirectSlot::Param(idx),
+                        });
+                        uf.union(a, b);
+                    }
+                    (true, false) => {
+                        let a = uf.canonical(PtrNode::FnParam {
+                            item: fn_item,
+                            param_idx: idx,
+                        });
+                        uf.link_node(a, PtrNode::OpaqueExternal);
+                    }
+                    (false, true) => {
+                        let b = uf.canonical(PtrNode::IndirectSig {
+                            sig_hash: call_sh,
+                            slot: IndirectSlot::Param(idx),
+                        });
+                        uf.link_node(b, PtrNode::OpaqueExternal);
+                    }
+                    (false, false) => {}
+                }
+            }
+            None => {
+                if call_carries {
+                    let a = uf.canonical(PtrNode::FnParam {
+                        item: fn_item,
+                        param_idx: idx,
+                    });
+                    let b = uf.canonical(PtrNode::IndirectSig {
+                        sig_hash: call_sh,
+                        slot: IndirectSlot::Param(idx),
+                    });
+                    uf.union(a, b);
+                }
+            }
+        }
+    }
+    let call_ret_carries = ty_may_carry_ptr(call_table, call_sig.output, memo);
+    match own_sig {
+        Some((ft, _, fr)) => {
+            let own_ret_carries = ty_may_carry_ptr(ft, fr, &mut own_memo);
+            match (own_ret_carries, call_ret_carries) {
+                (true, true) => {
+                    let a = uf.canonical(PtrNode::FnRet { item: fn_item });
+                    let b = uf.canonical(PtrNode::IndirectSig {
+                        sig_hash: call_sh,
+                        slot: IndirectSlot::Ret,
+                    });
+                    uf.union(a, b);
+                }
+                (true, false) => {
+                    let a = uf.canonical(PtrNode::FnRet { item: fn_item });
+                    uf.link_node(a, PtrNode::OpaqueExternal);
+                }
+                (false, true) => {
+                    let b = uf.canonical(PtrNode::IndirectSig {
+                        sig_hash: call_sh,
+                        slot: IndirectSlot::Ret,
+                    });
+                    uf.link_node(b, PtrNode::OpaqueExternal);
+                }
+                (false, false) => {}
+            }
+        }
+        None => {
+            if call_ret_carries {
+                let a = uf.canonical(PtrNode::FnRet { item: fn_item });
+                let b = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: call_sh,
+                    slot: IndirectSlot::Ret,
+                });
+                uf.union(a, b);
+            }
+        }
+    }
+}
+
+fn connect_indirect_sigs(
+    table: &TypeTable,
+    sig1: &SigDescriptor,
+    sig2: &SigDescriptor,
+    uf: &mut LocalUf,
+    memo: &mut BTreeMap<TypeId, bool>,
+) {
+    let sh1 = sig_structural_hash(table, sig1);
+    let sh2 = sig_structural_hash(table, sig2);
+    if sh1 == sh2 {
+        return;
+    }
+    let max_params = sig1.inputs.len().max(sig2.inputs.len());
+    for pi in 0..max_params {
+        let Ok(idx) = u16::try_from(pi) else { break };
+        let c1 = sig1
+            .inputs
+            .get(pi)
+            .is_some_and(|&t| ty_may_carry_ptr(table, t, memo));
+        let c2 = sig2
+            .inputs
+            .get(pi)
+            .is_some_and(|&t| ty_may_carry_ptr(table, t, memo));
+        match (c1, c2) {
+            (true, true) => {
+                let a = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: sh1,
+                    slot: IndirectSlot::Param(idx),
+                });
+                let b = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: sh2,
+                    slot: IndirectSlot::Param(idx),
+                });
+                uf.union(a, b);
+            }
+            (true, false) => {
+                let a = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: sh1,
+                    slot: IndirectSlot::Param(idx),
+                });
+                uf.link_node(a, PtrNode::OpaqueExternal);
+            }
+            (false, true) => {
+                let b = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: sh2,
+                    slot: IndirectSlot::Param(idx),
+                });
+                uf.link_node(b, PtrNode::OpaqueExternal);
+            }
+            (false, false) => {}
+        }
+    }
+    let r1 = ty_may_carry_ptr(table, sig1.output, memo);
+    let r2 = ty_may_carry_ptr(table, sig2.output, memo);
+    match (r1, r2) {
+        (true, true) => {
+            let a = uf.canonical(PtrNode::IndirectSig {
+                sig_hash: sh1,
+                slot: IndirectSlot::Ret,
+            });
+            let b = uf.canonical(PtrNode::IndirectSig {
+                sig_hash: sh2,
+                slot: IndirectSlot::Ret,
+            });
+            uf.union(a, b);
+        }
+        (true, false) => {
+            let a = uf.canonical(PtrNode::IndirectSig {
+                sig_hash: sh1,
+                slot: IndirectSlot::Ret,
+            });
+            uf.link_node(a, PtrNode::OpaqueExternal);
+        }
+        (false, true) => {
+            let b = uf.canonical(PtrNode::IndirectSig {
+                sig_hash: sh2,
+                slot: IndirectSlot::Ret,
+            });
+            uf.link_node(b, PtrNode::OpaqueExternal);
+        }
+        (false, false) => {}
+    }
+}
+
+fn taint_indirect_sig_opaque(
+    table: &TypeTable,
+    sig: &SigDescriptor,
+    uf: &mut LocalUf,
+    memo: &mut BTreeMap<TypeId, bool>,
+) {
+    let sh = sig_structural_hash(table, sig);
+    for (pi, &arg_ty) in sig.inputs.iter().enumerate() {
+        if ty_may_carry_ptr(table, arg_ty, memo) {
+            if let Ok(idx) = u16::try_from(pi) {
+                let a = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: sh,
+                    slot: IndirectSlot::Param(idx),
+                });
+                uf.link_node(a, PtrNode::OpaqueExternal);
+            }
+        }
+    }
+    if ty_may_carry_ptr(table, sig.output, memo) {
+        let a = uf.canonical(PtrNode::IndirectSig {
+            sig_hash: sh,
+            slot: IndirectSlot::Ret,
+        });
+        uf.link_node(a, PtrNode::OpaqueExternal);
+    }
+}
+
+fn taint_fn_item_opaque(
+    fn_item: ItemId,
+    target_table: &TypeTable,
+    sig_args: &[TypeId],
+    sig_ret: TypeId,
+    uf: &mut LocalUf,
+) {
+    let mut target_memo = BTreeMap::new();
+    for (pi, &arg_ty) in sig_args.iter().enumerate() {
+        if ty_may_carry_ptr(target_table, arg_ty, &mut target_memo) {
+            if let Ok(idx) = u16::try_from(pi) {
+                let a = uf.canonical(PtrNode::FnParam {
+                    item: fn_item,
+                    param_idx: idx,
+                });
+                uf.link_node(a, PtrNode::OpaqueExternal);
+            }
+        }
+    }
+    if ty_may_carry_ptr(target_table, sig_ret, &mut target_memo) {
+        let a = uf.canonical(PtrNode::FnRet { item: fn_item });
+        uf.link_node(a, PtrNode::OpaqueExternal);
+    }
+}
+
+fn collect_fn_sigs_in_ty(table: &TypeTable, ty: TypeId, out: &mut Vec<(Option<ItemId>, SigId)>) {
+    let mut stack: Vec<(TypeId, u8)> = vec![(ty, 0)];
+    let mut seen: BTreeSet<TypeId> = BTreeSet::new();
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 16 {
+            continue;
+        }
+        let p = table.peeled(cur);
+        if !seen.insert(p) {
+            continue;
+        }
+        let Some(desc) = table.get(p) else {
+            continue;
+        };
+        match &desc.kind {
+            TypeKind::FnPtr { sig } => out.push((None, *sig)),
+            TypeKind::FnDef { sig, instance, .. } => out.push((instance.map(|i| i.item), *sig)),
+            TypeKind::Pattern(inner) => stack.push((*inner, depth + 1)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                stack.push((*element, depth + 1));
+            }
+            TypeKind::Tuple(elems) => {
+                for &e in elems {
+                    stack.push((e, depth + 1));
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &u in upvars {
+                    stack.push((u, depth + 1));
+                }
+            }
+            TypeKind::Coroutine(cd) => {
+                for &u in &cd.upvars {
+                    stack.push((u, depth + 1));
+                }
+                for s in &cd.saved_locals {
+                    stack.push((s.ty, depth + 1));
+                }
+            }
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        stack.push((f.ty, depth + 1));
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            stack.push((f.ty, depth + 1));
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Opaque
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+}
+
 fn connect_coerced_fn_to_indirect_sig<I: PtrItemLookup>(
     table: &TypeTable,
     from_ty: TypeId,
+    to_ty: TypeId,
+    interns: &Interns,
     items: &I,
     uf: &mut LocalUf,
+    memo: &mut BTreeMap<TypeId, bool>,
 ) {
-    match table.get(table.peeled(from_ty)).map(|d| &d.kind) {
-        Some(TypeKind::FnDef {
+    let inst = if let Some(
+        TypeKind::FnDef {
             instance: Some(inst),
             ..
-        })
-        | Some(TypeKind::Closure {
+        }
+        | TypeKind::Closure {
             fn_pointer_shim: Some(inst),
             ..
-        }) => {
-            if let Some((target_table, sig_args, sig_ret)) = items.fn_sig_by_id(inst.item, table) {
-                connect_fn_sig_to_indirect_sig(inst.item, target_table, sig_args, sig_ret, uf);
-            }
+        },
+    ) = table.get(table.peeled(from_ty)).map(|d| &d.kind)
+    {
+        Some(*inst)
+    } else {
+        None
+    };
+    let Some(inst) = inst else { return };
+    let own_sig = items.fn_sig_by_id(inst.item, table);
+    if let Some((target_table, sig_args, sig_ret)) = own_sig {
+        connect_fn_sig_to_indirect_sig(inst.item, target_table, sig_args, sig_ret, uf);
+    }
+    if let Some(TypeKind::FnPtr { sig }) = table.get(table.peeled(to_ty)).map(|d| &d.kind) {
+        if let Some(call_sig) = interns.sig(*sig) {
+            connect_fn_item_to_call_sig(inst.item, own_sig, table, call_sig, uf, memo);
         }
-        _ => {}
     }
 }

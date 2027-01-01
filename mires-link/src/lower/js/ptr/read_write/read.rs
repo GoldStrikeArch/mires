@@ -703,7 +703,11 @@ impl<'a> JsCx<'a> {
         if unconditional_w2 {
             return Some(sequenced_vec(seq, w2_load));
         }
-        let world1_fallback = if self.ptr_byte_view_of_expr(raw_ptr).raw_byte_derefs() {
+        let world1_fallback = if self
+            .ptr_summary_of_val_or_expr(ptr_val, raw_ptr)
+            .byte_view
+            .raw_byte_derefs()
+        {
             if let TypeKind::Integer {
                 signed,
                 width: IntWidth::W8,

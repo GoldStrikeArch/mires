@@ -499,7 +499,7 @@ impl<'a> JsCx<'a> {
 
     /// Emits an inline World-2 `DataView` / `_w2_u8` pack statement list for a pure-data W2-POD
     /// aggregate (`#[repr(C)]`/`#[repr(packed)]` struct, tuple, or fixed-size array).
-    pub(super) fn try_emit_world2_pod_write_val(
+    pub(in super::super::super) fn try_emit_world2_pod_write_val(
         &mut self,
         pointee: TypeId,
         raw_ptr: &Expr,

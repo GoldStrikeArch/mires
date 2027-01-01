@@ -4018,6 +4018,10 @@ fn preserved_lex_facts_match_recomputed_across_renames_and_static_let_to_var() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers scalar, host, extern import, rawfromjs, warm-cache Encoded, and EvictedFn proxy-guard specialization cases"
+)]
 fn select_local_runtime_specialization_elides_proxy_guard_only_on_closed_world_entries() {
     use mires_object::index_vec::IndexVec;
     use mires_object::item::SynthesizedItem;
@@ -4213,4 +4217,144 @@ fn select_local_runtime_specialization_elides_proxy_guard_only_on_closed_world_e
     );
     assert_eq!(spec_host_call.box_sym_mode, BoxSymMode::FastDirect);
     assert!(!spec_host_call.elide_box_child_proxy_guard);
+
+    // 5. Warm-cache ThinLTO `LinkJir::Encoded` non-entry fn MUST fail closed on
+    //    `elide_box_child_proxy_guard` when `prescan` is `BodiesSafe` (does not guarantee
+    //    proxy-free bodies), fail closed completely under `NotScanned`, and allow elision only
+    //    when `prescan` is `BodiesAndProxySafe`.
+    let mut obj_interns = Interns::new();
+    obj_interns.intern_str("cached_helper");
+    let obj_bytes = mires_object::item::write_object(
+        &[],
+        "cached_helper",
+        &mires_object::item::ObjectIdentity::default(),
+        obj_interns,
+        &BTreeMap::new(),
+    );
+    let dummy_obj = Arc::new(
+        mires_object::object::read(&obj_bytes)
+            .expect("read dummy object")
+            .expect("valid dummy object")
+            .object,
+    );
+    let mut encoded_helper = make_exported_link_fn(
+        "cached_helper".to_owned(),
+        "function cached_helper(){return 1;}\n".to_owned(),
+    );
+    encoded_helper.linkage = Linkage::internal();
+    encoded_helper.jir = crate::item::LinkJir::Encoded {
+        summary: Arc::new(crate::jir::ItemSummary::synthetic_available(
+            JsName::new("cached_helper".to_owned()),
+            None,
+        )),
+        object: Arc::clone(&dummy_obj),
+        linked_interns: None,
+    };
+
+    let spec_encoded_bodies_safe = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry, &encoded_helper],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesSafe,
+    );
+    assert_eq!(
+        spec_encoded_bodies_safe.box_sym_mode,
+        BoxSymMode::FastDirect
+    );
+    assert!(
+        !spec_encoded_bodies_safe.elide_box_child_proxy_guard,
+        "warm-cache LinkJir::Encoded must fail closed on proxy guard without BodiesAndProxySafe"
+    );
+
+    let spec_encoded_not_scanned = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry, &encoded_helper],
+        false,
+        None,
+        crate::link::BoxSymPrescan::NotScanned,
+    );
+    assert_eq!(
+        spec_encoded_not_scanned.box_sym_mode,
+        BoxSymMode::NonEnumerable
+    );
+    assert!(!spec_encoded_not_scanned.elide_box_child_proxy_guard);
+
+    let spec_encoded_proxy_safe = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry, &encoded_helper],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesAndProxySafe,
+    );
+    assert_eq!(spec_encoded_proxy_safe.box_sym_mode, BoxSymMode::FastDirect);
+    assert!(spec_encoded_proxy_safe.elide_box_child_proxy_guard);
+
+    // 6. `LinkJir::EvictedFn` whose header cleared `has_host_block_or_extern` (e.g. scalar-only
+    //    `HostPayload::Block`) MUST still fail closed on `elide_box_child_proxy_guard` via its
+    //    summary's `ThinFlags::HAS_HOST_BLOCK` / `ItemClass::HOST`.
+    let mut host_block_summary =
+        crate::jir::ItemSummary::synthetic_available(JsName::new("evicted_host".to_owned()), None)
+            .with_class(crate::jir::summary::ItemClass::HOST);
+    host_block_summary.set_thin(Some(crate::jir::summary::ThinSummary::new(
+        crate::jir::summary::ThinFlags::HAS_HOST_BLOCK,
+        16,
+        crate::jir::summary::ThinSummaryKind::Function(crate::jir::summary::ThinFnSummary {
+            inline_hint: mires_object::jir::semantic::InlineHint::None,
+            block_count: 1,
+            op_count: 1,
+            param_count: 0,
+            call_edges: Vec::new(),
+            dyn_disqualified_traits: Vec::new(),
+            enum_escape_types: Vec::new(),
+            drop_glue_ty: None,
+        }),
+    )));
+    let mut evicted_host = make_exported_link_fn(
+        "evicted_host".to_owned(),
+        "function evicted_host(){return 1;}\n".to_owned(),
+    );
+    evicted_host.linkage = Linkage::internal();
+    evicted_host.jir = crate::item::LinkJir::EvictedFn {
+        summary: Arc::new(host_block_summary),
+        object: dummy_obj,
+        linked_interns: Some(Arc::clone(&interns)),
+        header: Box::new(crate::item::FnBodyHeader {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 11,
+                },
+                instantiation: 0,
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+            caller_location_tys: Vec::new(),
+            has_host_block_or_extern: false,
+            boundary_call_tys: vec![u32_ty],
+            boundary_host_helpers: Vec::new(),
+            std_call_crates: Vec::new(),
+        }),
+        origins: None,
+    };
+    let spec_evicted_host = super::runtime::select_local_runtime_specialization_with_prescan(
+        &opts,
+        1,
+        &[&scalar_entry, &evicted_host],
+        false,
+        None,
+        crate::link::BoxSymPrescan::BodiesAndProxySafe,
+    );
+    assert_eq!(spec_evicted_host.box_sym_mode, BoxSymMode::FastDirect);
+    assert!(
+        !spec_evicted_host.elide_box_child_proxy_guard,
+        "EvictedFn with ThinFlags::HAS_HOST_BLOCK must fail closed on proxy guard even with scalar-only header"
+    );
 }

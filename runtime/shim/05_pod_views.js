@@ -2334,9 +2334,10 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag, noRetype) => {
               undefined,
               (v) => globalThis.__rt._dag_clone(dag, elemNode, v),
             );
+            _bind_pod_unbyte_pbv(block, dag.slice(0, elemNode + 1));
             return globalThis.__rt.pod_window_slot(retyped, elemLen);
           }
-          return globalThis.__rt._retype(
+          const retyped = globalThis.__rt._retype(
             p,
             block,
             size,
@@ -2344,6 +2345,8 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag, noRetype) => {
             undefined,
             (v) => globalThis.__rt._dag_clone(dag, root, v),
           );
+          _bind_pod_unbyte_pbv(block, dag);
+          return retyped;
         }
       }
     }
@@ -2440,6 +2443,69 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag, noRetype) => {
   globalThis.__rt._pod_unbyte_of.set(view, { buf, off: phase, size });
   return { $b: view, $o: elemOff };
 };
+function _pod_unbyte_as_bytes(buf, size, dag, signed) {
+  if (globalThis.__rt._pod_byte_views !== null) {
+    return globalThis.__rt._pod_byte_view(buf, size, dag, !!signed);
+  }
+  const root = dag.length - 1;
+  const wantSigned = !!signed;
+  const parseIdx = globalThis.__rt._parse_idx;
+  const vs = globalThis.__rt._view_sym;
+  _has_views = true;
+  const view = new Proxy([], {
+    get(t, prop, receiver) {
+      if (prop === vs) return 1;
+      if (prop === "length") return buf.length * size;
+      if (typeof prop === "string") {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
+          const el = Math.floor(idx / size);
+          return globalThis.__rt._dag_read_byte(dag, root, buf[el], idx - el * size, wantSigned);
+        }
+      }
+      return Reflect.get(t, prop, receiver);
+    },
+    set(t, prop, value, receiver) {
+      if (typeof prop === "string") {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
+          const el = Math.floor(idx / size);
+          globalThis.__rt._dag_write_byte(dag, root, buf, el, idx - el * size, value);
+          return true;
+        }
+      }
+      return Reflect.set(t, prop, value, receiver);
+    },
+    has(t, prop) {
+      if (typeof prop === "string") {
+        const idx = parseIdx(prop);
+        if (idx >= 0) return idx < buf.length * size;
+      }
+      return Reflect.has(t, prop);
+    },
+  });
+  globalThis.__rt._byte_view_of.set(view, { buf, size, dag, signed: wantSigned });
+  _has_byte_views = true;
+  return view;
+}
+function _bind_pod_unbyte_pbv(block, dag) {
+  if (block === undefined || block.pbv !== undefined) return;
+  let uView;
+  let iView;
+  block.pbv = (signed) => {
+    const cur = block.typed !== undefined ? block.typed : block.raw;
+    if (signed) {
+      if (iView === undefined || globalThis.__rt._byte_view_of.get(iView).buf !== cur) {
+        iView = _pod_unbyte_as_bytes(cur, block.es, dag, true);
+      }
+      return iView;
+    }
+    if (uView === undefined || globalThis.__rt._byte_view_of.get(uView).buf !== cur) {
+      uView = _pod_unbyte_as_bytes(cur, block.es, dag, false);
+    }
+    return uView;
+  };
+}
 
 globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
   globalThis.__rt._bv_enable;
@@ -3591,7 +3657,7 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
 // factory for one (`alloc_support::zero_factory`), or `null` when it cannot
 // spell one.
 globalThis.__rt._unscale_refuse_of = null;
-globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv, msg) => {
+globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv, msg, pv, po) => {
   if (globalThis.__rt._unscale_refuse_of === null) {
     globalThis.__rt._unscale_refuse_of = new WeakMap();
   }
@@ -3626,7 +3692,7 @@ globalThis.__rt._unscale_refuse_view = (buf, off, size, origScale, isBv, msg) =>
       return Reflect.set(_t, prop, value, receiver);
     },
   });
-  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size, origScale, isBv, msg });
+  globalThis.__rt._unscale_refuse_of.set(view, { buf, off, size, origScale, isBv, msg, pv, po });
   return view;
 };
 
@@ -3759,6 +3825,21 @@ function _unscale_slow(p, size, mk, cl, tfp) {
     }
     if (p.$pv !== undefined) {
       if (p.$o !== p.$po) {
+        if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
+          return {
+            $b: globalThis.__rt._unscale_refuse_view(
+              p.$b,
+              p.$o,
+              size,
+              p.$s,
+              false,
+              "mires: a byte offset moved outside its zero-offset aggregate field",
+              p.$pv,
+              p.$po,
+            ),
+            $o: 0,
+          };
+        }
         throw __rt.abort_error(new Error(
           "mires: a byte offset moved outside its zero-offset aggregate field",
         ));
@@ -4043,10 +4124,10 @@ globalThis.__rt.thin = (p, size, signed) => {
       }
       const block = globalThis.__rt._blk_get(b);
       if (!block || !block.typed || b === block.typed) return p;
-    } else if (b === undefined && p.$p === undefined && !("$b" in p)) {
-      if (globalThis.__rt._offset0_of !== null && globalThis.__rt._offset0_of.get(p) !== undefined) {
-        return _thin_slow(p, size, signed);
-      }
+    } else if (
+      b === undefined && p.$p === undefined && p.length === undefined && !("$b" in p) &&
+      (globalThis.__rt._offset0_of === null || globalThis.__rt._offset0_of.get(p) === undefined)
+    ) {
       const boxed = globalThis.__rt.box(p);
       return size === 1 ? _thin_field1(boxed) : boxed;
     }
@@ -4133,11 +4214,54 @@ function _thin_slow(p, size, signed) {
     }
     return p;
   }
-  // A bare aggregate: check recorded offset-0 strict prefix chain (e.g. `Bytes::from_owner`
-  // erasing `Box<Owned<T>>` to `*mut ()` and casting back to `*mut AtomicUsize`) before boxing.
+  // A bare aggregate: check erased array element views (`_element_view_of`), TypedArrays,
+  // erased bare arrays (`$ae`), and recorded offset-0 strict prefix chains (`_offset0_of`)
+  // before boxing as a single aggregate slot.
+  const thinByteOf = (buf, off, es) => {
+    if (es === 1) return { $b: buf, $o: off };
+    const kind = _ta_scalar_kind(buf);
+    if (kind !== undefined && globalThis.__rt._bv !== null) {
+      const hit = globalThis.__rt._bv.thin(
+        { $b: buf, $o: off, $es: es, $sk: kind },
+        1,
+        !!signed,
+        globalThis.__rt._unscale_refuse_view,
+      );
+      if (hit !== undefined) return hit;
+    }
+    return { $b: buf, $o: off * es, $s: es };
+  };
+  if (globalThis.__rt._element_view_of !== null) {
+    const ev = globalThis.__rt._element_view_of.get(p);
+    if (ev !== undefined && ev.es !== undefined && ev.es > 0) {
+      if (size === ev.es) return { $b: ev.buf, $o: ev.off };
+      if (size === 1 && ev.es > 1) return thinByteOf(ev.buf, ev.off, ev.es);
+      if (ev.n > 1 && size === ev.n * ev.es && !(ev.es === 1 && p instanceof Uint8Array)) {
+        return { $b: ev.buf, $o: ev.off, $w: ev.n };
+      }
+    }
+  }
+  if (ArrayBuffer.isView(p) && !(p instanceof DataView)) {
+    const es = p.BYTES_PER_ELEMENT;
+    if (size === es) return { $b: p, $o: 0 };
+    if (size === 1 && es > 1) return thinByteOf(p, 0, es);
+  }
+  if (Array.isArray(p) && _erased_arr_es !== null) {
+    const aes = _erased_arr_es.get(p);
+    if (aes !== undefined && aes > 0) {
+      if (size === aes) return { $b: p, $o: 0 };
+      if (size === 1 && aes > 1) return thinByteOf(p, 0, aes);
+    }
+  }
   if (globalThis.__rt._offset0_of !== null) {
     const chain = globalThis.__rt._offset0_of.get(p);
     if (chain !== undefined && size < chain[0]) {
+      if (globalThis.__rt._unelem_elem_of !== null) {
+        const ue = globalThis.__rt._unelem_elem_of.get(p);
+        if (ue !== undefined && ue.count > 0 && chain[0] === size * ue.count) {
+          return { $b: ue.buf, $o: ue.off };
+        }
+      }
       let cur = p;
       const outerSize = chain[0];
       for (let i = 1; i < chain.length; i += 2) {
@@ -4154,6 +4278,18 @@ function _thin_slow(p, size, signed) {
     return _thin_field1(boxed);
   }
   return boxed;
+}
+function _ta_scalar_kind(ta) {
+  if (!ArrayBuffer.isView(ta) || ta instanceof DataView) return undefined;
+  if (ta instanceof Uint32Array) return "u32";
+  if (ta instanceof Int32Array) return "i32";
+  if (ta instanceof Uint16Array) return "u16";
+  if (ta instanceof Int16Array) return "i16";
+  if (ta instanceof Float32Array) return "f32";
+  if (ta instanceof Float64Array) return "f64";
+  if (typeof BigUint64Array === "function" && ta instanceof BigUint64Array) return "u64";
+  if (typeof BigInt64Array === "function" && ta instanceof BigInt64Array) return "i64";
+  return undefined;
 }
 
 // unwindow(p): a pointer to `[E; N]`, as a pointer to its first element.

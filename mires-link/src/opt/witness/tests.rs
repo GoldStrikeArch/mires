@@ -11,7 +11,7 @@ use crate::jir::repr::{
 };
 use crate::jir::semantic::{
     AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload, ItemId,
-    Signature, TypeId, UnaryOp,
+    Signature, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::{
     IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
@@ -717,7 +717,10 @@ fn bitmask_monotone_arena_and_local_bounded_vec_witnesses_fail_closed() {
     let mut b = FuncBuilder::new(
         item,
         Signature {
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
             arguments: vec![U32, U32],
             result: U32,
         },
@@ -1576,7 +1579,10 @@ fn numeric_bounds_rejects_unconstrained_index_or_length() {
     let mut b = FuncBuilder::new(
         item,
         Signature {
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
             arguments: vec![U32, U32],
             result: U32,
         },
@@ -2203,7 +2209,10 @@ fn same_ssa_value_rejects_cell_load_across_cell_store() {
         let mut b = FuncBuilder::new(
             item,
             Signature {
-                abi: AbiSignature::default(),
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
                 arguments: vec![U32, U32],
                 result: U32,
             },
@@ -2358,7 +2367,10 @@ fn same_length_value_rejects_distinct_local_vec_cells_and_with_capacity() {
     let mut b = FuncBuilder::new(
         item,
         Signature {
-            abi: AbiSignature::default(),
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
             arguments: vec![U32, U32],
             result: U32,
         },
@@ -2912,4 +2924,1472 @@ fn invoke_pruning_independent_verifier_rejects_direct_and_transitive_throwing_ca
         &[],
     )
     .is_ok());
+}
+
+#[test]
+fn native_rc_vec_len_preservation_and_non_noop_drop_rejection() {
+    use mires_jir_ssa::repr::{
+        Carrier, CarrierPolicy, NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape,
+        NativeRcTier,
+    };
+
+    const U32: TypeId = TypeId(20);
+    const BOOL: TypeId = TypeId(21);
+    const VEC_U32: TypeId = TypeId(22);
+    const REF_VEC_U32: TypeId = TypeId(23);
+    const MUT_REF_VEC_U32: TypeId = TypeId(24);
+    const UNIT: TypeId = TypeId(25);
+
+    let tbl = mk_vec_u32_test_table(U32, BOOL, VEC_U32, REF_VEC_U32, MUT_REF_VEC_U32, UNIT);
+    let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+    let counted = NativeRcTier::Counted {
+        count_observed: true,
+        needs_raw_map: false,
+    };
+    let build = |rc_op: NativeRcOp| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_REF_VEC_U32, U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vref = b.param(MUT_REF_VEC_U32, OriginId(0));
+        let rc_arg = b.param(U32, OriginId(0));
+        let c1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let c2 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let len1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args: vec![vref],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        let cond = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: c2,
+                r: len1,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len1,
+                    index: c2,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        if rc_op.produces_value() == Some(true) {
+            let _rc_res = b.op(e, OpKind::NativeRc(Box::new(rc_op)), U32, OriginId(0));
+        } else {
+            b.effect(e, OpKind::NativeRc(Box::new(rc_op)), OriginId(0));
+        }
+        let len2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args: vec![vref],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(len2)));
+        let func = b.finish();
+        func.verify_carriers(&tbl, rc_policy)
+            .expect("func verifies");
+        let w_num = AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: c1,
+            length: len2,
+            fact: BoundsFact::Numeric(NumericBound::try_new(1, 3).unwrap()),
+        };
+        let w_dom = AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: c1,
+            length: len2,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite { block: e, cond },
+                offset_index: 1,
+                offset_fact: 2,
+                strict: true,
+            },
+        };
+        (func, w_num, w_dom, rc_arg)
+    };
+
+    // Clone and drop_is_noop Drop preserve both AnyWrite (Numeric) and VecOrSliceLen (Dominating).
+    for rc_op in [
+        NativeRcOp {
+            meta: NativeRcMeta {
+                handle_ty: Some(U32),
+                pointee_ty: U32,
+                tier: counted,
+                pointee: NativeRcPointeeShape::Sized,
+                drop_is_noop: false,
+                ephemeral_weak: false,
+            },
+            action: NativeRcAction::Clone { recv: ValueId(1) },
+        },
+        NativeRcOp {
+            meta: NativeRcMeta {
+                handle_ty: Some(U32),
+                pointee_ty: U32,
+                tier: counted,
+                pointee: NativeRcPointeeShape::Sized,
+                drop_is_noop: true,
+                ephemeral_weak: false,
+            },
+            action: NativeRcAction::Drop { recv: ValueId(1) },
+        },
+    ] {
+        let (func, w_num, w_dom, _) = build(rc_op);
+        assert!(
+            w_num.check(&func, &tbl).is_ok(),
+            "length-preserving NativeRc op must pass Numeric witness check"
+        );
+        assert!(
+            w_dom.check(&func, &tbl).is_ok(),
+            "length-preserving NativeRc op must pass Dominating VecLen witness check"
+        );
+    }
+
+    // Non-noop NativeRc::Drop can run arbitrary Drop::drop glue and MUST be rejected on both.
+    let (func_bad, w_num_bad, w_dom_bad, _) = build(NativeRcOp {
+        meta: NativeRcMeta {
+            handle_ty: Some(U32),
+            pointee_ty: U32,
+            tier: counted,
+            pointee: NativeRcPointeeShape::Sized,
+            drop_is_noop: false,
+            ephemeral_weak: false,
+        },
+        action: NativeRcAction::Drop { recv: ValueId(1) },
+    });
+    assert!(
+        w_num_bad.check(&func_bad, &tbl).is_err(),
+        "non-noop NativeRc::Drop must NOT pass Numeric witness check"
+    );
+    assert!(
+        w_dom_bad.check(&func_bad, &tbl).is_err(),
+        "non-noop NativeRc::Drop must NOT be assumed to preserve Vec length"
+    );
+}
+
+fn mk_pair_enum_interns(
+    u32_ty: TypeId,
+    bool_ty: TypeId,
+    enum_ty: TypeId,
+    pair_ty: TypeId,
+    mut_ref_pair: TypeId,
+    mut_ref_enum: TypeId,
+    ref_u32: TypeId,
+) -> Interns {
+    use mires_object::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary,
+        StructMeta, VariantDescriptor,
+    };
+
+    let mut interns = Interns::new();
+    let f0_name = interns.intern_str("f0");
+    let f1_name = interns.intern_str("f1");
+    let v0_name = interns.intern_str("A");
+    let v1_name = interns.intern_str("B");
+    let enum_name = interns.intern_str("MyEnum");
+    let pair_name = interns.intern_str("Pair");
+
+    interns.types.insert(mk_int_desc(u32_ty, false, 32));
+    interns.types.insert(mk_bool_desc(bool_ty));
+    interns.types.insert(TypeDescriptor {
+        id: enum_ty,
+        name: Some(enum_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 910,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: mires_object::index_vec::IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: v0_name,
+                        logical_discr: 0,
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: u32_ty,
+                            offset: 0,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: v1_name,
+                        logical_discr: 1,
+                        fields: mires_object::index_vec::IndexVec::new(),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js_facts(enum_ty, None),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: pair_ty,
+        name: Some(pair_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 911,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: pair_name,
+                fields: mires_object::index_vec::IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(f0_name),
+                        ty: u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(f1_name),
+                        ty: enum_ty,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js_facts(pair_ty, None),
+    });
+    for (id, pointee, mutable) in [
+        (mut_ref_pair, pair_ty, true),
+        (mut_ref_enum, enum_ty, true),
+        (ref_u32, u32_ty, false),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js_facts(id, None),
+        });
+    }
+    interns
+}
+
+#[test]
+fn set_discriminant_disjoint_place_rejects_aliasing_and_allows_disjoint() {
+    const U32: TypeId = TypeId(30);
+    const BOOL: TypeId = TypeId(31);
+    const ENUM_TY: TypeId = TypeId(32);
+    const PAIR_TY: TypeId = TypeId(33);
+    const MUT_REF_PAIR: TypeId = TypeId(34);
+    const MUT_REF_ENUM: TypeId = TypeId(35);
+    const REF_U32: TypeId = TypeId(36);
+
+    let interns = mk_pair_enum_interns(
+        U32,
+        BOOL,
+        ENUM_TY,
+        PAIR_TY,
+        MUT_REF_PAIR,
+        MUT_REF_ENUM,
+        REF_U32,
+    );
+
+    let build = |alias_same_place: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 912,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_REF_PAIR],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let pair_ref = b.param(MUT_REF_PAIR, OriginId(0));
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let (v1, read_ptr) = if alias_same_place {
+            let ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(pair_ref),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: ENUM_TY,
+                        },
+                    ],
+                    mutable: false,
+                },
+                MUT_REF_ENUM,
+                OriginId(0),
+            );
+            let e_val = b.op(e, OpKind::Deref(ptr), ENUM_TY, OriginId(0));
+            let discr = b.op(e, OpKind::Discriminant(e_val), U32, OriginId(0));
+            (discr, ptr)
+        } else {
+            let ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(pair_ref),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                    mutable: false,
+                },
+                REF_U32,
+                OriginId(0),
+            );
+            let val = b.op(e, OpKind::Deref(ptr), U32, OriginId(0));
+            (val, ptr)
+        };
+        let cond = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: one,
+                r: v1,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: v1,
+                    index: one,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        let enum_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(pair_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 1,
+                        ty: ENUM_TY,
+                    },
+                ],
+                mutable: true,
+            },
+            MUT_REF_ENUM,
+            OriginId(0),
+        );
+        let enum_val = b.op(e, OpKind::Deref(enum_ref), ENUM_TY, OriginId(0));
+        b.effect(
+            e,
+            OpKind::SetDiscriminant {
+                base: enum_val,
+                variant: 1,
+            },
+            OriginId(0),
+        );
+        let v2 = if alias_same_place {
+            let e_val2 = b.op(e, OpKind::Deref(read_ptr), ENUM_TY, OriginId(0));
+            b.op(e, OpKind::Discriminant(e_val2), U32, OriginId(0))
+        } else {
+            b.op(e, OpKind::Deref(read_ptr), U32, OriginId(0))
+        };
+        b.terminate(e, RTerm::Return(Some(v2)));
+        let func = b.finish();
+        func.verify(&interns.types).expect("func verifies");
+        let w = AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: zero,
+            length: v2,
+            fact: BoundsFact::Numeric(NumericBound::try_new(0, 2).unwrap()),
+        };
+        (func, w)
+    };
+
+    let (func_alias, w_alias) = build(true);
+    assert!(
+        check_anchored_with_all_facts(
+            &[w_alias],
+            &func_alias,
+            &interns.types,
+            Some(&interns),
+            None,
+            None,
+            None
+        )
+        .is_err(),
+        "SetDiscriminant on the same enum place MUST invalidate Deref equivalence"
+    );
+
+    let (func_disjoint, w_disjoint) = build(false);
+    assert!(
+        check_anchored_with_all_facts(
+            &[w_disjoint],
+            &func_disjoint,
+            &interns.types,
+            Some(&interns),
+            None,
+            None,
+            None
+        )
+        .is_ok(),
+        "SetDiscriminant on disjoint struct field f1 must preserve read of field f0"
+    );
+}
+
+#[test]
+fn cell_alloc_on_entry_param_with_inner_deref_is_rejected() {
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, StructMeta,
+    };
+
+    const U32: TypeId = TypeId(40);
+    const BOOL: TypeId = TypeId(41);
+    const VEC_U32: TypeId = TypeId(42);
+    const REF_VEC_U32: TypeId = TypeId(43);
+    const MUT_REF_VEC_U32: TypeId = TypeId(44);
+    const UNIT: TypeId = TypeId(45);
+    const HOLDER_TY: TypeId = TypeId(46);
+    const REF_HOLDER: TypeId = TypeId(47);
+    const REF_MUT_REF_VEC_U32: TypeId = TypeId(48);
+
+    let mut interns = Interns::new();
+    interns.types = mk_vec_u32_test_table(U32, BOOL, VEC_U32, REF_VEC_U32, MUT_REF_VEC_U32, UNIT);
+    let holder_name = interns.intern_str("Holder");
+    let ptr_name = interns.intern_str("ptr");
+    interns.types.insert(TypeDescriptor {
+        id: HOLDER_TY,
+        name: Some(holder_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 920,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: holder_name,
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(ptr_name),
+                    ty: MUT_REF_VEC_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js_facts(HOLDER_TY, None),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: REF_HOLDER,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: HOLDER_TY,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js_facts(REF_HOLDER, None),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: REF_MUT_REF_VEC_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: MUT_REF_VEC_U32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js_facts(REF_MUT_REF_VEC_U32, None),
+    });
+
+    let build = |use_inner_deref: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 921,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![if use_inner_deref {
+                    REF_HOLDER
+                } else {
+                    MUT_REF_VEC_U32
+                }],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p0 = b.param(
+            if use_inner_deref {
+                REF_HOLDER
+            } else {
+                MUT_REF_VEC_U32
+            },
+            OriginId(0),
+        );
+        let c1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let c2 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let escaped_cell = b.cell(VEC_U32, true, OriginId(0));
+        let vec_ref = if use_inner_deref {
+            let field_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p0),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: MUT_REF_VEC_U32,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_MUT_REF_VEC_U32,
+                OriginId(0),
+            );
+            b.op(e, OpKind::Deref(field_ptr), MUT_REF_VEC_U32, OriginId(0))
+        } else {
+            p0
+        };
+        let len1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args: vec![vec_ref],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        let cond = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: c2,
+                r: len1,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len1,
+                    index: c2,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        // Escape `escaped_cell` via a BorrowView, then re-allocate it with `CellAlloc`.
+        b.effect(e, OpKind::CellAlloc(escaped_cell), OriginId(0));
+        let _esc = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(escaped_cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_REF_VEC_U32,
+            OriginId(0),
+        );
+        let len2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args: vec![vec_ref],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(len2)));
+        let func = b.finish();
+        func.verify(&interns.types).expect("func verifies");
+        let w = AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: c1,
+            length: len2,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite { block: e, cond },
+                offset_index: 1,
+                offset_fact: 2,
+                strict: true,
+            },
+        };
+        (func, w)
+    };
+
+    let (func_inner, w_inner) = build(true);
+    assert!(
+        check_anchored_with_all_facts(
+            &[w_inner],
+            &func_inner,
+            &interns.types,
+            Some(&interns),
+            None,
+            None,
+            None
+        )
+        .is_err(),
+        "escaped CellAlloc MUST NOT be assumed to preserve Vec len reached through an inner deref"
+    );
+
+    let (func_direct, w_direct) = build(false);
+    assert!(
+        check_anchored_with_all_facts(
+            &[w_direct],
+            &func_direct,
+            &interns.types,
+            Some(&interns),
+            None,
+            None,
+            None
+        )
+        .is_ok(),
+        "escaped CellAlloc preserves Vec len of a direct non-inner-deref entry parameter"
+    );
+}
+
+#[test]
+fn vec_reserve_and_shrink_fail_closed_with_custom_allocator() {
+    use crate::analysis::field_effects::FieldEffects;
+
+    const U32: TypeId = TypeId(50);
+    const BOOL: TypeId = TypeId(51);
+    const VEC_U32: TypeId = TypeId(52);
+    const REF_VEC_U32: TypeId = TypeId(53);
+    const MUT_REF_VEC_U32: TypeId = TypeId(54);
+    const UNIT: TypeId = TypeId(55);
+
+    let tbl = mk_vec_u32_test_table(U32, BOOL, VEC_U32, REF_VEC_U32, MUT_REF_VEC_U32, UNIT);
+
+    for std_op in [
+        StandardOperation::VecReserve,
+        StandardOperation::NativeVecReserve,
+        StandardOperation::VecShrinkToFit,
+        StandardOperation::NativeVecShrinkTo,
+    ] {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 930,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_REF_VEC_U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vref = b.param(MUT_REF_VEC_U32, OriginId(0));
+        let c1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let c2 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let len1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args: vec![vref],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        let cond = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: c2,
+                r: len1,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len1,
+                    index: c2,
+                },
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        let call_args = if matches!(std_op, StandardOperation::VecShrinkToFit) {
+            vec![vref]
+        } else {
+            vec![vref, c2]
+        };
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(std_op),
+                args: call_args,
+                track_caller: CallerLocation::None,
+            },
+            OriginId(0),
+        );
+        let len2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args: vec![vref],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(len2)));
+        let func = b.finish();
+        func.verify(&tbl).expect("func verifies");
+        let w = AnchoredWitness::BoundsRemoved {
+            block: e,
+            index: c1,
+            length: len2,
+            fact: BoundsFact::Dominating {
+                guard: GuardSite { block: e, cond },
+                offset_index: 1,
+                offset_fact: 2,
+                strict: true,
+            },
+        };
+
+        // Absent FieldEffects fails closed.
+        assert!(
+            check_anchored_with_all_facts(
+                std::slice::from_ref(&w),
+                &func,
+                &tbl,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err(),
+            "{std_op:?} must fail closed when field_effects is absent"
+        );
+
+        // Custom global allocator fails closed.
+        let mut fe_custom = FieldEffects::default();
+        fe_custom.has_custom_allocator = true;
+        assert!(
+            check_anchored_with_all_facts(
+                std::slice::from_ref(&w),
+                &func,
+                &tbl,
+                None,
+                None,
+                None,
+                Some(&fe_custom),
+            )
+            .is_err(),
+            "{std_op:?} must fail closed under a custom global allocator"
+        );
+
+        // Default global allocator allows length preservation.
+        let mut fe_default = FieldEffects::default();
+        fe_default.has_custom_allocator = false;
+        assert!(
+            check_anchored_with_all_facts(&[w], &func, &tbl, None, None, None, Some(&fe_default))
+                .is_ok(),
+            "{std_op:?} must preserve Vec length under default allocator"
+        );
+    }
+}
+
+#[test]
+fn integer_min_lower_bound_and_unit_step_ne_loop_upper_bound() {
+    const U32: TypeId = TypeId(60);
+    const BOOL: TypeId = TypeId(61);
+
+    let mut interns = Interns::new();
+    let min_sym = interns.intern_str("integer_min");
+    interns.types.insert(mk_int_desc(U32, false, 32));
+    interns.types.insert(mk_bool_desc(BOOL));
+
+    // 1. `m = integer_min(a, b); switch(m) { 1 => bb1, _ => bb2 }` proves `a >= 1` in `bb1`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 940,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32, U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let a = b.param(U32, OriginId(0));
+        let b_arg = b.param(U32, OriginId(0));
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let m = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: min_sym,
+                types: vec![U32],
+                fallback: None,
+                args: vec![a, b_arg],
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        let bb1 = b.block();
+        let bb2 = b.block();
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: m,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(1, bb1)],
+                default: BlockTarget::bare(bb2),
+            },
+        );
+        b.terminate(bb1, RTerm::Return(Some(a)));
+        b.terminate(bb2, RTerm::Return(Some(zero)));
+        let func = b.finish();
+        func.verify(&interns.types).expect("func verifies");
+        let w = AnchoredWitness::BoundsRemoved {
+            block: bb1,
+            index: zero,
+            length: a,
+            fact: BoundsFact::Numeric(NumericBound::try_new(0, 1).unwrap()),
+        };
+        assert!(
+            check_anchored_with_all_facts(
+                &[w],
+                &func,
+                &interns.types,
+                Some(&interns),
+                None,
+                None,
+                None,
+            )
+            .is_ok(),
+            "integer_min(a, b) == 1 must prove a >= 1"
+        );
+    }
+
+    // 2. Unit-step loop `i = 0; while i != 2 { i = i + 1; }` proves `i <= 1` in loop body.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 941,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let two = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        );
+        let hdr = b.block();
+        let i = b.block_param(hdr, U32, OriginId(0));
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![zero])));
+        let eq = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: i,
+                r: two,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::AddUnchecked,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+        let func = b.finish();
+        func.verify(&interns.types).expect("func verifies");
+        let w = AnchoredWitness::BoundsRemoved {
+            block: body,
+            index: i,
+            length: two,
+            fact: BoundsFact::Numeric(NumericBound::try_new(1, 2).unwrap()),
+        };
+        assert!(
+            check_anchored_with_all_facts(
+                &[w],
+                &func,
+                &interns.types,
+                Some(&interns),
+                None,
+                None,
+                None,
+            )
+            .is_ok(),
+            "unit-step loop i = 0; while i != 2 must prove i <= 1 in body"
+        );
+    }
+}
+
+#[test]
+fn numeric_bounds_transfers_vec_len_lower_bound_across_push_without_transferring_upper_bound() {
+    const U32: TypeId = TypeId(70);
+    const BOOL: TypeId = TypeId(71);
+    const UNIT: TypeId = TypeId(72);
+    const SLICE_U32: TypeId = TypeId(73);
+    const REF_SLICE_U32: TypeId = TypeId(74);
+    const MUT_REF_SLICE_U32: TypeId = TypeId(75);
+    const VEC_U32: TypeId = TypeId(76);
+    const REF_VEC_U32: TypeId = TypeId(77);
+    const MUT_REF_VEC_U32: TypeId = TypeId(78);
+
+    let mut tbl = mk_vec_u32_test_table(U32, BOOL, VEC_U32, REF_VEC_U32, MUT_REF_VEC_U32, UNIT);
+    tbl.insert(TypeDescriptor {
+        id: SLICE_U32,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts::default(),
+        js: mk_js_facts(SLICE_U32, None),
+    });
+    for (id, pointee, mutable) in [
+        (REF_SLICE_U32, SLICE_U32, false),
+        (MUT_REF_SLICE_U32, SLICE_U32, true),
+    ] {
+        tbl.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js_facts(id, None),
+        });
+    }
+
+    // `assert(2 < len1); assert(len1 < 4); vec.push(0); len2 = (&mut vec).as_mut_slice().len();`
+    // Since `len1 <= len2` (push only grows length), `len2 >= 3` holds, while `len2 <= 3` does NOT.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 951,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![MUT_REF_VEC_U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let vmut = b.param(MUT_REF_VEC_U32, OriginId(0));
+    let mk_c = |b: &mut FuncBuilder, bits: u128| {
+        b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: IntWidth::W32,
+            }),
+            U32,
+            OriginId(0),
+        )
+    };
+    let (c0, c1, c2, c4) = (
+        mk_c(&mut b, 0),
+        mk_c(&mut b, 1),
+        mk_c(&mut b, 2),
+        mk_c(&mut b, 4),
+    );
+    let vref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(vmut),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_VEC_U32,
+        OriginId(0),
+    );
+    let s1 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::VecAsSlice),
+            args: vec![vref],
+            track_caller: CallerLocation::None,
+        },
+        REF_SLICE_U32,
+        OriginId(0),
+    );
+    let len1 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: s1,
+            ty: REF_SLICE_U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let lo_cond = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: c2,
+            r: len1,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: lo_cond,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len1,
+                index: c2,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    let hi_cond = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: len1,
+            r: c4,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Assert {
+            cond: hi_cond,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: c4,
+                index: len1,
+            },
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::VecPush),
+            args: vec![vmut, c0],
+            track_caller: CallerLocation::None,
+        },
+        OriginId(0),
+    );
+    let s2 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            semantic: CallSemantic::Standard(StandardOperation::VecAsMutSlice),
+            args: vec![vmut],
+            track_caller: CallerLocation::None,
+        },
+        MUT_REF_SLICE_U32,
+        OriginId(0),
+    );
+    let len2 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: s2,
+            ty: MUT_REF_SLICE_U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    b.terminate(e, RTerm::Return(Some(len2)));
+    let func = b.finish();
+    func.verify(&tbl).expect("func verifies");
+
+    let w_lo = AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: c1,
+        length: len2,
+        fact: BoundsFact::Numeric(NumericBound::try_new(1, 3).unwrap()),
+    };
+    assert!(
+        check_anchored_with_all_facts(&[w_lo], &func, &tbl, None, None, None, None).is_ok(),
+        "lower bound len1 >= 3 must transfer across VecPush to len2 >= 3"
+    );
+
+    let w_hi = AnchoredWitness::BoundsRemoved {
+        block: e,
+        index: len2,
+        length: c4,
+        fact: BoundsFact::Numeric(NumericBound::try_new(3, 4).unwrap()),
+    };
+    assert!(
+        check_anchored_with_all_facts(&[w_hi], &func, &tbl, None, None, None, None).is_err(),
+        "upper bound len1 <= 3 MUST NOT transfer across VecPush to len2"
+    );
+}
+
+#[test]
+fn numeric_bound_verifies_wrapping_sub_reverse_transfer() {
+    const U32: TypeId = TypeId(410);
+    const BOOL: TypeId = TypeId(411);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(U32, false, 32));
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::unknown(true),
+        js: JsFacts::plain(BOOL),
+    });
+
+    // Shape from `core::num::from_str_radix`:
+    //   len != 0, len != 1, (len - 1) <= 1 => len == 2; idx < len => idx <= 1 < 2.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 410,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![U32, U32],
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let b_nz = b.block();
+    let b_ge2 = b.block();
+    let b_sub = b.block();
+    let b_site = b.block();
+    let b_exit = b.block();
+
+    let len = b.param(U32, OriginId(0));
+    let idx = b.param(U32, OriginId(0));
+    let c0 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    let c1 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        U32,
+        OriginId(0),
+    );
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: len,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, b_exit)],
+            default: BlockTarget::bare(b_nz),
+        },
+    );
+    b.terminate(
+        b_nz,
+        RTerm::Switch {
+            scrut: len,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(1, b_exit)],
+            default: BlockTarget::bare(b_ge2),
+        },
+    );
+    let sub1 = b.op(
+        b_ge2,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: len,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        OriginId(0),
+    );
+    let le1 = b.op(
+        b_ge2,
+        OpKind::Binary {
+            op: BinaryOp::Le,
+            l: sub1,
+            r: c1,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        b_ge2,
+        RTerm::Switch {
+            scrut: le1,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, b_exit)],
+            default: BlockTarget::bare(b_sub),
+        },
+    );
+    let gt = b.op(
+        b_sub,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: len,
+            r: idx,
+            ty: U32,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        b_sub,
+        RTerm::Switch {
+            scrut: gt,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, b_exit)],
+            default: BlockTarget::bare(b_site),
+        },
+    );
+    b.terminate(b_site, RTerm::Return(Some(idx)));
+    b.terminate(b_exit, RTerm::Return(Some(c0)));
+    let func = b.finish();
+    func.verify(&tbl).expect("func verifies");
+
+    let w_ok = AnchoredWitness::BoundsRemoved {
+        block: b_site,
+        index: idx,
+        length: len,
+        fact: BoundsFact::Numeric(NumericBound::try_new(1, 2).unwrap()),
+    };
+    assert!(
+        check_anchored(&[w_ok], &func, &tbl).is_ok(),
+        "(len - 1) <= 1 with len != 0, 1 implies len == 2 and idx <= 1"
+    );
+
+    // Negative control: at `b_sub` before `len > idx`, `idx` has no upper bound.
+    let w_bad = AnchoredWitness::BoundsRemoved {
+        block: b_sub,
+        index: idx,
+        length: len,
+        fact: BoundsFact::Numeric(NumericBound::try_new(1, 2).unwrap()),
+    };
+    assert!(
+        check_anchored(&[w_bad], &func, &tbl).is_err(),
+        "idx is unbounded before len > idx guard"
+    );
 }

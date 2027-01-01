@@ -1533,66 +1533,83 @@ fn ty_may_carry_host_object(interns: &crate::jir::Interns, root_ty: TypeId) -> b
     false
 }
 
-fn body_may_introduce_host_proxy(
-    body_ref: crate::item::BodyRef<'_>,
+fn evicted_fn_may_introduce_host_proxy(
+    summary: &crate::jir::ItemSummary,
+    header: &crate::item::FnBodyHeader,
     interns: Option<&crate::jir::Interns>,
 ) -> bool {
-    match body_ref {
-        crate::item::BodyRef::EvictedFn(header) => {
-            if header.has_host_block_or_extern || !header.boundary_host_helpers.is_empty() {
-                return true;
-            }
-            if header.boundary_call_tys.is_empty() {
-                return false;
-            }
-            let Some(interns) = interns else {
-                return true;
-            };
-            header
-                .boundary_call_tys
-                .iter()
-                .any(|&ty| ty_may_carry_host_object(interns, ty))
+    use crate::jir::summary::{ItemClass, ThinFlags};
+
+    if header.has_host_block_or_extern || !header.boundary_host_helpers.is_empty() {
+        return true;
+    }
+    // `FnBodyHeader::has_host_block_or_extern` only records host calls that may expose `_box_sym`,
+    // which permits scalar-only `HostPayload::Block`/`Extern`. Fail closed whenever the summary
+    // flags a host block/extern/boundary (`ThinFlags::HAS_HOST_BLOCK` / `HAS_HOST_OR_ZOMBIE`), or
+    // lacks a thin summary while carrying `ItemClass::HOST`.
+    let summary_may_have_host_block_or_extern = match summary.thin() {
+        Some(thin) => {
+            thin.flags.contains(ThinFlags::HAS_HOST_BLOCK)
+                || thin.flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
         }
-        crate::item::BodyRef::Decoded(body) => {
-            let Some(fn_body) = body.as_fn() else {
-                return false;
-            };
-            for block in &fn_body.blocks {
-                let mires_object::jir::semantic::Terminator::Call(call) = &block.terminator else {
-                    continue;
-                };
-                let is_host_or_foreign = matches!(call.semantic, CallSemantic::Host(_))
-                    || matches!(
-                        call.callee,
-                        mires_object::jir::semantic::Callee::Foreign { .. }
-                    );
-                if !is_host_or_foreign {
-                    continue;
-                }
-                let Some(interns) = interns else {
-                    return true;
-                };
-                if is_js_getrandom_bytes_call(interns, call) {
-                    continue;
-                }
-                if matches!(
-                    call.semantic,
-                    CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
-                ) {
-                    return true;
-                }
-                if ty_may_carry_host_object(interns, call.destination.ty)
-                    || call
-                        .arguments
-                        .iter()
-                        .any(|arg| ty_may_carry_host_object(interns, arg.ty))
-                {
-                    return true;
-                }
-            }
-            false
+        None => summary.class().contains(ItemClass::HOST),
+    };
+    if summary_may_have_host_block_or_extern {
+        return true;
+    }
+    if header.boundary_call_tys.is_empty() {
+        return false;
+    }
+    let Some(interns) = interns else {
+        return true;
+    };
+    header
+        .boundary_call_tys
+        .iter()
+        .any(|&ty| ty_may_carry_host_object(interns, ty))
+}
+
+fn decoded_body_may_introduce_host_proxy(
+    body: &crate::jir::Body,
+    interns: Option<&crate::jir::Interns>,
+) -> bool {
+    let Some(fn_body) = body.as_fn() else {
+        return false;
+    };
+    for block in &fn_body.blocks {
+        let mires_object::jir::semantic::Terminator::Call(call) = &block.terminator else {
+            continue;
+        };
+        let is_host_or_foreign = matches!(call.semantic, CallSemantic::Host(_))
+            || matches!(
+                call.callee,
+                mires_object::jir::semantic::Callee::Foreign { .. }
+            );
+        if !is_host_or_foreign {
+            continue;
+        }
+        let Some(interns) = interns else {
+            return true;
+        };
+        if is_js_getrandom_bytes_call(interns, call) {
+            continue;
+        }
+        if matches!(
+            call.semantic,
+            CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
+        ) {
+            return true;
+        }
+        if ty_may_carry_host_object(interns, call.destination.ty)
+            || call
+                .arguments
+                .iter()
+                .any(|arg| ty_may_carry_host_object(interns, arg.ty))
+        {
+            return true;
         }
     }
+    false
 }
 
 /// ThinLTO-aware counterpart to `select_box_sym_mode`, evaluated during `LoweredProgram::finalize`
@@ -1649,7 +1666,11 @@ pub(in super::super) fn select_local_runtime_specialization_with_prescan(
         );
         return LocalRuntimeSpecialization::CONSERVATIVE;
     }
-    let skip_body_scan = prescan == super::super::BoxSymPrescan::BodiesSafe;
+    let skip_body_scan = matches!(
+        prescan,
+        super::super::BoxSymPrescan::BodiesSafe | super::super::BoxSymPrescan::BodiesAndProxySafe
+    );
+    let prescan_proves_no_host_proxy = prescan == super::super::BoxSymPrescan::BodiesAndProxySafe;
     let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
     let mut saw_verified_entry = false;
     let mut no_host_proxy = true;
@@ -1664,14 +1685,30 @@ pub(in super::super) fn select_local_runtime_specialization_with_prescan(
                 return LocalRuntimeSpecialization::CONSERVATIVE;
             }
         }
-        if let Some(body_ref) = item.jir.body_ref() {
-            let interns = item.jir.interns();
-            if no_host_proxy && body_may_introduce_host_proxy(body_ref, interns) {
-                no_host_proxy = false;
-            }
-            if !skip_body_scan {
-                let body_needs_non_enum = match body_ref {
-                    crate::item::BodyRef::EvictedFn(header) => {
+        if item.kind == ItemKind::Fn {
+            match &item.jir {
+                crate::item::LinkJir::Decoded { body, .. } => {
+                    let interns = item.jir.interns();
+                    if no_host_proxy && decoded_body_may_introduce_host_proxy(body, interns) {
+                        no_host_proxy = false;
+                    }
+                    if !skip_body_scan
+                        && crate::link::partition::body_needs_box_sym_non_enum(Some(body), interns)
+                    {
+                        box_sym_trace("body_needs_box_sym_non_enum", item.name.as_str());
+                        return LocalRuntimeSpecialization::CONSERVATIVE;
+                    }
+                }
+                crate::item::LinkJir::EvictedFn {
+                    summary, header, ..
+                } => {
+                    let interns = item.jir.interns();
+                    if no_host_proxy
+                        && evicted_fn_may_introduce_host_proxy(summary, header, interns)
+                    {
+                        no_host_proxy = false;
+                    }
+                    if !skip_body_scan {
                         let marshal_bad = marshal_semantic_needs_box_sym_non_enum(
                             header.semantic,
                             &header.signature,
@@ -1688,19 +1725,20 @@ pub(in super::super) fn select_local_runtime_specialization_with_prescan(
                                     header.semantic,
                                 ),
                             );
-                            true
-                        } else {
-                            false
+                            return LocalRuntimeSpecialization::CONSERVATIVE;
                         }
                     }
-                    crate::item::BodyRef::Decoded(body) => {
-                        crate::link::partition::body_needs_box_sym_non_enum(Some(body), interns)
-                    }
-                };
-                if body_needs_non_enum {
-                    box_sym_trace("body_needs_non_enum", item.name.as_str());
-                    return LocalRuntimeSpecialization::CONSERVATIVE;
                 }
+                crate::item::LinkJir::Encoded { .. } | crate::item::LinkJir::SummaryOnly { .. } => {
+                    if !skip_body_scan {
+                        box_sym_trace("unscanned_non_decoded_fn", item.name.as_str());
+                        return LocalRuntimeSpecialization::CONSERVATIVE;
+                    }
+                    if !prescan_proves_no_host_proxy {
+                        no_host_proxy = false;
+                    }
+                }
+                crate::item::LinkJir::Synthesized => {}
             }
         }
         let is_entry = item.linkage.is_exported()

@@ -27,6 +27,13 @@ pub(super) struct TailCarry {
     pub(super) track_addr: bool,
 }
 
+/// Static layout metadata for projecting a nested custom DST tail field.
+struct NestedDstLayout {
+    field_offset: u64,
+    owner_stride: u64,
+    dyn_tail_static_align: Option<u64>,
+}
+
 fn is_js_obj(expr: &Expr) -> Expr {
     jsast::binary(
         BinOp::And,
@@ -451,12 +458,16 @@ impl<'a> JsCx<'a> {
         &self,
         record: Expr,
         key: FieldKey,
-        owner_layout: (u64, u64),
+        layout: NestedDstLayout,
         tail: Expr,
         raw_tail: Option<Expr>,
         has_more: bool,
     ) -> (JsPlace, DerefCarry, PlaceMeta) {
-        let (field_offset, owner_stride) = owner_layout;
+        let NestedDstLayout {
+            field_offset,
+            owner_stride,
+            dyn_tail_static_align,
+        } = layout;
         let key_name = value::key_name(self.interns, key).expect("tail field key");
         let r_id = jsast::id("$r");
         let read_inner_field = jsast::cond(
@@ -526,8 +537,62 @@ impl<'a> JsCx<'a> {
                 jsast::const_("$v", read_inner_field),
             ];
             if field_offset > 0 {
-                let off_num = jsast::num(field_offset as f64);
-                let stride_num = jsast::num(owner_stride.max(field_offset) as f64);
+                let (off_expr, stride_expr) = if let Some(static_align) = dyn_tail_static_align {
+                    // For a nested `dyn Trait` DST field (e.g. `RcInner<RefCell<dyn T>>.value`),
+                    // the runtime byte offset rounds `field_offset` up to `max(static_align, $m[2])`.
+                    let m_id = jsast::id("$m");
+                    let a_id = jsast::id("$a");
+                    let bo_id = jsast::id("$bo");
+                    let dyn_align = jsast::binary(
+                        BinOp::Or,
+                        jsast::binary(
+                            BinOp::And,
+                            m_id.clone(),
+                            jsast::index(m_id, jsast::num(2.0)),
+                        ),
+                        jsast::num(1.0),
+                    );
+                    let eff_align = if static_align > 1 {
+                        jsast::method_call(
+                            jsast::id("Math"),
+                            "max",
+                            vec![jsast::num(static_align as f64), dyn_align],
+                        )
+                    } else {
+                        dyn_align
+                    };
+                    let aligned_bo = jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(
+                            BinOp::BitAnd,
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::num(field_offset as f64),
+                                jsast::binary(BinOp::Sub, a_id.clone(), jsast::num(1.0)),
+                            ),
+                            jsast::unary(jsast::UnOp::Neg, a_id),
+                        ),
+                        jsast::num(0.0),
+                    );
+                    stmts.push(jsast::const_("$m", jsast::member(rp_id.clone(), META)));
+                    stmts.push(jsast::const_("$a", eff_align));
+                    stmts.push(jsast::const_("$bo", aligned_bo));
+                    let stride = if owner_stride > field_offset {
+                        jsast::method_call(
+                            jsast::id("Math"),
+                            "max",
+                            vec![jsast::num(owner_stride as f64), bo_id.clone()],
+                        )
+                    } else {
+                        bo_id.clone()
+                    };
+                    (bo_id, stride)
+                } else {
+                    (
+                        jsast::num(field_offset as f64),
+                        jsast::num(owner_stride.max(field_offset) as f64),
+                    )
+                };
                 let sc_shifted = jsast::cond(
                     jsast::binary(
                         BinOp::StrictEq,
@@ -536,7 +601,7 @@ impl<'a> JsCx<'a> {
                     ),
                     jsast::binary(
                         BinOp::UShr,
-                        jsast::binary(BinOp::Add, sc_id.clone(), off_num.clone()),
+                        jsast::binary(BinOp::Add, sc_id.clone(), off_expr.clone()),
                         jsast::num(0.0),
                     ),
                     jsast::object_of(vec![
@@ -546,7 +611,7 @@ impl<'a> JsCx<'a> {
                             jsast::binary(
                                 BinOp::Add,
                                 ptr::slot_off(sc_id.clone()),
-                                off_num.clone(),
+                                off_expr.clone(),
                             ),
                         ),
                         (ptr::SCALE, jsast::member(sc_id, ptr::SCALE)),
@@ -568,18 +633,19 @@ impl<'a> JsCx<'a> {
                     vec![
                         jsast::const_(
                             "$sc",
-                            shim_call(ShimHelper::Scale, vec![s_id.clone(), stride_num.clone()]),
+                            shim_call(ShimHelper::Scale, vec![s_id.clone(), stride_expr.clone()]),
                         ),
                         jsast::ret(ptr::fat_dyn(sc_shifted, jsast::member(rp_id.clone(), META))),
                     ],
                 ));
-                // Non-ZST nested DST payloads (e.g. `RcInner<Wrap<[u32]>>`): register the parent
-                // field slot in `_boxes` so `byte_sub(field_offset)` can recover the enclosing `RcInner`.
+                // Non-ZST nested DST payloads (e.g. `RcInner<Wrap<[u32]>>`,
+                // `RcInner<RefCell<dyn T>>`): register the parent field slot in `_boxes` so
+                // `byte_sub(offset)` can recover the enclosing `RcInner`.
                 stmts.push(jsast::if_(
                     jsast::binary(BinOp::And, is_js_obj(&v_id), is_js_obj(&r_id)),
                     vec![jsast::expr_stmt(shim_call(
                         ShimHelper::TrackField,
-                        vec![r_id, jsast::string(key_name), off_num, stride_num, s_id],
+                        vec![r_id, jsast::string(key_name), off_expr, stride_expr, s_id],
                     ))],
                 ));
             }
@@ -926,10 +992,28 @@ impl<'a> JsCx<'a> {
                 .and_then(|d| d.layout.align())
                 .unwrap_or(1);
             let owner_stride = field_offset.next_multiple_of(owner_align);
+            let dyn_tail_static_align =
+                crate::analysis::heap::leaf_unsized_tail_ty(self.table, tail_peeled)
+                    .filter(|&leaf| {
+                        matches!(
+                            value::kind(self.table, leaf),
+                            Some(TypeKind::Dynamic { .. })
+                        )
+                    })
+                    .map(|_| {
+                        self.table
+                            .get(tail_peeled)
+                            .and_then(|d| d.layout.align())
+                            .unwrap_or(1)
+                    });
             return Ok(self.tail_place_nested_dst(
                 record,
                 key,
-                (field_offset, owner_stride),
+                NestedDstLayout {
+                    field_offset,
+                    owner_stride,
+                    dyn_tail_static_align,
+                },
                 tail,
                 raw_tail,
                 has_more,
@@ -988,8 +1072,20 @@ impl<'a> JsCx<'a> {
             && !heap.is_rc_retyped(owner_peeled)
             && !heap.is_rc_retyped(tail_peeled)
         {
-            let slice =
-                self.tail_place_inline_slice(record, key, key_str, field_offset, tail, raw_tail);
+            let owner_align = self
+                .table
+                .get(owner_peeled)
+                .and_then(|d| d.layout.align())
+                .unwrap_or(1);
+            let owner_stride = field_offset.next_multiple_of(owner_align).max(1);
+            let slice = self.tail_place_inline_slice(
+                record,
+                key,
+                key_str,
+                (field_offset, owner_stride),
+                tail,
+                raw_tail,
+            );
             return Ok((JsPlace::Deref(slice), DerefCarry::None, tail_meta));
         }
         if let Some(raw_ptr) = raw_tail {
@@ -1019,10 +1115,11 @@ impl<'a> JsCx<'a> {
         record: Expr,
         key: FieldKey,
         key_str: Expr,
-        field_offset: u64,
+        owner_layout: (u64, u64),
         tail: Expr,
         raw_tail: Option<Expr>,
     ) -> Expr {
+        let (field_offset, owner_stride) = owner_layout;
         let bo_num = jsast::num(field_offset as f64);
         let track_tail_field = self.heap().any_boxed();
         let r_id = jsast::id("$r");
@@ -1111,7 +1208,7 @@ impl<'a> JsCx<'a> {
             );
             if track_tail_field {
                 let mut track_args = vec![r_id.clone(), key_str.clone(), bo_num.clone()];
-                if let Some(ps) = parent_slot {
+                if let Some(ps) = parent_slot.clone() {
                     track_args.push(jsast::undefined());
                     track_args.push(ps);
                 }
@@ -1125,17 +1222,68 @@ impl<'a> JsCx<'a> {
                                 track_args,
                             ))],
                         ),
-                        jsast::ret(ptr::fat_slice(t_id.clone(), jsast::num(0), len_expr)),
+                        jsast::ret(ptr::fat_slice(
+                            t_id.clone(),
+                            jsast::num(0),
+                            len_expr.clone(),
+                        )),
                     ],
                 ));
-                out.push(jsast::ret(fallback));
             } else {
-                out.push(jsast::ret(jsast::cond(
+                out.push(jsast::if_(
                     has_tail,
-                    ptr::fat_slice(t_id.clone(), jsast::num(0), len_expr),
-                    fallback,
-                )));
+                    vec![jsast::ret(ptr::fat_slice(
+                        t_id.clone(),
+                        jsast::num(0),
+                        len_expr.clone(),
+                    ))],
+                ));
             }
+            // Empty-array unsizing (e.g. `Rc<[T; 0]> -> Rc<[T]>` / `Arc<[T; 0]> -> Arc<[T]>`):
+            // the ZST `[T; 0]` tail field is omitted (`$t === undefined`) and unregistered typed
+            // heap records have no `_boxes` entry, so preserve pointer identity by scaling the
+            // parent slot `$s` by `owner_stride` and shifting by `field_offset` (matching
+            // `runtime/shim/08_heap.js::tail_slice_raw` and sized `Rc::as_ptr` / `Arc::as_ptr`).
+            if let Some(ps) = parent_slot {
+                let sc_id = jsast::id("$sc");
+                let stride_num = jsast::num(owner_stride.max(field_offset).max(1) as f64);
+                let num_buf = if field_offset > 0 {
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(BinOp::Add, sc_id.clone(), bo_num.clone()),
+                        jsast::num(0.0),
+                    )
+                } else {
+                    sc_id.clone()
+                };
+                let slot_off = if field_offset > 0 {
+                    jsast::binary(BinOp::Add, ptr::slot_off(sc_id.clone()), bo_num.clone())
+                } else {
+                    ptr::slot_off(sc_id.clone())
+                };
+                let scaled_empty_slice = jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(jsast::UnOp::TypeOf, sc_id.clone()),
+                        jsast::string("number"),
+                    ),
+                    ptr::fat_slice(num_buf, jsast::num(0.0), len_expr.clone()),
+                    jsast::object_of(vec![
+                        (ptr::BUF, ptr::slot_buf(sc_id.clone())),
+                        (ptr::OFF, slot_off),
+                        (ptr::SCALE, jsast::member(sc_id, ptr::SCALE)),
+                        (ptr::LEN, len_expr),
+                    ]),
+                );
+                out.push(jsast::if_(
+                    jsast::binary(BinOp::And, is_js_obj(&r_id), is_js_obj(&ps)),
+                    vec![
+                        jsast::const_("$sc", shim_call(ShimHelper::Scale, vec![ps, stride_num])),
+                        jsast::ret(scaled_empty_slice),
+                    ],
+                ));
+            }
+            out.push(jsast::ret(fallback));
             out
         };
         if let Some(raw_ptr) = raw_tail {
@@ -1449,5 +1597,323 @@ mod tests {
             "pointer implementor must fail closed to full 6-branch check:\n{js_ptr}"
         );
         let _ = OriginId(0);
+    }
+
+    #[test]
+    fn tail_place_inline_slice_empty_array_preserves_unregistered_rc_addr_identity() {
+        let mut interns = Interns::default();
+        let s_data = interns.intern_str("data");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let t_unit = TypeId(0);
+        let t_u32 = TypeId(1);
+        let t_slice_u32 = TypeId(2);
+        let t_rc_inner = TypeId(3);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_slice_u32,
+            name: None,
+            kind: TypeKind::Slice(t_u32),
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_slice_u32),
+        });
+        let mut rc_js = JsFacts::plain(t_rc_inner);
+        rc_js.is_indirect = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_rc_inner,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 801,
+                },
+                args: vec![t_slice_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_data),
+                        ty: t_slice_u32,
+                        offset: 8,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(8, nz4),
+            js: rc_js,
+        });
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 802,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("tail_empty_slice"), None);
+        let heap = HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None)
+            .with_rc_retype_reachable(false);
+        let plans = crate::lower::WholeProgramPlans {
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let (place, _, _) = cx
+            .tail_place(
+                TailProj {
+                    owner_ty: t_rc_inner,
+                    record: jsast::id("rec"),
+                    key: FieldKey::Name(s_data),
+                    tail_ty: t_slice_u32,
+                    field_offset: 8,
+                },
+                TailCarry {
+                    meta: Some(jsast::id("meta")),
+                    raw: Some(jsast::id("rp")),
+                    has_more: false,
+                    track_addr: true,
+                },
+            )
+            .expect("tail_place");
+        let js = jsast::expr_to_string(&cx.read_place(&place));
+        assert!(
+            js.contains("__rt.scale($s, 8)"),
+            "unregistered empty-array tail must scale parent slot by owner stride:\n{js}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             const project = (rp) => {js};\n\
+             const rec = {{ strong: 1, weak: 1, data: undefined }};\n\
+             const slot = {{ $b: [rec], $o: 0 }};\n\
+             const sizedPtr = __rt.offset(__rt.scale(slot, 8), 8, 1);\n\
+             const unsizedSlice = project({{ $p: slot, $m: 0 }});\n\
+             const a1 = __rt.addr(sizedPtr, 4);\n\
+             const a2 = __rt.addr(unsizedSlice, 4);\n\
+             if (a1 !== a2) throw new Error('addr mismatch: ' + a1 + ' vs ' + a2);\n\
+             if (unsizedSlice.$l !== 0) throw new Error('bad len: ' + unsizedSlice.$l);\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn tail_place_nested_dst_dyn_tail_computes_aligned_runtime_offset() {
+        let mut interns = Interns::default();
+        let s_value = interns.intern_str("value");
+        let s_inner = interns.intern_str("inner");
+        let s_refcell = interns.intern_str("RefCell");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let principal = DefinitionId {
+            crate_id: 9,
+            local_hash: 810,
+        };
+        let t_unit = TypeId(0);
+        let t_dyn = TypeId(1);
+        let t_refcell = TypeId(2);
+        let t_rc_inner = TypeId(3);
+        let indirect_js = |id: TypeId| {
+            let mut f = JsFacts::plain(id);
+            f.is_indirect = true;
+            f
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    principal,
+                )),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_dyn),
+        });
+        let mut refcell_js = indirect_js(t_refcell);
+        refcell_js.shape = JsShape::UnsizedTail(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: t_dyn,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_refcell,
+            name: Some(s_refcell),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 811,
+                },
+                args: vec![t_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_refcell,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: t_dyn,
+                        offset: 4,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(4, nz4),
+            js: refcell_js,
+        });
+        let mut rc_inner_js = indirect_js(t_rc_inner);
+        rc_inner_js.shape = JsShape::UnsizedTail(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: t_refcell,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_rc_inner,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 812,
+                },
+                args: vec![t_refcell],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_value),
+                        ty: t_refcell,
+                        offset: 8,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(8, nz4),
+            js: rc_inner_js,
+        });
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 813,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("tail_nested_dyn"), None);
+        let heap = HeapPlan::default();
+        let plans = crate::lower::WholeProgramPlans {
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let (place, _, _) = cx
+            .tail_place(
+                TailProj {
+                    owner_ty: t_rc_inner,
+                    record: jsast::id("rec"),
+                    key: FieldKey::Name(s_value),
+                    tail_ty: t_refcell,
+                    field_offset: 8,
+                },
+                TailCarry {
+                    meta: Some(jsast::id("meta")),
+                    raw: Some(jsast::id("rp")),
+                    has_more: false,
+                    track_addr: true,
+                },
+            )
+            .expect("tail_place");
+        let js = jsast::expr_to_string(&cx.read_place(&place));
+        assert!(
+            js.contains("Math.max(4, $m && $m[2] || 1)")
+                && js.contains("__rt._track_field($r, \"value\", $bo"),
+            "nested dyn DST tail must align field offset to max(static_align, vtable_align):\n{js}"
+        );
     }
 }

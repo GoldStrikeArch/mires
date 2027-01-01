@@ -1058,6 +1058,7 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let Some(RcPayloadKind::Slice {
+            elem_ty,
             elem_zst,
             elem_align,
             elem_utf16_str,
@@ -1067,13 +1068,36 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let v_ty = self.ty_of(*v_arg)?;
-        if !self.heap().is_native_vec_ty(self.table, v_ty) {
-            return Err(decline(
-                OpClass::Call,
-                "Rc::from(Vec) inline lowering requires NativeVec backing for source Vec",
-            ));
-        }
         let v = self.expr_of(*v_arg)?;
+        if !self.heap().is_native_vec_ty(self.table, v_ty) {
+            if *elem_utf16_str {
+                return Err(decline(
+                    OpClass::Call,
+                    "Rc::from(Vec) UTF-16 inline lowering requires NativeVec backing for source Vec",
+                ));
+            }
+            let mut prelude = Vec::new();
+            let v_ref = self.bind_ident_or_temp(v, &mut prelude);
+            let len_expr = jsast::member(v_ref.clone(), "len");
+            let target = if *elem_zst {
+                ptr::fat_slice(jsast::num(*elem_align as f64), jsast::num(0), len_expr)
+            } else {
+                let Some(raw_pt) = self.baseline_vec_raw_ptr_pointee(v_ty) else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "Rc::from(Vec) baseline fallback could not resolve Vec raw pointer field",
+                    ));
+                };
+                let raw_ptr =
+                    jsast::member(jsast::member(jsast::member(v_ref, "buf"), "inner"), "ptr");
+                let elem_ptr = self.cast_pointer(raw_pt, *elem_ty, raw_ptr)?;
+                shim_call(ShimHelper::SliceFromParts, vec![elem_ptr, len_expr])
+            };
+            return Ok(Some(Lowered::Value(
+                prelude,
+                wrap_rc_target(inline.rc_direct, target),
+            )));
+        }
         if *elem_utf16_str {
             return Ok(Some(Lowered::value(wrap_rc_target(
                 inline.rc_direct,
@@ -1096,6 +1120,30 @@ impl JsCx<'_> {
             prelude,
             wrap_rc_target(inline.rc_direct, target),
         )))
+    }
+
+    fn baseline_vec_raw_ptr_pointee(
+        &self,
+        vec_ty: mires_object::jir::types::TypeId,
+    ) -> Option<mires_object::jir::types::TypeId> {
+        use mires_object::jir::types::{AdtKind, TypeId, TypeKind};
+        let field_ty = |owner: TypeId, name: &str| -> Option<TypeId> {
+            let peeled = self.table.peeled(owner);
+            let TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } = value::kind(self.table, peeled)?
+            else {
+                return None;
+            };
+            fields.iter().find_map(|f| {
+                (value::key_name(self.interns, f.key).as_deref() == Some(name)).then_some(f.ty)
+            })
+        };
+        let buf_ty = field_ty(vec_ty, "buf")?;
+        let inner_ty = field_ty(buf_ty, "inner")?;
+        let ptr_ty = field_ty(inner_ty, "ptr")?;
+        value::pointee_of(self.table, ptr_ty)
     }
 
     fn lower_rc_from_slice_copy(

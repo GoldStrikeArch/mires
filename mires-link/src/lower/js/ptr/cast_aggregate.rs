@@ -1505,7 +1505,7 @@ impl<'a> JsCx<'a> {
         self.try_cast_post_byte_aggregate_ptr(&cast, value)
     }
 
-    fn zero_offset_chain_expr(&mut self, chain: &[FieldKey]) -> Res<Expr> {
+    pub(super) fn zero_offset_chain_expr(&mut self, chain: &[FieldKey]) -> Res<Expr> {
         if let [single] = chain {
             return self.field_key_expr(*single);
         }
@@ -2149,9 +2149,6 @@ impl<'a> JsCx<'a> {
                     && !table.is_zst(field.ty)
                     && !matches!(field.key, FieldKey::Transparent)
             })?;
-            if table.crosses_transparent_union(first.ty) {
-                return None;
-            }
             if matches!(first.key, FieldKey::Name(id) if self.interns.str(id) == Some("__proto__"))
             {
                 return None;
@@ -2161,6 +2158,9 @@ impl<'a> JsCx<'a> {
             if next == target_peeled {
                 chain.reverse();
                 return Some(chain);
+            }
+            if table.crosses_transparent_union(first.ty) {
+                return None;
             }
             if size_of(table, next)? < target_size {
                 return None;
@@ -6711,5 +6711,330 @@ assert.strictEqual(__rt.unproject(pInit, "length", 4, 28), initSlot);
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Node execution test for r07/r09 reverse prefix casts across arrays, byte-layout unions, bool, and f64"
+    )]
+    fn repr_c_reverse_prefix_casts_from_array_byte_layout_union_bool_and_f64_execute_in_node() {
+        // Regression test for r07 (`*mut [u32; 2] -> *mut WithArr`) and r09
+        // (`*mut Pod8 -> *mut WithUnion`, `*mut bool -> *mut WithBool`,
+        // `*mut f64 -> *mut WithF64`), verifying both valid unprojection to the enclosing
+        // struct and fail-closed rejection on standalone values.
+        const T_U8: TypeId = TypeId(1);
+        const T_U32: TypeId = TypeId(2);
+        const T_U64: TypeId = TypeId(3);
+        const T_BOOL: TypeId = TypeId(4);
+        const T_F64: TypeId = TypeId(5);
+        const T_ARR_U32_2: TypeId = TypeId(6);
+        const T_ARR_U8_8: TypeId = TypeId(7);
+        const T_POD8: TypeId = TypeId(8);
+        const T_WITH_ARR: TypeId = TypeId(9);
+        const T_WITH_UNION: TypeId = TypeId(10);
+        const T_WITH_BOOL: TypeId = TypeId(11);
+        const T_WITH_F64: TypeId = TypeId(12);
+
+        let mut interns = Interns::default();
+        let s_a = interns.intern_str("a");
+        let s_u = interns.intern_str("u");
+        let s_b = interns.intern_str("b");
+        let s_f = interns.intern_str("f");
+        let s_tail = interns.intern_str("tail");
+        let s_val = interns.intern_str("val");
+        let s_bytes = interns.intern_str("bytes");
+        let s_pod8 = interns.intern_str("Pod8");
+        let s_with_arr = interns.intern_str("WithArr");
+        let s_with_union = interns.intern_str("WithUnion");
+        let s_with_bool = interns.intern_str("WithBool");
+        let s_with_f64 = interns.intern_str("WithF64");
+
+        interns.intern_type(mk_test_type_desc(
+            T_U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_U64,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            8,
+            false,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(T_BOOL, TypeKind::Bool, 1, false, None));
+        interns.intern_type(mk_test_type_desc(
+            T_F64,
+            TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            8,
+            false,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_ARR_U32_2,
+            TypeKind::Array {
+                element: T_U32,
+                length: 2,
+            },
+            8,
+            true,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_ARR_U8_8,
+            TypeKind::Array {
+                element: T_U8,
+                length: 8,
+            },
+            8,
+            true,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_POD8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::C,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_pod8,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: T_U64,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_bytes),
+                            ty: T_ARR_U8_8,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            8,
+            true,
+            None,
+        ));
+        let mk_repr_c_struct =
+            |id: TypeId, hash: u64, name, f0_key, f0_ty: TypeId, f1_ty: TypeId, f1_off: u64, sz| {
+                mk_test_type_desc(
+                    id,
+                    TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 3,
+                            local_hash: hash,
+                        },
+                        args: Vec::new(),
+                        abi: mires_object::jir::types::NominalAbi::C,
+                        boundary: mires_object::jir::types::PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0_key),
+                                    ty: f0_ty,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_tail),
+                                    ty: f1_ty,
+                                    offset: f1_off,
+                                },
+                            ]),
+                            meta: mires_object::jir::types::StructMeta::default(),
+                        },
+                    },
+                    sz,
+                    true,
+                    None,
+                )
+            };
+        interns.intern_type(mk_repr_c_struct(
+            T_WITH_ARR,
+            2,
+            s_with_arr,
+            s_a,
+            T_ARR_U32_2,
+            T_U64,
+            8,
+            16,
+        ));
+        interns.intern_type(mk_repr_c_struct(
+            T_WITH_UNION,
+            3,
+            s_with_union,
+            s_u,
+            T_POD8,
+            T_U64,
+            8,
+            16,
+        ));
+        interns.intern_type(mk_repr_c_struct(
+            T_WITH_BOOL,
+            4,
+            s_with_bool,
+            s_b,
+            T_BOOL,
+            T_U32,
+            4,
+            8,
+        ));
+        interns.intern_type(mk_repr_c_struct(
+            T_WITH_F64, 5, s_with_f64, s_f, T_F64, T_U32, 8, 16,
+        ));
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: T_U32,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let summary = ItemSummary::synthetic_available(JsName::from("r07_r09_prefix"), None);
+
+        for profile in [
+            mires_object::opts::Profile::Dev,
+            mires_object::opts::Profile::ReleaseSpeed,
+        ] {
+            let opts = crate::opts::Opts::for_profile(profile);
+            let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+            let mut cx = super::super::JsCx::new(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                None,
+            );
+            let arr_js = jsast::expr_to_string(
+                &cx.cast_pointer(T_ARR_U32_2, T_WITH_ARR, jsast::id("p"))
+                    .expect("r07 arr -> WithArr lowers"),
+            );
+            let union_js = jsast::expr_to_string(
+                &cx.cast_pointer(T_POD8, T_WITH_UNION, jsast::id("p"))
+                    .expect("r09 Pod8 -> WithUnion lowers"),
+            );
+            let bool_js = jsast::expr_to_string(
+                &cx.cast_pointer(T_BOOL, T_WITH_BOOL, jsast::id("p"))
+                    .expect("r09 bool -> WithBool lowers"),
+            );
+            let f64_js = jsast::expr_to_string(
+                &cx.cast_pointer(T_F64, T_WITH_F64, jsast::id("p"))
+                    .expect("r09 f64 -> WithF64 lowers"),
+            );
+            assert!(
+                arr_js.contains("__rt.unproject(") && !arr_js.contains("mires cannot cast"),
+                "[{profile:?}] r07 [u32; 2] -> WithArr must lower to __rt.unproject: {arr_js}"
+            );
+            assert!(
+                union_js.contains("__rt.unproject(") && !union_js.contains("pod_unbyte_view"),
+                "[{profile:?}] r09 Pod8 -> WithUnion must lower to __rt.unproject: {union_js}"
+            );
+            assert!(
+                bool_js.contains("__rt.pod_unproject_or("),
+                "[{profile:?}] r09 bool -> WithBool must lower to __rt.pod_unproject_or: {bool_js}"
+            );
+            assert!(
+                f64_js.contains("__rt.unproject("),
+                "[{profile:?}] r09 f64 -> WithF64 must lower to __rt.unproject: {f64_js}"
+            );
+            assert!(
+                cx.state.zombies.is_empty(),
+                "[{profile:?}] valid reverse prefix casts must emit zero zombies"
+            );
+
+            let shim = mires_runtime::runtime_shim::SHIM;
+            let script = format!(
+                r#"'use strict';
+const assert = require('node:assert/strict');
+{shim}
+const arrToOuter = (p) => ({arr_js});
+const unionToOuter = (p) => ({union_js});
+const boolToOuter = (p) => ({bool_js});
+const f64ToOuter = (p) => ({f64_js});
+
+// r07: tracked `&mut w.a` unprojects back to `w` and mutates `w.tail`.
+const wArr = {{ a: new Uint32Array([10, 20]), tail: 300n }};
+const pArr = __rt.box(__rt._track_field(wArr, "a", 0, 16));
+const backArr = arrToOuter(pArr);
+backArr.$b[backArr.$o].tail += 1n;
+assert.equal(wArr.tail, 301n);
+
+// r07 fail-closed: standalone [u32; 2] must not fabricate WithArr.
+let threwArr = false;
+try {{ const bad = arrToOuter(__rt.box(new Uint32Array([1, 2]))); void bad.$b[bad.$o].tail; }} catch (_) {{ threwArr = true; }}
+assert.ok(threwArr, "standalone [u32; 2] -> WithArr must fail closed");
+
+// r09: BYTE_LAYOUT union field slot unprojects back to `wu` and mutates `wu.tail`.
+const wu = {{ u: new Uint8Array([0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]), tail: 999n }};
+const pUnion = {{ $b: wu, $o: "u", $bo: 0 }};
+const backUnion = unionToOuter(pUnion);
+backUnion.$b[backUnion.$o].tail += 1n;
+assert.equal(wu.tail, 1000n);
+
+// r09 fail-closed: standalone Pod8 must not silently allow out-of-bounds tail write.
+let threwUnion = false;
+try {{ const bad = unionToOuter(__rt.box(new Uint8Array(8))); void bad.$b[bad.$o].tail; }} catch (_) {{ threwUnion = true; }}
+assert.ok(threwUnion, "standalone Pod8 -> WithUnion must fail closed");
+
+// r09: bool and f64 field-0 slots unproject back to containing structs.
+const wb = {{ b: false, tail: 55 }};
+const backBool = boolToOuter({{ $b: wb, $o: "b", $bo: 0 }});
+backBool.$b[backBool.$o].tail += 100;
+assert.equal(wb.tail, 155);
+
+const wf = {{ f: -7.25, tail: 77 }};
+const backF64 = f64ToOuter({{ $b: wf, $o: "f", $bo: 0 }});
+backF64.$b[backF64.$o].tail += 200;
+assert.equal(wf.tail, 277);
+"#
+            );
+            let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+            assert!(
+                out.status.success(),
+                "[{profile:?}] node failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

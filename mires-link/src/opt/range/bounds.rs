@@ -201,24 +201,10 @@ impl Analysis {
         let index = site.index;
         let func = ctx.func;
         let table = ctx.table;
-        let (idx, len) = match self.def_kind(func, self.canon(cond)) {
-            Some(OpKind::Binary {
-                op: BinaryOp::Lt,
-                l,
-                r,
-                ty,
-            }) if matches!(table.int_info(*ty), Some((false, _))) => (*l, *r),
-            Some(OpKind::Binary {
-                op: BinaryOp::Gt,
-                l,
-                r,
-                ty,
-            }) if matches!(table.int_info(*ty), Some((false, _))) => (*r, *l),
-            _ => return None,
-        };
         // Resolve the assert condition's raw operands WITHOUT consulting `self.canon`, so two
         // distinct `PtrMetadata`/`VecLen`/`Deref` re-reads unified by GVN are still recognized as
-        // distinct SSA definitions requiring `effect_between`.
+        // distinct SSA definitions requiring `effect_between`, AND so recorded witnesses name the
+        // actual dominating operands of `cond` rather than a non-dominating GVN sibling branch.
         let raw_cond_operands = match self.def_kind(func, self.peel_identity(func, table, cond)) {
             Some(OpKind::Binary {
                 op: BinaryOp::Lt,
@@ -233,6 +219,25 @@ impl Analysis {
                 ty,
             }) if matches!(table.int_info(*ty), Some((false, _))) => Some((*r, *l)),
             _ => None,
+        };
+        let (idx, len) = if let Some(pair) = raw_cond_operands {
+            pair
+        } else {
+            match self.def_kind(func, self.canon(cond)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l,
+                    r,
+                    ty,
+                }) if matches!(table.int_info(*ty), Some((false, _))) => (*l, *r),
+                Some(OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l,
+                    r,
+                    ty,
+                }) if matches!(table.int_info(*ty), Some((false, _))) => (*r, *l),
+                _ => return None,
+            }
         };
         let raw_len = raw_cond_operands.map(|(_, rl)| rl);
 

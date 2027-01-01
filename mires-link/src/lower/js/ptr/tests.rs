@@ -10157,3 +10157,213 @@ fn ptr_form_unique_ssa_ident_cache_and_indirect_dest_invariants() {
         super::IndirectDest::in_place(jsast::id("x"))
     );
 }
+
+#[test]
+fn build_fat_for_value_nested_dyn_dst_recovers_negative_offset_and_preserves_positive_slot() {
+    use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, ItemId, Signature, TraitRefKey};
+    use mires_object::jir::types::{AdtKind, NominalAbi, PinnedBoundary, StructMeta};
+
+    use crate::item::JsName;
+    use crate::jir::summary::ItemSummary;
+
+    let mut interns = Interns::default();
+    let s_inner = interns.intern_str("inner");
+    let s_value = interns.intern_str("value");
+    let s_refcell = interns.intern_str("RefCell");
+    let s_rc_inner = interns.intern_str("RcInner");
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let principal = DefinitionId {
+        crate_id: 2,
+        local_hash: 500,
+    };
+
+    let t_unit = TypeId(1);
+    let t_dyn = TypeId(2);
+    let t_refcell = TypeId(3);
+    let t_rc_inner = TypeId(4);
+    let indirect_js = |id: TypeId| {
+        let mut f = JsFacts::plain(id);
+        f.is_indirect = true;
+        f
+    };
+
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_unit),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_dyn,
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(TraitRefKey::non_generic(principal)),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unsized_layout(0, nz4),
+        js: JsFacts::plain(t_dyn),
+    });
+    let mut refcell_js = indirect_js(t_refcell);
+    refcell_js.shape = mires_object::jir::types::JsShape::UnsizedTail(
+        mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: t_dyn,
+        },
+    );
+    interns.intern_type(TypeDescriptor {
+        id: t_refcell,
+        name: Some(s_refcell),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 501,
+            },
+            args: vec![t_dyn],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_refcell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_inner),
+                    ty: t_dyn,
+                    offset: 4,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::unsized_layout(4, nz4),
+        js: refcell_js,
+    });
+    let mut rc_inner_js = indirect_js(t_rc_inner);
+    rc_inner_js.shape = mires_object::jir::types::JsShape::UnsizedTail(
+        mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: t_refcell,
+        },
+    );
+    interns.intern_type(TypeDescriptor {
+        id: t_rc_inner,
+        name: Some(s_rc_inner),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 502,
+            },
+            args: vec![t_refcell],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc_inner,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: t_refcell,
+                    offset: 8,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::unsized_layout(8, nz4),
+        js: rc_inner_js,
+    });
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 503,
+            },
+            instantiation: 0,
+        },
+        sig: Signature {
+            arguments: Vec::new(),
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![ValueDef {
+            ty: t_unit,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        }]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let plan = crate::lower::plan::Plan::default();
+    let opts = crate::opts::Opts::default();
+    let summary = ItemSummary::synthetic_available(JsName::new("fat_nested_dyn".to_owned()), None);
+    let mut cx = JsCx::new(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        None,
+    );
+
+    let refcell_expr = cx
+        .build_fat_for_value(JsCx::fat_ptr_spec(
+            t_refcell,
+            false,
+            jsast::id("d"),
+            jsast::id("m"),
+        ))
+        .expect("RefCell<dyn Trait> fat pointer build");
+    let rc_inner_expr = cx
+        .build_fat_for_value(JsCx::fat_ptr_spec(
+            t_rc_inner,
+            false,
+            jsast::id("d"),
+            jsast::id("m"),
+        ))
+        .expect("RcInner<RefCell<dyn Trait>> fat pointer build");
+    let refcell_js = jsast::expr_to_string(&refcell_expr);
+    let rc_inner_js = jsast::expr_to_string(&rc_inner_expr);
+    for (label, js) in [("RefCell", &refcell_js), ("RcInner", &rc_inner_js)] {
+        assert!(
+            js.contains("__rt.dyn_from_raw($d, $m)") && js.contains("$d.$o < 0"),
+            "{label} must guard __rt.dyn_from_raw with $d.$o < 0:\n{js}"
+        );
+    }
+
+    let script = format!(
+        "{shim}\n\
+         const buildRc = (d, m) => {rc_inner_js};\n\
+         const buildCell = (d, m) => {refcell_js};\n\
+         const cell4 = {{ borrow: 0, inner: {{ x: 1 }} }};\n\
+         const rc4 = {{ strong: 1, weak: 1, value: cell4 }};\n\
+         const slot4 = {{ $b: [rc4], $o: 0 }};\n\
+         __rt._track_field(rc4, 'value', 8, 8, slot4);\n\
+         const raw4 = __rt.tail_raw({{ $p: cell4, $m: [null, 4, 4] }});\n\
+         const sub4 = __rt.offset(raw4.$p, -8, 1);\n\
+         const rec4 = buildRc(sub4, raw4.$m);\n\
+         if (rec4.$p !== slot4) throw new Error('align4 did not recover parentSlot');\n\
+         const cell16 = {{ borrow: 0, inner: {{ x: 2 }} }};\n\
+         const rc16 = {{ strong: 1, weak: 1, value: cell16 }};\n\
+         const slot16 = {{ $b: [rc16], $o: 0 }};\n\
+         __rt._track_field(rc16, 'value', 16, 16, slot16);\n\
+         const raw16 = __rt.tail_raw({{ $p: cell16, $m: [null, 16, 16] }});\n\
+         const sub16 = __rt.offset(raw16.$p, -16, 1);\n\
+         const rec16 = buildRc(sub16, raw16.$m);\n\
+         if (rec16.$p !== slot16) throw new Error('align16 did not recover parentSlot');\n\
+         const posSlot = __rt.box(cell4);\n\
+         const rebuiltPos = buildCell(posSlot, [null, 4, 4]);\n\
+         if (rebuiltPos.$p !== posSlot) throw new Error('non-negative slot must not unwrap');\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}

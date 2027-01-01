@@ -446,15 +446,28 @@ impl NativeRcOp {
     #[must_use]
     pub const fn effects(&self) -> OpEffects {
         match &self.action {
-            NativeRcAction::New { .. }
-            | NativeRcAction::NewCyclicAlloc
-            | NativeRcAction::WeakNew => OpEffects::ALLOCATES,
+            NativeRcAction::New { .. } => {
+                if self.meta.is_intrusive() || self.meta.needs_raw_map() {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::ALLOCATES)
+                } else {
+                    OpEffects::ALLOCATES
+                }
+            }
+            NativeRcAction::NewCyclicAlloc | NativeRcAction::WeakNew => OpEffects::ALLOCATES,
             NativeRcAction::FromVec { .. }
             | NativeRcAction::FromSliceCopy { .. }
             | NativeRcAction::FromStr { .. }
             | NativeRcAction::FromString { .. } => OpEffects::READS_MEM.union(OpEffects::ALLOCATES),
+            NativeRcAction::GetMutUnchecked { .. } => {
+                if matches!(self.meta.pointee, NativeRcPointeeShape::Str) {
+                    OpEffects::READS_MEM.union(OpEffects::WRITES_MEM)
+                } else {
+                    OpEffects::READS_MEM
+                }
+            }
             NativeRcAction::Deref { .. }
-            | NativeRcAction::GetMutUnchecked { .. }
             | NativeRcAction::StrongCount { .. }
             | NativeRcAction::WeakCount { .. }
             | NativeRcAction::IsUnique { .. }
@@ -1166,5 +1179,132 @@ mod tests {
         assert!(res_panic.may_unwind());
         assert!(res_panic.may_abort());
         assert!(res_panic.required_when_unused());
+    }
+
+    #[test]
+    fn native_rc_new_get_mut_unchecked_and_raw_effects_are_sound() {
+        use crate::repr::{
+            NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape, NativeRcTier,
+        };
+
+        let v0 = ValueId(0);
+        let mk = |tier, pointee, drop_is_noop, action| NativeRcOp {
+            meta: NativeRcMeta {
+                handle_ty: Some(TypeId(10)),
+                pointee_ty: TypeId(1),
+                tier,
+                pointee,
+                drop_is_noop,
+                ephemeral_weak: false,
+            },
+            action,
+        };
+        let counted_plain = NativeRcTier::Counted {
+            count_observed: true,
+            needs_raw_map: false,
+        };
+        let counted_raw = NativeRcTier::Counted {
+            count_observed: true,
+            needs_raw_map: true,
+        };
+        let intrusive_plain = NativeRcTier::Intrusive {
+            count_observed: true,
+            needs_raw_map: false,
+        };
+        let count_free = NativeRcTier::CountFree;
+
+        // Plain Counted / CountFree `New` only allocates.
+        for tier in [counted_plain, count_free] {
+            let fx = mk(
+                tier,
+                NativeRcPointeeShape::Sized,
+                true,
+                NativeRcAction::New { val: v0 },
+            )
+            .effects();
+            assert_eq!(fx, OpEffects::ALLOCATES);
+            assert!(!fx.may_mutate_memory());
+        }
+
+        // Intrusive or `needs_raw_map` `New` reads/mutates memory (intrusive header or `rc_bind`).
+        for tier in [counted_raw, intrusive_plain] {
+            let fx = mk(
+                tier,
+                NativeRcPointeeShape::Sized,
+                true,
+                NativeRcAction::New { val: v0 },
+            )
+            .effects();
+            assert_eq!(
+                fx,
+                OpEffects::READS_MEM | OpEffects::WRITES_MEM | OpEffects::ALLOCATES
+            );
+            assert!(fx.may_mutate_memory());
+            assert_eq!(fx.purity(), Purity::Effect);
+        }
+
+        // `GetMutUnchecked` is `READS_MEM` for non-`Str` pointees, but includes `WRITES_MEM` for
+        // `Str` (normalizes `c.$v` via `bstr_bytes_mut`).
+        let gmu_sized = mk(
+            counted_plain,
+            NativeRcPointeeShape::Sized,
+            true,
+            NativeRcAction::GetMutUnchecked { recv: v0 },
+        )
+        .effects();
+        assert_eq!(gmu_sized, OpEffects::READS_MEM);
+        assert!(!gmu_sized.may_mutate_memory());
+
+        let gmu_str = mk(
+            counted_plain,
+            NativeRcPointeeShape::Str,
+            true,
+            NativeRcAction::GetMutUnchecked { recv: v0 },
+        )
+        .effects();
+        assert_eq!(gmu_str, OpEffects::READS_MEM | OpEffects::WRITES_MEM);
+        assert!(gmu_str.may_mutate_memory());
+        assert_eq!(gmu_str.purity(), Purity::Effect);
+
+        // `FromRaw` / `WeakFromRaw` read memory and may abort.
+        for action in [
+            NativeRcAction::FromRaw { ptr: v0 },
+            NativeRcAction::WeakFromRaw { ptr: v0 },
+        ] {
+            let fx = mk(counted_raw, NativeRcPointeeShape::Sized, true, action).effects();
+            assert_eq!(
+                fx,
+                OpEffects::READS_MEM | OpEffects::MAY_ABORT | OpEffects::REQUIRED_WHEN_UNUSED
+            );
+            assert!(fx.may_abort());
+            assert!(!fx.may_unwind());
+        }
+
+        // `Drop` is opaque unless `drop_is_noop` or `CountFree`.
+        let drop_opaque = mk(
+            counted_plain,
+            NativeRcPointeeShape::Sized,
+            false,
+            NativeRcAction::Drop { recv: v0 },
+        )
+        .effects();
+        assert_eq!(drop_opaque, OpEffects::OPAQUE_CALL);
+        let drop_noop = mk(
+            counted_plain,
+            NativeRcPointeeShape::Sized,
+            true,
+            NativeRcAction::Drop { recv: v0 },
+        )
+        .effects();
+        assert!(!drop_noop.calls_unknown());
+        assert!(drop_noop.writes_mem());
+        let drop_free = mk(
+            count_free,
+            NativeRcPointeeShape::Sized,
+            false,
+            NativeRcAction::Drop { recv: v0 },
+        )
+        .effects();
+        assert_eq!(drop_free, OpEffects::NONE);
     }
 }

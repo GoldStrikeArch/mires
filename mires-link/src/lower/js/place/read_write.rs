@@ -33,8 +33,23 @@ impl<'a> JsCx<'a> {
             } => self.slot_element_read_scalar_typed(*pointee, pointer.clone(), None),
             JsPlace::Slot {
                 pointer,
-                access: SlotAccess::IndirectAggregate,
-            } => self.slot_element_read_scalar(pointer.clone()),
+                access: SlotAccess::IndirectAggregate(pointee),
+            } => {
+                if super::is_w2_pod_aggregate(self.table, *pointee) {
+                    let ptr_world = self.ptr_summary_of_val_or_expr(None, pointer).world;
+                    if ptr_world.is_world2_linear() || ptr_world.needs_w2_guard() {
+                        if let Some(expr) = self.try_emit_world2_pod_read_val(
+                            *pointee,
+                            pointer,
+                            None,
+                            ptr_world.is_world2_linear(),
+                        ) {
+                            return expr;
+                        }
+                    }
+                }
+                self.slot_element_read_scalar(pointer.clone())
+            }
             JsPlace::ByteAt { buf, off, signed } => {
                 let mut args = vec![buf.clone(), off.clone()];
                 if *signed {
@@ -592,7 +607,23 @@ impl<'a> JsCx<'a> {
                 ))])
             }
             JsPlace::Slot { pointer, access } => {
-                let indirect = matches!(access, SlotAccess::IndirectAggregate);
+                if let SlotAccess::IndirectAggregate(pointee) = access {
+                    if super::is_w2_pod_aggregate(self.table, pointee) {
+                        let ptr_world = self.ptr_summary_of_val_or_expr(None, &pointer).world;
+                        if ptr_world.is_world2_linear() || ptr_world.needs_w2_guard() {
+                            if let Some(stmts) = self.try_emit_world2_pod_write_val(
+                                pointee,
+                                &pointer,
+                                None,
+                                &value,
+                                ptr_world.is_world2_linear(),
+                            ) {
+                                return Ok(stmts);
+                            }
+                        }
+                    }
+                }
+                let indirect = matches!(access, SlotAccess::IndirectAggregate(_));
                 if !indirect {
                     if self.opts.is_optimized() {
                         if let Some(stmts) =

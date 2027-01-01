@@ -1008,9 +1008,14 @@ impl<'a> JsCx<'a> {
             }
         }
         if let Some((element, length)) = self.flat_array_shape(from) {
-            if let Some(expr) =
-                self.cast_array_pointer(&cast, element, length, is_vec_alloc_hook)?
-            {
+            if let Some(expr) = self.cast_array_pointer(
+                &cast,
+                element,
+                length,
+                from_size,
+                to_size,
+                is_vec_alloc_hook,
+            )? {
                 return Ok(expr);
             }
         }
@@ -1217,6 +1222,32 @@ impl<'a> JsCx<'a> {
     ) -> Res<Option<Expr>> {
         let table = self.table;
         let rev_fields = self.nonzero_offset_fields(cast.to, Some(cast.from));
+        if let Some(chain) = self.zero_offset_field_chain(cast.to, cast.from) {
+            let key_expr = self.zero_offset_chain_expr(&chain)?;
+            let unproject = |val: Expr| {
+                shim_call(
+                    ShimHelper::Unproject,
+                    vec![
+                        val,
+                        key_expr.clone(),
+                        jsast::num(size as f64),
+                        jsast::num(to_size as f64),
+                    ],
+                )
+            };
+            if !rev_fields.is_empty() {
+                let fallback_fn = self.hoist_ptr_const(
+                    "$uf",
+                    jsast::arrow(vec!["$p".to_owned()], unproject(jsast::id("$p"))),
+                );
+                let pairs = self.hoist_ptr_const("$fp", self.field_offset_pairs_expr(&rev_fields)?);
+                return Ok(Some(shim_call(
+                    ShimHelper::UnprojectFieldOr,
+                    vec![cast.value.clone(), pairs, fallback_fn],
+                )));
+            }
+            return Ok(Some(unproject(cast.value.clone())));
+        }
         if !rev_fields.is_empty() {
             return Ok(Some(shim_call(
                 ShimHelper::UnprojectField,
@@ -1393,36 +1424,96 @@ impl<'a> JsCx<'a> {
         cast: &PointerCast,
         element: TypeId,
         length: u64,
+        from_size: u64,
+        to_size: u64,
         is_vec_alloc_hook: bool,
     ) -> Res<Option<Expr>> {
         let table = self.table;
         let rev_fields = self.nonzero_offset_fields(cast.to, Some(cast.from));
-        if !rev_fields.is_empty() {
-            if !(is_vec_alloc_hook && !table.crosses_transparent_union(cast.from_pointee)) {
+        let can_unwindow_one_byte_leaf =
+            !(is_vec_alloc_hook && !table.crosses_transparent_union(cast.from_pointee)) && {
                 let mut leaf = table.peeled(element);
                 while let Some((inner, _)) = self.flat_array_shape(leaf) {
                     leaf = table.peeled(inner);
                 }
-                if size_of(table, leaf) == Some(1) && !table.is_indirect(leaf) {
-                    let unwindowed = WindowSlotExpr::from_expr(jsast::id("$p"))
-                        .unwindow(length)
-                        .into_expr();
-                    if let Ok(fallback) = self.cast_pointer_at(
-                        element,
-                        cast.to,
-                        unwindowed,
-                        cast.depth + 1,
-                        CastMaterialization::Callback,
-                    ) {
-                        let fallback_fn = self
-                            .hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback));
-                        let pairs =
-                            self.hoist_ptr_const("$fp", self.field_offset_pairs_expr(&rev_fields)?);
-                        return Ok(Some(shim_call(
-                            ShimHelper::UnprojectFieldOr,
-                            vec![cast.value.clone(), pairs, fallback_fn],
-                        )));
+                size_of(table, leaf) == Some(1) && !table.is_indirect(leaf)
+            };
+        if let Some(chain) = self.zero_offset_field_chain(cast.to, cast.from) {
+            let key_expr = self.zero_offset_chain_expr(&chain)?;
+            let one_byte_fallback = if can_unwindow_one_byte_leaf {
+                let z_len = self.state.zombies.len();
+                let unwindowed = WindowSlotExpr::from_expr(jsast::id("$p"))
+                    .unwindow(length)
+                    .into_expr();
+                match self.cast_pointer_at(
+                    element,
+                    cast.to,
+                    unwindowed,
+                    cast.depth + 1,
+                    CastMaterialization::Callback,
+                ) {
+                    Ok(fallback) if self.state.zombies.len() == z_len => Some(
+                        self.hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback)),
+                    ),
+                    _ => {
+                        self.state.zombies.truncate(z_len);
+                        None
                     }
+                }
+            } else {
+                None
+            };
+            let zero_off_cast = |val: Expr| {
+                if let Some(fallback_fn) = &one_byte_fallback {
+                    shim_call(
+                        ShimHelper::PodUnprojectOr,
+                        vec![val, key_expr.clone(), fallback_fn.clone()],
+                    )
+                } else {
+                    shim_call(
+                        ShimHelper::Unproject,
+                        vec![
+                            val,
+                            key_expr.clone(),
+                            jsast::num(from_size as f64),
+                            jsast::num(to_size as f64),
+                        ],
+                    )
+                }
+            };
+            if !rev_fields.is_empty() {
+                let fallback_fn = self.hoist_ptr_const(
+                    "$uf",
+                    jsast::arrow(vec!["$p".to_owned()], zero_off_cast(jsast::id("$p"))),
+                );
+                let pairs = self.hoist_ptr_const("$fp", self.field_offset_pairs_expr(&rev_fields)?);
+                return Ok(Some(shim_call(
+                    ShimHelper::UnprojectFieldOr,
+                    vec![cast.value.clone(), pairs, fallback_fn],
+                )));
+            }
+            return Ok(Some(zero_off_cast(cast.value.clone())));
+        }
+        if !rev_fields.is_empty() {
+            if can_unwindow_one_byte_leaf {
+                let unwindowed = WindowSlotExpr::from_expr(jsast::id("$p"))
+                    .unwindow(length)
+                    .into_expr();
+                if let Ok(fallback) = self.cast_pointer_at(
+                    element,
+                    cast.to,
+                    unwindowed,
+                    cast.depth + 1,
+                    CastMaterialization::Callback,
+                ) {
+                    let fallback_fn =
+                        self.hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback));
+                    let pairs =
+                        self.hoist_ptr_const("$fp", self.field_offset_pairs_expr(&rev_fields)?);
+                    return Ok(Some(shim_call(
+                        ShimHelper::UnprojectFieldOr,
+                        vec![cast.value.clone(), pairs, fallback_fn],
+                    )));
                 }
             }
             return Ok(Some(shim_call(

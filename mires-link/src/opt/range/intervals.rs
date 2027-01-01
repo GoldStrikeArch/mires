@@ -3350,14 +3350,16 @@ impl Analysis {
                 for (len_val, len_c, sub_k, origin) in candidates {
                     let strict = matches!(origin, DownwardOrigin::EntryFact { rel: Rel::Lt, .. });
                     let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+                    visited.insert(param);
                     visited.insert(param_p);
                     let mut work: Vec<(RBlockId, ValueId)> = back_edges.clone();
                     let mut back_ok = true;
 
                     while let Some((pred, arg)) = work.pop() {
+                        let raw_arg = self.peel_copy(func, arg);
                         let arg_c = self.canon(arg);
                         let arg_p = self.peel_transparent_int(func, table, arg);
-                        if visited.contains(&arg_p) {
+                        if visited.contains(&raw_arg) || visited.contains(&arg_p) {
                             continue;
                         }
                         let (pf, pne): (&[usize], &[usize]) = if pred_needed[pred] {
@@ -3486,7 +3488,6 @@ impl Analysis {
 
                         // Rule 3: unwind a block parameter of a merge/inner block strictly
                         // dominated by `header` (whose every predecessor is also dominated by `header`).
-                        let raw_arg = self.peel_copy(func, arg);
                         let mb_info = param_site
                             .get(&raw_arg)
                             .or_else(|| param_site.get(&arg_c))
@@ -3501,7 +3502,13 @@ impl Analysis {
                                     .iter()
                                     .all(|(mp, _)| self.doms.dominates(header, *mp))
                             {
-                                visited.insert(arg_p);
+                                // Mark the exact block parameter (never its GVN canonical value,
+                                // which for single-/uniform-predecessor blocks equals the incoming
+                                // argument and would skip verifying that argument!).
+                                let mb_param = func.blocks[mb].params[mpos];
+                                if !visited.insert(mb_param) {
+                                    continue;
+                                }
                                 for (mp, m_args) in &incoming[mb.0 as usize] {
                                     if let Some(&ma) = m_args.get(mpos) {
                                         work.push((*mp, ma));

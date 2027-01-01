@@ -1912,13 +1912,15 @@ mod tests {
         assert_eq!(EmiConfig::parse("42,unknown=1"), None);
     }
 
+    type TestInputBuilder = Box<dyn Fn(&mut Heap) -> Vec<Value>>;
+
     #[test]
     fn all_four_families_verify_and_preserve_semantics_via_interp() {
         let interns = build_test_interns();
         let base = build_branch_cell_move_func(&interns);
         let hooks = Hooks::new(&hook_call);
 
-        let inputs: Vec<Box<dyn Fn(&mut Heap) -> Vec<Value>>> = vec![
+        let inputs: Vec<TestInputBuilder> = vec![
             Box::new(|_| {
                 vec![
                     Value::from_int(0, IntWidth::W32, true),
@@ -2005,7 +2007,7 @@ mod tests {
         let base = build_invoke_unwind_func(&interns);
         let hooks = Hooks::new(&hook_call);
 
-        let inputs: Vec<Box<dyn Fn(&mut Heap) -> Vec<Value>>> = vec![
+        let inputs: Vec<TestInputBuilder> = vec![
             Box::new(|_| vec![Value::from_int(0, IntWidth::W32, true), Value::Bool(false)]),
             Box::new(|_| vec![Value::from_int(42, IntWidth::W32, true), Value::Bool(true)]),
             Box::new(|_| {
@@ -2204,7 +2206,7 @@ mod tests {
             .into_verified_with_interns::<PreAbi>(&interns)
             .expect("loop func verifies");
         let hooks = Hooks::new(&hook_call);
-        let inputs: Vec<Box<dyn Fn(&mut Heap) -> Vec<Value>>> = vec![
+        let inputs: Vec<TestInputBuilder> = vec![
             Box::new(|_| {
                 vec![
                     Value::from_int(0, IntWidth::W32, false),

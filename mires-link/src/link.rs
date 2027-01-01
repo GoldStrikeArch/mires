@@ -1192,16 +1192,22 @@ enum SelectedLane<'a> {
     },
 }
 
-/// Result of pre-scanning ThinLTO function bodies for `BoxSymMode::NonEnumerable` triggers.
+/// Result of pre-scanning function bodies for `BoxSymMode::NonEnumerable` and
+/// host-proxy-guard (`_box_child_proxy_guard`) triggers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum BoxSymPrescan {
-    /// No pre-scan ran (monolithic or partitioned-baseline build); `select_box_sym_mode` must
-    /// scan function bodies itself.
+    /// No pre-scan ran (monolithic or partitioned-baseline build); specialization scans
+    /// decoded/evicted bodies directly and fails closed on any non-decoded function body.
     #[default]
     NotScanned,
-    /// Pre-scan confirmed no function body requires non-enumerable box symbols; body scanning can
-    /// be skipped while still verifying entry-point boundary signatures.
+    /// Pre-scan confirmed no function body requires non-enumerable box symbols (`FastDirect`
+    /// allowed once entry points are verified), but non-decoded bodies (`Encoded`/`SummaryOnly`)
+    /// were NOT proven free of host-proxy introductions (`elide_box_child_proxy_guard` fails
+    /// closed if any non-decoded `ItemKind::Fn` remains).
     BodiesSafe,
+    /// Pre-scan confirmed BOTH that no function body requires non-enumerable box symbols AND
+    /// that every non-decoded function body is free of host-proxy introductions.
+    BodiesAndProxySafe,
     /// Pre-scan found a body requiring non-enumerable box symbols; fail closed immediately.
     NeedsNonEnumerable,
 }
@@ -1647,58 +1653,135 @@ impl<'a> DecodedCore<'a> {
             mut lex_facts,
             root_item_ids,
         } = output;
-        // On warm-cache ThinLTO hits, root/test_main entry points (e.g. `fn main()`) may still be
-        // `LinkJir::Encoded` because only `is_exported()` items were eagerly decoded. Decode those
-        // entry points (and any `(js_export wrapper)` `$rs` inner target) before dropping backing
-        // S3 sections so `select_box_sym_mode_with_prescan` can verify entry boundary types and
-        // enable `BoxSymMode::FastDirect` on both cold and warm ThinLTO builds.
-        if box_sym_prescan == BoxSymPrescan::BodiesSafe
+        // On warm-cache ThinLTO hits, root/test_main entry points (e.g. `fn main()`) and non-entry
+        // functions with `ItemClass::HOST` may still be `LinkJir::Encoded`. Before dropping S3
+        // backing sections:
+        // 1. Decode any `Encoded` entry points (and `(js_export wrapper)` `$rs` inner targets) so
+        //    `select_local_runtime_specialization_with_prescan` can verify entry boundaries.
+        // 2. For warm-cache ThinLTO (`BodiesSafe`), decode any `Encoded` non-entry function that
+        //    carries `ItemClass::HOST` (or a default/synthetic body hash) so host-proxy checks
+        //    inspect its body, upgrading to `BodiesAndProxySafe` only when every remaining
+        //    non-decoded `ItemKind::Fn` is provably free of `ItemClass::HOST`.
+        // 3. Re-decode any `EvictedFn` whose summary flags `HAS_HOST_OR_ZOMBIE` (without
+        //    `HAS_HOST_BLOCK`) or lacks a thin summary while carrying `ItemClass::HOST`, so
+        //    `select_local_runtime_specialization_with_prescan` can distinguish safe
+        //    `js_getrandom_bytes` from arbitrary scalar `HostPayload::Extern` calls while keeping
+        //    `EvictedFn` fail-closed.
+        if box_sym_prescan != BoxSymPrescan::NeedsNonEnumerable
             && matches!(config.target, LinkTarget::Single { .. })
             && config.opts.is_optimized()
         {
-            let mut entry_names: Vec<JsName> = Vec::new();
-            for name in &reachable {
-                let Some(item) = table.get(name) else {
-                    continue;
-                };
-                let is_entry = item.linkage.is_exported()
-                    || item.linkage.is_root()
-                    || config.opts.roots().iter().any(|r| r == name.as_str())
-                    || test_main == Some(name.as_str());
-                if !is_entry {
-                    continue;
-                }
-                if item.kind == ItemKind::Fn
-                    && item.jir.has_body()
-                    && (item.jir.fn_signature().is_none() || item.jir.interns().is_none())
-                {
-                    entry_names.push(name.clone());
-                } else if item.debug_path.ends_with("(js_export wrapper)") {
-                    let prefix = format!("{}$rs", item.name.as_str());
-                    for r in &item.refs {
-                        if r.as_str().starts_with(&prefix) {
-                            if let Some(inner) = table.get(r) {
-                                if inner.jir.has_body()
-                                    && (inner.jir.fn_signature().is_none()
-                                        || inner.jir.interns().is_none())
-                                {
-                                    entry_names.push(r.clone());
+            use crate::jir::hash::Hash128;
+            use crate::jir::summary::{ItemClass, ThinFlags};
+
+            if box_sym_prescan == BoxSymPrescan::BodiesSafe {
+                let mut entry_names: Vec<JsName> = Vec::new();
+                let mut host_encoded_names: Vec<JsName> = Vec::new();
+                let mut all_non_decoded_proxy_free = true;
+                for name in &reachable {
+                    let Some(item) = table.get(name) else {
+                        continue;
+                    };
+                    let is_entry = item.linkage.is_exported()
+                        || item.linkage.is_root()
+                        || config.opts.roots().iter().any(|r| r == name.as_str())
+                        || test_main == Some(name.as_str());
+                    if is_entry {
+                        if item.kind == ItemKind::Fn
+                            && item.jir.has_body()
+                            && (item.jir.fn_signature().is_none() || item.jir.interns().is_none())
+                        {
+                            entry_names.push(name.clone());
+                        } else if item.debug_path.ends_with("(js_export wrapper)") {
+                            let prefix = format!("{}$rs", item.name.as_str());
+                            for r in &item.refs {
+                                if r.as_str().starts_with(&prefix) {
+                                    if let Some(inner) = table.get(r) {
+                                        if inner.jir.has_body()
+                                            && (inner.jir.fn_signature().is_none()
+                                                || inner.jir.interns().is_none())
+                                        {
+                                            entry_names.push(r.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    if item.kind == ItemKind::Fn {
+                        match &item.jir {
+                            crate::item::LinkJir::Encoded { summary, .. } => {
+                                if !summary.has_body() {
+                                    all_non_decoded_proxy_free = false;
+                                } else if summary.class().contains(ItemClass::HOST)
+                                    || summary.body_hash() == Some(Hash128::default())
+                                {
+                                    host_encoded_names.push(name.clone());
+                                }
+                            }
+                            crate::item::LinkJir::SummaryOnly { .. } => {
+                                all_non_decoded_proxy_free = false;
+                            }
+                            crate::item::LinkJir::Decoded { .. }
+                            | crate::item::LinkJir::EvictedFn { .. }
+                            | crate::item::LinkJir::Synthesized => {}
+                        }
+                    }
+                }
+                for entry_name in entry_names {
+                    if let Some(item) = table.get_mut(&entry_name) {
+                        if item.jir.decode_with_origins(false).is_err()
+                            || partition::body_needs_box_sym_non_enum(
+                                item.jir.body(),
+                                item.jir.interns(),
+                            )
+                        {
+                            box_sym_prescan = BoxSymPrescan::NeedsNonEnumerable;
+                            break;
+                        }
+                    }
+                }
+                if box_sym_prescan == BoxSymPrescan::BodiesSafe && all_non_decoded_proxy_free {
+                    for host_name in host_encoded_names {
+                        if let Some(item) = table.get_mut(&host_name) {
+                            if matches!(item.jir, crate::item::LinkJir::Encoded { .. })
+                                && item.jir.decode_with_origins(false).is_err()
+                            {
+                                all_non_decoded_proxy_free = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_non_decoded_proxy_free {
+                        box_sym_prescan = BoxSymPrescan::BodiesAndProxySafe;
+                    }
                 }
             }
-            for entry_name in entry_names {
-                if let Some(item) = table.get_mut(&entry_name) {
-                    if item.jir.decode_with_origins(false).is_err()
-                        || partition::body_needs_box_sym_non_enum(
-                            item.jir.body(),
-                            item.jir.interns(),
-                        )
-                    {
-                        box_sym_prescan = BoxSymPrescan::NeedsNonEnumerable;
-                        break;
+            if box_sym_prescan != BoxSymPrescan::NeedsNonEnumerable {
+                let evicted_host_names: Vec<JsName> = reachable
+                    .iter()
+                    .filter(|name| {
+                        table.get(*name).is_some_and(|item| {
+                            item.kind == ItemKind::Fn
+                                && matches!(
+                                    &item.jir,
+                                    crate::item::LinkJir::EvictedFn { summary, .. }
+                                        if summary.thin().map_or_else(
+                                            || summary.class().contains(ItemClass::HOST),
+                                            |thin| thin.flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
+                                                && !thin.flags.contains(ThinFlags::HAS_HOST_BLOCK),
+                                        )
+                                )
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                for name in evicted_host_names {
+                    if let Some(item) = table.get_mut(&name) {
+                        if item.jir.ensure_decoded_fn().is_err() {
+                            // Keep as `EvictedFn`; `evicted_fn_may_introduce_host_proxy` fails
+                            // closed on `HAS_HOST_OR_ZOMBIE` / `ItemClass::HOST`.
+                        }
                     }
                 }
             }

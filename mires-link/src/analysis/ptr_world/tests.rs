@@ -8319,3 +8319,497 @@ fn component_scoped_raw_alloc_isolation_keeps_unrelated_types_free_and_fails_clo
         "raw-alloc cast to *mut u16 must still leave unrelated CleanStruct isolated"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end ptr_world + ThinLTO parity test for const-folded and transmuted erased fn pointers"
+)]
+fn transmuted_fn_ptr_const_and_cast_propagate_byte_view_and_world2_to_callee_param() {
+    let mut tt = build_test_types();
+    let unit_ty = TypeId(9);
+    let ref_u8 = TypeId(60);
+    let ptr_unit = TypeId(61);
+    let fn_ptr_u8 = TypeId(62);
+    let fn_ptr_erased = TypeId(63);
+
+    tt.interns.types.insert(ref_desc(ref_u8.0, tt.u8_ty));
+    tt.interns.types.insert(ptr_desc(ptr_unit.0, unit_ty));
+
+    let sig_u8 = tt
+        .interns
+        .intern_sig(mires_object::jir::types::SigDescriptor {
+            inputs: vec![ref_u8],
+            output: tt.u8_ty,
+            abi: mires_object::jir::types::SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+    let sig_erased = tt
+        .interns
+        .intern_sig(mires_object::jir::types::SigDescriptor {
+            inputs: vec![ptr_unit],
+            output: tt.u8_ty,
+            abi: mires_object::jir::types::SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+    tt.interns.types.insert(make_desc(
+        fn_ptr_u8.0,
+        TypeKind::FnPtr { sig: sig_u8 },
+        4,
+        false,
+    ));
+    tt.interns.types.insert(make_desc(
+        fn_ptr_erased.0,
+        TypeKind::FnPtr { sig: sig_erased },
+        4,
+        false,
+    ));
+
+    let alloc_sym = tt.interns.intern_str("__rust_alloc");
+    let fmt_const_sym = tt.interns.intern_str("fmt_const");
+    let fmt_transmute_sym = tt.interns.intern_str("fmt_transmute");
+    let interns = Arc::new(tt.interns);
+
+    let mk_fmt = |id: ItemId| {
+        mk_func(
+            id,
+            vec![ref_u8],
+            tt.u8_ty,
+            vec![val_def(ref_u8), val_def(tt.u8_ty)],
+            Vec::new(),
+            vec![RBlock {
+                params: vec![ValueId::new(0)],
+                plain_ops: vec![mk_op(OpKind::Deref(ValueId::new(0)), Some(ValueId::new(1)))],
+                term: RTerm::Return(Some(ValueId::new(1))),
+            }],
+        )
+    };
+    let mk_caller = |caller_id: ItemId,
+                     callee_id: ItemId,
+                     callee_sym: mires_object::jir::interns::StrId,
+                     via_transmute: bool| {
+        let mut vals = vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.ptr_u32),
+            val_def(ptr_unit),
+            val_def(if via_transmute {
+                fn_ptr_u8
+            } else {
+                fn_ptr_erased
+            }),
+        ];
+        let mut ops = vec![
+            mk_op(
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 99,
+                        },
+                        symbol: alloc_sym,
+                    },
+                    args: vec![ValueId::new(0), ValueId::new(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::GlobalAllocator,
+                },
+                Some(ValueId::new(2)),
+            ),
+            mk_op(
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId::new(2),
+                    from: tt.ptr_u8,
+                    to: tt.ptr_u32,
+                },
+                Some(ValueId::new(3)),
+            ),
+            mk_op(
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId::new(2),
+                    from: tt.ptr_u8,
+                    to: ptr_unit,
+                },
+                Some(ValueId::new(4)),
+            ),
+            mk_op(
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(mires_object::jir::semantic::DirectItemRef {
+                        item: callee_id,
+                        link_name: callee_sym,
+                    }),
+                    offset: 0,
+                }),
+                Some(ValueId::new(5)),
+            ),
+        ];
+        let callee_val = if via_transmute {
+            vals.push(val_def(fn_ptr_erased));
+            ops.push(mk_op(
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId::new(5),
+                    from: fn_ptr_u8,
+                    to: fn_ptr_erased,
+                },
+                Some(ValueId::new(6)),
+            ));
+            ValueId::new(6)
+        } else {
+            ValueId::new(5)
+        };
+        let res_val = ValueId::new(vals.len());
+        vals.push(val_def(tt.u8_ty));
+        ops.push(mk_op(
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: callee_val,
+                    signature: fn_ptr_erased,
+                },
+                args: vec![ValueId::new(4)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            Some(res_val),
+        ));
+        mk_func(
+            caller_id,
+            vec![tt.usize_ty, tt.usize_ty],
+            tt.u8_ty,
+            vals,
+            Vec::new(),
+            vec![RBlock {
+                params: vec![ValueId::new(0), ValueId::new(1)],
+                plain_ops: ops,
+                term: RTerm::Return(Some(res_val)),
+            }],
+        )
+    };
+
+    let fmt_const_id = mk_item_id(960);
+    let fmt_transmute_id = mk_item_id(961);
+    let fmt_const = mk_fmt(fmt_const_id);
+    let fmt_transmute = mk_fmt(fmt_transmute_id);
+    let caller_a = mk_caller(mk_item_id(962), fmt_const_id, fmt_const_sym, false);
+    let caller_b = mk_caller(mk_item_id(963), fmt_transmute_id, fmt_transmute_sym, true);
+
+    let mut items = BTreeMap::new();
+    items.insert(
+        JsName::from("fmt_const"),
+        make_item("fmt_const", &fmt_const, &interns),
+    );
+    items.insert(
+        JsName::from("fmt_transmute"),
+        make_item("fmt_transmute", &fmt_transmute, &interns),
+    );
+    items.insert(
+        JsName::from("caller_a"),
+        make_item("caller_a", &caller_a, &interns),
+    );
+    items.insert(
+        JsName::from("caller_b"),
+        make_item("caller_b", &caller_b, &interns),
+    );
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("fmt_const"), Ok(fmt_const));
+    funcs.insert(JsName::from("fmt_transmute"), Ok(fmt_transmute));
+    funcs.insert(JsName::from("caller_a"), Ok(caller_a));
+    funcs.insert(JsName::from("caller_b"), Ok(caller_b));
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let heap = HeapPlan::default();
+
+    // 1. Under World2Mode::Off + global RawByteDerefs: both callees' param 0 must see
+    //    `raw_byte_derefs()` (NOT `ProxyFreeElideScalar`), fixing `r02`.
+    let cfg_w1 = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Off,
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+    let plan_w1 = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, cfg_w1);
+    verify_ptr_world_plan(&plan_w1, &items, &funcs, &reach, &heap).expect("verify w1");
+    for (label, id) in [("const", fmt_const_id), ("transmute", fmt_transmute_id)] {
+        let s = plan_w1
+            .node_summary(&PtrNode::FnParam {
+                item: id,
+                param_idx: 0,
+            })
+            .expect("callee param summary");
+        assert!(
+            s.byte_view.raw_byte_derefs(),
+            "{label}: transmuted fn ptr callee param must keep raw_byte_derefs: {s:?}"
+        );
+    }
+
+    // 2. Under World2Mode::Active { all_raw: true }: both callees' param 0 must require a
+    //    World-2 guard (`needs_w2_guard()`, fixing `r03`), and ThinLTO wire round-trip must
+    //    match monolithic bit-for-bit.
+    let cfg_w2 = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Active { all_raw: true },
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+    let plan_w2 = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, cfg_w2);
+    verify_ptr_world_plan(&plan_w2, &items, &funcs, &reach, &heap).expect("verify w2");
+    for (label, id) in [("const", fmt_const_id), ("transmute", fmt_transmute_id)] {
+        let s = plan_w2
+            .node_summary(&PtrNode::FnParam {
+                item: id,
+                param_idx: 0,
+            })
+            .expect("callee param summary");
+        assert!(
+            (s.world.is_world2_linear() || s.world.needs_w2_guard())
+                && s.byte_view.raw_byte_derefs(),
+            "{label}: transmuted fn ptr callee param must enable World-2 guard + raw_byte_derefs: {s:?}"
+        );
+    }
+
+    let part_a: BTreeSet<JsName> = [JsName::from("caller_a"), JsName::from("fmt_const")]
+        .into_iter()
+        .collect();
+    let part_b: BTreeSet<JsName> = [JsName::from("caller_b"), JsName::from("fmt_transmute")]
+        .into_iter()
+        .collect();
+    let dec_a = PtrWorldPartitionSummary::from_wire_bytes(
+        &extract_partition_ptr_world(&items, &funcs, &part_a, &BTreeSet::new(), &skip)
+            .to_wire_bytes(),
+    )
+    .expect("decode a");
+    let dec_b = PtrWorldPartitionSummary::from_wire_bytes(
+        &extract_partition_ptr_world(&items, &funcs, &part_b, &BTreeSet::new(), &skip)
+            .to_wire_bytes(),
+    )
+    .expect("decode b");
+    let thin_w2 = solve_ptr_world(
+        &PtrWorldPartitionSummary::merge_all([&dec_a, &dec_b]),
+        cfg_w2,
+    );
+    assert_eq!(plan_w2, thin_w2, "ThinLTO plan must match monolithic");
+}
+
+#[test]
+fn raw_alloc_pod_struct_with_byte_deref_promotes_to_world2_while_one_way_stays_world1() {
+    let mut tt = build_test_types();
+    let nopad_ty = TypeId(70);
+    let ptr_nopad = TypeId(71);
+    let pad_ty = TypeId(72);
+    let ptr_pad = TypeId(73);
+
+    let nz4 = NonZeroU64::new(4).expect("non-zero");
+    let s_nopad = tt.interns.intern_str("NoPad8");
+    let s_pad = tt.interns.intern_str("Pad8");
+    let f_a = FieldKey::Name(tt.interns.intern_str("a"));
+    let f_b = FieldKey::Name(tt.interns.intern_str("b"));
+
+    let mut nopad_desc = make_desc(
+        nopad_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 970,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::C,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nopad,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: f_a,
+                        ty: tt.u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: f_b,
+                        ty: tt.u32_ty,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        8,
+        true,
+    );
+    nopad_desc.layout = LayoutFacts::sized(8, nz4);
+    tt.interns.types.insert(nopad_desc);
+    tt.interns.types.insert(ptr_desc(ptr_nopad.0, nopad_ty));
+
+    let mut pad_desc = make_desc(
+        pad_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 971,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::C,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_pad,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: f_a,
+                        ty: tt.u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: f_b,
+                        ty: tt.u8_ty,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        8,
+        true,
+    );
+    pad_desc.layout = LayoutFacts::sized(8, nz4);
+    tt.interns.types.insert(pad_desc);
+    tt.interns.types.insert(ptr_desc(ptr_pad.0, pad_ty));
+
+    let alloc_sym = tt.interns.intern_str("__rust_alloc");
+    let interns = Arc::new(tt.interns);
+
+    let build_fn = |local_hash: u64, ptr_pod: TypeId, deref_byte: bool| -> Func {
+        let mut ops = vec![
+            mk_op(
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 99,
+                        },
+                        symbol: alloc_sym,
+                    },
+                    args: vec![ValueId::new(0), ValueId::new(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::GlobalAllocator,
+                },
+                Some(ValueId::new(2)),
+            ),
+            mk_op(
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId::new(2),
+                    from: tt.ptr_u8,
+                    to: ptr_pod,
+                },
+                Some(ValueId::new(3)),
+            ),
+        ];
+        let mut vals = vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_pod),
+        ];
+        let ret = if deref_byte {
+            vals.push(val_def(tt.u8_ty));
+            ops.push(mk_op(OpKind::Deref(ValueId::new(2)), Some(ValueId::new(4))));
+            Some(ValueId::new(4))
+        } else {
+            vals.push(val_def(tt.u8_ty));
+            ops.push(mk_op(
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                Some(ValueId::new(4)),
+            ));
+            Some(ValueId::new(4))
+        };
+        mk_func(
+            mk_item_id(local_hash),
+            vec![tt.usize_ty, tt.usize_ty],
+            tt.u8_ty,
+            vals,
+            Vec::new(),
+            vec![RBlock {
+                params: vec![ValueId::new(0), ValueId::new(1)],
+                plain_ops: ops,
+                term: RTerm::Return(ret),
+            }],
+        )
+    };
+
+    let fn_nopad_bv = build_fn(972, ptr_nopad, true);
+    let fn_pad_bv = build_fn(973, ptr_pad, true);
+    let fn_nopad_oneway = build_fn(974, ptr_nopad, false);
+
+    let mut items = BTreeMap::new();
+    items.insert(
+        JsName::from("nopad_bv"),
+        make_item("nopad_bv", &fn_nopad_bv, &interns),
+    );
+    items.insert(
+        JsName::from("pad_bv"),
+        make_item("pad_bv", &fn_pad_bv, &interns),
+    );
+    items.insert(
+        JsName::from("nopad_oneway"),
+        make_item("nopad_oneway", &fn_nopad_oneway, &interns),
+    );
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("nopad_bv"), Ok(fn_nopad_bv));
+    funcs.insert(JsName::from("pad_bv"), Ok(fn_pad_bv));
+    funcs.insert(JsName::from("nopad_oneway"), Ok(fn_nopad_oneway));
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let cfg = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Active { all_raw: false },
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+    let plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, cfg);
+
+    assert_eq!(
+        plan.node_summary(&PtrNode::AllocSite {
+            item: mk_item_id(972),
+            block: 0,
+            op_idx: 0,
+        })
+        .expect("nopad alloc site")
+        .world,
+        PtrWorldKind::World2Linear,
+        "NoPad8 raw alloc with byte deref must promote to World2Linear"
+    );
+    assert_eq!(
+        plan.node_summary(&PtrNode::AllocSite {
+            item: mk_item_id(973),
+            block: 0,
+            op_idx: 0,
+        })
+        .expect("pad alloc site")
+        .world,
+        PtrWorldKind::World2Linear,
+        "Pad8 (tail-padded) raw alloc with byte deref must promote to World2Linear"
+    );
+    assert!(
+        !plan
+            .node_summary(&PtrNode::AllocSite {
+                item: mk_item_id(974),
+                block: 0,
+                op_idx: 0,
+            })
+            .expect("oneway alloc site")
+            .world
+            .is_world2_linear(),
+        "pure one-way alloc -> *mut NoPad8 with no byte deref must not promote to World2Linear"
+    );
+}

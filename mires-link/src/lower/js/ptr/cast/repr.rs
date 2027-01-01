@@ -1355,9 +1355,8 @@ pub(super) fn same_array_repr(
         }
         let (elem, len) =
             crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, ty)?;
-        (super::super::super::byte_layout_union::one_byte_int_signedness(table, elem)
-            == Some(false))
-        .then_some(len)
+        (super::super::super::rvalue::typed_array_ctor(table, elem) == Some(("Uint8Array", false)))
+            .then_some(len)
     };
     if let (Some(la), Some(lb)) = (u8_buf_len(a), u8_buf_len(b)) {
         if la == lb {

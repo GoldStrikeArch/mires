@@ -783,6 +783,7 @@ struct LiveHoisted {
     counters: BTreeMap<String, CounterState>,
     fresh_objs: BTreeSet<String>,
     fresh_bufs: BTreeSet<String>,
+    proven_nums: BTreeSet<String>,
     disjoint_pairs: BTreeSet<(String, String)>,
     local_values: BTreeMap<String, Expr>,
 }
@@ -794,6 +795,7 @@ impl LiveHoisted {
             && self.counters.is_empty()
             && self.fresh_objs.is_empty()
             && self.fresh_bufs.is_empty()
+            && self.proven_nums.is_empty()
             && self.disjoint_pairs.is_empty()
             && self.local_values.is_empty()
     }
@@ -862,6 +864,11 @@ impl LiveHoisted {
             .intersection(&other.fresh_bufs)
             .cloned()
             .collect();
+        let proven_nums: BTreeSet<String> = self
+            .proven_nums
+            .intersection(&other.proven_nums)
+            .cloned()
+            .collect();
         let disjoint_pairs: BTreeSet<(String, String)> = self
             .disjoint_pairs
             .intersection(&other.disjoint_pairs)
@@ -879,6 +886,7 @@ impl LiveHoisted {
             counters,
             fresh_objs,
             fresh_bufs,
+            proven_nums,
             disjoint_pairs,
             local_values,
         }
@@ -989,12 +997,21 @@ impl LiveHoisted {
         };
         let resolved_obj = obj_ident.map(|o| self.resolve_alias(o).to_owned());
         let const_k = exact_nonneg_u32_expr(key);
-        let is_numeric_key = is_provably_numeric_index_expr(key);
+        let is_numeric_key = is_provably_numeric_index_expr(key, &self.proven_nums);
         let obj_is_fresh_buf = is_fresh_buf_expr(object, &self.fresh_bufs)
             || resolved_obj
                 .as_deref()
                 .is_some_and(|o| self.fresh_bufs.contains(o));
-        let obj_is_buf_array = is_known_buf_array_expr(object);
+        let obj_is_buf_array = is_known_buf_array_expr(object)
+            || obj_ident.is_some_and(|id| {
+                matches!(
+                    self.props.get(id),
+                    Some(HoistedPropState::Valid {
+                        key: HoistedPropKey::Named(p),
+                        ..
+                    }) if p == "buf" || p == mires_jsast::ptr::BUF
+                )
+            });
 
         let fresh_objs = &self.fresh_objs;
         let mut to_stale: Vec<(String, &'static str)> = Vec::new();
@@ -1024,8 +1041,9 @@ impl LiveHoisted {
                         to_stale.push((h_name.clone(), "aliased indexed element write"));
                     }
                 }
-                HoistedPropKey::Named(_) => {
-                    if !is_numeric_key && !obj_is_buf_array {
+                HoistedPropKey::Named(prop) => {
+                    let numeric_key_safe = is_numeric_key && is_non_numeric_prop_name(prop);
+                    if !numeric_key_safe && !obj_is_buf_array {
                         if is_direct {
                             to_stale.push((h_name.clone(), "dynamic index write on property base"));
                         } else if !*is_slice_imm && !obj_is_fresh_buf && !fresh_objs.contains(base)
@@ -2568,6 +2586,7 @@ impl<'a> AstVerifier<'a> {
         live.hoisted.counters.remove(name);
         live.hoisted.fresh_objs.remove(name);
         live.hoisted.fresh_bufs.remove(name);
+        live.hoisted.proven_nums.remove(name);
     }
 
     fn on_hoisted_ident_assign(&mut self, name: &str, rhs: &Expr, state: &mut FlowScratch) {
@@ -2582,6 +2601,7 @@ impl<'a> AstVerifier<'a> {
         );
         let rhs_is_fresh_obj = is_fresh_unaliased_rhs(rhs);
         let rhs_is_fresh_buf = is_fresh_vec_with_fresh_buf_rhs(rhs);
+        let rhs_is_num = is_provably_numeric_index_expr(rhs, &live.hoisted.proven_nums);
         let kind = self
             .is_lexically_bound(name)
             .then(|| hoisted_temp_kind(name))
@@ -2623,6 +2643,11 @@ impl<'a> AstVerifier<'a> {
             live.hoisted.fresh_bufs.insert(name.to_owned());
         } else {
             live.hoisted.fresh_bufs.remove(name);
+        }
+        if rhs_is_num {
+            live.hoisted.proven_nums.insert(name.to_owned());
+        } else {
+            live.hoisted.proven_nums.remove(name);
         }
 
         match kind {
@@ -2691,9 +2716,16 @@ impl<'a> AstVerifier<'a> {
             return;
         };
         prune_fresh_escapes_expr(rhs, &mut live.hoisted, self.try_depth());
+        let still_num = live.hoisted.proven_nums.contains(name)
+            && is_provably_numeric_index_expr(rhs, &live.hoisted.proven_nums);
         live.hoisted.invalidate_ident_deps(name);
         live.hoisted.fresh_objs.remove(name);
         live.hoisted.fresh_bufs.remove(name);
+        if still_num {
+            live.hoisted.proven_nums.insert(name.to_owned());
+        } else {
+            live.hoisted.proven_nums.remove(name);
+        }
         if self.is_lexically_bound(name)
             && hoisted_temp_kind(name) == Some(HoistedTempKind::Counter)
         {
@@ -3614,9 +3646,14 @@ fn expr_reads_mutable_member_or_index(expr: &Expr, fresh_objs: &BTreeSet<String>
     scan.hit
 }
 
-fn is_provably_numeric_index_expr(expr: &Expr) -> bool {
+fn is_non_numeric_prop_name(prop: &str) -> bool {
+    !prop.is_empty() && !prop.starts_with('-') && !prop.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_provably_numeric_index_expr(expr: &Expr, proven_nums: &BTreeSet<String>) -> bool {
     match expr {
         Expr::Num(n) => n.is_finite(),
+        Expr::Ident(id) => proven_nums.contains(id),
         Expr::Unary(UnOp::Neg | UnOp::Pos | UnOp::BitNot, _) => true,
         Expr::Binary(
             BinOp::Sub
@@ -3633,7 +3670,12 @@ fn is_provably_numeric_index_expr(expr: &Expr) -> bool {
             _,
         ) => true,
         Expr::Binary(BinOp::Add, l, r) => {
-            is_provably_numeric_index_expr(l) || is_provably_numeric_index_expr(r)
+            is_provably_numeric_index_expr(l, proven_nums)
+                && is_provably_numeric_index_expr(r, proven_nums)
+        }
+        Expr::Cond(_, t, e) => {
+            is_provably_numeric_index_expr(t, proven_nums)
+                && is_provably_numeric_index_expr(e, proven_nums)
         }
         Expr::Call(callee, _) => is_pure_math_callee(callee),
         _ => false,

@@ -1587,7 +1587,11 @@ fn compute_local_storage(
                                 LocalValState::DeepLocal
                             }
                             NativeRcAction::New { val } => {
-                                if matches!(
+                                if rc.meta.needs_raw_map() {
+                                    LocalValState::Escaping
+                                } else if rc.meta.is_intrusive() {
+                                    local_vals[val]
+                                } else if matches!(
                                     local_vals[val],
                                     LocalValState::ShallowLocal | LocalValState::Escaping
                                 ) {
@@ -3566,6 +3570,147 @@ mod tests {
                     "op={op:?} custom_alloc={custom_alloc}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn native_rc_new_get_mut_unchecked_and_from_raw_summaries() {
+        use mires_jir_ssa::repr::{NativeRcMeta, NativeRcPointeeShape, NativeRcTier};
+
+        let mk_fn = |item_n: u64,
+                     tier: NativeRcTier,
+                     pointee: NativeRcPointeeShape,
+                     action_fn: fn(ValueId) -> NativeRcAction| {
+            let mut b = FuncBuilder::new(id(item_n), sig(1));
+            let p = b.param(TY, O);
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeRc(Box::new(NativeRcOp {
+                    meta: NativeRcMeta {
+                        handle_ty: Some(TY),
+                        pointee_ty: TY,
+                        tier,
+                        pointee,
+                        drop_is_noop: true,
+                        ephemeral_weak: false,
+                    },
+                    action: action_fn(p),
+                })),
+                TY,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let plain = NativeRcTier::Counted {
+            count_observed: true,
+            needs_raw_map: false,
+        };
+        let raw_map = NativeRcTier::Counted {
+            count_observed: true,
+            needs_raw_map: true,
+        };
+        let intrusive = NativeRcTier::Intrusive {
+            count_observed: true,
+            needs_raw_map: false,
+        };
+
+        let mut prog = Prog::new();
+        prog.add(
+            "new_plain",
+            mk_fn(1, plain, NativeRcPointeeShape::Sized, |v| {
+                NativeRcAction::New { val: v }
+            }),
+        );
+        prog.add(
+            "new_raw_map",
+            mk_fn(2, raw_map, NativeRcPointeeShape::Sized, |v| {
+                NativeRcAction::New { val: v }
+            }),
+        );
+        prog.add(
+            "new_intrusive",
+            mk_fn(3, intrusive, NativeRcPointeeShape::Sized, |v| {
+                NativeRcAction::New { val: v }
+            }),
+        );
+        prog.add(
+            "gmu_sized",
+            mk_fn(4, plain, NativeRcPointeeShape::Sized, |v| {
+                NativeRcAction::GetMutUnchecked { recv: v }
+            }),
+        );
+        prog.add(
+            "gmu_str",
+            mk_fn(5, plain, NativeRcPointeeShape::Str, |v| {
+                NativeRcAction::GetMutUnchecked { recv: v }
+            }),
+        );
+        prog.add(
+            "from_raw",
+            mk_fn(6, raw_map, NativeRcPointeeShape::Sized, |v| {
+                NativeRcAction::FromRaw { ptr: v }
+            }),
+        );
+        prog.add(
+            "weak_from_raw",
+            mk_fn(7, raw_map, NativeRcPointeeShape::Sized, |v| {
+                NativeRcAction::WeakFromRaw { ptr: v }
+            }),
+        );
+
+        let summaries = prog.compute();
+        assert_eq!(
+            Prog::summary(&summaries, "new_plain"),
+            Some(Summary {
+                purity: Purity::Const,
+                may_unwind: false,
+                may_abort: false,
+            })
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "new_raw_map"),
+            Some(Summary {
+                purity: Purity::Effect,
+                may_unwind: false,
+                may_abort: false,
+            })
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "new_intrusive"),
+            Some(Summary {
+                purity: Purity::Effect,
+                may_unwind: false,
+                may_abort: false,
+            })
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "gmu_sized"),
+            Some(Summary {
+                purity: Purity::Read,
+                may_unwind: false,
+                may_abort: false,
+            })
+        );
+        assert_eq!(
+            Prog::summary(&summaries, "gmu_str"),
+            Some(Summary {
+                purity: Purity::Effect,
+                may_unwind: false,
+                may_abort: false,
+            })
+        );
+        for name in ["from_raw", "weak_from_raw"] {
+            assert_eq!(
+                Prog::summary(&summaries, name),
+                Some(Summary {
+                    purity: Purity::Read,
+                    may_unwind: false,
+                    may_abort: true,
+                }),
+                "{name} must record may_abort=true"
+            );
         }
     }
 

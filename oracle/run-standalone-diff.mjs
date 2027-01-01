@@ -115,12 +115,21 @@ function execAsync(cmd, args, cwd, extraEnv) {
 //   // expect-abort
 //   // js: <module evaluation expression>
 //   // panic: unwind[,full|short|message]
+//   // env: KEY=VAL [KEY2=VAL2 ...]
 //   // repr(<profile1,profile2|*>): [!]<literal | /regex/>
 function parseCaseDirectives(code) {
   const expectMatch = code.match(/^\/\/ expect:\s*(.+)$/m);
   const expectAbort = /^\/\/ expect-abort\s*$/m.test(code);
   const jsExprMatch = code.match(/^\/\/ js:\s*(.+)$/m);
   const panicMatch = code.match(/^\/\/ panic:\s*([a-z0-9_-]+)(?:,([a-z0-9_-]+))?\s*$/m);
+  const envVars = {};
+  const envRe = /^\/\/ env:\s*(.+)$/gm;
+  for (let m; (m = envRe.exec(code)) !== null; ) {
+    for (const tok of m[1].trim().split(/\s+/)) {
+      const eq = tok.indexOf("=");
+      if (eq > 0) envVars[tok.slice(0, eq)] = tok.slice(eq + 1);
+    }
+  }
   const reprChecks = [];
   const reprRe = /^\/\/ repr\(([^)]+)\):\s*(.+)$/gm;
   for (let m; (m = reprRe.exec(code)) !== null; ) {
@@ -149,6 +158,7 @@ function parseCaseDirectives(code) {
     jsExpr: jsExprMatch ? jsExprMatch[1].trim() : null,
     panicMode: panicMatch ? panicMatch[1].trim() : null,
     panicFmt: panicMatch && panicMatch[2] ? panicMatch[2].trim() : null,
+    envVars,
     reprChecks,
   };
 }
@@ -265,7 +275,7 @@ mires = { path = ${JSON.stringify(path.join(repoRoot, "mires"))} }
       buildArgs.push("--panic-fmt", "full");
     }
   }
-  const buildEnv = {};
+  const buildEnv = { ...directives.envVars };
   if (activeReprChecks.length > 0) buildEnv.MIRES_EXPLAIN_REPR = "1";
   if (isMirInline) buildEnv.RUSTFLAGS = "-Zinline-mir=yes";
   if (dynamicWitness) {

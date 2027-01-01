@@ -8,9 +8,10 @@ use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RCallee, ValueId};
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CallSemantic, GlobalReference, ItemId, StandardOperation, VtableMethod,
+    Body, BodySemantic, CallSemantic, ConstTree, GlobalReference, ItemId, StandardOperation,
+    VtableMethod,
 };
-use mires_object::jir::types::{TypeId, TypeTable};
+use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 use mires_object::object::ItemKind;
 
 use crate::analysis::heap::{is_raw_alloc_shim_name, item_std_op, HeapPlan};
@@ -791,6 +792,208 @@ fn extract_static_into(name: &JsName, item: &LinkItem, summary: &mut PtrWorldPar
         }
         ControlFlow::<()>::Continue(())
     });
+    wire_static_const_fn_ptrs(&sb.init, sb.ty, interns, summary);
+}
+
+/// Connects any function references embedded inside a static initializer to the `IndirectSig`
+/// of their declared `FnPtr` slot type (matching `LocalUfBuilder::wire_const_fn_ptrs`).
+fn wire_static_const_fn_ptrs(
+    init: &ConstTree,
+    root_ty: TypeId,
+    interns: &Interns,
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let table = &interns.types;
+    let mut memo = BTreeMap::new();
+    let mut stack: Vec<(&ConstTree, Option<TypeId>, u8)> = vec![(init, Some(root_ty), 0)];
+    while let Some((cur_tree, cur_ty_opt, depth)) = stack.pop() {
+        if depth > 24 {
+            continue;
+        }
+        match cur_tree {
+            ConstTree::Global {
+                target: GlobalReference::Function(fref),
+                ..
+            } => {
+                if let Some(cur_ty) = cur_ty_opt {
+                    if let Some(TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. }) =
+                        table.get(table.peeled(cur_ty)).map(|d| &d.kind)
+                    {
+                        if let Some(call_sig) = interns.sig(*sig) {
+                            let call_sh = types::sig_structural_hash(table, call_sig);
+                            for (pi, &arg_ty) in call_sig.inputs.iter().enumerate() {
+                                if ty_may_carry_ptr(table, arg_ty, &mut memo) {
+                                    if let Ok(idx) = u16::try_from(pi) {
+                                        summary.add_edge(
+                                            PtrNode::FnParam {
+                                                item: fref.item,
+                                                param_idx: idx,
+                                            },
+                                            PtrNode::IndirectSig {
+                                                sig_hash: call_sh,
+                                                slot: IndirectSlot::Param(idx),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            if ty_may_carry_ptr(table, call_sig.output, &mut memo) {
+                                summary.add_edge(
+                                    PtrNode::FnRet { item: fref.item },
+                                    PtrNode::IndirectSig {
+                                        sig_hash: call_sh,
+                                        slot: IndirectSlot::Ret,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ConstTree::Aggregate(fields) => {
+                if let Some(cur_ty) = cur_ty_opt {
+                    if let Some(desc) = table.get(cur_ty) {
+                        if let Some(inner) = desc.js.transparent {
+                            if let TypeKind::Adt {
+                                kind:
+                                    AdtKind::Struct {
+                                        fields: sfields, ..
+                                    },
+                                ..
+                            } = &desc.kind
+                            {
+                                if fields.len() == sfields.len() {
+                                    if let Some(sub) = fields.get(inner.field.as_usize()) {
+                                        stack.push((sub, Some(inner.ty), depth + 1));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(desc) = table.get(table.peeled(cur_ty)) {
+                        match &desc.kind {
+                            TypeKind::Adt {
+                                kind:
+                                    AdtKind::Struct {
+                                        fields: sfields, ..
+                                    },
+                                ..
+                            } if fields.len() == sfields.len() => {
+                                for (ftree, sf) in fields.iter().zip(sfields) {
+                                    stack.push((ftree, Some(sf.ty), depth + 1));
+                                }
+                                continue;
+                            }
+                            TypeKind::Tuple(elems) if fields.len() == elems.len() => {
+                                for (ftree, &fty) in fields.iter().zip(elems) {
+                                    stack.push((ftree, Some(fty), depth + 1));
+                                }
+                                continue;
+                            }
+                            TypeKind::Array { element, .. } => {
+                                for ftree in fields {
+                                    stack.push((ftree, Some(*element), depth + 1));
+                                }
+                                continue;
+                            }
+                            TypeKind::Closure { upvars, .. }
+                            | TypeKind::CoroutineClosure { upvars, .. }
+                                if fields.len() == upvars.len() =>
+                            {
+                                for (ftree, &uty) in fields.iter().zip(upvars) {
+                                    stack.push((ftree, Some(uty), depth + 1));
+                                }
+                                continue;
+                            }
+                            TypeKind::Adt { .. }
+                            | TypeKind::Tuple(_)
+                            | TypeKind::Closure { .. }
+                            | TypeKind::CoroutineClosure { .. }
+                            | TypeKind::Bool
+                            | TypeKind::Char
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Float(_)
+                            | TypeKind::Str
+                            | TypeKind::Never
+                            | TypeKind::Slice(_)
+                            | TypeKind::Reference { .. }
+                            | TypeKind::RawPointer { .. }
+                            | TypeKind::Pattern(_)
+                            | TypeKind::Opaque
+                            | TypeKind::FnDef { .. }
+                            | TypeKind::FnPtr { .. }
+                            | TypeKind::Dynamic { .. }
+                            | TypeKind::Coroutine(_)
+                            | TypeKind::Foreign(_) => {}
+                        }
+                    }
+                }
+                for ftree in fields {
+                    stack.push((ftree, None, depth + 1));
+                }
+            }
+            ConstTree::Variant { variant, fields } => {
+                if let Some(cur_ty) = cur_ty_opt {
+                    if let Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    }) = table.get(table.peeled(cur_ty)).map(|d| &d.kind)
+                    {
+                        if let Some(vdesc) = variants.get(*variant) {
+                            if fields.len() == vdesc.fields.len() {
+                                for (ftree, sf) in fields.iter().zip(&vdesc.fields) {
+                                    stack.push((ftree, Some(sf.ty), depth + 1));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                for ftree in fields {
+                    stack.push((ftree, None, depth + 1));
+                }
+            }
+            ConstTree::Reference(inner) => {
+                let pt = cur_ty_opt.and_then(|ty| value::pointee_of(table, ty));
+                stack.push((inner, pt, depth + 1));
+            }
+            ConstTree::Slice(elems) => {
+                let el_ty = cur_ty_opt
+                    .and_then(|ty| value::pointee_of(table, ty))
+                    .and_then(|pt| {
+                        if let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+                            table.get(table.peeled(pt)).map(|d| &d.kind)
+                        {
+                            Some(*e)
+                        } else {
+                            None
+                        }
+                    });
+                for e in elems {
+                    stack.push((e, el_ty, depth + 1));
+                }
+            }
+            ConstTree::ConstSlot { elements, .. } => {
+                let pt = cur_ty_opt.and_then(|ty| value::pointee_of(table, ty));
+                for e in elements {
+                    stack.push((e, pt, depth + 1));
+                }
+            }
+            ConstTree::Dyn { data, concrete, .. } => stack.push((data, Some(*concrete), depth + 1)),
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::Global {
+                target: GlobalReference::Static(_) | GlobalReference::Type(_),
+                ..
+            } => {}
+        }
+    }
 }
 
 fn extract_fn_into(

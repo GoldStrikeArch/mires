@@ -151,9 +151,10 @@ impl Intrinsic<'_, '_> {
 
     /// Whether a cross-world or W2-guarded `copy`/`copy_nonoverlapping` on `pointee` should lower
     /// through typed element read/write (handling arbitrary-stride W2-POD structs like 19-byte
-    /// packed headers, byte arrays, `f32`/`f64`, signed integers, and `bool` without hitting
-    /// `_w2.copy`'s 1/2/4/8 unsigned-stride assumptions). Bulk `u8` (`!count_is_one`) stays on
-    /// `ptr_copy_val` so `_w2.copy` uses fast `Uint8Array.set(subarray)`.
+    /// packed headers, byte arrays, `f32`/`f64`, and signed integers without hitting `_w2.copy`'s
+    /// 1/2/4/8 unsigned-stride assumptions). Bulk `u8` (`!count_is_one`) stays on `ptr_copy_val` so
+    /// `_w2.copy` uses fast `Uint8Array.set(subarray)`, and `bool` stays on `ptr_copy_val` so its
+    /// `-1` sentinel preserves untyped raw bytes across World-1/World-2 instead of coercing `!== 0`.
     fn is_w2_typed_copy_pointee(&self, pointee: TypeId, count_is_one: bool) -> bool {
         let table = self.cx.table;
         if table.is_zst(pointee) || self.cx.soa_layout(pointee).is_some() {
@@ -172,8 +173,7 @@ impl Intrinsic<'_, '_> {
                 width: IntWidth::W8,
             }) => count_is_one,
             Some(
-                TypeKind::Bool
-                | TypeKind::Char
+                TypeKind::Char
                 | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
                 | TypeKind::Integer {
                     width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,

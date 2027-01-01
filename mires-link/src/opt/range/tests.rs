@@ -11355,3 +11355,97 @@ fn disjoint_elem_write_preserves_slice_and_vec_len_across_loop_and_chains() {
         );
     }
 }
+
+#[test]
+fn downward_loop_rejects_unbounded_backedge_through_single_pred_block_param() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(250);
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::unknown(true),
+        js: JsFacts::plain(BOOL),
+    });
+
+    // Regression: when a loop backedge routes an unbounded value `bad` through a
+    // single-predecessor block parameter `join(p)`, GVN canonicalizes `canon[p] = bad`.
+    // `compute_downward_bounds` must mark `p` (never `canon[p] = bad`) as visited when
+    // unwinding `join`, or `bad` will be skipped without verification and unsoundly elide
+    // the bounds check `idx < len`.
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let non_empty = b.block();
+    let hdr = b.block();
+    let body = b.block();
+    let join = b.block();
+    let exit = b.block();
+
+    let slice = b.param(REF_SLICE, NO_ORIGIN);
+    let cond = b.param(BOOL, NO_ORIGIN);
+    let bad = b.param(U32, NO_ORIGIN);
+    let len = metadata(&mut b, entry, slice);
+    let c0 = constant(&mut b, entry, 0);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: len,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(non_empty),
+        },
+    );
+    b.terminate(non_empty, RTerm::Goto(BlockTarget::new(hdr, vec![c0])));
+
+    let idx = b.block_param(hdr, U32, NO_ORIGIN);
+    b.terminate(
+        hdr,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
+        },
+    );
+
+    let lt = b.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: idx,
+            r: len,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.effect(
+        body,
+        OpKind::Assert {
+            cond: lt,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len,
+                index: idx,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(body, RTerm::Goto(BlockTarget::new(join, vec![bad])));
+
+    let forwarded = b.block_param(join, U32, NO_ORIGIN);
+    b.terminate(join, RTerm::Goto(BlockTarget::new(hdr, vec![forwarded])));
+    b.terminate(exit, RTerm::Return(Some(c0)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("pre verify");
+    let mut ws = WitnessBatch::new();
+    let stats = run(&mut func, &tbl, &mut ws);
+    func.verify(&tbl).expect("post verify");
+    ws.check(&func, &tbl).expect("witnesses valid");
+    assert_eq!(
+        stats.asserts_removed, 0,
+        "unbounded backedge through a 1-pred block param must NOT elide bounds check"
+    );
+}

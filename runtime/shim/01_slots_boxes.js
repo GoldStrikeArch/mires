@@ -64,6 +64,7 @@ globalThis.__rt._boxes = {
   delete: (k) => {
     "use strict";
     if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+    if (_box_tracked !== null) _box_tracked.delete(k);
     const removed = _box_fb !== null && _box_fb.delete(k);
     if (k[_box_sym] !== undefined && _box_has.call(k, _box_sym)) {
       try {

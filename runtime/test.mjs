@@ -1962,3 +1962,281 @@ test("overwrite preserves tracked child identity without Proxy traps, and slice_
   assert.strictEqual(sl.$l, 2);
   assert.strictEqual(sl.$s, 16);
 });
+
+test("overwrite handles enum variant transitions, container shape mismatches, and revswap child detachment (n02/n03/arrays_in_enums/soa_ops)", () => {
+  const rt = makeRuntime();
+
+  // 1. Enum variant switch: Uint8Array([5,6,7,8]) -> PlainObj({ a: 42, b: 99 }) (n02)
+  const e1 = { TAG: 0, _0: new Uint8Array([5, 6, 7, 8]) };
+  rt._track_field(e1, "_0", 4, 12);
+  rt.overwrite(e1, { TAG: 1, _0: { a: 42, b: 99 } });
+  assert.strictEqual(e1.TAG, 1);
+  assert.strictEqual(ArrayBuffer.isView(e1._0), false);
+  assert.strictEqual(e1._0.a, 42);
+  assert.strictEqual(e1._0.b, 99);
+
+  // 2. Enum variant switch: Float64Array(2) -> Uint8Array(4) -> Box slot { $b, $o } (n03)
+  const e2 = { TAG: 0, _0: new Float64Array([1.5, 2.5]) };
+  rt._track_field(e2, "_0", 8, 24);
+  rt.overwrite(e2, { TAG: 1, _0: new Uint8Array([10, 20, 30, 40]) });
+  assert.strictEqual(e2.TAG, 1);
+  assert.ok(e2._0 instanceof Uint8Array);
+  assert.deepStrictEqual(Array.from(e2._0), [10, 20, 30, 40]);
+
+  rt._track_field(e2, "_0", 8, 24);
+  const boxSlot = { $b: [{ a: 11, b: 12 }], $o: 0 };
+  rt.overwrite(e2, { TAG: 2, _0: boxSlot });
+  assert.strictEqual(e2.TAG, 2);
+  assert.strictEqual(e2._0, boxSlot);
+  assert.strictEqual(e2._0.$b[e2._0.$o].a, 11);
+
+  // 3. Array <-> PlainObj shape mismatch across enum variants (arrays_in_enums)
+  const e3 = { TAG: "C", _0: [1.0, 2.0], _1: 0.5 };
+  rt._track_field(e3, "_0", 8, 32);
+  rt.overwrite(e3, { TAG: "R", _0: { lo: [0, 1], hi: [2, 3] } });
+  assert.strictEqual(e3.TAG, "R");
+  assert.strictEqual(Array.isArray(e3._0), false);
+  assert.deepStrictEqual(e3._0.lo, [0, 1]);
+  rt._track_field(e3, "_0", 8, 32);
+  rt.overwrite(e3, { TAG: "C", _0: [7.0, 8.0], _1: 1.5 });
+  assert.strictEqual(e3.TAG, "C");
+  assert.strictEqual(Array.isArray(e3._0), true);
+  assert.deepStrictEqual(e3._0, [7.0, 8.0]);
+
+  // 4. Two-step revswap where `a.name` is untracked and `b.name` is tracked (soa_ops double-free)
+  const bufA = [65, 66];
+  const bufB = [67, 68];
+  const a = { id: 1, name: { vec: { ptr: { $b: bufA, $o: 0 } } } };
+  const b = { id: 2, name: { vec: { ptr: { $b: bufB, $o: 0 } } } };
+  rt._track_field(b, "name", 8, 24);
+  rt._track_field(b.name, "vec", 0, 16);
+  const savedA = { id: 1, name: { vec: { ptr: { $b: bufA, $o: 0 } } } };
+  rt.overwrite(a, b);
+  rt.overwrite(b, savedA);
+  assert.notStrictEqual(a.name, b.name, "revswap must not leave a.name and b.name aliased");
+  assert.strictEqual(a.name.vec.ptr.$b, bufB);
+  assert.strictEqual(b.name.vec.ptr.$b, bufA);
+
+  // 5. Same-variant tracked plain child still preserves identity in place
+  const leaf = { x: 1, y: 2 };
+  const eSame = { TAG: 0, _0: leaf };
+  rt._track_field(eSame, "_0", 4, 12);
+  rt.overwrite(eSame, { TAG: 0, _0: { x: 77, y: 88 } });
+  assert.strictEqual(eSame._0, leaf);
+  assert.strictEqual(leaf.x, 77);
+  assert.strictEqual(leaf.y, 88);
+
+  // 6. Slot record `{ $b, $o }` is never overwritten in place even if tracked
+  const oldSlot = { $b: [10], $o: 0 };
+  const newSlot = { $b: [20], $o: 0 };
+  const holder = { p: oldSlot };
+  rt._track_field(holder, "p", 0, 8);
+  rt.overwrite(holder, { p: newSlot });
+  assert.strictEqual(holder.p, newSlot);
+  assert.strictEqual(oldSlot.$b[0], 10);
+});
+
+test("pod_unbyte_view preserves zeroed Uint8Array (i29) and supports byte copy/views with alloc-retyped POD blocks (core/369)", () => {
+  const rt = makeRuntime();
+  void rt._bv_enable;
+  const dagPair = ["u32", "u32", ["s", 8, [0, "a", 0, 4], [4, "b", 1, 4]]];
+
+  const a = rt.alloc_zeroed(32, 4);
+  const p = rt.pod_unbyte_view(a, 8, dagPair);
+  p.$b[p.$o + 0] = { a: 10, b: 11 };
+  p.$b[p.$o + 1] = { a: 20, b: 21 };
+  assert.ok(ArrayBuffer.isView(a.$b) && a.$b.constructor.name === "Uint8Array", "zeroed Uint8Array stays byte-backed for i29");
+  const aBytes = rt.byte_slice_ref({ $b: a.$b, $o: 8, $l: 8 }, false);
+  assert.strictEqual(aBytes.$b[aBytes.$o], 20);
+  assert.strictEqual(aBytes.$b[aBytes.$o + 4], 21);
+
+  const b = rt.alloc(32, 4);
+  const pb = rt.pod_unbyte_view(b, 8, dagPair);
+  rt.copy_nonoverlapping({ $b: b.$b, $o: 16 }, { $b: a.$b, $o: 8 }, 8);
+  pb.$b[pb.$o + 2].a = 999;
+  assert.strictEqual(p.$b[p.$o + 1].a, 20);
+  assert.strictEqual(pb.$b[pb.$o + 2].a, 999);
+  assert.strictEqual(pb.$b[pb.$o + 2].b, 21);
+
+  // Reverse byte copy from POD-retyped `b` back into `a`
+  rt.copy_nonoverlapping({ $b: a.$b, $o: 24 }, { $b: b.$b, $o: 16 }, 8);
+  assert.strictEqual(p.$b[p.$o + 3].a, 999);
+  assert.strictEqual(p.$b[p.$o + 3].b, 21);
+
+  // Direct byte_slice_ref and read_byte on POD-retyped `b`
+  const bSlice = rt.byte_slice_ref({ $b: b.$b, $o: 16, $l: 8 }, false);
+  assert.strictEqual(bSlice.$b[bSlice.$o + 4], 21);
+  assert.strictEqual(rt.read_byte({ $b: b.$b, $o: 20 }, false), 21);
+
+  rt.dealloc(a, 32, 4);
+  rt.dealloc(b, 32, 4);
+});
+
+test("tail_slice_raw keeps record unboxed when bo is omitted and tracks parent slot when bo > 0", () => {
+  const rt = makeRuntime();
+
+  const rec1 = { header: 9, data: [1, 2, 3] };
+  const slot1 = { $b: [null, rec1], $o: 1 };
+  const t1 = rt.tail_slice_raw({ $p: slot1, $m: 3 }, "data");
+  assert.strictEqual(t1.$b, rec1.data);
+  assert.strictEqual(t1.$o, 0);
+  assert.strictEqual(t1.$l, 3);
+  assert.strictEqual(rt._boxes.has(rec1), false);
+
+  const rec2 = { header: 9, data: [4, 5] };
+  const slot2 = rt.alloc(16, 4);
+  slot2.$b[0] = rec2;
+  const t2 = rt.tail_slice_raw({ $p: slot2, $m: 2 }, "data", 8);
+  assert.strictEqual(t2.$b, rec2.data);
+  assert.strictEqual(rt._boxes.get(rec2), slot2);
+  const fslot = rt._boxes.get(rec2.data);
+  assert.strictEqual(fslot.$b, rec2);
+  assert.strictEqual(fslot.$o, "data");
+  assert.strictEqual(fslot.$bo, 8);
+  rt.dealloc(slot2, 16, 4);
+});
+
+test("offset_from unwraps _chunk_view_of and mixed window/byte views (n05)", () => {
+  const rt = makeRuntime();
+  void rt._bv_enable;
+
+  for (const arr of [[10, 20, 30, 40, 50, 60, 70, 80], new Uint32Array([10, 20, 30, 40, 50, 60, 70, 80])]) {
+    const ch0 = rt.chunk_slice({ $b: arr, $o: 2 }, 3, 2, 4);
+    const ch1 = rt.chunk_slice({ $b: arr, $o: 4 }, 2, 2, 4);
+    const arrChunks = { $b: arr, $o: 0, $w: 2 };
+    assert.strictEqual(rt.offset_from(ch0, arrChunks, 8), 1);
+    assert.strictEqual(rt.offset_from(ch1, ch0, 8), 1);
+    assert.strictEqual(rt.offset_from(rt.scale(ch1, 8), rt.scale(ch0, 8)), 8);
+    assert.strictEqual(rt.offset_from(rt.scale(ch1, 8), { $b: arr, $o: 2, $w: 2 }, 8), 1);
+  }
+});
+
+test("erased scaled stride arrays (r01) and erased struct pairs (r11) preserve deref, slice_from_parts, and offset_from", () => {
+  const rt = makeRuntime();
+  void rt._bv_enable;
+
+  // r01: *const [u32; 2] -> *const () -> *const u32 / *const u8 (plain Array & TypedArray)
+  for (const arr of [[10, 20, 30, 40, 50, 60], new Uint32Array([10, 20, 30, 40, 50, 60])]) {
+    const p0 = { $b: arr, $o: 0, $l: 6 };
+    const pPair = { $b: arr, $o: 2, $w: 2 };
+    const erased = rt.erase_array(pPair, 2, 4, 8);
+    const back32 = rt.thin(erased, 4);
+    const back8 = rt.thin(erased, 1);
+    assert.strictEqual(rt.offset_from(back32, p0, 4), 2);
+    assert.strictEqual(rt.offset_from(rt.scale_scalar(back32, 4, "u32"), rt.scale_scalar(p0, 4, "u32")), 8);
+    assert.strictEqual(rt.offset_from(back8, rt.scale_scalar(p0, 4, "u32")), 8);
+    assert.strictEqual(back32.$b[back32.$o], 30);
+    const sl = rt.slice_from_parts(back32, 2);
+    assert.strictEqual(sl.$b[sl.$o], 30);
+    assert.strictEqual(sl.$b[sl.$o + 1], 40);
+  }
+
+  // Exact-length [u32; 2] erased via erase_array + tuple (u32, u32) erased via erase_indirect
+  const exactArr = [10, 20];
+  const exactErased = rt.erase_array({ $b: exactArr, $o: 0, $w: 2 }, 2, 4, 8);
+  const exactBack32 = rt.thin(exactErased, 4);
+  assert.strictEqual(exactBack32.$b[exactBack32.$o], 10);
+  assert.strictEqual(exactBack32.$b[exactBack32.$o + 1], 20);
+
+  const tup = [10, 20];
+  const tupErased = rt.erase_indirect(rt.box(tup), 8);
+  const tupBack = rt.thin(tupErased, 8);
+  assert.strictEqual(tupBack.$b[tupBack.$o], tup);
+
+  // BYTE_LAYOUT union Uint8Array(8) keeps whole-union slot at size 8 and byte slot at size 1
+  const unionBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const unionSlot = rt.thin(unionBytes, 8);
+  assert.strictEqual(unionSlot.$b[unionSlot.$o], unionBytes);
+  const unionByte = rt.thin(unionBytes, 1);
+  assert.strictEqual(unionByte.$b[unionByte.$o], 1);
+
+  // r11: *const u32 -> *const Pair32 -> add(2) -> *const () -> *const u32
+  const arr = [10, 20, 30, 40, 50, 60];
+  const p0 = { $b: arr, $o: 0, $l: 6 };
+  const dagPair = [0, ["s", 2, [0, "a", 0, 1], [1, "b", 0, 1]]];
+  const pairBase = rt.pod_unelem_view(p0, 2, dagPair);
+  const pSp = { $b: pairBase.$b, $o: pairBase.$o + 2 };
+  const erasedPair = rt.note_prefix(rt.erase_indirect(pSp, 8), [8, "a", 4]);
+  const back = rt.thin(erasedPair, 4);
+  assert.strictEqual(rt.offset_from(back, p0, 4), 4);
+  assert.strictEqual(rt.offset_from(rt.scale_scalar(back, 4, "u32"), rt.scale_scalar(p0, 4, "u32")), 16);
+  assert.strictEqual(back.$b[back.$o], 50);
+
+  // Explicit $pr prefix pointer over pod_unelem_view also computes exact offset_from/byte_offset_from
+  const directPr = { $b: erasedPair, $o: "a", $pr: { $b: pairBase.$b, $o: 2, $es: 8 }, $ps: 8 };
+  assert.strictEqual(rt.offset_from(directPr, p0, 4), 4);
+  assert.strictEqual(rt.offset_from(rt.scale_scalar(directPr, 4, "u32"), rt.scale_scalar(p0, 4, "u32")), 16);
+});
+
+test("wrapping_byte_add/sub roundtrips on scalar fields and zero-offset prefix fields (r06)", () => {
+  const rt = makeRuntime();
+  void rt._bv_enable;
+
+  const s = { a: 10, tag: "hi" };
+  const pField = { $b: s, $o: "a", $bo: 0 };
+  // wrapping_byte_add(16)
+  const add16Bytes = rt.offset(rt.scale_scalar(pField, 4, "u32"), 16, 1);
+  const oob = rt.thin(add16Bytes, 4);
+  assert.throws(() => oob.$b[oob.$o], /leaves its scalar field/);
+  // wrapping_byte_sub(16)
+  const backBytes = rt.offset(rt.scale_scalar(oob, 4, "u32"), -16, 1);
+  const q = rt.thin(backBytes, 4);
+  assert.strictEqual(q.$b, s);
+  assert.strictEqual(q.$o, "a");
+  q.$b[q.$o] += 5;
+  assert.strictEqual(s.a, 15);
+
+  // wrapping_byte_sub(16).wrapping_byte_add(16) roundtrip via $fp
+  const sub16 = rt.thin(rt.offset(rt.scale_scalar(pField, 4, "u32"), -16, 1), 4);
+  const backFromSub = rt.thin(rt.offset(rt.scale_scalar(sub16, 4, "u32"), 16, 1), 4);
+  assert.strictEqual(backFromSub.$b, s);
+  assert.strictEqual(backFromSub.$o, "a");
+
+  // Zero-offset prefix field roundtrip
+  const pPref = { $b: s, $o: "a", $pr: rt.box(s), $ps: 16 };
+  const prefOob = rt.thin(rt.offset(rt.scale_scalar(pPref, 4, "u32"), 16, 1), 4);
+  assert.throws(() => prefOob.$b[prefOob.$o], /outside its zero-offset/);
+  const prefBack = rt.thin(rt.offset(rt.scale_scalar(prefOob, 4, "u32"), -16, 1), 4);
+  assert.strictEqual(prefBack, pPref);
+});
+
+test("write_bytes handles non-zero byte patterns on [bool; N], byte TypedArrays, MaybeUninit<[u8; N]>, and fails closed on [u32; N] (r08)", () => {
+  const rt = makeRuntime();
+
+  // [bool; 4] boxed local updates in place
+  const bArr = [false, false, false, false];
+  rt.write_bytes(rt.box(bArr), 1, 1, [false, false, false, false]);
+  assert.deepStrictEqual(bArr, [true, true, true, true]);
+  rt.write_bytes(rt.box(bArr), 0, 1, [false, false, false, false]);
+  assert.deepStrictEqual(bArr, [false, false, false, false]);
+
+  // Nested [[bool; 2]; 2]
+  const nestedBool = [[false, false], [false, false]];
+  rt.write_bytes(rt.box(nestedBool), 1, 1, [[false, false], [false, false]]);
+  assert.deepStrictEqual(nestedBool, [[true, true], [true, true]]);
+
+  // [u8; 4] & [i8; 4] TypedArray templates update in place
+  const u8Ta = new Uint8Array(4);
+  rt.write_bytes(rt.box(u8Ta), 0x5A, 1, new Uint8Array(4));
+  assert.deepStrictEqual(Array.from(u8Ta), [0x5A, 0x5A, 0x5A, 0x5A]);
+
+  const i8Ta = new Int8Array(4);
+  rt.write_bytes(rt.box(i8Ta), 0xFE, 1, new Int8Array(4));
+  assert.deepStrictEqual(Array.from(i8Ta), [-2, -2, -2, -2]);
+
+  // MaybeUninit<[u8; 6]> slot holding a Uint8Array with Array zero template
+  const muSlot = { $b: [new Uint8Array(6)], $o: 0 };
+  rt.write_bytes(muSlot, 0x7E, 1, [0, 0, 0, 0, 0, 0]);
+  assert.ok(muSlot.$b[0] instanceof Uint8Array);
+  assert.deepStrictEqual(Array.from(muSlot.$b[0]), [0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E]);
+
+  // Explicit byte-size `es === zero.length` on plain [u8; 4]
+  const u8Plain = [0, 0, 0, 0];
+  rt.write_bytes(rt.box(u8Plain), 0x5A, 1, [0, 0, 0, 0], 4);
+  assert.deepStrictEqual(u8Plain, [0x5A, 0x5A, 0x5A, 0x5A]);
+
+  // [u32; 3] without byte-sized proof MUST fail closed (never silently fill 0x55 into u32 lanes)
+  const u32Arr = [0, 0, 0];
+  assert.throws(() => rt.write_bytes(rt.box(u32Arr), 0x55, 1, [0, 0, 0]), /wider than a byte/);
+  assert.throws(() => rt.write_bytes(rt.box(u32Arr), 0x55, 1, [0, 0, 0], 12), /wider than a byte/);
+});

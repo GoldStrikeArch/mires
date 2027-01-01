@@ -1650,26 +1650,29 @@ fn record_stmt_writes(
         }
         Stmt::Lets(decls) => {
             for (dst, init) in decls {
-                if let Some(f) = facts.as_deref_mut() {
-                    if let Some(rhs) = init {
-                        if !expr_has_call(rhs) && !expr_has_side_effect(rhs) {
-                            f.record_assign(dst, rhs);
-                        } else {
-                            f.invalidate_ident(dst);
-                        }
-                    } else {
-                        f.invalidate_ident(dst);
-                    }
-                }
                 if let Some(out) = written_out.as_deref_mut() {
                     out.insert(dst.clone());
-                    if let Some(rhs) = init {
-                        if expr_has_call(rhs) || expr_has_side_effect(rhs) {
-                            visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |id, _, _| {
-                                out.insert(id.to_owned());
-                            });
+                }
+                if let Some(rhs) = init {
+                    if !expr_has_call(rhs) && !expr_has_side_effect(rhs) {
+                        if let Some(f) = facts.as_deref_mut() {
+                            f.record_assign(dst, rhs);
                         }
+                    } else {
+                        if let Some(f) = facts.as_deref_mut() {
+                            f.invalidate_ident(dst);
+                        }
+                        visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |id, _, _| {
+                            if let Some(f) = facts.as_deref_mut() {
+                                f.invalidate_ident(id);
+                            }
+                            if let Some(out) = written_out.as_deref_mut() {
+                                out.insert(id.to_owned());
+                            }
+                        });
                     }
+                } else if let Some(f) = facts.as_deref_mut() {
+                    f.invalidate_ident(dst);
                 }
             }
         }
@@ -3696,10 +3699,20 @@ impl CopyOptCx<'_> {
         let mut local_written = flow.need_facts_after.then(HashSet::new);
         {
             let mut w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
-            if let Some(w) = w_opt.as_deref_mut() {
-                visit_local_writes_expr_with(cond, WriteScanMode::ALL, |id, _, _| {
+            let mut cond_written = Vec::new();
+            visit_local_writes_expr_with(cond, WriteScanMode::ALL, |id, _, _| {
+                cond_written.push(id.to_owned());
+                if let Some(w) = w_opt.as_deref_mut() {
                     w.insert(id.to_owned());
-                });
+                }
+            });
+            for id in &cond_written {
+                flow.facts.invalidate_ident(id);
+            }
+            if expr_has_call(cond) {
+                for id in self.closure_or_shadowed {
+                    flow.facts.invalidate_ident(id);
+                }
             }
             if t_has_while {
                 let populate_then = |target: &mut PreLoopFacts, local_names: &HashSet<String>| {
@@ -3707,6 +3720,14 @@ impl CopyOptCx<'_> {
                         collect_and_guarded_plain_arrays(cond, &mut target.known_plain_arrays);
                     }
                     collect_and_guarded_small_counts(cond, &mut target.small_counts);
+                    for id in &cond_written {
+                        target.invalidate_ident(id);
+                    }
+                    if expr_has_call(cond) {
+                        for id in self.closure_or_shadowed {
+                            target.invalidate_ident(id);
+                        }
+                    }
                     if else_is_bulk {
                         target.skip_tier1_k1 = true;
                     }
@@ -3745,12 +3766,23 @@ impl CopyOptCx<'_> {
 
             if let (Some(e), Some(e_id)) = (eb.as_mut(), e_id_opt) {
                 if e_has_while {
+                    let populate_else = |target: &mut PreLoopFacts| {
+                        collect_else_small_count(cond, &mut target.small_counts);
+                        for id in &cond_written {
+                            target.invalidate_ident(id);
+                        }
+                        if expr_has_call(cond) {
+                            for id in self.closure_or_shadowed {
+                                target.invalidate_ident(id);
+                            }
+                        }
+                        if then_is_bulk {
+                            target.skip_tier1_k1 = true;
+                        }
+                    };
                     if flow.need_facts_after {
                         let mut else_facts = flow.facts.clone();
-                        collect_else_small_count(cond, &mut else_facts.small_counts);
-                        if then_is_bulk {
-                            else_facts.skip_tier1_k1 = true;
-                        }
+                        populate_else(&mut else_facts);
                         self.visit_block(
                             e,
                             e_id,
@@ -3762,10 +3794,7 @@ impl CopyOptCx<'_> {
                             },
                         );
                     } else {
-                        collect_else_small_count(cond, &mut flow.facts.small_counts);
-                        if then_is_bulk {
-                            flow.facts.skip_tier1_k1 = true;
-                        }
+                        populate_else(flow.facts);
                         self.visit_block(
                             e,
                             e_id,
@@ -3850,34 +3879,71 @@ impl CopyOptCx<'_> {
         let mut local_written = flow.need_facts_after.then(HashSet::new);
         {
             let mut w_opt = local_written.as_mut().or(flow.written_out.as_deref_mut());
-            if let Some(w) = w_opt.as_deref_mut() {
-                visit_local_writes_expr_with(disc, WriteScanMode::ALL, |id, _, _| {
-                    w.insert(id.to_owned());
-                });
-            }
-            for (c, &cid) in cases.iter_mut().zip(case_ids) {
+            visit_local_writes_expr_with(disc, WriteScanMode::ALL, |id, _, _| {
+                flow.facts.invalidate_ident(id);
                 if let Some(w) = w_opt.as_deref_mut() {
-                    for t in c.tests() {
-                        visit_local_writes_expr_with(t, WriteScanMode::ALL, |id, _, _| {
+                    w.insert(id.to_owned());
+                }
+            });
+            if expr_has_call(disc) {
+                for id in self.closure_or_shadowed {
+                    flow.facts.invalidate_ident(id);
+                }
+            }
+            let any_case_has_while = case_ids
+                .iter()
+                .any(|&cid| tree.block_has(cid, LoopTreeFlags::HAS_WHILE));
+            let mut running_facts = any_case_has_while.then(|| flow.facts.clone());
+            for (c, &cid) in cases.iter_mut().zip(case_ids) {
+                for t in c.tests() {
+                    visit_local_writes_expr_with(t, WriteScanMode::ALL, |id, _, _| {
+                        if let Some(rf) = running_facts.as_mut() {
+                            rf.invalidate_ident(id);
+                        }
+                        if let Some(w) = w_opt.as_deref_mut() {
                             w.insert(id.to_owned());
-                        });
+                        }
+                    });
+                    if expr_has_call(t) {
+                        if let Some(rf) = running_facts.as_mut() {
+                            for id in self.closure_or_shadowed {
+                                rf.invalidate_ident(id);
+                            }
+                        }
                     }
                 }
                 if tree.block_has(cid, LoopTreeFlags::HAS_WHILE) {
-                    let mut case_facts = flow.facts.clone();
+                    let mut case_facts = running_facts
+                        .as_ref()
+                        .cloned()
+                        .unwrap_or_else(|| flow.facts.clone());
+                    let mut case_written = HashSet::new();
                     self.visit_block(
                         c.body_mut(),
                         cid,
                         CopyFlow {
                             facts: &mut case_facts,
                             live_after: flow.live_after,
-                            written_out: w_opt.as_deref_mut(),
+                            written_out: Some(&mut case_written),
                             need_facts_after: false,
                         },
                     );
-                } else if let Some(w) = w_opt.as_deref_mut() {
+                    for id in &case_written {
+                        if let Some(rf) = running_facts.as_mut() {
+                            rf.invalidate_ident(id);
+                        }
+                    }
+                    if let Some(w) = w_opt.as_deref_mut() {
+                        w.extend(case_written);
+                    }
+                } else {
                     visit_local_writes_stmts(c.body(), |id, _, _| {
-                        w.insert(id.to_owned());
+                        if let Some(rf) = running_facts.as_mut() {
+                            rf.invalidate_ident(id);
+                        }
+                        if let Some(w) = w_opt.as_deref_mut() {
+                            w.insert(id.to_owned());
+                        }
                     });
                 }
             }
@@ -6719,6 +6785,129 @@ for (const [origFn, optFn, label] of [
         assert!(
             out.status.success(),
             "Node large Tier-1 / multi-map unswitch parity failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn if_cond_and_lets_side_effect_writes_invalidate_preloop_zero_init() {
+        // 1. `if ((i = 5) > 0) { while (i < n) { dst[i] = src[i]; i = (i + 1) | 0; } }`:
+        //    `i = 0` before the `if` MUST be invalidated by `(i = 5)` inside `cond` BEFORE
+        //    entering the `then` branch so `copy_opt` never copies indices `0..5`!
+        let mk_if_cond_write = |name: &str| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: vec!["src".to_owned(), "dst".to_owned(), "n".to_owned()],
+            body: vec![
+                jsast::let_("i", jsast::num(0.0)),
+                Stmt::If(
+                    jsast::binary(
+                        BinOp::Gt,
+                        jsast::assign(AssignTarget::ident("i"), jsast::num(5.0)),
+                        jsast::num(0.0),
+                    ),
+                    vec![Stmt::While(
+                        jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::index(jsast::id("dst"), jsast::id("i")),
+                                jsast::index(jsast::id("src"), jsast::id("i")),
+                            ),
+                            jsast::assign_stmt(
+                                AssignTarget::ident("i"),
+                                jsast::i32_wrap(jsast::binary(
+                                    BinOp::Add,
+                                    jsast::id("i"),
+                                    jsast::num(1.0),
+                                )),
+                            ),
+                        ],
+                    )],
+                    None,
+                ),
+            ],
+        };
+
+        // 2. `let i = 0, tmp = (i = 5, 1); while (i < n) { dst[i] = src[i]; i = (i + 1) | 0; }`:
+        //    later initializer write in `Stmt::Lets` MUST invalidate `i` in `PreLoopFacts`!
+        let mk_lets_write = |name: &str| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: vec!["src".to_owned(), "dst".to_owned(), "n".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("i".to_owned(), Some(jsast::num(0.0))),
+                    (
+                        "tmp".to_owned(),
+                        Some(jsast::seq(vec![
+                            jsast::assign(AssignTarget::ident("i"), jsast::num(5.0)),
+                            jsast::num(1.0),
+                        ])),
+                    ),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(jsast::id("dst"), jsast::id("i")),
+                            jsast::index(jsast::id("src"), jsast::id("i")),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("i"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("tmp"))),
+            ],
+        };
+
+        let orig_if = mk_if_cond_write("orig_if");
+        let mut opt_if = mk_if_cond_write("opt_if");
+        run_loop_opt(&mut opt_if);
+        let opt_if_js = jsast::stmt_to_string(&opt_if);
+        assert!(
+            !opt_if_js.contains("subarray"),
+            "write to `i` inside `if` condition must invalidate zero-init before `then`:\n{opt_if_js}"
+        );
+
+        let orig_lets = mk_lets_write("orig_lets");
+        let mut opt_lets = mk_lets_write("opt_lets");
+        run_loop_opt(&mut opt_lets);
+        let opt_lets_js = jsast::stmt_to_string(&opt_lets);
+        assert!(
+            !opt_lets_js.contains("subarray"),
+            "write to `i` inside later `Lets` initializer must invalidate zero-init:\n{opt_lets_js}"
+        );
+
+        let script = format!(
+            "{orig_if}\n{opt_if}\n{orig_lets}\n{opt_lets}\n\
+             const s = Uint32Array.from({{ length: 20 }}, (_, k) => k + 100);\n\
+             for (const [oFn, pFn, lbl] of [[orig_if, opt_if, 'if'], [orig_lets, opt_lets, 'lets']]) {{\n\
+               const d1 = new Uint32Array(20), d2 = new Uint32Array(20);\n\
+               oFn(s, d1, 20); pFn(s, d2, 20);\n\
+               if (JSON.stringify(Array.from(d1)) !== JSON.stringify(Array.from(d2))) {{\n\
+                 throw new Error(lbl + ' mismatch: got ' + d2 + ', want ' + d1);\n\
+               }}\n\
+               if (d2[0] !== 0 || d2[4] !== 0 || d2[5] !== 105) {{\n\
+                 throw new Error(lbl + ' overwrote prefix 0..5: ' + d2);\n\
+               }}\n\
+             }}\n",
+            orig_if = jsast::stmt_to_string(&orig_if),
+            opt_if = opt_if_js,
+            orig_lets = jsast::stmt_to_string(&orig_lets),
+            opt_lets = opt_lets_js,
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node if-cond/lets invalidation parity failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

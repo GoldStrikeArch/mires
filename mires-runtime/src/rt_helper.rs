@@ -868,7 +868,7 @@ define_runtime_registry! {
         RetypeInternal => ("_retype", READ_WRITE_ALLOC_DIVERGE, false, arity!(5..=7)),
         ScalarView => ("_scalar_view", READ_WRITE_ALLOC_DIVERGE, false, arity!(3)),
         SplitInit => ("_split_init", READ_WRITE_ALLOC, false, arity!(6)),
-        UnscaleRefuseView => ("_unscale_refuse_view", READ_WRITE_ALLOC_DIVERGE, false, arity!(4..=6)),
+        UnscaleRefuseView => ("_unscale_refuse_view", READ_WRITE_ALLOC_DIVERGE, false, arity!(4..=8)),
 
         // -----------------------------------------------------------------------------------------
         // Compiler- and emitter-referenced internal (`_*`) non-callable tables/hooks in `runtime/shim.js`

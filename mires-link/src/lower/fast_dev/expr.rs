@@ -1048,15 +1048,16 @@ pub(super) fn emit_operand(em: &mut Emitter<'_>, indent: &str, op: &Operand) -> 
             }
             let js_place = walk_place(em, indent, place)?;
             let val = read_js_place(em, indent, &js_place)?;
-            // Moving out of a dereferenced place (`let old = *b; *b = new;`) must detach from
-            // the referent's JS object/slot so a subsequent in-place overwrite through the same
-            // pointer cannot clobber the moved value.
-            if place
+            // Moving out of a dereferenced place (`let old = *b; *b = new;`) or partially out of
+            // an indirectly borrowed local (`let m = w.inner; *pw = new;`) must detach from the
+            // referent's JS object/slot so a subsequent in-place overwrite through the same
+            // pointer cannot clobber or alias the moved value.
+            let must_detach = place
                 .projection
                 .iter()
                 .any(|p| matches!(p, Projection::Deref))
-                && table.needs_clone(op.ty)
-            {
+                || (!place.projection.is_empty() && em.analysis().indirect_borrowed[place.local]);
+            if must_detach && table.needs_clone(op.ty) {
                 emit_clone_expr(em, indent, op.ty, val, 0, false)
             } else {
                 Some(val)

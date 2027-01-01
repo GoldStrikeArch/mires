@@ -45,8 +45,10 @@ pub enum SlotAccess {
     /// Aliasing 1-byte read/write (`__rt.read_byte(p[, true])` / `__rt.write_byte(p, v)`).
     DirectByte { signed: bool },
     /// Indirect aggregate element stored at `pointer.$b[pointer.$o]` (writes go through
-    /// `write_indirect`).
-    IndirectAggregate,
+    /// `write_indirect`), carrying pointee `TypeId` so `MixedStraddling { needs_w2_guard: true }`
+    /// reads/writes of W2-POD aggregates (including tail-padded `#[repr(C)]` structs) guard
+    /// World-2 numeric addresses via `try_emit_world2_pod_{read,write}_val`.
+    IndirectAggregate(TypeId),
 }
 
 /// How a `str` place was reached by dereferencing its pointer or projecting a custom DST tail.

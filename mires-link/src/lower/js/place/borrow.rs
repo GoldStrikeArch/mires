@@ -1475,7 +1475,7 @@ impl<'a> JsCx<'a> {
         };
         let JsPlace::Slot {
             pointer,
-            access: SlotAccess::IndirectAggregate,
+            access: SlotAccess::IndirectAggregate(_),
         } = place
         else {
             return None;
@@ -1707,7 +1707,7 @@ impl<'a> JsCx<'a> {
         {
             if let JsPlace::Slot {
                 pointer,
-                access: SlotAccess::IndirectAggregate,
+                access: SlotAccess::IndirectAggregate(_),
             } = place
             {
                 if let Some(dag) = self.pod_init_dag(ty) {
@@ -1768,7 +1768,7 @@ impl<'a> JsCx<'a> {
                     }
                     JsPlace::Slot {
                         pointer,
-                        access: SlotAccess::IndirectAggregate,
+                        access: SlotAccess::IndirectAggregate(_),
                     } => {
                         if let Ok((prefix, inner)) = super::super::ptr::unwrap_rt_box(
                             super::super::ptr::unwrap_offset_cond(pointer.clone()),

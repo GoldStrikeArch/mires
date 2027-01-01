@@ -162,32 +162,106 @@ globalThis.__rt.overwrite = (target, value) => {
     }
     const n = value.length;
     const old = target.length;
-    if (old > n) target.length = n;
+    if (old > n) {
+      for (let i = n; i < old; i++) _detach_child(target, target[i], i);
+      target.length = n;
+    }
     const common = old < n ? old : n;
     for (let i = 0; i < common; i++) {
-      if (!_overwrite_child(target, target[i], value[i], i)) target[i] = value[i];
+      const nv = value[i];
+      if (!_overwrite_child(target, target[i], nv, i, false)) {
+        _detach_child(target, target[i], i);
+        _detach_child(value, nv, i);
+        target[i] = nv;
+      }
     }
-    for (let i = common; i < n; i++) target.push(value[i]);
+    for (let i = common; i < n; i++) {
+      const nv = value[i];
+      _detach_child(value, nv, i);
+      target.push(nv);
+    }
     return target;
   }
   const hasOwn = Object.prototype.hasOwnProperty;
+  const tagChanged =
+    hasOwn.call(target, "TAG") && hasOwn.call(value, "TAG") && target.TAG !== value.TAG;
   for (const key in target) {
     if (hasOwn.call(target, key) && !hasOwn.call(value, key)) {
+      _detach_child(target, target[key], key);
       delete target[key];
     }
   }
   for (const key in value) {
     if (!hasOwn.call(value, key)) continue;
+    const nv = value[key];
     if (key === "__proto__") {
-      globalThis.__rt._set_prop(target, key, value[key]);
-    } else if (!_overwrite_child(target, target[key], value[key], key)) {
-      target[key] = value[key];
+      globalThis.__rt._set_prop(target, key, nv);
+    } else if (!_overwrite_child(target, target[key], nv, key, tagChanged)) {
+      _detach_child(target, target[key], key);
+      _detach_child(value, nv, key);
+      target[key] = nv;
     }
   }
   return target;
 };
-function _overwrite_child(target, oldChild, newChild, key) {
+function _detach_child(owner, child, key) {
+  if (globalThis.__rt._boxes !== null && child !== null && typeof child === "object") {
+    const slot = globalThis.__rt._boxes.peek_child(child);
+    if (slot !== undefined && slot.$b === owner && slot.$o === key) {
+      globalThis.__rt._boxes.delete(child);
+    }
+  }
+}
+function _can_overwrite_child(oldChild, newChild) {
   if (
+    oldChild instanceof Map ||
+    oldChild instanceof Set ||
+    newChild instanceof Map ||
+    newChild instanceof Set
+  ) {
+    return false;
+  }
+  const oldView = ArrayBuffer.isView(oldChild);
+  const newView = ArrayBuffer.isView(newChild);
+  if (oldView || newView) {
+    return (
+      oldView &&
+      newView &&
+      !(oldChild instanceof DataView) &&
+      !(newChild instanceof DataView) &&
+      oldChild.constructor === newChild.constructor &&
+      oldChild.length === newChild.length
+    );
+  }
+  const oldArr = Array.isArray(oldChild);
+  const newArr = Array.isArray(newChild);
+  if (oldArr || newArr) {
+    if (!oldArr || !newArr) return false;
+    if (globalThis.__rt._element_view_of !== null) {
+      const ev = globalThis.__rt._element_view_of.get(oldChild);
+      if (ev !== undefined) return ev.n === newChild.length;
+    }
+    return true;
+  }
+  const hasOwn = Object.prototype.hasOwnProperty;
+  if (
+    (hasOwn.call(oldChild, "$b") && hasOwn.call(oldChild, "$o")) ||
+    (hasOwn.call(newChild, "$b") && hasOwn.call(newChild, "$o")) ||
+    (hasOwn.call(oldChild, "$p") && hasOwn.call(oldChild, "$m")) ||
+    (hasOwn.call(newChild, "$p") && hasOwn.call(newChild, "$m"))
+  ) {
+    return false;
+  }
+  const oldProto = Object.getPrototypeOf(oldChild);
+  const newProto = Object.getPrototypeOf(newChild);
+  return (
+    (oldProto === null || Object.getPrototypeOf(oldProto) === null) &&
+    (newProto === null || Object.getPrototypeOf(newProto) === null)
+  );
+}
+function _overwrite_child(target, oldChild, newChild, key, tagChanged) {
+  if (
+    !tagChanged &&
     globalThis.__rt._boxes !== null &&
     oldChild !== newChild &&
     oldChild !== null &&
@@ -200,10 +274,7 @@ function _overwrite_child(target, oldChild, newChild, key) {
       slot !== undefined &&
       slot.$b === target &&
       slot.$o === key &&
-      !(oldChild instanceof Map) &&
-      !(oldChild instanceof Set) &&
-      !(newChild instanceof Map) &&
-      !(newChild instanceof Set)
+      _can_overwrite_child(oldChild, newChild)
     ) {
       globalThis.__rt.overwrite(oldChild, newChild);
       return true;

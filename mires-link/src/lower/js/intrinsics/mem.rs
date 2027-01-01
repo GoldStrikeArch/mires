@@ -128,6 +128,11 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             if !candidate_safe || fields.is_empty() || fields.len() > 12 {
                 return None;
             }
+            if fields.iter().any(|f| {
+                table.is_indirect(f.ty) && cx.heap().ty_needs_field_box_tracking(table, f.ty)
+            }) {
+                return None;
+            }
             let mut keys: Vec<jsast::PropName> = Vec::with_capacity(fields.len());
             for (fi, field) in fields.iter().enumerate() {
                 let k = value::key_name(cx.interns, field.key)?;
@@ -168,6 +173,13 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 )
             ) =>
         {
+            if variants.iter().any(|v| {
+                v.fields.iter().any(|f| {
+                    table.is_indirect(f.ty) && cx.heap().ty_needs_field_box_tracking(table, f.ty)
+                })
+            }) {
+                return None;
+            }
             if let Some(shape) = value::int_tag_shape(table, cx.interns, peeled) {
                 match shape {
                     value::IntTagShape::Uniform(payload_keys) => {
@@ -233,10 +245,61 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             }
         }
         TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 12 => {
+            if elems.iter().any(|&et| {
+                table.is_indirect(et) && cx.heap().ty_needs_field_box_tracking(table, et)
+            }) {
+                return None;
+            }
             Some(BareSwapAccess::Indices(elems.len()))
         }
         _ => None,
     }
+}
+
+fn byte_array_zero_template_inner(
+    table: &mires_object::jir::TypeTable,
+    ty: TypeId,
+    depth: u8,
+) -> Option<Expr> {
+    if depth > 8 {
+        return None;
+    }
+    let peeled = table.peeled(ty);
+    let TypeKind::Array { element, length } = value::kind(table, peeled)? else {
+        return None;
+    };
+    if *length == 0 || *length > 65_536 {
+        return None;
+    }
+    let elem = table.peeled(*element);
+    if value::is_bool(table, elem) {
+        return Some(if *length <= 32 {
+            jsast::array((0..*length).map(|_| jsast::boolean(false)).collect())
+        } else {
+            jsast::method_call(
+                jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)]),
+                "fill",
+                vec![jsast::boolean(false)],
+            )
+        });
+    }
+    if table.int_info(elem) == Some((false, 8)) {
+        return Some(jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::num(*length as f64)],
+        ));
+    }
+    if table.int_info(elem) == Some((true, 8)) {
+        return Some(jsast::new(
+            jsast::id("Int8Array"),
+            vec![jsast::num(*length as f64)],
+        ));
+    }
+    if *length <= 64 {
+        let sub = byte_array_zero_template_inner(table, elem, depth + 1)?;
+        return Some(jsast::array((0..*length).map(|_| sub.clone()).collect()));
+    }
+    None
 }
 
 fn is_thin_ref_to_peeled_for(
@@ -2980,16 +3043,9 @@ impl Intrinsic<'_, '_> {
             vec![dst, value, count]
         } else if let Some(union_size) = self.cx.byte_layout_union_size(peeled) {
             let fresh = jsast::new(jsast::id("Uint8Array"), vec![jsast::num(union_size as f64)]);
-            let fill_val = if matches!(byte, Expr::Num(n) if n == 0.0) {
-                fresh
-            } else {
-                jsast::method_call(
-                    fresh,
-                    "fill",
-                    vec![jsast::binary(BinOp::BitAnd, byte, jsast::num(255.0))],
-                )
-            };
-            vec![dst, jsast::num(0.0), count, fill_val]
+            vec![dst, byte, count, fresh]
+        } else if let Some(template) = self.byte_array_zero_template(peeled) {
+            vec![dst, byte, count, template]
         } else {
             let Some(zero) = self.cx.zero_value_for_heap_plan(peeled, self.cx.heap()) else {
                 return vec![jsast::expr_stmt(
@@ -3007,6 +3063,24 @@ impl Intrinsic<'_, '_> {
         }
         stmts.push(jsast::expr_stmt(shim_call(ShimHelper::WriteBytes, args)));
         stmts
+    }
+
+    /// Synthesizes a byte-typed zero template (`Uint8Array` / `Int8Array` / `[false, ...]` or
+    /// nested arrays thereof) for fixed arrays of one-byte leaves (`u8`, `i8`, `bool`) so
+    /// `__rt.write_bytes` can safely repeat non-zero byte patterns over them without loosening
+    /// fail-closed rejection on wider element arrays like `[u32; N]`.
+    fn byte_array_zero_template(&self, ty: TypeId) -> Option<Expr> {
+        let table = self.cx.table;
+        if self
+            .cx
+            .flat_fields_plan()
+            .and_then(|p| p.get(table, ty))
+            .is_some()
+            || self.cx.soa_array_layout(ty).is_some()
+        {
+            return None;
+        }
+        byte_array_zero_template_inner(table, ty, 0)
     }
 
     /// `raw_eq(a, b)`: whether the two pointees have the same bytes.

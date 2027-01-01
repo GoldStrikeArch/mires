@@ -301,8 +301,9 @@ pub(super) fn is_witness_read_only_std_op(op: StandardOperation) -> bool {
     )
 }
 
-/// Standard calls that cannot alter any `Vec` length and invoke no user callbacks.
-fn is_witness_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
+/// Non-allocating standard calls that cannot alter any `Vec` length and invoke no user callbacks,
+/// even when a custom `#[global_allocator]` is installed.
+fn is_witness_vec_len_preserving_non_alloc_call(semantic: &CallSemantic) -> bool {
     matches!(
         semantic,
         CallSemantic::Standard(
@@ -322,15 +323,6 @@ fn is_witness_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
                 | StandardOperation::VecRangeIndexMut
                 | StandardOperation::VecIter
                 | StandardOperation::VecIterMut
-                | StandardOperation::VecReserve
-                | StandardOperation::VecReserveExact
-                | StandardOperation::NativeVecReserve
-                | StandardOperation::NativeVecReserveExact
-                | StandardOperation::NativeVecTryReserve
-                | StandardOperation::NativeVecTryReserveExact
-                | StandardOperation::VecShrinkToFit
-                | StandardOperation::NativeVecShrinkTo
-                | StandardOperation::NativeVecTryShrinkTo
                 | StandardOperation::SliceSwap
                 | StandardOperation::StringLen
                 | StandardOperation::NativeStrLen
@@ -346,6 +338,73 @@ fn is_witness_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
                 | StandardOperation::NativeRcDeref
         )
     )
+}
+
+/// Capacity-changing `Vec` calls that preserve `Vec` length only under the default global
+/// allocator (a custom `#[global_allocator]` may run arbitrary user code during reallocation).
+fn is_witness_vec_len_preserving_alloc_call(semantic: &CallSemantic) -> bool {
+    matches!(
+        semantic,
+        CallSemantic::Standard(
+            StandardOperation::VecReserve
+                | StandardOperation::VecReserveExact
+                | StandardOperation::NativeVecReserve
+                | StandardOperation::NativeVecReserveExact
+                | StandardOperation::NativeVecTryReserve
+                | StandardOperation::NativeVecTryReserveExact
+                | StandardOperation::VecShrinkToFit
+                | StandardOperation::NativeVecShrinkTo
+                | StandardOperation::NativeVecTryShrinkTo
+        )
+    )
+}
+
+/// Whether a `NativeRc` op cannot mutate any Rust-observable place/field or `Vec`/`String`/`Map`
+/// metadata (safe across `AnyWrite` and `DisjointPlace`). Fails closed on non-noop `Drop`/
+/// `DecStrong` and mutating cell/pointer-updating actions (`DetachWeak`, `TryTake`,
+/// `NewCyclicInit`, `Str` `GetMutUnchecked`).
+fn native_rc_preserves_reads(rc: &mires_jir_ssa::repr::NativeRcOp) -> bool {
+    use mires_jir_ssa::repr::{NativeRcAction, NativeRcPointeeShape};
+
+    match &rc.action {
+        NativeRcAction::New { .. }
+        | NativeRcAction::FromVec { .. }
+        | NativeRcAction::FromSliceCopy { .. }
+        | NativeRcAction::FromStr { .. }
+        | NativeRcAction::FromString { .. }
+        | NativeRcAction::NewCyclicAlloc
+        | NativeRcAction::WeakNew
+        | NativeRcAction::Clone { .. }
+        | NativeRcAction::Downgrade { .. }
+        | NativeRcAction::WeakClone { .. }
+        | NativeRcAction::WeakDrop { .. }
+        | NativeRcAction::WeakUpgrade { .. }
+        | NativeRcAction::IncStrong { .. }
+        | NativeRcAction::Deref { .. }
+        | NativeRcAction::StrongCount { .. }
+        | NativeRcAction::WeakCount { .. }
+        | NativeRcAction::IsUnique { .. }
+        | NativeRcAction::PtrEq { .. }
+        | NativeRcAction::WeakStrongCount { .. }
+        | NativeRcAction::WeakWeakCount { .. }
+        | NativeRcAction::WeakPtrEq { .. }
+        | NativeRcAction::DowncastUnchecked { .. }
+        | NativeRcAction::AsPtr { .. }
+        | NativeRcAction::IntoRaw { .. }
+        | NativeRcAction::WeakAsPtr { .. }
+        | NativeRcAction::WeakIntoRaw { .. }
+        | NativeRcAction::FromRaw { .. }
+        | NativeRcAction::WeakFromRaw { .. } => true,
+        NativeRcAction::GetMutUnchecked { .. } => {
+            !matches!(rc.meta.pointee, NativeRcPointeeShape::Str)
+        }
+        NativeRcAction::Drop { .. } | NativeRcAction::DecStrong { .. } => {
+            rc.meta.drop_is_noop || rc.meta.tier.is_count_free()
+        }
+        NativeRcAction::DetachWeak { .. }
+        | NativeRcAction::TryTake { .. }
+        | NativeRcAction::NewCyclicInit { .. } => false,
+    }
 }
 
 fn is_witness_vec_push_call(semantic: &CallSemantic) -> bool {
@@ -746,7 +805,7 @@ impl<'a> WitnessCheckCx<'a> {
                         OpKind::Call { semantic, args, .. } => {
                             for &a in args {
                                 if let Some(&cid) = borrows.get(&a) {
-                                    if !is_witness_vec_len_preserving_call(semantic)
+                                    if !self.is_vec_len_preserving_call(semantic)
                                         && !is_immut_ref(self.func.values[a].ty)
                                     {
                                         disqualified.insert(cid);
@@ -896,7 +955,7 @@ impl<'a> WitnessCheckCx<'a> {
                     OpKind::Call { semantic, args, .. } => {
                         for &a in args {
                             if borrows.contains(&a)
-                                && !is_witness_vec_len_preserving_call(semantic)
+                                && !self.is_vec_len_preserving_call(semantic)
                                 && !is_immut_ref(self.func.values[a].ty)
                             {
                                 return false;
@@ -927,6 +986,16 @@ impl<'a> WitnessCheckCx<'a> {
             }
         }
         true
+    }
+
+    fn has_custom_allocator(&self) -> bool {
+        // Fail closed when `field_effects` is absent or reports a custom `#[global_allocator]`.
+        self.field_effects.is_none_or(|fe| fe.has_custom_allocator)
+    }
+
+    fn is_vec_len_preserving_call(&self, semantic: &CallSemantic) -> bool {
+        is_witness_vec_len_preserving_non_alloc_call(semantic)
+            || (!self.has_custom_allocator() && is_witness_vec_len_preserving_alloc_call(semantic))
     }
 
     pub(super) fn is_read_only_callee(&self, link_name: StrId) -> bool {
@@ -1154,8 +1223,27 @@ impl<'a> WitnessCheckCx<'a> {
     fn op_preserves_disjoint_place(&self, op: &Op, rk: &VecContainerRoot) -> bool {
         let root_is_cell = |c: CellId| matches!(rk.base, VecContainerBase::Cell(rc) if rc == c);
         match &op.kind {
-            OpKind::CellAlloc(c) => !root_is_cell(*c),
-            OpKind::SetDiscriminant { .. } => true,
+            OpKind::CellAlloc(c) => {
+                !root_is_cell(*c)
+                    && (self.is_non_escaped_cell(*c)
+                        || (!rk.has_inner_deref()
+                            && match rk.base {
+                                VecContainerBase::Cell(_) => true,
+                                VecContainerBase::Value(v) => self
+                                    .def_use()
+                                    .param_site(self.peel(v))
+                                    .is_some_and(|(blk, _)| blk.0 == 0),
+                            }))
+            }
+            OpKind::SetDiscriminant { base, .. } => {
+                if let Some(wk) = vec_container_root_of_ref(self, *base) {
+                    if vec_roots_provably_disjoint(self, &wk, rk) {
+                        return true;
+                    }
+                }
+                elem_ptr_container_root(self, *base)
+                    .is_some_and(|vk| vec_roots_provably_disjoint(self, &vk, rk))
+            }
             OpKind::CellStore { cell, .. } => {
                 if root_is_cell(*cell) {
                     return false;
@@ -1241,6 +1329,7 @@ impl<'a> WitnessCheckCx<'a> {
                 .interns
                 .and_then(|i| i.str(*name))
                 .is_some_and(is_witness_pure_intrinsic),
+            OpKind::NativeRc(rc) => native_rc_preserves_reads(rc),
             _ => false,
         }
     }
@@ -1297,12 +1386,15 @@ impl<'a> WitnessCheckCx<'a> {
             OpKind::CellAlloc(c) => {
                 !root_matches_cell(*c)
                     && (self.is_non_escaped_cell(*c)
-                        || check.target_root.is_some_and(|r| match r.base {
-                            VecContainerBase::Cell(_) => true,
-                            VecContainerBase::Value(v) => self
-                                .def_use()
-                                .param_site(self.peel(v))
-                                .is_some_and(|(blk, _)| blk.0 == 0),
+                        || check.target_root.is_some_and(|r| {
+                            !r.has_inner_deref()
+                                && match r.base {
+                                    VecContainerBase::Cell(_) => true,
+                                    VecContainerBase::Value(v) => self
+                                        .def_use()
+                                        .param_site(self.peel(v))
+                                        .is_some_and(|(blk, _)| blk.0 == 0),
+                                }
                         }))
             }
             OpKind::SetDiscriminant { .. } => true,
@@ -1419,7 +1511,7 @@ impl<'a> WitnessCheckCx<'a> {
                 if target_len_immutable_local {
                     return true;
                 }
-                if is_witness_vec_len_preserving_call(semantic)
+                if self.is_vec_len_preserving_call(semantic)
                     || self.interns.is_some_and(|i| {
                         classify_pure_js_string_op(
                             self.func, self.table, i, semantic, args, op.result,
@@ -1476,7 +1568,75 @@ impl<'a> WitnessCheckCx<'a> {
                 .interns
                 .and_then(|i| i.str(*name))
                 .is_some_and(is_witness_pure_intrinsic),
+            OpKind::NativeRc(rc) => self.op_preserves_vec_len_native_rc(
+                rc,
+                check,
+                target_len_immutable_local,
+                is_program_monotone_vec,
+                op_is_fe_resize_free,
+            ),
             _ => false,
+        }
+    }
+
+    fn op_preserves_vec_len_native_rc(
+        &self,
+        rc: &mires_jir_ssa::repr::NativeRcOp,
+        check: VecLenCheck<'_>,
+        target_len_immutable_local: bool,
+        is_program_monotone_vec: bool,
+        op_is_fe_resize_free: impl FnOnce() -> bool,
+    ) -> bool {
+        use mires_jir_ssa::repr::NativeRcAction;
+
+        match &rc.action {
+            NativeRcAction::New { .. }
+            | NativeRcAction::FromSliceCopy { .. }
+            | NativeRcAction::FromStr { .. }
+            | NativeRcAction::FromString { .. }
+            | NativeRcAction::NewCyclicAlloc
+            | NativeRcAction::NewCyclicInit { .. }
+            | NativeRcAction::WeakNew
+            | NativeRcAction::Clone { .. }
+            | NativeRcAction::Downgrade { .. }
+            | NativeRcAction::WeakClone { .. }
+            | NativeRcAction::WeakDrop { .. }
+            | NativeRcAction::WeakUpgrade { .. }
+            | NativeRcAction::IncStrong { .. }
+            | NativeRcAction::Deref { .. }
+            | NativeRcAction::GetMutUnchecked { .. }
+            | NativeRcAction::StrongCount { .. }
+            | NativeRcAction::WeakCount { .. }
+            | NativeRcAction::IsUnique { .. }
+            | NativeRcAction::PtrEq { .. }
+            | NativeRcAction::WeakStrongCount { .. }
+            | NativeRcAction::WeakWeakCount { .. }
+            | NativeRcAction::WeakPtrEq { .. }
+            | NativeRcAction::DowncastUnchecked { .. }
+            | NativeRcAction::AsPtr { .. }
+            | NativeRcAction::IntoRaw { .. }
+            | NativeRcAction::WeakAsPtr { .. }
+            | NativeRcAction::WeakIntoRaw { .. }
+            | NativeRcAction::FromRaw { .. }
+            | NativeRcAction::WeakFromRaw { .. }
+            | NativeRcAction::TryTake { .. } => true,
+            NativeRcAction::FromVec { vec } => !check.target_root.is_some_and(
+                |r| matches!(r.base, VecContainerBase::Value(rv) if self.peel(rv) == self.peel(*vec)),
+            ),
+            NativeRcAction::DetachWeak { .. } => {
+                !check
+                    .target_root
+                    .is_none_or(VecContainerRoot::has_inner_deref)
+                    || target_len_immutable_local
+                    || is_program_monotone_vec
+            }
+            NativeRcAction::Drop { .. } | NativeRcAction::DecStrong { .. } => {
+                rc.meta.drop_is_noop
+                    || rc.meta.tier.is_count_free()
+                    || target_len_immutable_local
+                    || is_program_monotone_vec
+                    || op_is_fe_resize_free()
+            }
         }
     }
 

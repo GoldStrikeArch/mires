@@ -695,7 +695,7 @@ impl<'a> JsCx<'a> {
                             width: mires_object::jir::types::IntWidth::W8,
                             signed,
                         }) => SlotAccess::DirectByte { signed: *signed },
-                        _ if indirect => SlotAccess::IndirectAggregate,
+                        _ if indirect => SlotAccess::IndirectAggregate(pointee),
                         _ if self.utf16_str_enabled()
                             && crate::analysis::utf16_str::is_u16_ty(table, pointee)
                             && !self.ptr_world_of_expr(&value).is_world2_linear()
@@ -706,7 +706,7 @@ impl<'a> JsCx<'a> {
                         _ => SlotAccess::DirectScalar(pointee),
                     }
                 } else if indirect {
-                    SlotAccess::IndirectAggregate
+                    SlotAccess::IndirectAggregate(pointee)
                 } else if self.utf16_str_enabled()
                     && crate::analysis::utf16_str::is_u16_ty(table, pointee)
                 {
@@ -1239,7 +1239,7 @@ impl<'a> JsCx<'a> {
                 _ => unreachable!("matched above"),
             };
         }
-        if self.try_step_w2_pod_field(field_ty, field_offset, state) {
+        if self.try_step_w2_pod_field(key, field_ty, field_offset, state) {
             return Ok(());
         }
         if matches!(state.current, JsPlace::Unit(_)) {
@@ -1428,23 +1428,70 @@ impl<'a> JsCx<'a> {
     }
 
     fn try_step_w2_pod_field(
-        &self,
+        &mut self,
+        key: FieldKey,
         field_ty: TypeId,
         field_offset: u64,
         state: &mut WalkState<'_>,
     ) -> bool {
-        let JsPlace::Slot {
-            pointer,
-            access: SlotAccess::DirectScalar(slot_ty),
-        } = &state.current
-        else {
-            return false;
-        };
         let table = self.table;
-        if !super::is_w2_pod_aggregate(table, *slot_ty) {
-            return false;
-        }
-        let next_ptr = super::w2_add_byte_offset(pointer.clone(), field_offset);
+        let (next_ptr, guarded_mixed) = match &state.current {
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::DirectScalar(slot_ty),
+            } => {
+                if !super::is_w2_pod_aggregate(table, *slot_ty) {
+                    return false;
+                }
+                (
+                    super::w2_add_byte_offset(pointer.clone(), field_offset),
+                    false,
+                )
+            }
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::IndirectAggregate(slot_ty),
+            } => {
+                if !super::is_w2_pod_aggregate(table, *slot_ty)
+                    || !self
+                        .ptr_summary_of_val_or_expr(None, pointer)
+                        .world
+                        .needs_w2_guard()
+                {
+                    return false;
+                }
+                let Ok(key_expr) = field_key_expr(self.interns, key) else {
+                    return false;
+                };
+                if matches!(&key_expr, Expr::Str(s) if s == jsast::PROTO_KEY) {
+                    return false;
+                }
+                let (setup, p_expr) = if matches!(pointer, Expr::Ident(_)) {
+                    (None, pointer.clone())
+                } else {
+                    let tmp = self.alloc_temp();
+                    (
+                        Some(jsast::assign(
+                            jsast::AssignTarget::ident(tmp.clone()),
+                            pointer.clone(),
+                        )),
+                        jsast::id(tmp),
+                    )
+                };
+                let w2_next = super::w2_add_byte_offset(p_expr.clone(), field_offset);
+                let w1_next = ptr::slot(
+                    jsast::index(ptr::slot_buf(p_expr.clone()), ptr::slot_off(p_expr.clone())),
+                    key_expr,
+                );
+                let guarded = jsast::cond(Self::world2_ptr_guard(&p_expr), w2_next, w1_next);
+                let next = match setup {
+                    Some(init) => super::super::ptr::sequenced_vec(vec![init], guarded),
+                    None => guarded,
+                };
+                (next, true)
+            }
+            _ => return false,
+        };
         state.current = if table.is_zst(field_ty) {
             JsPlace::Unit(next_ptr)
         } else if let Some(TypeKind::Integer {
@@ -1455,6 +1502,11 @@ impl<'a> JsCx<'a> {
             JsPlace::Slot {
                 pointer: next_ptr,
                 access: SlotAccess::DirectByte { signed: *signed },
+            }
+        } else if guarded_mixed && table.is_indirect(field_ty) {
+            JsPlace::Slot {
+                pointer: next_ptr,
+                access: SlotAccess::IndirectAggregate(field_ty),
             }
         } else {
             JsPlace::Slot {
@@ -1641,7 +1693,7 @@ impl<'a> JsCx<'a> {
             && matches!(
                 state.current,
                 JsPlace::Slot {
-                    access: SlotAccess::IndirectAggregate,
+                    access: SlotAccess::IndirectAggregate(_),
                     ..
                 }
             )

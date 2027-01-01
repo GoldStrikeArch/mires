@@ -541,7 +541,7 @@ pub fn plan_with_policy<S: FuncStage>(
     table: &TypeTable,
     interns: &Interns,
     opts: &Opts,
-    policy: FusePolicy,
+    policy: FusePolicy<'_>,
 ) -> Plan {
     plan_inner(func.as_func(), origins, table, interns, opts, policy)
 }
@@ -563,7 +563,7 @@ fn plan_inner(
     table: &TypeTable,
     interns: &Interns,
     opts: &Opts,
-    policy: FusePolicy,
+    policy: FusePolicy<'_>,
 ) -> Plan {
     let scan = FuncScan::scan(func);
     let inline = Inliner::run(&scan, table, interns, opts, policy);
@@ -982,8 +982,8 @@ pub enum ArraySlotSpecial {
 /// Controls whether [`Plan::physical_slots`] expands beyond `PtrToPtr` casts of loop-carried
 /// physical slices to plain 2-lane World-1 `PointerForm::Slot` offsets, indexed views, and
 /// loop-carried pointer parameters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum SlotScalarPolicy {
+#[derive(Clone, Copy, Debug, Default)]
+pub enum SlotScalarPolicy<'a> {
     /// Only admit same-element `PtrToPtr` casts from a `physical_slice` (conservative default
     /// for standalone `plan`/`plan_raw` callers without whole-program plans, and whenever World-2
     /// linear pointers are active).
@@ -994,20 +994,21 @@ pub enum SlotScalarPolicy {
         byte_views: crate::analysis::byte_views::ByteViewPlan,
         indirect_special: IndirectSlotSpecial,
         array_special: ArraySlotSpecial,
+        heap: Option<&'a crate::analysis::heap::HeapPlan>,
     },
 }
 
 /// String and slice carrier policy controlling expression fusion and slice/slot physicalization.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FusePolicy {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FusePolicy<'a> {
     pub str_repr: super::StrWireRepr,
     pub slice_policy: SliceCarrierPolicy,
-    pub slot_policy: SlotScalarPolicy,
+    pub slot_policy: SlotScalarPolicy<'a>,
 }
 
-impl FusePolicy {
+impl<'a> FusePolicy<'a> {
     #[must_use]
-    pub fn from_input(input: &super::LowerInput<'_>) -> Self {
+    pub fn from_input(input: &super::LowerInput<'a>) -> Self {
         let world2_active = input.plans.heap.world2_mode()
             != crate::analysis::heap::World2Mode::Off
             || input
@@ -1035,6 +1036,7 @@ impl FusePolicy {
                 byte_views: input.plans.byte_views,
                 indirect_special,
                 array_special,
+                heap: Some(input.plans.heap),
             }
         };
         Self {
@@ -1085,7 +1087,7 @@ struct Inliner<'a> {
     scan: &'a FuncScan<'a>,
     table: &'a TypeTable,
     interns: &'a Interns,
-    policy: FusePolicy,
+    policy: FusePolicy<'a>,
     /// The effective purity of each op result (own class joined with its inline operands').
     purity: Vec<Option<Purity>>,
     /// O(1) mirror of `Plan::inline` indexed by `ValueId`.
@@ -1103,7 +1105,7 @@ impl<'a> Inliner<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         opts: &Opts,
-        policy: FusePolicy,
+        policy: FusePolicy<'a>,
     ) -> InlineResult {
         let n = scan.func.values.len();
         let mut inliner = Self {
@@ -1552,6 +1554,7 @@ impl<'a> Inliner<'a> {
             byte_views,
             indirect_special,
             array_special,
+            ..
         } = self.policy.slot_policy
         else {
             return false;
@@ -1570,6 +1573,7 @@ impl<'a> Inliner<'a> {
             || desc.layout.is_zst()
             || self.table.is_zst(pt)
             || self.table.unsized_tail(pt_peeled).is_some()
+            || !desc.layout.align().is_some_and(|a| a < 4096)
         {
             return false;
         }
@@ -1618,15 +1622,228 @@ impl<'a> Inliner<'a> {
             && self.is_plain_physical_slot_ty(func.values[v].ty, has_i64_array)
     }
 
-    /// True iff `v` is statically guaranteed to evaluate to a valid, non-null, non-`undefined`
-    /// fat-slice `{ $b, $o, $l }` record (never a JS string, UTF-16 bare string, null raw slice,
-    /// or inactive PEA `ConstTree::Unit` dummy).
-    fn is_proven_safe_slice(&self, mut v: ValueId) -> bool {
+    /// True iff `args` is a single `&Vec<T, Global>` / `&mut Vec<T, Global>` receiver that is
+    /// actively lowered as a non-ZST, non-UTF16-string `NativeVec` (`{ $b: v.buf, $o: 0 }` /
+    /// `{ $b: v.buf, $o: 0, $l: v.len }`, never a disqualified `Vec` whose `as_ptr()` returns a
+    /// dangling numeric address).
+    fn is_active_native_vec_call(&self, args: &[ValueId]) -> bool {
+        let SlotScalarPolicy::Expanded {
+            heap: Some(heap), ..
+        } = self.policy.slot_policy
+        else {
+            return false;
+        };
+        let [v_v] = args else {
+            return false;
+        };
+        let Some(arg_ty) = self.scan.func.ty(*v_v) else {
+            return false;
+        };
+        let Some(vec_ty) = super::js::value::pointee_of(self.table, arg_ty) else {
+            return false;
+        };
+        if !heap.is_native_vec_ty(self.table, vec_ty) {
+            return false;
+        }
+        let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(self.table, vec_ty) else {
+            return false;
+        };
+        !self.table.is_zst(elem_ty)
+            && !(self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
+                && crate::analysis::utf16_str::is_u16_ty(self.table, elem_ty))
+    }
+
+    /// True iff `ty` (peeled) is a non-empty, non-ZST, non-W64, non-`FlatFields`, non-UTF16-bare
+    /// fixed-size array `[T; N]` that always lowers to a plain JS Array / TypedArray buffer.
+    fn is_plain_array_ty(&self, ty: TypeId) -> bool {
+        let SlotScalarPolicy::Expanded { array_special, .. } = self.policy.slot_policy else {
+            return false;
+        };
+        let peeled = self.table.peeled(ty);
+        let Some(TypeKind::Array { element, length }) = self.table.get(peeled).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        let elem_peeled = self.table.peeled(*element);
+        let is_w64 = matches!(
+            self.table.get(elem_peeled).map(|d| &d.kind),
+            Some(TypeKind::Integer {
+                width: IntWidth::W64,
+                ..
+            })
+        );
+        *length > 0
+            && !self.table.is_zst(*element)
+            && !is_w64
+            && (array_special == ArraySlotSpecial::None
+                || *length > crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN as u64)
+            && !(self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
+                && crate::analysis::utf16_str::is_u16_ty(self.table, *element))
+    }
+
+    fn is_union_ty(&self, ty: TypeId) -> bool {
+        super::js::byte_layout_union::byte_layout_union_size_table(self.table, ty).is_some()
+            || matches!(
+                self.table.get(ty).map(|d| &d.kind),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            )
+            || matches!(
+                self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            )
+    }
+
+    /// True iff a `BorrowView`/`RawView` produces a plain array reference/pointer (`&[T; N]`) or
+    /// subslice of a plain array (`&arr[a..b]`) without crossing a union.
+    fn is_plain_array_or_subslice_view(&self, root: Root, path: &[Proj], want_slice: bool) -> bool {
+        let Some(mut cur_ty) = self.scan.func.root_ty(root) else {
+            return false;
+        };
+        let mut saw_subslice = false;
+        for (i, step) in path.iter().enumerate() {
+            if self.is_union_ty(cur_ty) {
+                return false;
+            }
+            let peeled = self.table.peeled(cur_ty);
+            match *step {
+                Proj::Deref => {
+                    let Some(pt) = self.table.pointee(cur_ty) else {
+                        return false;
+                    };
+                    cur_ty = pt;
+                }
+                Proj::Downcast { .. } => {}
+                Proj::Field { ty, .. } => {
+                    cur_ty = ty;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+                        self.table.get(peeled).map(|d| &d.kind)
+                    else {
+                        return false;
+                    };
+                    cur_ty = *e;
+                }
+                Proj::Subslice { .. } => {
+                    if !want_slice || i + 1 != path.len() || !self.is_plain_array_ty(cur_ty) {
+                        return false;
+                    }
+                    saw_subslice = true;
+                }
+            }
+        }
+        if self.is_union_ty(cur_ty) {
+            return false;
+        }
+        if want_slice {
+            saw_subslice
+        } else {
+            self.is_plain_array_ty(cur_ty)
+        }
+    }
+
+    /// True iff `ptr` (the data pointer operand of `OpKind::SliceView`) is statically proven to
+    /// produce a plain `{ $b: object, $o: number }` backing buffer without `$s`/`$pr`/`$ps`/`$es`/
+    /// `$fp` metadata or a numeric/dangling `$b`.
+    fn is_proven_plain_slice_view_base(&self, mut ptr: ValueId) -> bool {
         let func = self.scan.func;
         for _ in 0..8 {
-            if self.physical_slices.contains(&v) {
-                return true;
+            if func.values[ptr].carrier != Carrier::Baseline {
+                return false;
             }
+            if self.is_slice_value(ptr) {
+                return self.is_proven_safe_slice(ptr);
+            }
+            let ty = func.values[ptr].ty;
+            match self.scan.defs[ptr.0 as usize] {
+                Some(Def::Param(RBlockId(0))) => {
+                    return matches!(
+                        self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference { pointee, .. }) if self.is_plain_array_ty(*pointee)
+                    );
+                }
+                Some(Def::Param(_)) | None => return false,
+                Some(Def::Op(blk, idx)) => {
+                    let Some(op) = func.blocks[blk].op(idx as usize) else {
+                        return false;
+                    };
+                    match &op.kind {
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        } => ptr = *src,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                            v: src,
+                            from,
+                            to,
+                        } => {
+                            if same_elem_slice_to_slot(self.table, *from, *to) {
+                                return self.is_proven_safe_slice(*src);
+                            }
+                            if same_plain_slot_pointee(self.table, *from, *to) {
+                                ptr = *src;
+                                continue;
+                            }
+                            let arr_to_elem = self
+                                .table
+                                .pointee(*from)
+                                .zip(self.table.pointee(*to))
+                                .is_some_and(|(fp, tp)| {
+                                    self.is_plain_array_ty(fp)
+                                        && matches!(
+                                            self.table.get(self.table.peeled(fp)).map(|d| &d.kind),
+                                            Some(TypeKind::Array { element, .. })
+                                                if self.table.peeled(*element) == self.table.peeled(tp)
+                                        )
+                                });
+                            if arr_to_elem {
+                                ptr = *src;
+                            } else {
+                                return false;
+                            }
+                        }
+                        OpKind::Call {
+                            semantic:
+                                CallSemantic::Standard(
+                                    StandardOperation::NativeVecAsPtr
+                                    | StandardOperation::NativeVecAsMutPtr,
+                                ),
+                            args,
+                            ..
+                        } => return self.is_active_native_vec_call(args),
+                        OpKind::BorrowView { root, path, .. }
+                        | OpKind::RawView { root, path, .. } => {
+                            return self.is_plain_indexed_view(*root, path, ptr)
+                                || self.is_plain_array_or_subslice_view(*root, path, false);
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// True iff `v` is statically guaranteed to evaluate to a valid, non-null, non-`undefined`
+    /// plain fat-slice `{ $b: object, $o: number, $l: number }` record carrying no `$s`/`$pr`/
+    /// `$ps`/`$es`/`$fp` metadata (never a JS string, UTF-16 bare string, null/dangling numeric
+    /// `$b`, raw `from_raw_parts` over a scaled/field/prefix pointer, or inactive PEA dummy).
+    fn is_proven_safe_slice(&self, mut v: ValueId) -> bool {
+        let SlotScalarPolicy::Expanded { byte_views, .. } = self.policy.slot_policy else {
+            return false;
+        };
+        let func = self.scan.func;
+        for _ in 0..8 {
             if !self.is_slice_value(v) || func.values[v].carrier != Carrier::Baseline {
                 return false;
             }
@@ -1635,8 +1852,13 @@ impl<'a> Inliner<'a> {
                 self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
                 Some(TypeKind::Reference { .. })
             );
+            if self.physical_slices.contains(&v) {
+                return is_safe_ref;
+            }
             match self.scan.defs[v.0 as usize] {
-                Some(Def::Param(RBlockId(0))) => return is_safe_ref,
+                Some(Def::Param(RBlockId(0))) => {
+                    return is_safe_ref && byte_views.elide_scale_scalar();
+                }
                 Some(Def::Param(_)) | None => return false,
                 Some(Def::Op(blk, idx)) => {
                     let Some(op) = func.blocks[blk].op(idx as usize) else {
@@ -1650,29 +1872,39 @@ impl<'a> Inliner<'a> {
                             v: src,
                             ..
                         } => v = *src,
-                        OpKind::SliceView { .. } => return true,
+                        OpKind::SliceView { ptr, .. } => {
+                            if self.is_slice_value(*ptr) {
+                                v = *ptr;
+                            } else {
+                                return self.is_proven_plain_slice_view_base(*ptr);
+                            }
+                        }
                         OpKind::Call {
                             semantic:
                                 CallSemantic::Standard(
-                                    StandardOperation::VecAsSlice
-                                    | StandardOperation::VecAsMutSlice
-                                    | StandardOperation::NativeVecAsSlice
+                                    StandardOperation::NativeVecAsSlice
                                     | StandardOperation::NativeVecAsMutSlice,
                                 ),
+                            args,
                             ..
-                        } => return true,
-                        OpKind::BorrowView { .. }
-                        | OpKind::RawView { .. }
-                        | OpKind::Call { .. }
+                        } => return self.is_active_native_vec_call(args),
+                        OpKind::BorrowView { root, path, .. }
+                        | OpKind::RawView { root, path, .. } => {
+                            return self.is_plain_array_or_subslice_view(*root, path, true)
+                                || (is_safe_ref && byte_views.elide_scale_scalar());
+                        }
+                        OpKind::Call { .. }
                         | OpKind::NativeRc(_)
                         | OpKind::Deref(_)
-                        | OpKind::CellLoad(_) => return is_safe_ref,
+                        | OpKind::CellLoad(_) => {
+                            return is_safe_ref && byte_views.elide_scale_scalar();
+                        }
                         OpKind::Field {
                             base,
                             variant: None,
                             ..
                         } => {
-                            if !is_safe_ref {
+                            if !is_safe_ref || !byte_views.elide_scale_scalar() {
                                 return false;
                             }
                             return match self.scan.defs[base.0 as usize] {
@@ -1702,7 +1934,12 @@ impl<'a> Inliner<'a> {
     /// statically lowers to a plain 2-lane numeric-offset `{ $b, $o }` slot (excluding unions,
     /// `FlatFields` small arrays, `FlatI64Array`/`PairArray` `W64` arrays, and UTF-16 bare views).
     fn is_plain_indexed_view(&self, root: Root, path: &[Proj], result: ValueId) -> bool {
-        let SlotScalarPolicy::Expanded { array_special, .. } = self.policy.slot_policy else {
+        let SlotScalarPolicy::Expanded {
+            byte_views,
+            array_special,
+            ..
+        } = self.policy.slot_policy
+        else {
             return false;
         };
         if path.is_empty()
@@ -1719,25 +1956,8 @@ impl<'a> Inliner<'a> {
         let Some(mut cur_ty) = self.scan.func.root_ty(root) else {
             return false;
         };
-        let is_union = |ty: TypeId| {
-            super::js::byte_layout_union::byte_layout_union_size_table(self.table, ty).is_some()
-                || matches!(
-                    self.table.get(ty).map(|d| &d.kind),
-                    Some(TypeKind::Adt {
-                        kind: AdtKind::Union { .. },
-                        ..
-                    })
-                )
-                || matches!(
-                    self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
-                    Some(TypeKind::Adt {
-                        kind: AdtKind::Union { .. },
-                        ..
-                    })
-                )
-        };
         for step in &path[..path.len() - 1] {
-            if is_union(cur_ty) {
+            if self.is_union_ty(cur_ty) {
                 return false;
             }
             let peeled = self.table.peeled(cur_ty);
@@ -1763,14 +1983,19 @@ impl<'a> Inliner<'a> {
                 Proj::Subslice { .. } => return false,
             }
         }
-        if is_union(cur_ty) {
+        if self.is_union_ty(cur_ty) {
             return false;
         }
         let container_peeled = self.table.peeled(cur_ty);
         let res_pt_peeled = self.table.peeled(res_pt);
         match self.table.get(container_peeled).map(|d| &d.kind) {
             Some(TypeKind::Slice(elem)) => {
-                !self.table.is_zst(*elem)
+                let slice_plain = byte_views.elide_scale_scalar()
+                    || (path.len() == 2
+                        && matches!(path[0], Proj::Deref)
+                        && matches!(root, Root::Value(s) if self.is_proven_safe_slice(s)));
+                slice_plain
+                    && !self.table.is_zst(*elem)
                     && self.table.peeled(*elem) == res_pt_peeled
                     && !(self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
                         && crate::analysis::utf16_str::is_u16_ty(self.table, *elem))
@@ -1823,8 +2048,9 @@ impl<'a> Inliner<'a> {
                     CallSemantic::Standard(
                         StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr,
                     ),
+                args,
                 ..
-            } => true,
+            } => self.is_active_native_vec_call(args),
             OpKind::Binary {
                 op: BinaryOp::Offset,
                 r,
@@ -5607,6 +5833,7 @@ mod tests {
                 byte_views: ByteViewPlan::ProxyFreeElideScalar,
                 indirect_special: IndirectSlotSpecial::None,
                 array_special: ArraySlotSpecial::None,
+                heap: None,
             },
         };
 
@@ -5857,6 +6084,7 @@ mod tests {
                     byte_views: ByteViewPlan::DirectInline,
                     indirect_special: IndirectSlotSpecial::None,
                     array_special: ArraySlotSpecial::None,
+                    heap: None,
                 },
                 ..expanded
             };
@@ -5923,6 +6151,373 @@ mod tests {
             assert!(
                 !p.physical_slots.contains(&off),
                 "W64 pointer must stay out of physical_slots when function has [u64; N] PairArray"
+            );
+        }
+
+        // 5. `n01` regression: `NativeVecAsPtr`/`NativeVecAsMutPtr`/`NativeVecAsSlice` MUST gate
+        //    on `heap.is_native_vec_ty(table, vec_ty)` so a disqualified `Vec<u32>` (whose
+        //    `Vec::new().as_ptr()` returns dangling numeric `4`) never enters `physical_slots`.
+        //    Also verify arbitrary `SliceView` (raw `from_raw_parts`) and opaque `&[u32]` under
+        //    `RawByteDerefs` fail closed.
+        {
+            use mires_object::jir::types::{HeapAllocator, StructCandidate};
+
+            let vec_u32 = TypeId(20);
+            let ref_vec_u32 = TypeId(21);
+            let ptr_mut_slice_u32 = TypeId(22);
+            let page_u32 = TypeId(23);
+            let slice_page = TypeId(24);
+            let ref_slice_page = TypeId(25);
+            let ptr_page = TypeId(26);
+
+            let mut vec_js = JsFacts::plain(vec_u32);
+            vec_js.is_indirect = true;
+            table.insert(TypeDescriptor {
+                id: vec_u32,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 777,
+                    },
+                    args: vec![u32_ty],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: mires_object::jir::interns::StrId(0),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..mires_object::jir::types::StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+                js: vec_js,
+            });
+            table.insert(TypeDescriptor {
+                id: ref_vec_u32,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: vec_u32,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: make_js(JsShape::Pointer(PointerForm::Thin), ref_vec_u32),
+            });
+            table.insert(TypeDescriptor {
+                id: ptr_mut_slice_u32,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: slice_u32_ty,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: make_js(JsShape::Pointer(PointerForm::FatSlice), ptr_mut_slice_u32),
+            });
+            table.insert(TypeDescriptor {
+                id: page_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4096).unwrap()),
+                js: make_js(
+                    JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    page_u32,
+                ),
+            });
+            table.insert(TypeDescriptor {
+                id: slice_page,
+                name: None,
+                kind: TypeKind::Slice(page_u32),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4096).unwrap()),
+                js: JsFacts::plain(slice_page),
+            });
+            table.insert(TypeDescriptor {
+                id: ref_slice_page,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: slice_page,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: make_js(JsShape::Pointer(PointerForm::FatSlice), ref_slice_page),
+            });
+            table.insert(TypeDescriptor {
+                id: ptr_page,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: page_u32,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: make_js(JsShape::Pointer(PointerForm::Slot), ptr_page),
+            });
+
+            // 5a. `NativeVecAsPtr` -> `Offset` + `Deref` + `StoreThrough`:
+            //     admitted ONLY when `heap.is_native_vec_ty(table, vec_u32)` is true!
+            let mut b = FuncBuilder::new(
+                mk_item(105),
+                Signature {
+                    arguments: vec![ref_vec_u32, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let vec_ref = b.param(ref_vec_u32, o);
+            let idx = b.param(u32_ty, o);
+            let base = b.op(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(1050),
+                        link_name: mires_object::jir::interns::StrId(0),
+                    },
+                    args: vec![vec_ref],
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsPtr),
+                    track_caller: mires_object::jir::CallerLocation::None,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let off = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base,
+                    r: idx,
+                    ty: ptr_mut_u32,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let v1 = b.op(entry, OpKind::Deref(off), u32_ty, o);
+            b.effect(entry, OpKind::StoreThrough { ptr: off, v: v1 }, o);
+            b.terminate(entry, RTerm::Return(Some(v1)));
+            let func = b.finish();
+
+            let disq_heap = crate::analysis::heap::HeapPlan::default().with_native_vec(false);
+            let active_heap = crate::analysis::heap::HeapPlan::default()
+                .with_native_vec(true)
+                .with_clean_ext();
+
+            let p_no_heap = plan_inner(&func, None, &table, &interns, &Opts::default(), expanded);
+            assert!(
+                !p_no_heap.physical_slots.contains(&base)
+                    && !p_no_heap.physical_slots.contains(&off),
+                "NativeVecAsPtr without HeapPlan must fail closed out of physical_slots"
+            );
+            let p_disq = plan_inner(
+                &func,
+                None,
+                &table,
+                &interns,
+                &Opts::default(),
+                FusePolicy {
+                    slot_policy: SlotScalarPolicy::Expanded {
+                        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                        indirect_special: IndirectSlotSpecial::None,
+                        array_special: ArraySlotSpecial::None,
+                        heap: Some(&disq_heap),
+                    },
+                    ..expanded
+                },
+            );
+            assert!(
+                !p_disq.physical_slots.contains(&base) && !p_disq.physical_slots.contains(&off),
+                "disqualified Vec<u32> NativeVecAsPtr must fail closed out of physical_slots (n01)"
+            );
+            let p_active = plan_inner(
+                &func,
+                None,
+                &table,
+                &interns,
+                &Opts::default(),
+                FusePolicy {
+                    slot_policy: SlotScalarPolicy::Expanded {
+                        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                        indirect_special: IndirectSlotSpecial::None,
+                        array_special: ArraySlotSpecial::None,
+                        heap: Some(&active_heap),
+                    },
+                    ..expanded
+                },
+            );
+            assert!(
+                p_active.physical_slots.contains(&off),
+                "active NativeVec NativeVecAsPtr offset may enter physical_slots"
+            );
+
+            // 5b. Arbitrary `SliceView(raw_ptr, len)` -> `PtrToPtr` must fail closed (raw_ptr
+            //     may be null/dangling/scaled/field/prefix).
+            let mut b2 = FuncBuilder::new(
+                mk_item(106),
+                Signature {
+                    arguments: vec![ptr_mut_u32, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let raw_in = b2.param(ptr_mut_u32, o);
+            let len_in = b2.param(u32_ty, o);
+            let sv = b2.op(
+                entry,
+                OpKind::SliceView {
+                    ptr: raw_in,
+                    len: len_in,
+                },
+                ptr_mut_slice_u32,
+                o,
+            );
+            let base2 = b2.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: sv,
+                    from: ptr_mut_slice_u32,
+                    to: ptr_mut_u32,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let off2 = b2.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base2,
+                    r: len_in,
+                    ty: ptr_mut_u32,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let v2 = b2.op(entry, OpKind::Deref(off2), u32_ty, o);
+            b2.effect(entry, OpKind::StoreThrough { ptr: off2, v: v2 }, o);
+            b2.terminate(entry, RTerm::Return(Some(v2)));
+            let f2 = b2.finish();
+            let p2 = plan_inner(&f2, None, &table, &interns, &Opts::default(), expanded);
+            assert!(
+                !p2.physical_slots.contains(&base2) && !p2.physical_slots.contains(&off2),
+                "SliceView over unproven raw pointer must fail closed out of physical_slots"
+            );
+
+            // 5c. Opaque `&mut [u32]` param under `ByteViewPlan::RawByteDerefs` must fail closed
+            //     (slice may carry `$s`/`$fp` metadata).
+            let mut b3 = FuncBuilder::new(
+                mk_item(107),
+                Signature {
+                    arguments: vec![ref_mut_slice_u32, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let s3 = b3.param(ref_mut_slice_u32, o);
+            let idx3 = b3.param(u32_ty, o);
+            let base3 = b3.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: s3,
+                    from: ref_mut_slice_u32,
+                    to: ptr_mut_u32,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let off3 = b3.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base3,
+                    r: idx3,
+                    ty: ptr_mut_u32,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let v3 = b3.op(entry, OpKind::Deref(off3), u32_ty, o);
+            b3.effect(entry, OpKind::StoreThrough { ptr: off3, v: v3 }, o);
+            b3.terminate(entry, RTerm::Return(Some(v3)));
+            let f3 = b3.finish();
+            let p3 = plan_inner(
+                &f3,
+                None,
+                &table,
+                &interns,
+                &Opts::default(),
+                FusePolicy {
+                    slot_policy: SlotScalarPolicy::Expanded {
+                        byte_views: ByteViewPlan::RawByteDerefs,
+                        indirect_special: IndirectSlotSpecial::None,
+                        array_special: ArraySlotSpecial::None,
+                        heap: Some(&active_heap),
+                    },
+                    ..expanded
+                },
+            );
+            assert!(
+                !p3.physical_slots.contains(&base3) && !p3.physical_slots.contains(&off3),
+                "opaque &[u32] param under RawByteDerefs must fail closed out of physical_slots"
+            );
+
+            // 5d. `align >= 4096` pointee must fail closed (dangling empty slice keeps numeric `$b`).
+            let mut b4 = FuncBuilder::new(
+                mk_item(108),
+                Signature {
+                    arguments: vec![ref_slice_page, u32_ty],
+                    result: page_u32,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let s4 = b4.param(ref_slice_page, o);
+            let idx4 = b4.param(u32_ty, o);
+            let base4 = b4.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: s4,
+                    from: ref_slice_page,
+                    to: ptr_page,
+                },
+                ptr_page,
+                o,
+            );
+            let off4 = b4.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base4,
+                    r: idx4,
+                    ty: ptr_page,
+                },
+                ptr_page,
+                o,
+            );
+            let v4a = b4.op(entry, OpKind::Deref(off4), page_u32, o);
+            let v4b = b4.op(entry, OpKind::Deref(off4), page_u32, o);
+            let sum4 = b4.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v4a,
+                    r: v4b,
+                    ty: page_u32,
+                },
+                page_u32,
+                o,
+            );
+            b4.terminate(entry, RTerm::Return(Some(sum4)));
+            let f4 = b4.finish();
+            let p4 = plan_inner(&f4, None, &table, &interns, &Opts::default(), expanded);
+            assert!(
+                !p4.physical_slots.contains(&base4) && !p4.physical_slots.contains(&off4),
+                "align >= 4096 pointee must fail closed out of physical_slots"
             );
         }
     }

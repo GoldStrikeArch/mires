@@ -503,6 +503,10 @@ struct Analysis {
     /// stable, and every `Move` out of the local is cloned via `OpKind::Copy`.
     identity_preserved_locals: Vec<bool>,
     has_identity_preserved_locals: bool,
+    /// Indirect locals whose whole storage has a mutable or raw borrow taken: partial moves out
+    /// of their fields must clone to detach from any later in-place overwrite through that borrow.
+    mut_or_raw_borrowed_indirect_locals: Vec<bool>,
+    has_mut_or_raw_borrowed_indirect_locals: bool,
     /// Where the locals assembled field by field need a fresh container.
     assembly: super::assembly::Assembly,
     /// Adaptive `(pointee, mutable) -> reference TypeId` lookup for synthetic views.
@@ -732,23 +736,53 @@ fn leading_field(place: &Place) -> Option<(Option<u32>, u32, TypeId)> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum PlaceBorrow {
+    None,
+    ExplicitSharedRef,
+    ExplicitMutOrRaw,
+    DropOrProjection,
+}
+
+fn rvalue_explicit_borrow(value: &Rvalue) -> Option<(&Place, PlaceBorrow)> {
+    match value {
+        Rvalue::Reference { kind, place } => Some((
+            place,
+            match kind {
+                BorrowKind::Shared | BorrowKind::FakeShallow | BorrowKind::FakeDeep => {
+                    PlaceBorrow::ExplicitSharedRef
+                }
+                BorrowKind::Mutable | BorrowKind::TwoPhase | BorrowKind::ClosureCapture => {
+                    PlaceBorrow::ExplicitMutOrRaw
+                }
+            },
+        )),
+        Rvalue::RawPointer { place, .. } => Some((place, PlaceBorrow::ExplicitMutOrRaw)),
+        Rvalue::Reborrow { mutable, place } => Some((
+            place,
+            if *mutable {
+                PlaceBorrow::ExplicitMutOrRaw
+            } else {
+                PlaceBorrow::ExplicitSharedRef
+            },
+        )),
+        _ => None,
+    }
+}
+
 impl Analysis {
     fn of(body: &Body, fn_body: &FnBody, table: &TypeTable, interns: &Interns) -> Analysis {
         let locals = &fn_body.locals;
         let blocks = &fn_body.blocks;
         let n_locals = locals.len();
-        #[derive(Clone, Copy)]
-        enum PlaceBorrow {
-            None,
-            ExplicitRef,
-            DropOrProjection,
-        }
 
         let mut uses = vec![LocalUse::default(); n_locals];
         let mut borrowed_indirect_locals = vec![false; n_locals];
         let mut any_borrowed_indirect_local = false;
         let mut ref_borrowed_indirect_locals = vec![false; n_locals];
         let mut any_ref_borrowed_indirect_local = false;
+        let mut mut_or_raw_borrowed_indirect_locals = vec![false; n_locals];
+        let mut has_mut_or_raw_borrowed_indirect_locals = false;
         let mut borrowed_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> = BTreeSet::new();
         let mut written_single_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> =
             BTreeSet::new();
@@ -799,9 +833,16 @@ impl Analysis {
                         {
                             borrowed_indirect_locals[local_idx] = true;
                             any_borrowed_indirect_local = true;
-                            if matches!(borrow, PlaceBorrow::ExplicitRef) {
+                            if matches!(
+                                borrow,
+                                PlaceBorrow::ExplicitSharedRef | PlaceBorrow::ExplicitMutOrRaw
+                            ) {
                                 ref_borrowed_indirect_locals[local_idx] = true;
                                 any_ref_borrowed_indirect_local = true;
+                            }
+                            if matches!(borrow, PlaceBorrow::ExplicitMutOrRaw) {
+                                mut_or_raw_borrowed_indirect_locals[local_idx] = true;
+                                has_mut_or_raw_borrowed_indirect_locals = true;
                             }
                         }
                         }
@@ -823,13 +864,8 @@ impl Analysis {
                 match &statement.kind {
                     StatementKind::Assign { destination, value } => {
                         record_place(&mut uses, destination, PlaceBorrow::None, true);
-                        match value {
-                            Rvalue::Reference { place, .. }
-                            | Rvalue::RawPointer { place, .. }
-                            | Rvalue::Reborrow { place, .. } => {
-                                record_place(&mut uses, place, PlaceBorrow::ExplicitRef, false);
-                            }
-                            _ => {}
+                        if let Some((place, borrow)) = rvalue_explicit_borrow(value) {
+                            record_place(&mut uses, place, borrow, false);
                         }
                     }
                     StatementKind::SetDiscriminant { place, .. } => {
@@ -949,6 +985,8 @@ impl Analysis {
             identity_preserved_fields,
             identity_preserved_locals,
             has_identity_preserved_locals,
+            mut_or_raw_borrowed_indirect_locals,
+            has_mut_or_raw_borrowed_indirect_locals,
             assembly,
             references: RefCell::new(RefLookup::default()),
             stand_in_view_ty: OnceCell::new(),
@@ -2612,36 +2650,40 @@ impl<'a> Builder<'a> {
             }
             OperandKind::Move(place) => {
                 let value = self.read_place(place)?;
-                let preserved = if place.projection.is_empty() {
-                    let idx = place.local.0 as usize;
-                    self.analysis.has_identity_preserved_locals
-                        && self
-                            .analysis
-                            .identity_preserved_locals
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(false)
-                } else if place
-                    .projection
-                    .iter()
-                    .any(|p| matches!(p, Projection::Deref))
-                {
-                    // Moving out of a dereferenced allocation (e.g. `let old = *boxed; *boxed = new;`)
-                    // must detach from the slot's existing object before a subsequent in-place
-                    // `_put` / `overwrite` mutates that object in place.
-                    true
-                } else if !self.analysis.identity_preserved_fields.is_empty() {
-                    let (downcast, field) = single_field(&place.projection);
-                    field.is_some_and(|field| {
-                        self.analysis.identity_preserved_fields.contains(&(
-                            place.local,
-                            downcast,
-                            field,
-                        ))
-                    })
-                } else {
-                    false
-                };
+                let idx = place.local.0 as usize;
+                let local_preserved = self.analysis.has_identity_preserved_locals
+                    && self
+                        .analysis
+                        .identity_preserved_locals
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(false);
+                // Moving a sub-place out of an identity-preserved local (`w = Wrap { ... }`) or a
+                // mutable/raw-borrowed indirect local (`*pw = Wrap { ... }`) must detach from the
+                // parent's JS child objects so a later `__rt.overwrite` -> `_overwrite_child`
+                // cannot mutate or alias the moved-out value.
+                let partial_move_from_mut_or_raw = !place.projection.is_empty()
+                    && self.analysis.has_mut_or_raw_borrowed_indirect_locals
+                    && self
+                        .analysis
+                        .mut_or_raw_borrowed_indirect_locals
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(false);
+                let preserved = local_preserved
+                    || partial_move_from_mut_or_raw
+                    || place
+                        .projection
+                        .iter()
+                        .any(|p| matches!(p, Projection::Deref))
+                    || (!self.analysis.identity_preserved_fields.is_empty()
+                        && leading_field(place).is_some_and(|(downcast, field, _)| {
+                            self.analysis.identity_preserved_fields.contains(&(
+                                place.local,
+                                downcast,
+                                field,
+                            ))
+                        }));
                 if preserved && self.table.needs_clone(operand.ty) {
                     return Ok(self.op(OpKind::Copy(value), operand.ty));
                 }

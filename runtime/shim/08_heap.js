@@ -1001,7 +1001,13 @@ globalThis.__rt.tail_slice_raw = (p, key, bo) => {
     return globalThis.__rt.slice_from_parts(slot, 0);
   }
   if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
-    globalThis.__rt._track_field(rec, key, bo, block !== undefined ? block.es : undefined, slot);
+    globalThis.__rt._track_field(
+      rec,
+      key,
+      bo,
+      block !== undefined ? block.es : undefined,
+      bo !== undefined ? slot : undefined,
+    );
   }
   return { $b: tail, $o: 0, $l: p.$m };
 };
@@ -1030,6 +1036,7 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl, align) => {
     sv2: undefined,
     svk2: undefined,
     svp: undefined,
+    pbv: undefined,
     zfill: false,
     align: align > 16 ? align : 16,
   };

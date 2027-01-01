@@ -1293,7 +1293,7 @@ fn op_may_trap_or_diverge(
                 RCallee::Direct { link_name, .. } => !interns
                     .zip(effects)
                     .and_then(|(i, e)| e.callee(i, *link_name))
-                    .is_some_and(|s| s.purity <= Purity::Read && !s.may_unwind),
+                    .is_some_and(|s| s.purity <= Purity::Read && !s.may_unwind && !s.may_abort),
                 _ => true,
             },
             CallSemantic::Host(_) => !interns.is_some_and(|i| {
@@ -8898,5 +8898,193 @@ mod tests {
                 "BinaryOp::Offset after trapping Div barrier must remain in header"
             );
         }
+    }
+
+    #[test]
+    fn licm_does_not_hoist_trapping_op_past_aborting_readonly_direct_callee() {
+        use mires_jir_ssa::repr::{
+            Carrier, CarrierPolicy, NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape,
+            NativeRcTier,
+        };
+        use mires_object::ident::JsName;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::{DefinitionId, ItemId};
+
+        let mut interns = Interns::new();
+        interns.types = test_table();
+        let raw_u32 = TypeId(41);
+        let mut raw_js = JsFacts::plain(raw_u32);
+        raw_js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: raw_u32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: raw_js,
+        });
+        let callee_sym = interns.intern_str("rc_from_raw_wrapper");
+        let callee_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+
+        // Build a direct callee containing `NativeRcAction::FromRaw` so `analysis::effects`
+        // summarizes it as `{ purity: Purity::Read, may_unwind: false, may_abort: true }`.
+        let mut cb = builder(vec![raw_u32], U32);
+        let cp = cb.param(raw_u32, ORIGIN);
+        let cres = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    handle_ty: Some(U32),
+                    pointee_ty: U32,
+                    tier: NativeRcTier::Counted {
+                        count_observed: true,
+                        needs_raw_map: true,
+                    },
+                    pointee: NativeRcPointeeShape::Sized,
+                    drop_is_noop: true,
+                    ephemeral_weak: false,
+                },
+                action: NativeRcAction::FromRaw { ptr: cp },
+            })),
+            U32,
+            ORIGIN,
+        );
+        cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cres)));
+        let callee_fn = cb.finish();
+        callee_fn
+            .verify_carriers(
+                &interns.types,
+                CarrierPolicy::BASELINE.with(Carrier::NativeRc),
+            )
+            .expect("callee verifies");
+
+        let callee_name = JsName::new("rc_from_raw_wrapper".to_owned());
+        let funcs: BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> =
+            BTreeMap::from([(callee_name.clone(), Ok(callee_fn))]);
+        let interns_map = BTreeMap::from([(callee_name.clone(), &interns)]);
+        let graph = crate::analysis::callgraph::build(&funcs, &interns_map);
+        let summaries = crate::analysis::effects::compute(&funcs, &interns_map, &graph);
+        let s = summaries
+            .usable(&callee_name)
+            .expect("callee summary must be usable");
+        assert_eq!(s.purity, Purity::Read);
+        assert!(!s.may_unwind);
+        assert!(s.may_abort);
+
+        // Loop header calls `rc_from_raw_wrapper(ptr)` (may_abort!) BEFORE a loop-invariant
+        // trapping `Div(x, denom)`. LICM must treat the aborting callee as a trapping barrier and
+        // MUST NOT hoist the `Div` above it (nor hoist the aborting callee itself).
+        let mut b = builder(vec![raw_u32, U32, U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let ptr_arg = b.param(raw_u32, ORIGIN);
+        let x = b.param(U32, ORIGIN);
+        let denom = b.param(U32, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let hdr = b.block();
+        let i = b.block_param(hdr, U32, ORIGIN);
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![zero])));
+
+        let _raw = b.op(
+            hdr,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_item,
+                    link_name: callee_sym,
+                },
+                args: vec![ptr_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            ORIGIN,
+        );
+        let inv_div = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Div,
+                l: x,
+                r: denom,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let cond = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(inv_div)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre-LICM verifies");
+        assert!(
+            !run(&mut func, &interns.types, Some(&interns), Some(&summaries)),
+            "LICM must not hoist trapping Div past a may_abort direct callee"
+        );
+        func.verify(&interns.types).expect("post-LICM verifies");
+        assert!(
+            func.blocks[hdr]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(inv_div)),
+            "trapping Div after aborting callee must remain in header"
+        );
     }
 }

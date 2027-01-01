@@ -66,6 +66,7 @@ globalThis.__rt.nstr_into_vec = (s) => {
       sv2: undefined,
       svk2: undefined,
       svp: undefined,
+      pbv: undefined,
       zfill: false,
       align: 16,
     });

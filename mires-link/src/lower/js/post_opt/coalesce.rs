@@ -1536,7 +1536,7 @@ mod tests {
 
         // Real coalescing runs `verify_coalesce_renames` under `cfg!(test)` and must succeed
         // (merging `t0`/`t1`, while keeping `t2` disjoint if live across `try/catch`).
-        let mut coalesced = body.clone();
+        let mut coalesced = body;
         assert!(coalesce_disjoint_locals_inner(
             &params,
             &mut coalesced,

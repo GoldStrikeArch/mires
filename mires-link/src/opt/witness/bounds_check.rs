@@ -653,6 +653,10 @@ fn check_bounds_downward_loop(
     let param_p = peel_transparent_int(cx, site.param);
     let idx_matches = if site.sub_offset == 0 {
         same_ssa_value(cx, peel_transparent_int(cx, site.index), param_p, 0)
+            || (cx.unsigned_bits(site.index) == Some(param_bits) && {
+                let (base, off) = witness_peel_affine(cx, site.index);
+                off == 0 && same_ssa_value(cx, peel_transparent_int(cx, base), param_p, 0)
+            })
     } else {
         extract_const_sub_peeled(cx, site.index).is_some_and(|(base, k, sb)| {
             sb == param_bits && k == site.sub_offset && same_ssa_value(cx, base, param_p, 0)
@@ -812,6 +816,13 @@ fn value_bounded_by_len_at(
         && cx.const_unsigned(val) == Some(0)
         && witness_lower_bound_at(cx, arena_facts, at_blk, len_val).is_some_and(|lo| lo >= 1)
     {
+        return true;
+    }
+    if extract_const_sub_peeled(cx, val).is_some_and(|(base, k, _)| {
+        k >= 1
+            && matches_len(base)
+            && witness_lower_bound_at(cx, arena_facts, at_blk, len_val).is_some_and(|lo| lo >= k)
+    }) {
         return true;
     }
     let facts = dominating_rel_facts(cx, at_blk);
@@ -1134,6 +1145,11 @@ fn downward_nonzero_entry_candidates(
             && entry_edges.iter().all(|&(ep, ea)| {
                 cx.const_unsigned(ea) == Some(0)
                     || value_bounded_by_len_at(cx, arena_facts, ep, ea, len_v, true)
+                    || extract_const_sub_peeled(cx, ea).is_some_and(|(base, k, _)| {
+                        k == 1
+                            && (same_ssa_value(cx, base, len_v, 0)
+                                || same_length_value(cx, arena_facts, base, len_v))
+                    })
                     || matches!(
                         cx.def_kind(cx.peel(ea)),
                         Some(OpKind::Binary { op: BinaryOp::BitAnd, l, r, ty })
@@ -1230,12 +1246,14 @@ fn verify_downward_backedges(
 ) -> bool {
     let max = width_max(param_bits);
     let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+    visited.insert(site.param);
     visited.insert(param_p);
     let mut work: Vec<(RBlockId, ValueId)> = back_edges.to_vec();
 
     while let Some((pred, arg)) = work.pop() {
+        let raw_arg = cx.peel(arg);
         let arg_p = peel_transparent_int(cx, arg);
-        if visited.contains(&arg_p) {
+        if visited.contains(&raw_arg) || visited.contains(&arg_p) {
             continue;
         }
 
@@ -1288,7 +1306,7 @@ fn verify_downward_backedges(
         // Rule 3: unwind an inner dominated merge block parameter (up to 32 visited params).
         let mb_info = cx
             .def_use()
-            .param_site(cx.peel(arg))
+            .param_site(raw_arg)
             .or_else(|| cx.def_use().param_site(arg_p));
         if let Some((mb, mpos)) = mb_info {
             if mb != site.header
@@ -1299,7 +1317,10 @@ fn verify_downward_backedges(
                     .iter()
                     .all(|&mp| cx.cfg().doms.dominates(site.header, mp))
             {
-                visited.insert(arg_p);
+                let mb_param = cx.func.blocks[mb].params[mpos];
+                if !visited.insert(mb_param) {
+                    continue;
+                }
                 let mut pushed_any = false;
                 for &mp in &cx.cfg().preds[mb] {
                     for (target, m_args) in cx.func.blocks[mp].term.edges() {

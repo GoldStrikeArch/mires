@@ -19,19 +19,22 @@ use core::hint::black_box;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Pair {
+struct NonPod {
     a: u32,
-    b: u32,
+    r: &'static u32,
 }
+
+static REF_A: u32 = 20;
+static REF_B: u32 = 40;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_entry() {
     unsafe {
-        let layout = Layout::array::<Pair>(2).unwrap();
+        let layout = Layout::array::<NonPod>(2).unwrap();
         let a = alloc(layout);
-        let p = a as *mut Pair;
-        *p.add(0) = black_box(Pair { a: 10, b: 20 });
-        *p.add(1) = black_box(Pair { a: 30, b: 40 });
+        let p = a as *mut NonPod;
+        *p.add(0) = black_box(NonPod { a: 10, r: &REF_A });
+        *p.add(1) = black_box(NonPod { a: 30, r: &REF_B });
         print_u32((*p.add(0)).a);
 
         // Must fail closed loudly rather than reading `undefined` from the emptied `raw` buffer.

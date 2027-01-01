@@ -1470,42 +1470,82 @@ impl<'a> JsCx<'a> {
                         .into_expr())
                 }
             },
-            _ => {
-                let tail_kind = table
-                    .unsized_tail(pointee)
-                    .and_then(|tail| value::kind(table, tail.ty).cloned());
-                match tail_kind {
-                    Some(TypeKind::Slice(element)) => match size_of(table, element) {
-                        Some(element_size) => Ok(shim_call(
-                            ShimHelper::RetypeRc,
-                            vec![
-                                data,
-                                self.header_factory(pointee),
-                                jsast::num(element_size as f64),
-                                meta,
-                            ],
-                        )),
-                        None => Err(decline(
-                            OpClass::Rvalue,
-                            "a fat pointer to a struct whose slice tail element has no size cannot be rebuilt from a thin data pointer",
-                        )),
-                    },
-                    Some(TypeKind::Str) => Ok(shim_call(
-                        ShimHelper::RetypeRc,
-                        vec![
-                            data,
-                            self.header_factory(pointee),
-                            jsast::num(1.0),
-                            meta,
-                        ],
-                    )),
-                    Some(TypeKind::Dynamic { .. }) => Ok(ptr::fat_dyn(data, meta)),
-                    _ => Err(decline(
-                        OpClass::Rvalue,
-                        "a fat pointer to a struct without a slice, `str`, or `dyn` tail cannot be rebuilt from a thin data pointer",
-                    )),
-                }
+            _ => self.build_fat_custom_dst(pointee, data, meta),
+        }
+    }
+
+    fn build_fat_custom_dst(&self, pointee: TypeId, data: Expr, meta: Expr) -> Res<Expr> {
+        let table = self.table;
+        let tail_kind = crate::analysis::heap::leaf_unsized_tail_ty(table, pointee)
+            .and_then(|tail_ty| value::kind(table, tail_ty).cloned());
+        match tail_kind {
+            Some(TypeKind::Slice(element)) => match size_of(table, element) {
+                Some(element_size) => Ok(shim_call(
+                    ShimHelper::RetypeRc,
+                    vec![
+                        data,
+                        self.header_factory(pointee),
+                        jsast::num(element_size as f64),
+                        meta,
+                    ],
+                )),
+                None => Err(decline(
+                    OpClass::Rvalue,
+                    "a fat pointer to a struct whose slice tail element has no size cannot be rebuilt from a thin data pointer",
+                )),
+            },
+            Some(TypeKind::Str) => Ok(shim_call(
+                ShimHelper::RetypeRc,
+                vec![
+                    data,
+                    self.header_factory(pointee),
+                    jsast::num(1.0),
+                    meta,
+                ],
+            )),
+            Some(TypeKind::Dynamic { .. }) => {
+                // A raw pointer to a custom DST struct with a `dyn Trait` leaf tail (e.g.
+                // `RefCell<dyn Trait>`, `CustomDst<dyn Trait>`, `RcInner<RefCell<dyn Trait>>`)
+                // keeps its slot carrier `{ $b, $o }` when `$o >= 0`, so only negative
+                // field-back offsets (e.g. `Rc::from_raw` / `Weak::from_raw` `byte_sub`)
+                // route through `__rt.dyn_from_raw` to recover the enclosing container slot.
+                let d_id = jsast::id("$d");
+                let m_id = jsast::id("$m");
+                let is_neg_off = jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictNe, d_id.clone(), jsast::null()),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, d_id.clone()),
+                            jsast::string("object"),
+                        ),
+                    ),
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, ptr::slot_off(d_id.clone())),
+                            jsast::string("number"),
+                        ),
+                        jsast::binary(BinOp::Lt, ptr::slot_off(d_id.clone()), jsast::num(0)),
+                    ),
+                );
+                let body = jsast::cond(
+                    is_neg_off,
+                    shim_call(ShimHelper::DynFromRaw, vec![d_id.clone(), m_id.clone()]),
+                    ptr::fat_dyn(d_id, m_id),
+                );
+                Ok(jsast::call(
+                    jsast::arrow(vec!["$d".to_owned(), "$m".to_owned()], body),
+                    vec![data, meta],
+                ))
             }
+            _ => Err(decline(
+                OpClass::Rvalue,
+                "a fat pointer to a struct without a slice, `str`, or `dyn` tail cannot be rebuilt from a thin data pointer",
+            )),
         }
     }
 
@@ -2214,6 +2254,51 @@ impl<'a> JsCx<'a> {
         )
     }
 
+    /// True iff `args` is a single `&Vec<T, Global>` / `&mut Vec<T, Global>` receiver actively
+    /// lowered as a non-ZST, non-UTF16-string `NativeVec` (never a disqualified `Vec` whose
+    /// `as_ptr()` can return a dangling numeric address).
+    fn is_active_native_vec_call(&self, args: &[ValueId]) -> bool {
+        let [vec_arg] = args else {
+            return false;
+        };
+        let Some(vec_ty) = value::pointee_of(self.table, self.func.values[*vec_arg].ty) else {
+            return false;
+        };
+        if !self.heap().is_native_vec_ty(self.table, vec_ty) {
+            return false;
+        }
+        let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(self.table, vec_ty) else {
+            return false;
+        };
+        !self.table.is_zst(elem_ty) && !self.is_utf16_str_slice_ty(elem_ty)
+    }
+
+    /// Pushes all incoming edge arguments for a non-entry block parameter `v` onto `work`.
+    /// Returns `false` if `v` is an entry parameter or has no incoming edges.
+    fn push_non_entry_param_edges(&self, v: ValueId, work: &mut Vec<ValueId>) -> bool {
+        for (blk_id, blk) in self.func.blocks.iter_enumerated() {
+            if blk_id.0 == 0 {
+                continue;
+            }
+            if let Some(pos) = blk.params.iter().position(|&p| p == v) {
+                let mut any_edge = false;
+                for pred in &self.func.blocks {
+                    for (target, args) in pred.term.edges() {
+                        if target == blk_id {
+                            let Some(&arg) = args.get(pos) else {
+                                return false;
+                            };
+                            any_edge = true;
+                            work.push(arg);
+                        }
+                    }
+                }
+                return any_edge;
+            }
+        }
+        false
+    }
+
     /// True iff `v` evaluates to a `{ $b, $o, ... }` slot/slice record whose `$o` is statically
     /// guaranteed to be a JS number (never a bare array, string-keyed field slot, UTF-16 string
     /// slice, World-2 linear address, or byte-view string).
@@ -2267,32 +2352,7 @@ impl<'a> JsCx<'a> {
             let Some(def) = self.def_of(v) else {
                 // Non-entry block parameters of raw pointers are proven numeric-off iff every
                 // incoming edge (excluding self-cycles already in `seen`) is proven numeric-off.
-                let mut found_non_entry_param = false;
-                for (blk_id, blk) in self.func.blocks.iter_enumerated() {
-                    if blk_id.0 == 0 {
-                        continue;
-                    }
-                    if let Some(pos) = blk.params.iter().position(|&p| p == v) {
-                        found_non_entry_param = true;
-                        let mut any_edge = false;
-                        for pred in &self.func.blocks {
-                            for (target, args) in pred.term.edges() {
-                                if target == blk_id {
-                                    let Some(&arg) = args.get(pos) else {
-                                        return false;
-                                    };
-                                    any_edge = true;
-                                    work.push(arg);
-                                }
-                            }
-                        }
-                        if !any_edge {
-                            return false;
-                        }
-                        break;
-                    }
-                }
-                if !found_non_entry_param {
+                if !self.push_non_entry_param_edges(v, &mut work) {
                     return false;
                 }
                 continue;
@@ -2312,15 +2372,23 @@ impl<'a> JsCx<'a> {
                 OpKind::Call {
                     semantic:
                         CallSemantic::Standard(
-                            StandardOperation::NativeVecAsSlice
+                            sem @ (StandardOperation::NativeVecAsSlice
                             | StandardOperation::NativeVecAsMutSlice
                             | StandardOperation::NativeVecAsPtr
                             | StandardOperation::NativeVecAsMutPtr
                             | StandardOperation::VecAsSlice
-                            | StandardOperation::VecAsMutSlice,
+                            | StandardOperation::VecAsMutSlice),
                         ),
+                    args,
                     ..
                 } => {
+                    if !matches!(
+                        sem,
+                        StandardOperation::VecAsSlice | StandardOperation::VecAsMutSlice
+                    ) && !self.is_active_native_vec_call(args)
+                    {
+                        return false;
+                    }
                     let ok = value::pointee_of(table, self.func.values[v].ty).is_some_and(|pt| {
                         !self.is_utf16_str_slice_ty(pt)
                             && match value::kind(table, table.peeled(pt)) {
@@ -2589,8 +2657,9 @@ impl<'a> JsCx<'a> {
                             | StandardOperation::NativeVecAsPtr
                             | StandardOperation::NativeVecAsMutPtr,
                         ),
+                    args,
                     ..
-                } => return true,
+                } => return self.is_active_native_vec_call(args),
                 _ => return false,
             }
         }
@@ -2713,8 +2782,9 @@ impl<'a> JsCx<'a> {
                             | StandardOperation::NativeVecAsPtr
                             | StandardOperation::NativeVecAsMutPtr,
                         ),
+                    args,
                     ..
-                } => return true,
+                } => return self.is_active_native_vec_call(args),
                 _ => return false,
             }
         }

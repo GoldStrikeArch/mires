@@ -1006,9 +1006,7 @@ fn update_const_inits_and_writes(
                     }
                     visit_local_writes_expr_with(rhs, WriteScanMode::ALL, |ident, _, _| {
                         if let Some(c) = consts.as_deref_mut() {
-                            if !decls.iter().any(|(d, _)| d == ident) {
-                                c.remove(ident);
-                            }
+                            c.remove(ident);
                         }
                         if let Some(out) = written_out.as_deref_mut() {
                             out.insert(ident.to_owned());
@@ -2081,6 +2079,86 @@ for (const [c, d, n] of [[0, 0, 10], [2, 5, 8], [1, 3, 0]]) {{
         assert!(
             !jsast::stmt_to_string(&bad_float).contains("$iv_"),
             "non-int32 float base 1e20 must fail closed"
+        );
+    }
+
+    #[test]
+    fn lets_later_initializer_mutation_invalidates_earlier_const_binding() {
+        // `let a = 0, b = (a = 5, side());` mutates `a` in a later initializer of the same `Lets`
+        // list: `iv_norm` must NOT assume `a` is still `0` when reducing the following `while`.
+        let mk_fn = |name: &str| Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: vec!["n".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("a".to_owned(), Some(jsast::num(0.0))),
+                    (
+                        "b".to_owned(),
+                        Some(jsast::seq(vec![
+                            jsast::assign(AssignTarget::ident("a"), jsast::num(5.0)),
+                            jsast::call(jsast::id("side"), vec![]),
+                        ])),
+                    ),
+                    ("s".to_owned(), Some(jsast::num(0.0))),
+                ]),
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("a"), jsast::id("n")),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("s"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("s"),
+                                jsast::method_call(
+                                    jsast::id("Math"),
+                                    "imul",
+                                    vec![jsast::id("a"), jsast::num(3.0)],
+                                ),
+                            )),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("a"),
+                            jsast::i32_wrap(jsast::binary(
+                                BinOp::Add,
+                                jsast::id("a"),
+                                jsast::num(1.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Add,
+                    jsast::id("s"),
+                    jsast::id("b"),
+                ))),
+            ],
+        };
+        let orig = mk_fn("orig_fn");
+        let mut opt = mk_fn("opt_fn");
+        run_loop_opt(&mut opt);
+        let orig_js = jsast::stmt_to_string(&orig);
+        let opt_js = jsast::stmt_to_string(&opt);
+        assert!(
+            !opt_js.contains("$iv_0 = 0"),
+            "mutated earlier Lets binding `a` must not be seeded as constant 0:\n{opt_js}"
+        );
+        let script = format!(
+            "function side() {{ return 1; }}\n\
+             {orig_js}\n{opt_js}\n\
+             for (const n of [0, 5, 8, 12]) {{\n\
+               const e = orig_fn(n), g = opt_fn(n);\n\
+               if (e !== g) throw new Error('mismatch at n=' + n + ': got ' + g + ', want ' + e);\n\
+             }}\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node Lets mutation parity failed: {}\n{opt_js}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
