@@ -147,6 +147,11 @@ pub(crate) fn is_pure_op_no_memory_write(op: &OpKind) -> bool {
             rc.action,
             mires_jir_ssa::repr::NativeRcAction::GetMutUnchecked { .. }
         ),
+        OpKind::NativeVec(nv) => !matches!(
+            nv.action,
+            mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+        ),
         _ => true,
     }
 }
@@ -675,17 +680,26 @@ impl FreshOwnedTypeCache {
         res_ty: TypeId,
         table: &TypeTable,
     ) -> bool {
-        let OpKind::Call {
-            callee, semantic, ..
-        } = kind
-        else {
-            return false;
-        };
-        matches!(
-            callee,
-            RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
-        ) && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
-            && self.is_fresh_owned_or_container_ty(table, res_ty)
+        match kind {
+            OpKind::Call {
+                callee, semantic, ..
+            } => {
+                matches!(
+                    callee,
+                    RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
+                ) && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
+                    && self.is_fresh_owned_or_container_ty(table, res_ty)
+            }
+            OpKind::NativeVec(nv)
+                if !matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                ) =>
+            {
+                self.is_fresh_owned_or_container_ty(table, res_ty)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1230,7 +1244,11 @@ fn is_pure_between_take_and_store(kind: &OpKind) -> bool {
     }
     !matches!(
         kind,
-        OpKind::Deref(_) | OpKind::CellLoad(_) | OpKind::NativeMap(_) | OpKind::NativeRc(_)
+        OpKind::Deref(_)
+            | OpKind::CellLoad(_)
+            | OpKind::NativeMap(_)
+            | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
     )
 }
 
@@ -2672,6 +2690,10 @@ impl PathSensitiveWindow<'_> {
     /// (no opaque `Call` unless `allow_needs_drop_calls`, no `Return`/`Throw`, no heap store of
     /// the ref, no escaping pointer `copy` of cloning elements, no escaping ref return) and is
     /// completely dead at and after `(copy_bb, copy_idx)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "local-borrow escape and liveness audit across all OpKind variants including NativeVec"
+    )]
     fn is_dead_local_borrow_before(
         &self,
         root_borrow: ValueId,
@@ -2857,6 +2879,58 @@ impl PathSensitiveWindow<'_> {
                         }
                         _ => return false,
                     },
+                    OpKind::NativeVec(nv) => {
+                        let mut buf = [ValueId(0); 3];
+                        let args = nv.action.args_buf(&mut buf);
+                        let std_op = nv.action.std_op();
+                        if args.first() == Some(&cur) && !args[1..].contains(&cur) {
+                            if is_non_escaping_std_container_op(std_op) {
+                                if args[1..].iter().any(|a| owned_chain.contains(a)) {
+                                    return false;
+                                }
+                                pending_stored_vals.extend_from_slice(&args[1..]);
+                                if let Some(res) = u_op.result {
+                                    let r_ty = self.func.values[res].ty;
+                                    if self.table.needs_clone(r_ty)
+                                        || is_ptr_or_ref(self.table, r_ty)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            } else if is_derived_slice_borrow_std_op(std_op) {
+                                if let Some(res) = u_op.result {
+                                    if depth >= MAX_BORROW_DEPTH || seen.len() >= MAX_BORROW_NODES {
+                                        return false;
+                                    }
+                                    if seen.insert(res) {
+                                        queue.push_back((res, depth + 1));
+                                    }
+                                }
+                            } else if allow_needs_drop_calls {
+                                if !call_result_has_no_ref(
+                                    self.func,
+                                    self.table,
+                                    ref_cache,
+                                    u_op.result,
+                                ) {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        } else if allow_needs_drop_calls {
+                            if !call_result_has_no_ref(
+                                self.func,
+                                self.table,
+                                ref_cache,
+                                u_op.result,
+                            ) {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
                     OpKind::Call {
                         semantic: CallSemantic::Standard(std_op),
                         args,
@@ -3480,7 +3554,8 @@ fn is_dead_cell_borrow_read_ok(
 /// (`Deref`, `StoreThrough`, `PtrMetadata`, and known non-escaping std container ops) are allowed.
 #[expect(
     clippy::too_many_arguments,
-    reason = "cell borrow liveness audit needs CFG, use index, ref cache, copy site, and borrow def site"
+    clippy::too_many_lines,
+    reason = "cell borrow liveness audit needs CFG, use index, ref cache, copy site, borrow def site, and all OpKind variants"
 )]
 fn is_dead_cell_borrow_before_copy(
     func: &Func,
@@ -3667,6 +3742,53 @@ fn is_dead_cell_borrow_before_copy(
                     }
                     None => return false,
                 },
+                OpKind::NativeVec(nv) => {
+                    let mut buf = [ValueId(0); 3];
+                    let args = nv.action.args_buf(&mut buf);
+                    let std_op = nv.action.std_op();
+                    if args.first() == Some(&cur) && !args[1..].contains(&cur) {
+                        if is_non_escaping_std_container_op(std_op) {
+                            pending_stored_vals.extend_from_slice(&args[1..]);
+                            if let Some(res) = u_op.result {
+                                let r_ty = func.values[res].ty;
+                                if table.needs_clone(r_ty) || is_ptr_or_ref(table, r_ty) {
+                                    return false;
+                                }
+                            }
+                        } else if is_derived_slice_borrow_std_op(std_op) {
+                            if let Some(res) = u_op.result {
+                                if depth >= MAX_BORROW_DEPTH || seen.len() >= MAX_BORROW_NODES {
+                                    return false;
+                                }
+                                if seen.insert(res) {
+                                    queue.push_back((res, depth + 1));
+                                }
+                            }
+                        } else if allow_needs_drop_calls {
+                            if let Some(res) = u_op.result {
+                                let r_ty = func.values[res].ty;
+                                if is_ptr_or_ref(table, r_ty)
+                                    || ref_cache.contains_reference(table, r_ty)
+                                {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            return false;
+                        }
+                    } else if allow_needs_drop_calls {
+                        if let Some(res) = u_op.result {
+                            let r_ty = func.values[res].ty;
+                            if is_ptr_or_ref(table, r_ty)
+                                || ref_cache.contains_reference(table, r_ty)
+                            {
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
                 OpKind::Call {
                     semantic: CallSemantic::Standard(std_op),
                     args,

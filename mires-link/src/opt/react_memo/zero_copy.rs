@@ -163,6 +163,20 @@ pub(super) fn trace_vec_len_source_with_dead(
                     dead_slices,
                 );
             }
+            OpKind::NativeVec(nv) => {
+                if let mires_jir_ssa::repr::NativeVecAction::Len { vec } = nv.action {
+                    dead_slices.insert(v);
+                    return trace_vec_ref_or_slice_source_with_dead(
+                        func,
+                        interns,
+                        du,
+                        vec,
+                        expected_ty,
+                        dead_slices,
+                    );
+                }
+                return None;
+            }
             _ => return None,
         }
     }
@@ -262,6 +276,14 @@ pub(super) fn trace_vec_ref_or_slice_source_with_dead(
                 dead_slices.insert(v);
                 v = args[0];
             }
+            OpKind::NativeVec(nv) => match nv.action {
+                mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
+                | mires_jir_ssa::repr::NativeVecAction::AsPtr { vec } => {
+                    dead_slices.insert(v);
+                    v = vec;
+                }
+                _ => return None,
+            },
             _ => return None,
         }
     }
@@ -599,6 +621,21 @@ fn audit_inline_vec_clone_ptr_view(
                         pwork.push((ur, false));
                     }
                 }
+                OpKind::NativeVec(nv)
+                    if !is_len_ptr
+                        && matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::AsMutPtr { vec }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec }
+                                if vec == pv
+                        ) =>
+                {
+                    let ur = uop.result?;
+                    state.plan.record_site(func, ubi, uoi);
+                    if pvis.insert((ur, false)) {
+                        pwork.push((ur, false));
+                    }
+                }
                 OpKind::Intrinsic { name, args, .. }
                     if matches!(interns.str(*name), Some("copy_nonoverlapping" | "copy"))
                         && args.len() >= 3
@@ -670,23 +707,24 @@ pub(super) fn match_inline_vec_clone_cell(
                     }
                     let (wbi, woi) = du.defs[*v]?;
                     let wop = func.blocks[wbi].op(woi)?;
-                    let OpKind::Call {
-                        args,
-                        semantic:
-                            CallSemantic::Standard(
-                                StandardOperation::NativeVecWithCapacity
-                                | StandardOperation::VecWithCapacity,
-                            ),
-                        ..
-                    } = &wop.kind
-                    else {
-                        return None;
+                    let cap_arg = match &wop.kind {
+                        OpKind::Call {
+                            args,
+                            semantic:
+                                CallSemantic::Standard(
+                                    StandardOperation::NativeVecWithCapacity
+                                    | StandardOperation::VecWithCapacity,
+                                ),
+                            ..
+                        } if args.len() == 1 => args[0],
+                        OpKind::NativeVec(nv) => match nv.action {
+                            mires_jir_ssa::repr::NativeVecAction::WithCapacity { cap } => cap,
+                            _ => return None,
+                        },
+                        _ => return None,
                     };
-                    if args.len() != 1 {
-                        return None;
-                    }
-                    let src_vec = trace_vec_len_source(func, interns, du, args[0], expected_ty)?;
-                    alloc_len = Some((args[0], src_vec));
+                    let src_vec = trace_vec_len_source(func, interns, du, cap_arg, expected_ty)?;
+                    alloc_len = Some((cap_arg, src_vec));
                     plan.record_site(func, bi, oi);
                     if !du.term_uses[*v] && du.uses[*v].as_slice() == [(bi, oi)] {
                         plan.record_site(func, wbi, woi);
@@ -804,6 +842,20 @@ fn find_unique_vec_with_capacity_root(
                         r0_cand = Some(cur);
                     }
                 }
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::WithCapacity { .. }
+                    ) =>
+                {
+                    if let Some(prev) = r0_cand {
+                        if prev != cur {
+                            return None;
+                        }
+                    } else {
+                        r0_cand = Some(cur);
+                    }
+                }
                 _ => return None,
             }
         } else {
@@ -854,13 +906,14 @@ fn match_inline_vec_clone_ssa(
     }
     let r0 = find_unique_vec_with_capacity_root(func, du, expr)?;
     let (r0_bi, r0_oi) = du.defs[r0]?;
-    let OpKind::Call { args: r0_args, .. } = &func.blocks[r0_bi].op(r0_oi)?.kind else {
-        return None;
+    let len_v = match &func.blocks[r0_bi].op(r0_oi)?.kind {
+        OpKind::Call { args: r0_args, .. } if r0_args.len() == 1 => r0_args[0],
+        OpKind::NativeVec(nv) => match nv.action {
+            mires_jir_ssa::repr::NativeVecAction::WithCapacity { cap } => cap,
+            _ => return None,
+        },
+        _ => return None,
     };
-    if r0_args.len() != 1 {
-        return None;
-    }
-    let len_v = r0_args[0];
     let mut plan = DeadClonePlan::default();
     let src_from_len = trace_vec_len_source_with_dead(
         func,
@@ -1099,6 +1152,18 @@ pub(super) fn trace_ref_arg_source(
             } if args.len() == 1 => {
                 v = args[0];
             }
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                ) =>
+            {
+                if let mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } = nv.action {
+                    v = vec;
+                } else {
+                    return None;
+                }
+            }
             _ => {
                 if is_direct_global_vec_ty(types, expected_pointee_ty) {
                     if let Some(sv) =
@@ -1275,6 +1340,20 @@ fn trace_pure_clone_expr(
             },
             DeadClonePlan::default(),
         )),
+        OpKind::NativeVec(nv) if func.values[expr].ty == expected_ty => {
+            let src_ref = match nv.action {
+                mires_jir_ssa::repr::NativeVecAction::Clone { vec } => vec,
+                mires_jir_ssa::repr::NativeVecAction::SliceToVec { slice } => slice,
+                _ => return None,
+            };
+            if !only_this_consumer(expr) {
+                return None;
+            }
+            let target = trace_ref_arg_source(func, interns, du, src_ref, expected_ty)?;
+            let mut plan = DeadClonePlan::default();
+            plan.record_site(func, bi, oi);
+            Some((target, plan))
+        }
         OpKind::Call {
             callee,
             args,

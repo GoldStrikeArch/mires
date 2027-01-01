@@ -55,6 +55,23 @@ pub(crate) fn lower_final_verified(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
+    let lowered_nv = if input.plans.heap.native_vec_enabled()
+        && !func
+            .carrier_policy()
+            .allows(mires_jir_ssa::repr::Carrier::NativeVec)
+        && crate::opt::native_vec_lower::has_any_candidate_op(func.as_func())
+    {
+        crate::opt::native_vec_lower::lower_native_vec_borrowed(
+            func,
+            input.table,
+            input.interns,
+            input.plans,
+            phase.abi.map(ActiveAbi::plan),
+        )?
+    } else {
+        None
+    };
+    let func = lowered_nv.as_ref().unwrap_or(func);
     let fuse_origins = (!input.opts.minify().is_enabled() || input.opts.source_map())
         .then_some(input.origins)
         .flatten();
@@ -85,6 +102,23 @@ pub(crate) fn lower_probe_verified<S: FuncStage>(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
+    let lowered_nv = if input.plans.heap.native_vec_enabled()
+        && !func
+            .carrier_policy()
+            .allows(mires_jir_ssa::repr::Carrier::NativeVec)
+        && crate::opt::native_vec_lower::has_any_candidate_op(func.as_func())
+    {
+        crate::opt::native_vec_lower::lower_native_vec_borrowed(
+            func,
+            input.table,
+            input.interns,
+            input.plans,
+            None,
+        )?
+    } else {
+        None
+    };
+    let func = lowered_nv.as_ref().unwrap_or(func);
     let fuse_origins = (!input.opts.minify().is_enabled() || input.opts.source_map())
         .then_some(input.origins)
         .flatten();

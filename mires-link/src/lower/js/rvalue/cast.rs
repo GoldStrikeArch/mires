@@ -1182,6 +1182,15 @@ impl<'a> JsCx<'a> {
                         ),
                     ..
                 } => return true,
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                    ) =>
+                {
+                    return true;
+                }
                 OpKind::Field {
                     base,
                     variant: Some(_),

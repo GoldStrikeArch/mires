@@ -575,6 +575,7 @@ impl<'env, 'a> AddrObserveAudit<'env, 'a> {
             OpKind::Call { .. } => self.check_call(op, cur, AddrTrackState::DirectRef),
             OpKind::NativeMap(nm) => visit_direct_ref_native_map(cur, &nm.action),
             OpKind::NativeRc(rc) => visit_direct_ref_native_rc(cur, &rc.action),
+            OpKind::NativeVec(nv) => visit_direct_ref_native_vec(cur, &nv.action),
             _ => false,
         }
     }
@@ -1128,6 +1129,90 @@ fn visit_direct_ref_native_rc(cur: ValueId, action: &NativeRcAction) -> bool {
         | NativeRcAction::WeakAsPtr { .. }
         | NativeRcAction::WeakIntoRaw { .. }
         | NativeRcAction::WeakFromRaw { .. } => false,
+    }
+}
+
+/// Exhaustive address-observation check for `OpKind::NativeVec` when `cur` is a `DirectRef`,
+/// matching `analysis::heap::addr_free::std_op::std_op_addr_free_arg_mode`:
+/// - `Vec` receiver operands (`&Vec` / `&mut Vec` / by-value `IntoBoxedSlice`) read/mutate the
+///   header without observing its slot address (and both `&mut Vec` operands of `Append` are
+///   header-only).
+/// - Non-receiver operands (elements, slices, raw pointers) fail closed (`false`).
+fn visit_direct_ref_native_vec(
+    cur: ValueId,
+    action: &mires_jir_ssa::repr::NativeVecAction,
+) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    match *action {
+        A::Append { dst, src } => dst == cur || src == cur,
+        A::Clone { vec }
+        | A::Len { vec }
+        | A::IsEmpty { vec }
+        | A::Capacity { vec }
+        | A::AsPtr { vec }
+        | A::AsMutPtr { vec }
+        | A::AsSlice { vec }
+        | A::AsMutSlice { vec }
+        | A::ShrinkToFit { vec }
+        | A::Pop { vec }
+        | A::IntoBoxedSlice { vec }
+        | A::GrowOne { vec }
+        | A::Clear { vec } => vec == cur,
+        A::SplitOff { vec, at: other }
+        | A::ShrinkTo {
+            vec,
+            target_cap: other,
+        }
+        | A::TryShrinkTo {
+            vec,
+            target_cap: other,
+        }
+        | A::Push { vec, elem: other }
+        | A::PushMut { vec, elem: other }
+        | A::Remove { vec, index: other }
+        | A::SwapRemove { vec, index: other }
+        | A::ExtendFromSlice { vec, slice: other }
+        | A::Truncate {
+            vec,
+            new_len: other,
+        } => vec == cur && other != cur,
+        A::TryReserve {
+            vec,
+            used_len: a,
+            additional: b,
+        }
+        | A::TryReserveExact {
+            vec,
+            used_len: a,
+            additional: b,
+        }
+        | A::Reserve {
+            vec,
+            used_len: a,
+            additional: b,
+        }
+        | A::ReserveExact {
+            vec,
+            used_len: a,
+            additional: b,
+        }
+        | A::Insert {
+            vec,
+            index: a,
+            elem: b,
+        }
+        | A::Resize {
+            vec,
+            new_len: a,
+            fill: b,
+        } => vec == cur && a != cur && b != cur,
+        A::New
+        | A::WithCapacity { .. }
+        | A::FromElemZeroed { .. }
+        | A::FromArray { .. }
+        | A::FromRawParts { .. }
+        | A::FromElem { .. }
+        | A::SliceToVec { .. } => false,
     }
 }
 

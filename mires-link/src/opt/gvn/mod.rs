@@ -240,6 +240,24 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
+                OpKind::NativeVec(nv)
+                    if op.result.is_some()
+                        && matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                        ) =>
+                {
+                    std_reads += 1;
+                    if std_reads >= 2 {
+                        return true;
+                    }
+                }
                 OpKind::Call {
                     semantic: CallSemantic::Standard(std_op),
                     args,

@@ -1027,6 +1027,44 @@ impl Analysis {
     }
 }
 
+/// Whether a `NativeVecAction` cannot change any `Vec` length (and invokes no user callbacks).
+pub(super) fn is_vec_len_preserving_native_vec(
+    action: &mires_jir_ssa::repr::NativeVecAction,
+) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    matches!(
+        action,
+        A::Len { .. }
+            | A::IsEmpty { .. }
+            | A::Capacity { .. }
+            | A::AsSlice { .. }
+            | A::AsMutSlice { .. }
+            | A::AsPtr { .. }
+            | A::AsMutPtr { .. }
+            | A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::ShrinkToFit { .. }
+    )
+}
+
+/// Whether a `NativeVecAction` is strictly memory-read-only (never mutates any slot or invokes
+/// user callbacks), safe across arbitrary re-read scalars (`EffectCheck::AnyWrite`).
+pub(super) fn is_read_only_native_vec(action: &mires_jir_ssa::repr::NativeVecAction) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    matches!(
+        action,
+        A::Len { .. }
+            | A::IsEmpty { .. }
+            | A::Capacity { .. }
+            | A::AsSlice { .. }
+            | A::AsPtr { .. }
+    )
+}
+
 /// Whether a call semantic cannot change any `Vec` length (and invokes no user callbacks).
 pub(super) fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
     matches!(

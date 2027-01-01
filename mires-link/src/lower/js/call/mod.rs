@@ -27,7 +27,7 @@
 
 pub(crate) mod native_rc;
 mod native_string;
-mod native_vec;
+pub(in crate::lower::js) mod native_vec;
 mod slice_ops;
 pub(crate) mod str_ops;
 pub(in crate::lower::js) mod typed_heap;
@@ -161,6 +161,7 @@ impl JsCx<'_> {
             OpKind::Drop { root, path, glue } => self.lower_drop(root, path, *glue),
             OpKind::NativeMap(_) => self.lower_native_map_op(op),
             OpKind::NativeRc(rc) => self.lower_native_rc_op(op, rc),
+            OpKind::NativeVec(nv) => self.lower_native_vec_op(op, nv),
             _ => Err(decline(OpClass::Call, "not a call")),
         }
     }

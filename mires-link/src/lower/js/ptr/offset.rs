@@ -2302,6 +2302,15 @@ impl<'a> JsCx<'a> {
         )
     }
 
+    fn is_active_native_vec_meta(&self, meta: mires_jir_ssa::repr::NativeVecMeta) -> bool {
+        !matches!(
+            meta.storage,
+            crate::plan::vec_repr::NativeVecStorage::Zst
+                | crate::plan::vec_repr::NativeVecStorage::Utf16Str
+        ) && !(self.utf16_str_enabled()
+            && crate::analysis::utf16_str::is_u16_ty(self.table, meta.elem_ty))
+    }
+
     /// Pushes all incoming edge arguments for a non-entry block parameter `v` onto `work`.
     /// Returns `false` if `v` is an entry parameter or has no incoming edges.
     fn push_non_entry_param_edges(&self, v: ValueId, work: &mut Vec<ValueId>) -> bool {
@@ -2331,6 +2340,10 @@ impl<'a> JsCx<'a> {
     /// True iff `v` evaluates to a `{ $b, $o, ... }` slot/slice record whose `$o` is statically
     /// guaranteed to be a JS number (never a bare array, string-keyed field slot, UTF-16 string
     /// slice, World-2 linear address, or byte-view string).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "worklist provenance check over all slot-producing OpKind variants including NativeVec"
+    )]
     fn is_proven_numeric_off_slot_val(&self, start: ValueId) -> bool {
         let table = self.table;
         let is_non_zst_slice_ptr = |ty: TypeId| -> bool {
@@ -2416,6 +2429,29 @@ impl<'a> JsCx<'a> {
                         StandardOperation::VecAsSlice | StandardOperation::VecAsMutSlice
                     ) && !self.is_active_native_vec_call(args)
                     {
+                        return false;
+                    }
+                    let ok = value::pointee_of(table, self.func.values[v].ty).is_some_and(|pt| {
+                        !self.is_utf16_str_slice_ty(pt)
+                            && match value::kind(table, table.peeled(pt)) {
+                                Some(TypeKind::Slice(el)) => !table.is_zst(*el),
+                                _ => !table.is_zst(pt),
+                            }
+                    });
+                    if !ok {
+                        return false;
+                    }
+                }
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) =>
+                {
+                    if !self.is_active_native_vec_meta(nv.meta) {
                         return false;
                     }
                     let ok = value::pointee_of(table, self.func.values[v].ty).is_some_and(|pt| {
@@ -2683,6 +2719,17 @@ impl<'a> JsCx<'a> {
                     args,
                     ..
                 } => return self.is_active_native_vec_call(args),
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) =>
+                {
+                    return self.is_active_native_vec_meta(nv.meta);
+                }
                 _ => return false,
             }
         }
@@ -2804,6 +2851,17 @@ impl<'a> JsCx<'a> {
                     args,
                     ..
                 } => return self.is_active_native_vec_call(args),
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) =>
+                {
+                    return self.is_active_native_vec_meta(nv.meta);
+                }
                 _ => return false,
             }
         }
@@ -3282,6 +3340,18 @@ impl<'a> JsCx<'a> {
                     }
                 },
                 OpKind::NativeRc(_) => return true,
+                OpKind::NativeVec(nv) => {
+                    let is_active_view = matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) && self.is_active_native_vec_meta(nv.meta);
+                    if !is_active_view && self.program_may_have_escaping_field_slot_ptrs() {
+                        return true;
+                    }
+                }
                 OpKind::Deref(_)
                 | OpKind::Host { .. }
                 | OpKind::SpillRead(_)
@@ -3367,6 +3437,17 @@ impl<'a> JsCx<'a> {
                     args,
                     ..
                 } => return self.is_active_native_vec_call(args),
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) =>
+                {
+                    return self.is_active_native_vec_meta(nv.meta);
+                }
                 _ => return false,
             }
         }

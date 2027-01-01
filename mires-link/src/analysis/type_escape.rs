@@ -967,6 +967,11 @@ pub(crate) fn func_referenced_types(func: &Func) -> BTreeSet<TypeId> {
                         out.insert(ty);
                     });
                 }
+                OpKind::NativeVec(nv) => {
+                    nv.for_each_type(|ty| {
+                        out.insert(ty);
+                    });
+                }
                 _ => {}
             }
         }

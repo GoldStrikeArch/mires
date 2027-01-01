@@ -2848,6 +2848,11 @@ fn hash_op<T: TypeCollector>(
             hash_std(hasher, op.as_ref());
             op.for_each_type(|ty| tys.record(ty));
         }
+        OpKind::NativeVec(op) => {
+            hasher.write(&[30]);
+            hash_std(hasher, op.as_ref());
+            op.for_each_type(|ty| tys.record(ty));
+        }
     }
 }
 

@@ -1132,6 +1132,12 @@ fn vec_len_container_root(
 ) -> Option<(ValueId, ValueId)> {
     let vp = peel_identity_val(func, table, defs, v);
     match def_kind(func, defs, vp)? {
+        OpKind::NativeVec(nv) => match nv.action {
+            mires_jir_ssa::repr::NativeVecAction::Len { vec } => {
+                Some((peel_ref_root(func, table, defs, vec), vp))
+            }
+            _ => None,
+        },
         OpKind::Call {
             semantic: CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
             args,
@@ -1161,6 +1167,13 @@ fn vec_len_container_root(
                 } => args
                     .first()
                     .map(|&a| (peel_ref_root(func, table, defs, a), sp)),
+                OpKind::NativeVec(nv) => match nv.action {
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec } => {
+                        Some((peel_ref_root(func, table, defs, vec), sp))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -1195,6 +1208,15 @@ fn is_readonly_between_len_reads(kind: &OpKind) -> bool {
                 ),
                 ..
             }
+        )
+        || matches!(
+            kind,
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                )
         )
 }
 

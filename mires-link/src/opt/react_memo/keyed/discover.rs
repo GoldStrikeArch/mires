@@ -2190,6 +2190,31 @@ fn find_inline_loop_vec_output(
     let mut seeds: Vec<ValueId> = Vec::new();
     for &lb in loop_blocks {
         for op in func.blocks[lb].all_ops() {
+            if let OpKind::NativeVec(nv) = &op.kind {
+                match nv.action {
+                    mires_jir_ssa::repr::NativeVecAction::Push { vec, .. }
+                    | mires_jir_ssa::repr::NativeVecAction::Reserve { vec, .. } => {
+                        seeds.push(vec);
+                        continue;
+                    }
+                    _ => {}
+                }
+                nv.action.for_each_use(|a| {
+                    let ty = func.values[a].ty;
+                    let is_vec_or_ref = is_vec_el(ty)
+                        || matches!(
+                            interns.types.get(interns.types.peeled(ty)).map(|d| &d.kind),
+                            Some(
+                                TypeKind::Reference { pointee, .. }
+                                | TypeKind::RawPointer { pointee, .. },
+                            ) if is_vec_el(*pointee)
+                        );
+                    if is_vec_or_ref {
+                        seeds.push(a);
+                    }
+                });
+                continue;
+            }
             if let OpKind::Call { args, semantic, .. } = &op.kind {
                 if matches!(
                     semantic,
@@ -3868,6 +3893,20 @@ fn inline_loop_accum_post_loop_readonly(
                         // Passing the array to React JSX construction is read-only.
                     } else {
                         return false;
+                    }
+                }
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                    ) =>
+                {
+                    if let Some(r) = op.result {
+                        if visited_vals.insert(r) {
+                            val_work.push(r);
+                        }
                     }
                 }
                 _ => return false,

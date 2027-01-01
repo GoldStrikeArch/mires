@@ -2293,6 +2293,14 @@ impl Intrinsic<'_, '_> {
                     semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
                     ..
                 } => true,
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) =>
+                {
+                    true
+                }
                 _ => false,
             }
         };

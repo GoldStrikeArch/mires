@@ -54,7 +54,9 @@ use std::num::NonZeroU32;
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::graph;
-use crate::jir::repr::{Carrier, Dominators, Func, NativeRcAction, Op, OpKind, RBlockId, ValueId};
+use crate::jir::repr::{
+    Carrier, Dominators, Func, NativeRcAction, NativeVecAction, Op, OpKind, RBlockId, ValueId,
+};
 use crate::jir::semantic::{BinaryOp, CallSemantic};
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::{Interns, TypeId, TypeTable};
@@ -181,12 +183,13 @@ impl AllocSites {
 }
 
 /// Whether `value` travels in a non-baseline native carrier (`HostString` / `NativeMap` /
-/// `NativeRc`) whose operations do not materialize or clone canonical aggregate/record objects.
+/// `NativeRc` / `NativeVec`) whose operations do not materialize or clone canonical
+/// aggregate/record objects.
 fn has_non_allocating_carrier(func: &Func, value: ValueId) -> bool {
     func.values.get(value).is_some_and(|def| {
         matches!(
             def.carrier,
-            Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+            Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc | Carrier::NativeVec
         )
     })
 }
@@ -310,6 +313,47 @@ pub(crate) fn classify(
             | NativeRcAction::WeakAsPtr { .. }
             | NativeRcAction::WeakIntoRaw { .. }
             | NativeRcAction::WeakFromRaw { .. } => None,
+        },
+        OpKind::NativeVec(nv) => match nv.action {
+            NativeVecAction::New
+            | NativeVecAction::WithCapacity { .. }
+            | NativeVecAction::FromElemZeroed { .. }
+            | NativeVecAction::FromArray { .. }
+            | NativeVecAction::FromRawParts { .. }
+            | NativeVecAction::Clone { .. }
+            | NativeVecAction::FromElem { .. }
+            | NativeVecAction::SliceToVec { .. }
+            | NativeVecAction::SplitOff { .. }
+            | NativeVecAction::IntoBoxedSlice { .. } => Some((
+                AllocKind::Alloc,
+                result_type(func, op).or(Some(nv.meta.vec_ty)),
+            )),
+            NativeVecAction::Len { .. }
+            | NativeVecAction::IsEmpty { .. }
+            | NativeVecAction::Capacity { .. }
+            | NativeVecAction::AsPtr { .. }
+            | NativeVecAction::AsMutPtr { .. }
+            | NativeVecAction::AsSlice { .. }
+            | NativeVecAction::AsMutSlice { .. }
+            | NativeVecAction::TryReserve { .. }
+            | NativeVecAction::TryReserveExact { .. }
+            | NativeVecAction::ShrinkTo { .. }
+            | NativeVecAction::TryShrinkTo { .. }
+            | NativeVecAction::ShrinkToFit { .. }
+            | NativeVecAction::Pop { .. }
+            | NativeVecAction::Reserve { .. }
+            | NativeVecAction::ReserveExact { .. }
+            | NativeVecAction::GrowOne { .. }
+            | NativeVecAction::Push { .. }
+            | NativeVecAction::PushMut { .. }
+            | NativeVecAction::Remove { .. }
+            | NativeVecAction::SwapRemove { .. }
+            | NativeVecAction::Append { .. }
+            | NativeVecAction::ExtendFromSlice { .. }
+            | NativeVecAction::Clear { .. }
+            | NativeVecAction::Truncate { .. }
+            | NativeVecAction::Insert { .. }
+            | NativeVecAction::Resize { .. } => None,
         },
         _ => None,
     }

@@ -479,6 +479,21 @@ fn scan_func_for_dyn_principals(
                         }
                     }
                 }
+                OpKind::NativeVec(nv) => {
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                    ) {
+                        let mut tys = Vec::new();
+                        nv.for_each_type(|ty| tys.push(ty));
+                        if let Some(res) = op.result.and_then(|r| func.values.get(r)) {
+                            tys.push(res.ty);
+                        }
+                        if !collect_dyn_principals_in_types(types, interns, tys, disqualified) {
+                            return false;
+                        }
+                    }
+                }
                 OpKind::Const(_)
                 | OpKind::Copy(_)
                 | OpKind::Move(_)
@@ -913,6 +928,9 @@ pub(super) fn for_each_func_referenced_type(func: &Func, mut f: impl FnMut(TypeI
                 }
                 OpKind::NativeRc(rc) => {
                     rc.for_each_type(&mut f);
+                }
+                OpKind::NativeVec(nv) => {
+                    nv.for_each_type(&mut f);
                 }
                 OpKind::Const(_)
                 | OpKind::Copy(_)
@@ -1349,6 +1367,17 @@ fn func_may_touch_soa_candidates(func: &Func, touching_types: &HashSet<TypeId>) 
                 OpKind::NativeRc(rc) => {
                     let mut touched = false;
                     rc.for_each_type(|ty| {
+                        if touching_types.contains(&ty) {
+                            touched = true;
+                        }
+                    });
+                    if touched {
+                        return true;
+                    }
+                }
+                OpKind::NativeVec(nv) => {
+                    let mut touched = false;
+                    nv.for_each_type(|ty| {
                         if touching_types.contains(&ty) {
                             touched = true;
                         }
@@ -1962,6 +1991,7 @@ fn expand_soa_non_intercepted_refs<F, V>(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -2033,6 +2063,7 @@ fn expand_soa_non_intercepted_refs<F, V>(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -4025,6 +4056,7 @@ impl<'a, 'b, V: ReprBodyAudit> DeallocBodyChecker<'a, 'b, V> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => false,
                 };
                 if !ok {

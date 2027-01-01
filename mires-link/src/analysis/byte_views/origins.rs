@@ -87,6 +87,7 @@ pub(super) fn collect_zero_consts(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -174,6 +175,7 @@ pub(super) fn collect_unsigned_consts(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -258,6 +260,7 @@ pub(super) fn collect_value_uses<'a>(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -540,6 +543,7 @@ fn collect_origin_graph(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }

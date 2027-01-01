@@ -2937,6 +2937,9 @@ fn remap_drop_wrapper_into_interns(func: &Func, src: &Interns, dst: &mut Interns
                     remap_caller_location(track_caller, src, dst)?;
                 }
                 Some(mires_jir_ssa::repr::ThrowingOpMut::Host { .. }) => return None,
+                Some(mires_jir_ssa::repr::ThrowingOpMut::NativeVec(nv)) => {
+                    nv.for_each_type(|ty| needed_types.push(ty));
+                }
                 None => {
                     let plain = op.into_plain()?;
                     match &mut plain.kind {
@@ -2964,6 +2967,9 @@ fn remap_drop_wrapper_into_interns(func: &Func, src: &Interns, dst: &mut Interns
                         }
                         OpKind::NativeRc(rc) => {
                             rc.for_each_type(|ty| needed_types.push(ty));
+                        }
+                        OpKind::NativeVec(nv) => {
+                            nv.for_each_type(|ty| needed_types.push(ty));
                         }
                         _ => {}
                     }

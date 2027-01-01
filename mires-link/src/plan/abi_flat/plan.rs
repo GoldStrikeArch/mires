@@ -4866,6 +4866,7 @@ fn callee_is_read_only_modulo_diverging_panics(
                         || map_op.action.is_alloc()
                         || map_op.action.is_read_only() => {}
                 OpKind::NativeRc(rc_op) if rc_op.is_read_only() || rc_op.is_alloc() => {}
+                OpKind::NativeVec(nv_op) if !nv_op.effects().may_mutate_memory() => {}
                 OpKind::Call {
                     callee, semantic, ..
                 } => {
@@ -4905,7 +4906,8 @@ fn callee_is_read_only_modulo_diverging_panics(
                 | OpKind::Drop { .. }
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
-                | OpKind::NativeRc(_) => return false,
+                | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_) => return false,
             }
         }
     }

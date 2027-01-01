@@ -15,8 +15,8 @@ use std::ops::{BitOr, BitOrAssign};
 use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, UnaryOp};
 
 use super::{
-    InvokeOp, NativeMapAction, NativeMapOp, NativeRcAction, NativeRcOp, NativeRcPointeeShape, Op,
-    OpKind, RCallee,
+    InvokeOp, NativeMapAction, NativeMapOp, NativeRcAction, NativeRcOp, NativeRcPointeeShape,
+    NativeVecAction, NativeVecOp, Op, OpKind, RCallee,
 };
 
 /// Coarse observability and reordering purity lattice (`Const < Read < Effect`).
@@ -565,6 +565,96 @@ impl NativeRcOp {
     }
 }
 
+impl NativeVecOp {
+    /// Conservative, context-free observable effects of this native `Vec` operation.
+    ///
+    /// Every [`NativeVecAction`] variant is matched exhaustively so adding a new action forces an
+    /// explicit effect classification at compile time. `effects().may_unwind()` matches
+    /// [`Self::may_unwind`] identically.
+    #[inline]
+    #[must_use]
+    pub const fn effects(&self) -> OpEffects {
+        match self.action {
+            NativeVecAction::New => OpEffects::ALLOCATES,
+            NativeVecAction::Len { .. }
+            | NativeVecAction::IsEmpty { .. }
+            | NativeVecAction::Capacity { .. }
+            | NativeVecAction::AsPtr { .. }
+            | NativeVecAction::AsMutPtr { .. }
+            | NativeVecAction::AsSlice { .. }
+            | NativeVecAction::AsMutSlice { .. } => OpEffects::READS_MEM,
+            NativeVecAction::Pop { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeVecAction::TryReserve { .. }
+            | NativeVecAction::TryReserveExact { .. }
+            | NativeVecAction::ShrinkTo { .. }
+            | NativeVecAction::TryShrinkTo { .. }
+            | NativeVecAction::ShrinkToFit { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeVecAction::IntoBoxedSlice { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::ALLOCATES),
+            NativeVecAction::FromRawParts { .. } => OpEffects::READS_MEM
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeVecAction::WithCapacity { .. } | NativeVecAction::FromElemZeroed { .. } => {
+                OpEffects::ALLOCATES
+                    .union(OpEffects::MAY_UNWIND)
+                    .union(OpEffects::MAY_ABORT)
+                    .union(OpEffects::REQUIRED_WHEN_UNUSED)
+            }
+            NativeVecAction::FromArray { .. } => OpEffects::READS_MEM
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::MAY_UNWIND)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeVecAction::Reserve { .. }
+            | NativeVecAction::ReserveExact { .. }
+            | NativeVecAction::GrowOne { .. }
+            | NativeVecAction::Push { .. }
+            | NativeVecAction::PushMut { .. }
+            | NativeVecAction::Remove { .. }
+            | NativeVecAction::SwapRemove { .. }
+            | NativeVecAction::SplitOff { .. }
+            | NativeVecAction::Append { .. }
+            | NativeVecAction::ExtendFromSlice { .. }
+            | NativeVecAction::Clone { .. }
+            | NativeVecAction::FromElem { .. }
+            | NativeVecAction::SliceToVec { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::MAY_UNWIND)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            NativeVecAction::Clear { .. } | NativeVecAction::Truncate { .. } => {
+                if self.meta.drop_is_noop {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                } else {
+                    OpEffects::OPAQUE_CALL
+                }
+            }
+            NativeVecAction::Insert { .. } | NativeVecAction::Resize { .. } => {
+                if self.meta.drop_is_noop {
+                    OpEffects::READS_MEM
+                        .union(OpEffects::WRITES_MEM)
+                        .union(OpEffects::ALLOCATES)
+                        .union(OpEffects::MAY_UNWIND)
+                        .union(OpEffects::MAY_ABORT)
+                        .union(OpEffects::REQUIRED_WHEN_UNUSED)
+                } else {
+                    OpEffects::OPAQUE_CALL
+                }
+            }
+        }
+    }
+}
+
 impl OpKind {
     /// Conservative, context-free observable effects of this operation kind.
     #[inline]
@@ -608,6 +698,7 @@ impl OpKind {
             }
             Self::NativeMap(op) => op.effects(),
             Self::NativeRc(op) => op.effects(),
+            Self::NativeVec(op) => op.effects(),
         }
     }
 }

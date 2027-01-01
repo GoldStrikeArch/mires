@@ -462,6 +462,7 @@ impl<'a> ReprInterpreter<'a> {
             }
             OpKind::NativeMap(_) => Err(Trap::Unsupported("native map op")),
             OpKind::NativeRc(_) => Err(Trap::Unsupported("native rc op")),
+            OpKind::NativeVec(_) => Err(Trap::Unsupported("native vec op")),
             OpKind::VtableEq { fat, vtable } => {
                 let fat_val = self.read(*fat)?;
                 let value = eval::vtable_eq(&fat_val, *vtable)?;

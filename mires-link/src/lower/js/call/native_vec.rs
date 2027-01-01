@@ -1,19 +1,19 @@
 //! Universal flat `Vec<T, Global>` call-site lowering (`StandardOperation::is_native_vec` and
 //! `StandardOperation::VecResize`).
 
-use mires_jir_ssa::repr::{Op, OpKind, RCallee, ValueId};
+use mires_jir_ssa::repr::{NativeVecAction, NativeVecMeta, Op, OpKind, RCallee, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use mires_object::jir::semantic::{ConstTree, StandardOperation};
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntWidth, PinnedBoundary,
-    PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeId, TypeKind, TypeofTag,
-    VariantIdx, WireEnumRepr,
+    PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeId, TypeKind, TypeTable,
+    TypeofTag, VariantIdx, WireEnumRepr,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::opt::dynamic_witness::{self, WitnessPass};
-use crate::plan::vec_repr::{NativeVecStorage, VecRepr};
+use crate::plan::vec_repr::{NativeVecArrayMode, NativeVecStorage, VecRepr};
 
 use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt, TA_COPY_LOOP_MAX};
 use super::super::{value, JsCx, Res};
@@ -150,7 +150,7 @@ enum VecElemDrop {
 }
 
 /// Precomputed layout and representation metadata for a native `Vec<T, Global>`.
-struct NativeVecInfo {
+pub(in super::super) struct NativeVecInfo {
     vec_ty: TypeId,
     elem_ty: TypeId,
     peeled_elem: TypeId,
@@ -158,20 +158,14 @@ struct NativeVecInfo {
     min_cap: u64,
     max_elems: u64,
     storage: NativeVecStorage,
+    drop_is_noop: bool,
 }
 
 impl NativeVecInfo {
-    fn from_vec_ty(cx: &JsCx<'_>, vec_ty: TypeId) -> Option<Self> {
-        let VecRepr::Native {
-            vec_ty,
-            elem_ty,
-            storage,
-        } = cx.vec_repr(vec_ty)
-        else {
-            return None;
-        };
-        let table = cx.table;
-        let elem_desc = table.get(elem_ty)?;
+    /// Builds [`NativeVecInfo`] directly from committed [`NativeVecMeta`] without re-querying
+    /// `HeapPlan` or `SoaPlan`.
+    pub(in super::super) fn from_meta(table: &TypeTable, meta: NativeVecMeta) -> Option<Self> {
+        let elem_desc = table.get(meta.elem_ty)?;
         let elem_size = elem_desc.layout.size().unwrap_or(0);
         let align = elem_desc.layout.align().unwrap_or(1).max(1);
         let min_cap: u64 = if elem_size == 1 {
@@ -184,16 +178,37 @@ impl NativeVecInfo {
         let max_elems: u64 = 2_147_483_647u64
             .checked_div(elem_size)
             .unwrap_or(4_294_967_295);
-        let peeled_elem = table.peeled(elem_ty);
+        let peeled_elem = table.peeled(meta.elem_ty);
         Some(Self {
-            vec_ty,
-            elem_ty,
+            vec_ty: meta.vec_ty,
+            elem_ty: meta.elem_ty,
             peeled_elem,
             align,
             min_cap,
             max_elems,
-            storage,
+            storage: meta.storage,
+            drop_is_noop: meta.drop_is_noop,
         })
+    }
+
+    fn from_vec_ty(cx: &JsCx<'_>, vec_ty: TypeId) -> Option<Self> {
+        let VecRepr::Native {
+            vec_ty,
+            elem_ty,
+            storage,
+        } = cx.vec_repr(vec_ty)
+        else {
+            return None;
+        };
+        Self::from_meta(
+            cx.table,
+            NativeVecMeta {
+                vec_ty,
+                elem_ty,
+                storage,
+                drop_is_noop: false,
+            },
+        )
     }
 
     fn from_vec_ty_for_op(
@@ -285,8 +300,7 @@ fn emit_native_vec_invariant_check_storage(
             )
         }
         NativeVecStorage::JsArray {
-            packed: true,
-            bare: false,
+            mode: NativeVecArrayMode::Packed,
             ..
         } => {
             let buf = jsast::member(v_expr.clone(), "buf");
@@ -298,11 +312,13 @@ fn emit_native_vec_invariant_check_storage(
             )
         }
         NativeVecStorage::JsArray {
-            packed: true,
-            bare: true,
+            mode: NativeVecArrayMode::Bare,
             ..
         } => jsast::method_call(jsast::id("Array"), "isArray", vec![v_expr.clone()]),
-        NativeVecStorage::JsArray { packed: false, .. } => {
+        NativeVecStorage::JsArray {
+            mode: NativeVecArrayMode::Sparse,
+            ..
+        } => {
             let buf = jsast::member(v_expr.clone(), "buf");
             let len = jsast::member(v_expr.clone(), "len");
             jsast::binary(
@@ -402,11 +418,32 @@ impl JsCx<'_> {
     ///   across all `Rc`/`Arc` lowering modes (`rcfree`, `rc_counted`, and uncommitted
     ///   `RcInner`/`ArcInner`), preserving exact `k - 1` grow refcount bumps and exact `value` +
     ///   tail drops (including unwind semantics) when `new_len <= old_len`.
+    pub(super) fn lower_native_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [v_v, _, _] = args else {
+            return Ok(None);
+        };
+        let arg_ty = self.ty_of(*v_v)?;
+        let Some(vec_ty) = value::pointee_of(self.table, arg_ty) else {
+            return Ok(None);
+        };
+        if self.soa_vec_layout(vec_ty).is_some() {
+            return Ok(None);
+        }
+        let Some(info) = NativeVecInfo::from_vec_ty_for_args(self, vec_ty, args) else {
+            return Ok(None);
+        };
+        self.lower_native_vec_resize_with_info(&info, args)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "handles all NativeVecStorage variants (Utf16Str, TypedArray, packed/unpacked/bare JsArray) with exact grow/shrink/val drop semantics"
     )]
-    pub(super) fn lower_native_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
+    pub(in super::super) fn lower_native_vec_resize_with_info(
+        &mut self,
+        info: &NativeVecInfo,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         enum JsArrayResizeMode {
             CopyPrimitive,
             ConstImmutVal,
@@ -417,16 +454,6 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let table = self.table;
-        let arg_ty = self.ty_of(*v_v)?;
-        let Some(vec_ty) = value::pointee_of(table, arg_ty) else {
-            return Ok(None);
-        };
-        if self.soa_vec_layout(vec_ty).is_some() {
-            return Ok(None);
-        }
-        let Some(info) = NativeVecInfo::from_vec_ty_for_args(self, vec_ty, args) else {
-            return Ok(None);
-        };
         let Some(elem_desc) = table.get(info.elem_ty) else {
             return Ok(None);
         };
@@ -437,11 +464,11 @@ impl JsCx<'_> {
             NativeVecStorage::Zst => return Ok(None),
             NativeVecStorage::Utf16Str | NativeVecStorage::TypedArray(_) => {}
             NativeVecStorage::JsArray {
-                packed,
+                mode,
                 tracked,
                 needs_drop,
-                ..
             } => {
+                let packed = mode.is_packed();
                 if self.is_const_immutable_vec_fill_val(*val_v, info.peeled_elem, tracked) {
                     js_mode = Some(JsArrayResizeMode::ConstImmutVal);
                 } else {
@@ -468,14 +495,14 @@ impl JsCx<'_> {
                         });
                     if is_copy_prim {
                         js_mode = Some(JsArrayResizeMode::CopyPrimitive);
-                    } else if let Some(clone_kind) = self.classify_fast_vec_clone_elem(&info) {
+                    } else if let Some(clone_kind) = self.classify_fast_vec_clone_elem(info) {
                         js_mode = Some(JsArrayResizeMode::FastCloneElem(clone_kind));
                     } else {
                         return Ok(None);
                     }
                 }
                 if needs_drop {
-                    shrink_drop = self.resolve_vec_elem_drop(&info);
+                    shrink_drop = self.resolve_vec_elem_drop(info);
                     if matches!(shrink_drop, VecElemDrop::Unavailable) {
                         if packed {
                             resize_fallback_callee =
@@ -586,8 +613,10 @@ impl JsCx<'_> {
                 ));
             }
             NativeVecStorage::JsArray {
-                packed: true, bare, ..
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
+                ..
             } => {
+                let bare = mode.is_bare();
                 // Packed-array `NativeVec` maintains `buf.length === len` on both grow and
                 // shrink. Growing pushes elements rather than extending `.length` + `.fill(...)`,
                 // which would permanently transition V8's `PACKED_*` elements kind to
@@ -605,7 +634,7 @@ impl JsCx<'_> {
                     ))
                 } else {
                     self.wrap_unwind_elem_drop(
-                        &info,
+                        info,
                         &val,
                         drop_on_unwind,
                         jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![])),
@@ -683,7 +712,7 @@ impl JsCx<'_> {
                     }
                     VecElemDrop::Active(action) => {
                         let Some(drop_body) =
-                            self.emit_vec_truncate_drop_body(&info, &v, &nl, &ol, action)
+                            self.emit_vec_truncate_drop_body(info, &v, &nl, &ol, action)
                         else {
                             return Ok(None);
                         };
@@ -695,11 +724,11 @@ impl JsCx<'_> {
                             vec![trunc_if]
                         } else {
                             let (drop_val_stmts, val_may_unwind) =
-                                self.emit_standalone_elem_drop_stmts(&info, &val, action);
+                                self.emit_standalone_elem_drop_stmts(info, &val, action);
                             let mut stmts = Vec::new();
                             if self.plans.track_panic_unwind && val_may_unwind {
                                 stmts.push(self.wrap_unwind_elem_drop(
-                                    &info,
+                                    info,
                                     &val,
                                     Some(action),
                                     trunc_if,
@@ -803,13 +832,16 @@ impl JsCx<'_> {
                     non_grow_body,
                 ));
                 if let Some(chk) =
-                    emit_native_vec_invariant_check(&info, &v, "resize post-invariant violated")
+                    emit_native_vec_invariant_check(info, &v, "resize post-invariant violated")
                 {
                     setup.push(chk);
                 }
                 return Ok(Some(Lowered::Done(setup)));
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 let mode = js_mode.as_ref().expect("JsArray resize mode classified");
                 let needs_drop_val = matches!(mode, JsArrayResizeMode::FastCloneElem(_));
                 let mut grow_body = vec![jsast::if_(
@@ -819,7 +851,7 @@ impl JsCx<'_> {
                         jsast::member(jsast::member(v.clone(), "buf"), "length"),
                     ),
                     vec![self.wrap_unwind_elem_drop(
-                        &info,
+                        info,
                         &val,
                         drop_on_unwind,
                         jsast::expr_stmt(call_rt(
@@ -861,7 +893,7 @@ impl JsCx<'_> {
                 match &shrink_drop {
                     VecElemDrop::Active(action) => {
                         let Some(drop_body) =
-                            self.emit_vec_truncate_drop_body(&info, &v, &nl, &ol, action)
+                            self.emit_vec_truncate_drop_body(info, &v, &nl, &ol, action)
                         else {
                             return Ok(None);
                         };
@@ -877,11 +909,11 @@ impl JsCx<'_> {
                             vec![trunc_if]
                         } else {
                             let (drop_val_stmts, val_may_unwind) =
-                                self.emit_standalone_elem_drop_stmts(&info, &val, action);
+                                self.emit_standalone_elem_drop_stmts(info, &val, action);
                             let mut stmts = Vec::new();
                             if self.plans.track_panic_unwind && val_may_unwind {
                                 stmts.push(self.wrap_unwind_elem_drop(
-                                    &info,
+                                    info,
                                     &val,
                                     Some(action),
                                     trunc_if,
@@ -898,7 +930,7 @@ impl JsCx<'_> {
                             non_grow_body,
                         ));
                         if let Some(chk) = emit_native_vec_invariant_check(
-                            &info,
+                            info,
                             &v,
                             "resize post-invariant violated",
                         ) {
@@ -921,7 +953,7 @@ impl JsCx<'_> {
             nl,
         ));
         if let Some(chk) =
-            emit_native_vec_invariant_check(&info, &v, "resize post-invariant violated")
+            emit_native_vec_invariant_check(info, &v, "resize post-invariant violated")
         {
             setup.push(chk);
         }
@@ -1161,6 +1193,23 @@ impl JsCx<'_> {
         let Some(info) = NativeVecInfo::from_vec_ty_for_op(self, vec_ty, op, args) else {
             return Ok(None);
         };
+        if !matches!(
+            operation,
+            StandardOperation::VecLen | StandardOperation::VecIsEmpty
+        ) && self.soa_vec_layout(vec_ty).is_some()
+        {
+            return Ok(None);
+        }
+        self.lower_native_vec_method_with_info(op, &info, operation, args)
+    }
+
+    pub(in super::super) fn lower_native_vec_method_with_info(
+        &mut self,
+        op: &Op,
+        info: &NativeVecInfo,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         if matches!(
             operation,
             StandardOperation::VecLen | StandardOperation::VecIsEmpty
@@ -1177,27 +1226,24 @@ impl JsCx<'_> {
             };
             return Ok(Some(Lowered::value(res)));
         }
-        if self.soa_vec_layout(vec_ty).is_some() {
-            return Ok(None);
-        }
         if matches!(info.storage, NativeVecStorage::Utf16Str) {
             return Ok(None);
         }
         match operation {
-            StandardOperation::VecShrinkToFit => self.lower_native_vec_shrink_to_fit(&info, args),
-            StandardOperation::VecClear => self.lower_native_vec_clear(op, &info, args),
-            StandardOperation::VecTruncate => self.lower_native_vec_truncate(op, &info, args),
-            StandardOperation::VecRemove => self.lower_native_vec_remove(op, &info, args),
-            StandardOperation::VecSwapRemove => self.lower_native_vec_swap_remove(op, &info, args),
-            StandardOperation::VecInsert => self.lower_native_vec_insert(op, &info, args),
-            StandardOperation::VecSplitOff => self.lower_native_vec_split_off(op, &info, args),
+            StandardOperation::VecShrinkToFit => self.lower_native_vec_shrink_to_fit(info, args),
+            StandardOperation::VecClear => self.lower_native_vec_clear(op, info, args),
+            StandardOperation::VecTruncate => self.lower_native_vec_truncate(op, info, args),
+            StandardOperation::VecRemove => self.lower_native_vec_remove(op, info, args),
+            StandardOperation::VecSwapRemove => self.lower_native_vec_swap_remove(op, info, args),
+            StandardOperation::VecInsert => self.lower_native_vec_insert(op, info, args),
+            StandardOperation::VecSplitOff => self.lower_native_vec_split_off(op, info, args),
             StandardOperation::VecExtendFromSlice => {
-                self.lower_native_vec_extend_from_slice(&info, args)
+                self.lower_native_vec_extend_from_slice(info, args)
             }
-            StandardOperation::VecAppend => self.lower_native_vec_append(&info, args),
-            StandardOperation::VecClone => self.lower_native_vec_clone(&info, args),
-            StandardOperation::VecFromElem => self.lower_native_vec_from_elem(&info, args),
-            StandardOperation::SliceToVec => self.lower_native_slice_to_vec(&info, args),
+            StandardOperation::VecAppend => self.lower_native_vec_append(info, args),
+            StandardOperation::VecClone => self.lower_native_vec_clone(info, args),
+            StandardOperation::VecFromElem => self.lower_native_vec_from_elem(info, args),
+            StandardOperation::SliceToVec => self.lower_native_slice_to_vec(info, args),
             _ => Ok(None),
         }
     }
@@ -1214,7 +1260,10 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
-            | NativeVecStorage::JsArray { packed: true, .. } => {
+            | NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 let mut setup = Vec::new();
                 if dynamic_witness::enabled() {
                     let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -1255,7 +1304,10 @@ impl JsCx<'_> {
                 }
                 Ok(Some(Lowered::Done(setup)))
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 let mut setup = Vec::new();
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
@@ -1433,7 +1485,7 @@ impl JsCx<'_> {
     }
 
     fn resolve_vec_elem_drop(&self, info: &NativeVecInfo) -> VecElemDrop {
-        if self.elem_is_coinductively_drop_free(info.elem_ty) {
+        if info.drop_is_noop || self.elem_is_coinductively_drop_free(info.elem_ty) {
             return VecElemDrop::Noop;
         }
         if let Some(rc_drop) = self.classify_fast_vec_rc_drop_elem(info) {
@@ -1898,7 +1950,7 @@ impl JsCx<'_> {
             NativeVecStorage::JsArray { .. } => false,
             NativeVecStorage::TypedArray(_) | NativeVecStorage::Utf16Str => return None,
         };
-        let packed_arr = matches!(info.storage, NativeVecStorage::JsArray { packed: true, .. });
+        let packed_arr = info.storage.is_packed_array();
         let bare_arr = info.is_bare();
         let elem_indirect = !is_zst && self.table.is_indirect(info.elem_ty);
         let elem_may_unwind = match action {
@@ -2238,8 +2290,7 @@ impl JsCx<'_> {
                         ));
                     }
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: true,
+                        mode: NativeVecArrayMode::Bare,
                         ..
                     } => {
                         setup.push(jsast::assign_stmt(
@@ -2248,8 +2299,7 @@ impl JsCx<'_> {
                         ));
                     }
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: false,
+                        mode: NativeVecArrayMode::Packed,
                         ..
                     } => {
                         setup.push(jsast::assign_stmt(
@@ -2261,7 +2311,10 @@ impl JsCx<'_> {
                             jsast::num(0),
                         ));
                     }
-                    NativeVecStorage::JsArray { packed: false, .. } => {
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Sparse,
+                        ..
+                    } => {
                         // Preserve `v.buf.length === capacity()` and spare-capacity slot values
                         // (`as_ptr`/`set_len` may observe them); O(1) matches Rust `Vec::clear`.
                         setup.push(jsast::assign_stmt(
@@ -2304,8 +2357,7 @@ impl JsCx<'_> {
                 if matches!(
                     info.storage,
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: true,
+                        mode: NativeVecArrayMode::Bare,
                         ..
                     }
                 ) {
@@ -2346,8 +2398,7 @@ impl JsCx<'_> {
                 if matches!(
                     info.storage,
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: false,
+                        mode: NativeVecArrayMode::Packed,
                         ..
                     }
                 ) {
@@ -2398,16 +2449,14 @@ impl JsCx<'_> {
                         )]
                     }
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: true,
+                        mode: NativeVecArrayMode::Bare,
                         ..
                     } => vec![jsast::assign_stmt(
                         jsast::AssignTarget::member(v.clone(), "length"),
                         n.clone(),
                     )],
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: false,
+                        mode: NativeVecArrayMode::Packed,
                         ..
                     } => vec![
                         jsast::assign_stmt(
@@ -2419,7 +2468,10 @@ impl JsCx<'_> {
                             n.clone(),
                         ),
                     ],
-                    NativeVecStorage::JsArray { packed: false, .. } => {
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Sparse,
+                        ..
+                    } => {
                         // Preserve `v.buf.length === capacity()` and spare-capacity slot values;
                         // O(1) matches Rust `Vec::truncate` on drop-free elements.
                         vec![jsast::assign_stmt(
@@ -2460,8 +2512,7 @@ impl JsCx<'_> {
                 if matches!(
                     info.storage,
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: true,
+                        mode: NativeVecArrayMode::Bare,
                         ..
                     }
                 ) {
@@ -2502,8 +2553,7 @@ impl JsCx<'_> {
                 if matches!(
                     info.storage,
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare: false,
+                        mode: NativeVecArrayMode::Packed,
                         ..
                     }
                 ) {
@@ -2604,7 +2654,7 @@ impl JsCx<'_> {
                 elem
             }
             NativeVecStorage::JsArray {
-                packed: false,
+                mode: NativeVecArrayMode::Sparse,
                 tracked: false,
                 ..
             } => {
@@ -2634,12 +2684,9 @@ impl JsCx<'_> {
                 ));
                 elem
             }
-            NativeVecStorage::JsArray {
-                packed,
-                bare,
-                tracked,
-                ..
-            } => {
+            NativeVecStorage::JsArray { mode, tracked, .. } => {
+                let packed = mode.is_packed();
+                let bare = mode.is_bare();
                 let b = if bare {
                     v.clone()
                 } else {
@@ -2760,11 +2807,11 @@ impl JsCx<'_> {
                 elem
             }
             NativeVecStorage::JsArray {
-                packed: true,
-                bare,
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
                 tracked,
                 ..
             } => {
+                let bare = mode.is_bare();
                 let b = if bare {
                     v.clone()
                 } else {
@@ -2789,7 +2836,7 @@ impl JsCx<'_> {
                 elem
             }
             NativeVecStorage::JsArray {
-                packed: false,
+                mode: NativeVecArrayMode::Sparse,
                 tracked,
                 ..
             } => {
@@ -3063,11 +3110,11 @@ impl JsCx<'_> {
                 ));
             }
             NativeVecStorage::JsArray {
-                packed: true,
-                bare,
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
                 tracked,
                 ..
             } => {
+                let bare = mode.is_bare();
                 let cap_stmt = if bare_panic_fallback.is_some() {
                     // Same original call, now with a valid index and a full vector.
                     oob_stmt
@@ -3163,7 +3210,7 @@ impl JsCx<'_> {
                 }
             }
             NativeVecStorage::JsArray {
-                packed: false,
+                mode: NativeVecArrayMode::Sparse,
                 tracked,
                 ..
             } => {
@@ -3298,11 +3345,11 @@ impl JsCx<'_> {
                 ]
             }
             NativeVecStorage::JsArray {
-                packed: true,
-                bare,
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
                 tracked,
                 ..
             } => {
+                let bare = mode.is_bare();
                 let mut stmts = Vec::new();
                 let b = if bare {
                     v.clone()
@@ -3336,7 +3383,7 @@ impl JsCx<'_> {
                 stmts
             }
             NativeVecStorage::JsArray {
-                packed: false,
+                mode: NativeVecArrayMode::Sparse,
                 tracked,
                 ..
             } => {
@@ -3727,8 +3774,10 @@ impl JsCx<'_> {
         let body = match info.storage {
             NativeVecStorage::Zst | NativeVecStorage::Utf16Str => return Ok(None),
             NativeVecStorage::JsArray {
-                packed: true, bare, ..
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
+                ..
             } => {
+                let bare = mode.is_bare();
                 let mut stmts = vec![
                     bol,
                     jsast::if_(
@@ -3783,7 +3832,10 @@ impl JsCx<'_> {
                 }
                 stmts
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
                 let (bi, i_name) = self.temp_var(jsast::num(0));
                 let i = jsast::id(i_name.clone());
@@ -4047,15 +4099,11 @@ impl JsCx<'_> {
         src: Expr,
         sl: Expr,
     ) -> Vec<Stmt> {
-        let NativeVecStorage::JsArray {
-            packed,
-            bare,
-            tracked,
-            ..
-        } = info.storage
-        else {
+        let NativeVecStorage::JsArray { mode, tracked, .. } = info.storage else {
             unreachable!("lower_native_vec_append_js_array called on non-JsArray storage")
         };
+        let packed = mode.is_packed();
+        let bare = mode.is_bare();
         if packed {
             let (bol, ol) = self.temp(info.len_expr(dst.clone()));
             let mut stmts = vec![
@@ -4244,12 +4292,18 @@ impl JsCx<'_> {
                         dst
                     }
                     NativeVecStorage::Zst | NativeVecStorage::Utf16Str => return Ok(None),
-                    NativeVecStorage::JsArray { packed: true, .. } => {
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                        ..
+                    } => {
                         // Packed `buf.length === len`: 0-arg `.slice()` is V8's fastest
                         // `PACKED_SMI_ELEMENTS` / `PACKED_ELEMENTS` array clone.
                         jsast::method_call(info.buf_expr(v), "slice", Vec::new())
                     }
-                    NativeVecStorage::JsArray { packed: false, .. }
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Sparse,
+                        ..
+                    }
                     | NativeVecStorage::TypedArray(_) => jsast::method_call(
                         jsast::member(v, "buf"),
                         "slice",
@@ -4269,7 +4323,7 @@ impl JsCx<'_> {
             | FastVecCloneElem::NativeRcDirect { .. }
             | FastVecCloneElem::NativeWeakDirect { .. } => {
                 let packed = match info.storage {
-                    NativeVecStorage::JsArray { packed, .. } => packed,
+                    NativeVecStorage::JsArray { mode, .. } => mode.is_packed(),
                     NativeVecStorage::Zst
                     | NativeVecStorage::Utf16Str
                     | NativeVecStorage::TypedArray(_) => return Ok(None),
@@ -4705,7 +4759,8 @@ impl JsCx<'_> {
         let so = self.bind_atom(&mut setup, so_raw).into_expr();
         let sl = self.bind_atom(&mut setup, sl_raw).into_expr();
 
-        if let NativeVecStorage::JsArray { packed, .. } = info.storage {
+        if let NativeVecStorage::JsArray { mode, .. } = info.storage {
+            let packed = mode.is_packed();
             if !matches!(elem_kind, FastVecCloneElem::SliceOnly) {
                 // Single-pass `PACKED_ELEMENTS` loop: reads `sb[so + i]` directly, increments
                 // the refcount, and pushes into `[]` without `Array.isArray`/`slice` + 2nd pass.
@@ -4941,6 +4996,33 @@ impl JsCx<'_> {
     /// Extracts `(canonical_u16_root, is_unconditional_producer)` if `cand` is a `Utf16Str` op
     /// that computes `String.fromCharCode(u16)`.
     fn u16_from_char_code_site(&self, cand: &Op) -> Option<(ValueId, bool)> {
+        if let OpKind::NativeVec(nv) = &cand.kind {
+            if !matches!(nv.meta.storage, NativeVecStorage::Utf16Str) {
+                return None;
+            }
+            return match nv.action {
+                NativeVecAction::Push { elem, .. } => {
+                    Some((self.canonical_u16_cse_root(elem)?, true))
+                }
+                NativeVecAction::FromArray { array } => {
+                    let arr_ty = self.ty_of(array).ok()?;
+                    let Some(TypeKind::Array { element, length: 1 }) =
+                        self.table.get(self.table.peeled(arr_ty)).map(|d| &d.kind)
+                    else {
+                        return None;
+                    };
+                    if !crate::analysis::utf16_str::is_u16_ty(self.table, *element) {
+                        return None;
+                    }
+                    let u16_v = self.single_u16_array_elem(array)?;
+                    Some((self.canonical_u16_cse_root(u16_v)?, true))
+                }
+                NativeVecAction::Resize { fill, .. } => {
+                    Some((self.canonical_u16_cse_root(fill)?, false))
+                }
+                _ => None,
+            };
+        }
         let OpKind::Call {
             semantic: mires_object::jir::semantic::CallSemantic::Standard(std_op),
             args,
@@ -5096,6 +5178,7 @@ impl JsCx<'_> {
                     | OpKind::Binary { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::Call {
                         semantic: mires_object::jir::semantic::CallSemantic::Ordinary
                             | mires_object::jir::semantic::CallSemantic::Standard(_),
@@ -5277,19 +5360,20 @@ impl JsCx<'_> {
                 ("len", jsast::num(0)),
             ]),
             NativeVecStorage::JsArray {
-                packed: true,
-                bare: true,
+                mode: NativeVecArrayMode::Bare,
                 ..
             } => jsast::array(Vec::new()),
             NativeVecStorage::JsArray {
-                packed: true,
-                bare: false,
+                mode: NativeVecArrayMode::Packed,
                 ..
             } => jsast::object_of(vec![
                 ("buf", jsast::array(Vec::new())),
                 ("len", jsast::num(0)),
             ]),
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 let buf = self.nv_ea_expr(info.align);
                 jsast::object_of(vec![("buf", buf), ("len", jsast::num(0))])
             }
@@ -5310,20 +5394,38 @@ impl JsCx<'_> {
         let Some(info) = NativeVecInfo::from_vec_ty_for_op(self, vec_ty, op, args) else {
             return Ok(None);
         };
+        self.lower_native_vec_call_with_info(op, &info, operation, args)
+    }
+
+    /// Mechanical lowering of universal flat `Vec<T, Global>` core hooks from pre-resolved
+    /// [`NativeVecInfo`] without re-querying `HeapPlan` or `SoaPlan`.
+    pub(in super::super) fn lower_native_vec_call_with_info(
+        &mut self,
+        op: &Op,
+        info: &NativeVecInfo,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         match operation {
             StandardOperation::NativeVecNew
             | StandardOperation::NativeVecWithCapacity
             | StandardOperation::NativeVecFromElemZeroed
             | StandardOperation::NativeVecFromArray
             | StandardOperation::NativeVecFromRawParts => {
-                self.lower_native_vec_construct(op, &info, operation, args)
+                self.lower_native_vec_construct(op, info, operation, args)
             }
             StandardOperation::NativeVecCapacity
             | StandardOperation::NativeVecAsPtr
             | StandardOperation::NativeVecAsMutPtr
             | StandardOperation::NativeVecAsSlice
+            | StandardOperation::VecAsSlice
             | StandardOperation::NativeVecAsMutSlice => {
-                self.lower_native_vec_slice_access(op, &info, operation, args)
+                let norm = if operation == StandardOperation::VecAsSlice {
+                    StandardOperation::NativeVecAsSlice
+                } else {
+                    operation
+                };
+                self.lower_native_vec_slice_access(op, info, norm, args)
             }
             StandardOperation::NativeVecReserve
             | StandardOperation::NativeVecReserveExact
@@ -5332,14 +5434,14 @@ impl JsCx<'_> {
             | StandardOperation::NativeVecShrinkTo
             | StandardOperation::NativeVecTryShrinkTo
             | StandardOperation::NativeVecGrowOne => {
-                self.lower_native_vec_capacity(&info, operation, args)
+                self.lower_native_vec_capacity(info, operation, args)
             }
             StandardOperation::NativeVecPush | StandardOperation::NativeVecPushMut => {
-                self.lower_native_vec_push(op, &info, operation, args)
+                self.lower_native_vec_push(op, info, operation, args)
             }
-            StandardOperation::NativeVecPop => self.lower_native_vec_pop(op, &info, args),
+            StandardOperation::NativeVecPop => self.lower_native_vec_pop(op, info, args),
             StandardOperation::NativeVecIntoBoxedSlice => {
-                self.lower_native_vec_into_boxed_slice(&info, args)
+                self.lower_native_vec_into_boxed_slice(info, args)
             }
             _ => Ok(None),
         }
@@ -5402,11 +5504,18 @@ impl JsCx<'_> {
                     NativeVecStorage::Zst => unreachable!("handled above"),
                     NativeVecStorage::Utf16Str => jsast::string(""),
                     NativeVecStorage::TypedArray(kind) => kind.new_expr(jsast::num(c as f64)),
-                    NativeVecStorage::JsArray { packed: true, .. } => jsast::array(Vec::new()),
-                    NativeVecStorage::JsArray { packed: false, .. } if c <= 8 => {
-                        jsast::array(vec![jsast::undefined(); c as usize])
-                    }
-                    NativeVecStorage::JsArray { packed: false, .. } => {
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                        ..
+                    } => jsast::array(Vec::new()),
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Sparse,
+                        ..
+                    } if c <= 8 => jsast::array(vec![jsast::undefined(); c as usize]),
+                    NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Sparse,
+                        ..
+                    } => {
                         // Never emit `new Array(c)` (`HOLEY_ELEMENTS` permanently degrades V8
                         // array accesses); delegate to `__rt.nv_with_cap_arr` (`[]` + `.push`).
                         return Ok(Some(Lowered::value(call_rt(
@@ -5441,7 +5550,10 @@ impl JsCx<'_> {
                 kind.with_cap_helper(),
                 vec![cap, jsast::num(info.max_elems as f64)],
             )))),
-            NativeVecStorage::JsArray { packed: true, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 let mut setup = Vec::new();
                 let cap = self.bind_atom(&mut setup, cap).into_expr();
                 setup.push(jsast::if_(
@@ -5453,7 +5565,10 @@ impl JsCx<'_> {
                     info.wrap_vec_expr(jsast::array(Vec::new()), jsast::num(0)),
                 )))
             }
-            NativeVecStorage::JsArray { packed: false, .. } => Ok(Some(Lowered::value(call_rt(
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => Ok(Some(Lowered::value(call_rt(
                 ShimHelper::NvWithCapArr,
                 vec![
                     cap,
@@ -5762,11 +5877,12 @@ impl JsCx<'_> {
                 Ok(Some(Lowered::Value(setup, v)))
             }
             NativeVecStorage::JsArray {
-                packed,
-                bare,
+                mode,
                 tracked,
                 needs_drop,
             } => {
+                let packed = mode.is_packed();
+                let bare = mode.is_bare();
                 let const_immut =
                     self.is_const_immutable_vec_fill_val(elem_v, info.peeled_elem, tracked);
                 if !const_immut
@@ -5990,12 +6106,9 @@ impl JsCx<'_> {
                 ));
                 Ok(Some(Lowered::Value(setup, v)))
             }
-            NativeVecStorage::JsArray {
-                packed,
-                bare,
-                tracked,
-                ..
-            } => {
+            NativeVecStorage::JsArray { mode, tracked, .. } => {
+                let packed = mode.is_packed();
+                let bare = mode.is_bare();
                 let Some(zero) = self.zero_value_for_heap_plan(info.elem_ty, self.heap()) else {
                     return Ok(None);
                 };
@@ -6409,7 +6522,8 @@ impl JsCx<'_> {
                     ]),
                 )))
             }
-            NativeVecStorage::JsArray { bare, tracked, .. } => {
+            NativeVecStorage::JsArray { mode, tracked, .. } => {
+                let bare = mode.is_bare();
                 // If `[T; N]` lowers as a TypedArray (e.g. `smi_arr_vec_types` `Vec<i32>`/`Vec<u32>`
                 // constructed via `vec![a, b, c]`), materialize a fresh `PACKED_SMI_ELEMENTS` JS
                 // `Array` instead of storing a TypedArray in `v.buf` (which lacks `.push()`).
@@ -6769,7 +6883,10 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
-            | NativeVecStorage::JsArray { packed: true, .. } => {
+            | NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 let limit = if matches!(info.storage, NativeVecStorage::Zst) {
                     4_294_967_295.0
                 } else {
@@ -6832,7 +6949,10 @@ impl JsCx<'_> {
                 }
                 Ok(Some(Lowered::Done(setup)))
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 let mut setup = Vec::new();
                 let v = self.bind_temp_if_needed(v, &mut setup);
                 let used = self.bind_atom(&mut setup, used).into_expr();
@@ -6881,7 +7001,10 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
-            | NativeVecStorage::JsArray { packed: true, .. } => {
+            | NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 let limit = if matches!(info.storage, NativeVecStorage::Zst) {
                     4_294_967_295.0
                 } else {
@@ -6948,7 +7071,10 @@ impl JsCx<'_> {
                     ],
                 ))))
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 if dynamic_witness::enabled() {
                     let mut setup = Vec::new();
                     let vb = self.bind_temp_if_needed(v, &mut setup);
@@ -7008,7 +7134,10 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
-            | NativeVecStorage::JsArray { packed: true, .. } => {
+            | NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 if !dynamic_witness::enabled() && !jsast::is_droppable(&v) {
                     setup.push(jsast::expr_stmt(v.clone()));
                 }
@@ -7022,7 +7151,10 @@ impl JsCx<'_> {
                     vec![v.clone(), target, jsast::num(f64::from(kind.raw_tag()))],
                 )));
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 setup.push(jsast::expr_stmt(call_rt(
                     ShimHelper::NvShrinkArr,
                     vec![v.clone(), target, jsast::num(info.align as f64)],
@@ -7059,7 +7191,10 @@ impl JsCx<'_> {
         match info.storage {
             NativeVecStorage::Zst
             | NativeVecStorage::Utf16Str
-            | NativeVecStorage::JsArray { packed: true, .. } => {
+            | NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 let limit = if matches!(info.storage, NativeVecStorage::Zst) {
                     4_294_967_295.0
                 } else {
@@ -7084,7 +7219,10 @@ impl JsCx<'_> {
                     ],
                 )));
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 setup.push(jsast::expr_stmt(call_rt(
                     ShimHelper::NvGrowOneArr,
                     vec![
@@ -7268,11 +7406,11 @@ impl JsCx<'_> {
                 Ok(Some(Lowered::Done(setup)))
             }
             NativeVecStorage::JsArray {
-                packed: true,
-                bare,
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
                 tracked,
                 ..
             } => {
+                let bare = mode.is_bare();
                 let val = self.bind_atom(&mut setup, val_expr).into_expr();
                 if !is_mut && !tracked {
                     if bare {
@@ -7404,7 +7542,7 @@ impl JsCx<'_> {
                 Ok(Some(Lowered::Value(setup, ret_expr)))
             }
             NativeVecStorage::JsArray {
-                packed: false,
+                mode: NativeVecArrayMode::Sparse,
                 tracked,
                 ..
             } => {
@@ -7556,8 +7694,10 @@ impl JsCx<'_> {
         let mut some_body = Vec::new();
         let elem_expr = match info.storage {
             NativeVecStorage::JsArray {
-                packed: true, bare, ..
+                mode: mode @ (NativeVecArrayMode::Packed | NativeVecArrayMode::Bare),
+                ..
             } => {
+                let bare = mode.is_bare();
                 if bare {
                     let (be, e) = self.temp(jsast::method_call(v.clone(), "pop", Vec::new()));
                     some_body.push(be);
@@ -7663,10 +7803,6 @@ impl JsCx<'_> {
         let [v_v] = args else {
             return Ok(None);
         };
-        if let Some(layout) = self.soa_vec_layout(info.vec_ty) {
-            let v_expr = self.expr_of(*v_v)?;
-            return Ok(Some(self.lower_soa_into_boxed_slice(layout, v_expr)));
-        }
         if matches!(info.storage, NativeVecStorage::Utf16Str) {
             let v_expr = self.expr_of(*v_v)?;
             return Ok(Some(Lowered::value(jsast::member(v_expr, "buf"))));
@@ -7732,7 +7868,10 @@ impl JsCx<'_> {
                 setup.push(bo);
                 out
             }
-            NativeVecStorage::JsArray { packed: true, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Packed | NativeVecArrayMode::Bare,
+                ..
+            } => {
                 let empty_arr = self.nv_ea_expr(info.align);
                 jsast::cond(
                     jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
@@ -7740,7 +7879,10 @@ impl JsCx<'_> {
                     info.buf_expr(v),
                 )
             }
-            NativeVecStorage::JsArray { packed: false, .. } => {
+            NativeVecStorage::JsArray {
+                mode: NativeVecArrayMode::Sparse,
+                ..
+            } => {
                 let empty_arr = self.nv_ea_expr(info.align);
                 let b_name = self.alloc_temp();
                 let b_id = jsast::id(b_name.clone());
@@ -7777,13 +7919,48 @@ impl JsCx<'_> {
         )))
     }
 
+    /// Lowers `Vec::<u16>::extend_from_slice(&mut ta_u16_vec, utf16_str_slice)` when
+    /// `Utf16StrPlan` represents `&[u16]` as a JS `string` while the receiver `Vec<u16>` uses
+    /// `Uint16Array` backing storage.
+    pub(in super::super) fn lower_utf16_typed_array_extend_from_slice(
+        &mut self,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [v_v, s_v] = args else {
+            return Ok(None);
+        };
+        let mut setup = Vec::new();
+        let v_e = self.expr_of(*v_v)?;
+        let v = self.bind_atom(&mut setup, v_e).into_expr();
+        let s_e = self.expr_of(*s_v)?;
+        let s = self.bind_atom(&mut setup, s_e).into_expr();
+        setup.push(jsast::expr_stmt(call_rt(
+            ShimHelper::HstrExtendU16Vec,
+            vec![
+                v.clone(),
+                s.clone(),
+                jsast::num(0),
+                jsast::member(s, "length"),
+                jsast::num(0),
+            ],
+        )));
+        if let Some(chk) = emit_native_vec_invariant_check_storage(
+            NativeVecStorage::TypedArray(TypedArrayKind::U16),
+            &v,
+            "utf16 extend_from_slice post-invariant violated",
+        ) {
+            setup.push(chk);
+        }
+        Ok(Some(Lowered::Done(setup)))
+    }
+
     /// Lowers lossless UTF-16 JS-string `Vec<u16>` and `&[u16]` standard operations when
     /// `Utf16StrPlan` is active (`self.utf16_str_enabled()`).
     #[expect(
         clippy::too_many_lines,
         reason = "dispatches all Utf16Str Vec<u16> and &[u16] standard operations in one place"
     )]
-    pub(super) fn lower_utf16_str_vec_or_slice_call(
+    pub(in super::super) fn lower_utf16_str_vec_or_slice_call(
         &mut self,
         op: &Op,
         operation: StandardOperation,
@@ -7814,7 +7991,7 @@ impl JsCx<'_> {
                 };
                 Ok(Some(Lowered::value(res)))
             }
-            StandardOperation::VecCapacity => {
+            StandardOperation::VecCapacity | StandardOperation::NativeVecCapacity => {
                 let [v_v] = args else {
                     return Ok(None);
                 };

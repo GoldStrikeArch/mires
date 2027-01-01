@@ -1682,6 +1682,20 @@ fn hash_op_skeleton(
             std::hash::Hash::hash(rc.as_ref(), &mut StdH(h));
             rc.for_each_type(|ty| tys.push(ty));
         }
+        OpKind::NativeVec(nv) => {
+            struct StdH<'a>(&'a mut Hasher128);
+            impl std::hash::Hasher for StdH<'_> {
+                fn finish(&self) -> u64 {
+                    0
+                }
+                fn write(&mut self, bytes: &[u8]) {
+                    self.0.write(bytes);
+                }
+            }
+            h.write(&[30]);
+            std::hash::Hash::hash(nv.as_ref(), &mut StdH(h));
+            nv.for_each_type(|ty| tys.push(ty));
+        }
     }
 }
 

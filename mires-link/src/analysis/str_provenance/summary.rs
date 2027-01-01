@@ -139,6 +139,7 @@ pub(super) fn collect_func_summary_deps<'a>(af: &ActiveFunc<'a>) -> (Vec<&'a str
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -225,6 +226,7 @@ fn build_summary_dependents(
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -673,6 +675,7 @@ impl FuncFacts {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => continue,
                     };
                     let r = res.0 as usize;
@@ -876,6 +879,7 @@ pub(super) fn classify_exposed_addr_uses(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {
                     escapes_or_solo = true;
                     has_non_return_obs = true;
@@ -977,6 +981,7 @@ fn is_o1_byte_elem_ref(func: &Func, facts: &FuncFacts, elem_ref: ValueId) -> boo
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -1086,6 +1091,7 @@ pub(super) fn is_o1_non_materializing_byte_slice(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }

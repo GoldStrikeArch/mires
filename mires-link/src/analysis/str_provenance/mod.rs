@@ -541,7 +541,8 @@ fn collect_func_reach_sig_and_fn_ptrs(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
-                | OpKind::NativeRc(_) => {}
+                | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_) => {}
             }
         }
     }
@@ -1662,7 +1663,8 @@ fn collect_restricted_reachable_items<F: std::borrow::Borrow<Func>>(
                         | OpKind::SpillRead(_)
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
-                        | OpKind::NativeRc(_) => {}
+                        | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_) => {}
                     }
                 }
             }

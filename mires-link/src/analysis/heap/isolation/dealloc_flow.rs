@@ -231,6 +231,7 @@ impl<'a, F: std::borrow::Borrow<Func>> DeallocFlowWalker<'a, F> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -530,6 +531,7 @@ fn collect_non_escaping_agg_field_projections(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }

@@ -505,6 +505,16 @@ fn is_mut_or_effect_for_p0(kind: &OpKind) -> bool {
                 ),
             ..
         } => false,
+        OpKind::NativeVec(nv) => !matches!(
+            nv.action,
+            mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                | mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+        ),
         OpKind::BorrowView { mutable: true, .. }
         | OpKind::RawView { mutable: true, .. }
         | OpKind::Drop { .. }
@@ -2015,6 +2025,9 @@ fn collect_op_direct_types(kind: &OpKind, push: &mut impl FnMut(TypeId)) {
         OpKind::NativeRc(op) => {
             op.for_each_type(push);
         }
+        OpKind::NativeVec(op) => {
+            op.for_each_type(push);
+        }
         _ => {}
     }
 }
@@ -2339,6 +2352,9 @@ impl<'s, 't> DropRemap<'s, 't> {
                     .ok()?;
             }
             ThrowingOpMut::Host { .. } => return None,
+            ThrowingOpMut::NativeVec(op) => {
+                op.for_each_type(|ty| self.need_type(ty));
+            }
         }
         Some(())
     }
@@ -2388,6 +2404,9 @@ impl<'s, 't> DropRemap<'s, 't> {
                                     }
                                 }
                                 OpKind::NativeRc(op) => {
+                                    op.for_each_type(|ty| self.need_type(ty));
+                                }
+                                OpKind::NativeVec(op) => {
                                     op.for_each_type(|ty| self.need_type(ty));
                                 }
                                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => return None,
@@ -2743,17 +2762,18 @@ fn rewrite_p0_path_tail(
 }
 
 fn op_may_throw_under_invoke(kind: &OpKind) -> bool {
-    matches!(
-        kind,
+    match kind {
         OpKind::Call { .. }
-            | OpKind::Drop {
-                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
-                ..
-            }
-            | OpKind::Host { .. }
-            | OpKind::Intrinsic { .. }
-            | OpKind::Assert { .. }
-    )
+        | OpKind::Drop {
+            glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+            ..
+        }
+        | OpKind::Host { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Assert { .. } => true,
+        OpKind::NativeVec(nv) => nv.may_unwind(),
+        _ => false,
+    }
 }
 
 fn materialize_p0_call_arg(
@@ -3533,6 +3553,16 @@ fn rc_get_mut_safe_against_clone(
                 }
                 cur = *src;
             }
+            OpKind::NativeVec(nv) => match nv.action {
+                mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec }
+                | mires_jir_ssa::repr::NativeVecAction::AsPtr { vec }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { vec } => {
+                    stepped_inside_payload = true;
+                    cur = vec;
+                }
+                _ => return false,
+            },
             OpKind::Call { args, .. } => match effective_call_std_op(op, interns, table) {
                 Some(StandardOperation::RcDeref) if args.len() == 1 => {
                     return stepped_inside_payload
@@ -3660,6 +3690,16 @@ fn op_is_safe_intervening_for_clone(
         OpKind::NativeRc(rc) => {
             matches!(rc.action, mires_jir_ssa::repr::NativeRcAction::Deref { .. })
         }
+        OpKind::NativeVec(nv) => matches!(
+            nv.action,
+            mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+        ),
         OpKind::Call { args, .. } => match effective_call_std_op(op, ctx.interns, ctx.table) {
             Some(
                 StandardOperation::RcDeref

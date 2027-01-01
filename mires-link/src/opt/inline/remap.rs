@@ -2185,6 +2185,9 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                 OpKind::NativeRc(op) => {
                     op.for_each_type(&mut push);
                 }
+                OpKind::NativeVec(op) => {
+                    op.for_each_type(&mut push);
+                }
                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                     return Err(InlineDecline::CarrierBoundary);
                 }
@@ -3007,7 +3010,8 @@ fn func_needs_delta_remap(body: &Func, m: &DeltaIdMapper<'_>) -> Res<bool> {
                 | OpKind::Deref(_)
                 | OpKind::StoreThrough { .. }
                 | OpKind::NativeMap(_)
-                | OpKind::NativeRc(_) => false,
+                | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_) => false,
             };
             if needs {
                 return Ok(true);
@@ -4230,6 +4234,9 @@ fn remap_throwing<M: IdRemapper>(m: &mut M, throwing: ThrowingOpMut<'_>) -> Res<
             *track_caller = track_caller.try_map_site(|id| m.map_fact(id))?;
         }
         ThrowingOpMut::Host { payload, .. } => remap_host(m, payload)?,
+        ThrowingOpMut::NativeVec(op) => {
+            op.for_each_type(|ty| m.need_type(ty));
+        }
     }
     Ok(())
 }
@@ -4279,6 +4286,9 @@ fn remap_func<M: IdRemapper>(m: &mut M, body: &mut Func) -> Res<()> {
                                 }
                             }
                             OpKind::NativeRc(op) => {
+                                op.for_each_type(|ty| m.need_type(ty));
+                            }
+                            OpKind::NativeVec(op) => {
                                 op.for_each_type(|ty| m.need_type(ty));
                             }
                             OpKind::SpillRead(_) | OpKind::SpillWrite { .. }

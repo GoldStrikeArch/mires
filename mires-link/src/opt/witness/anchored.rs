@@ -412,6 +412,64 @@ fn native_rc_preserves_reads(rc: &mires_jir_ssa::repr::NativeRcOp) -> bool {
     }
 }
 
+/// Non-allocating `NativeVecAction` variants that cannot alter any `Vec` length and invoke no
+/// user callbacks, even when a custom `#[global_allocator]` is installed.
+fn is_witness_vec_len_preserving_non_alloc_native_vec(
+    action: &mires_jir_ssa::repr::NativeVecAction,
+) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    matches!(
+        action,
+        A::Len { .. }
+            | A::IsEmpty { .. }
+            | A::Capacity { .. }
+            | A::AsSlice { .. }
+            | A::AsMutSlice { .. }
+            | A::AsPtr { .. }
+            | A::AsMutPtr { .. }
+    )
+}
+
+/// Capacity-changing `NativeVecAction` variants that preserve `Vec` length only under the default
+/// global allocator.
+fn is_witness_vec_len_preserving_alloc_native_vec(
+    action: &mires_jir_ssa::repr::NativeVecAction,
+) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    matches!(
+        action,
+        A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::ShrinkToFit { .. }
+    )
+}
+
+fn is_witness_vec_push_native_vec(action: &mires_jir_ssa::repr::NativeVecAction) -> bool {
+    matches!(
+        action,
+        mires_jir_ssa::repr::NativeVecAction::Push { .. }
+            | mires_jir_ssa::repr::NativeVecAction::PushMut { .. }
+    )
+}
+
+fn is_witness_vec_non_dropping_len_mut_native_vec(
+    action: &mires_jir_ssa::repr::NativeVecAction,
+) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    matches!(
+        action,
+        A::Pop { .. }
+            | A::Remove { .. }
+            | A::SwapRemove { .. }
+            | A::Insert { .. }
+            | A::SplitOff { .. }
+    )
+}
+
 fn is_witness_vec_push_call(semantic: &CallSemantic) -> bool {
     matches!(
         semantic,
@@ -990,6 +1048,19 @@ impl<'a> WitnessCheckCx<'a> {
                             }
                         }
                     }
+                    OpKind::NativeVec(nv) => {
+                        nv.action.for_each_use(|a| {
+                            if let Some(&cid) = borrows.get(&a) {
+                                if !self.is_vec_len_preserving_native_vec(&nv.action)
+                                    && !is_immut_ref(self.func.values[a].ty)
+                                    && !(allow_monotone_push
+                                        && is_witness_vec_push_native_vec(&nv.action))
+                                {
+                                    disqualified.insert(cid);
+                                }
+                            }
+                        });
+                    }
                     _ => {
                         op.kind.for_each_use(|u| {
                             if let Some(&cid) = borrows.get(&u) {
@@ -1212,6 +1283,22 @@ impl<'a> WitnessCheckCx<'a> {
                             }
                         }
                     }
+                    OpKind::NativeVec(nv) => {
+                        let mut bad = false;
+                        nv.action.for_each_use(|a| {
+                            if borrows.contains(&a)
+                                && !self.is_vec_len_preserving_native_vec(&nv.action)
+                                && !is_immut_ref(self.func.values[a].ty)
+                                && !(allow_monotone_push
+                                    && is_witness_vec_push_native_vec(&nv.action))
+                            {
+                                bad = true;
+                            }
+                        });
+                        if bad {
+                            return false;
+                        }
+                    }
                     _ => {
                         let mut escaped = false;
                         op.kind.for_each_use(|u| {
@@ -1246,6 +1333,15 @@ impl<'a> WitnessCheckCx<'a> {
     fn is_vec_len_preserving_call(&self, semantic: &CallSemantic) -> bool {
         is_witness_vec_len_preserving_non_alloc_call(semantic)
             || (!self.has_custom_allocator() && is_witness_vec_len_preserving_alloc_call(semantic))
+    }
+
+    fn is_vec_len_preserving_native_vec(
+        &self,
+        action: &mires_jir_ssa::repr::NativeVecAction,
+    ) -> bool {
+        is_witness_vec_len_preserving_non_alloc_native_vec(action)
+            || (!self.has_custom_allocator()
+                && is_witness_vec_len_preserving_alloc_native_vec(action))
     }
 
     pub(super) fn is_read_only_callee(&self, link_name: StrId) -> bool {
@@ -1584,10 +1680,15 @@ impl<'a> WitnessCheckCx<'a> {
                 .and_then(|i| i.str(*name))
                 .is_some_and(is_witness_pure_intrinsic),
             OpKind::NativeRc(rc) => native_rc_preserves_reads(rc),
+            OpKind::NativeVec(nv) => is_witness_read_only_std_op(nv.action.std_op()),
             _ => false,
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors range::bounds::op_is_len_safe 1-to-1 across Call, StoreThrough, SetField, and NativeVec"
+    )]
     fn op_preserves_vec_len(
         &self,
         op: &Op,
@@ -1821,6 +1922,34 @@ impl<'a> WitnessCheckCx<'a> {
                 is_program_monotone_vec,
                 op_is_fe_resize_free,
             ),
+            OpKind::NativeVec(nv) => {
+                if target_len_immutable_local || self.is_vec_len_preserving_native_vec(&nv.action) {
+                    return true;
+                }
+                if is_witness_vec_push_native_vec(&nv.action) {
+                    if check.allow_monotone_push {
+                        return true;
+                    }
+                    if let (Some(tr), Some(a0)) = (check.target_root, nv.action.vec_recv()) {
+                        if let Some(arg_root) = vec_container_root_of_ref(self, a0) {
+                            return vec_roots_provably_disjoint(self, &arg_root, tr);
+                        }
+                    }
+                    return false;
+                }
+                if is_witness_vec_non_dropping_len_mut_native_vec(&nv.action) {
+                    if is_program_monotone_vec {
+                        return true;
+                    }
+                    if let (Some(tr), Some(a0)) = (check.target_root, nv.action.vec_recv()) {
+                        if let Some(arg_root) = vec_container_root_of_ref(self, a0) {
+                            return vec_roots_provably_disjoint(self, &arg_root, tr);
+                        }
+                    }
+                    return false;
+                }
+                op_is_fe_resize_free() || is_program_monotone_vec
+            }
             _ => false,
         }
     }

@@ -67,13 +67,32 @@ pub(super) enum PromotedVecArg {
     KeepOriginal,
 }
 
-/// Queued post-walk promotion hoisting a `VecAsMutSlice` / `NativeVecAsMutSlice` call to a
-/// dominating slice site so `&[T]` and `&mut [T]` share one `.buf`/`.len` read via `&*s`/`&mut *s`.
+/// Representation of a dominating `Vec` slice producer so cross-mutability promotion never
+/// mixes generic `VecAsSlice` calls, legacy `NativeVecAsSlice` calls, and explicit
+/// `OpKind::NativeVec` ops.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum VecSliceRepr {
+    GenericCall,
+    NativeCall,
+    NativeOp,
+}
+
+/// Op template for materializing a promoted dominating `VecAsMutSlice` / `NativeVec::AsMutSlice`.
+pub(super) enum PromotedVecSliceOp {
+    Call {
+        callee: RCallee,
+        track_caller: CallerLocation,
+        semantic: CallSemantic,
+    },
+    NativeVec(mires_jir_ssa::repr::NativeVecMeta),
+}
+
+/// Queued post-walk promotion hoisting a `VecAsMutSlice` / `NativeVecAsMutSlice` call or
+/// `OpKind::NativeVec(AsMutSlice)` to a dominating slice site so `&[T]` and `&mut [T]` share one
+/// `.buf`/`.len` read via `&*s`/`&mut *s`.
 pub(super) struct PromotedVecSlice {
     def_bb: RBlockId,
-    callee: RCallee,
-    track_caller: CallerLocation,
-    semantic: CallSemantic,
+    op: PromotedVecSliceOp,
     mut_slice_ty: TypeId,
     orig_mutable: bool,
     vec_source: PromotedVecArg,
@@ -118,8 +137,8 @@ pub(super) struct GvnState<'a> {
     /// re-rooting of deeper `BorrowView`s (e.g. `f.f5[c].variant.field` -> `v_kind.variant.field`).
     pub(super) thin_borrows: ScopedMap<(PlaceRoot, Vec<ProjKey>), (ValueId, bool)>,
     /// Live dominating `Vec::as_slice` / `Vec::as_mut_slice` views keyed by canonical `Vec`
-    /// receiver (`recv -> (slice_val, is_native, is_mut)`) for cross-mutability slice sharing.
-    pub(super) vec_slices: ScopedMap<RecvKey, (ValueId, bool, bool)>,
+    /// receiver (`recv -> (slice_val, repr, is_mut)`) for cross-mutability slice sharing.
+    pub(super) vec_slices: ScopedMap<RecvKey, (ValueId, VecSliceRepr, bool)>,
     /// Live snapshot aliases `val -> (root, path)` for unmutated `val = Deref(ptr)` / `CellLoad(c)`
     /// aggregates while `(root, path)` has not been mutated since the snapshot.
     pub(super) deref_alias: ScopedMap<ValueId, (PlaceRoot, Vec<ProjKey>)>,
@@ -308,7 +327,8 @@ impl GvnState<'_> {
                 && src_def.carrier == Carrier::Baseline
                 && is_cse_result_ty(self.table, cur_def))
                 || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap)
-                || (cur_def.carrier == Carrier::NativeRc && src_def.carrier == Carrier::NativeRc);
+                || (cur_def.carrier == Carrier::NativeRc && src_def.carrier == Carrier::NativeRc)
+                || (cur_def.carrier == Carrier::NativeVec && src_def.carrier == Carrier::NativeVec);
             if !carrier_ok
                 || cur_def.ty != src_def.ty
                 || self.is_mutated(cur)
@@ -603,6 +623,22 @@ impl GvnState<'_> {
             }
             OpKind::NativeMap(m) => self.gvn_native_map(func, site, m),
             OpKind::NativeRc(rc) => self.gvn_native_rc(func, site, rc),
+            OpKind::NativeVec(nv) => {
+                use mires_jir_ssa::repr::NativeVecAction as A;
+                if let Some(recv_arg) = match nv.action {
+                    A::Len { vec }
+                    | A::IsEmpty { vec }
+                    | A::Capacity { vec }
+                    | A::AsPtr { vec }
+                    | A::AsMutPtr { vec }
+                    | A::AsSlice { vec }
+                    | A::AsMutSlice { vec } => Some(vec),
+                    _ => None,
+                } {
+                    let std_op = nv.action.std_op();
+                    self.gvn_std_read(func, site, std_op, recv_arg, true);
+                }
+            }
             OpKind::Call {
                 semantic: CallSemantic::Standard(std_op),
                 args,
@@ -610,7 +646,7 @@ impl GvnState<'_> {
             } if args.len() == 1 => {
                 let std_op = *std_op;
                 let recv_arg = args[0];
-                self.gvn_std_read(func, site, std_op, recv_arg);
+                self.gvn_std_read(func, site, std_op, recv_arg, false);
             }
             OpKind::Call {
                 semantic: semantic @ CallSemantic::Host(_),
@@ -1124,6 +1160,16 @@ impl GvnState<'_> {
                     | mires_jir_ssa::repr::NativeRcAction::PtrEq { .. }
                     | mires_jir_ssa::repr::NativeRcAction::WeakPtrEq { .. }
             ),
+            OpKind::NativeVec(nv) => matches!(
+                nv.action,
+                mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+            ),
             _ => false,
         };
         let allow_native_map_carrier = matches!(
@@ -1140,7 +1186,7 @@ impl GvnState<'_> {
         // `VecAsMutSlice` / `NativeVecAsMutSlice` results (`&mut [T]`) are typically moved by
         // downstream MIR uses, so `can_share_val` is false for them; allow them into
         // `gvn_std_read` so they can reborrow from a dominating slice via `BorrowView` promotion.
-        let allow_vec_slice_call = matches!(
+        let allow_vec_slice_call = (matches!(
             &op.kind,
             OpKind::Call {
                 semantic: CallSemantic::Standard(
@@ -1152,7 +1198,15 @@ impl GvnState<'_> {
                 args,
                 ..
             } if args.len() == 1
-        ) && !self.is_excluded(res)
+        ) || matches!(
+            &op.kind,
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                )
+        )) && !self.is_excluded(res)
             && !self.is_mutated(res)
             && is_cse_result_ty(self.table, res_def);
         is_cse_op
@@ -1657,26 +1711,45 @@ impl GvnState<'_> {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shared GVN read-key CSE and cross-mutability slice promotion across Call and NativeVec ops"
+    )]
     fn gvn_std_read(
         &mut self,
         func: &mut FuncMut<'_>,
         site: OpSite,
         std_op: StandardOperation,
         recv_arg: ValueId,
+        is_native_vec_op: bool,
     ) {
         let Some(read_op) = StdReadOp::from_standard(std_op) else {
             return;
         };
         let slice_kind = match std_op {
-            StandardOperation::VecAsSlice => Some((false, false)),
-            StandardOperation::VecAsMutSlice => Some((false, true)),
-            StandardOperation::NativeVecAsSlice => Some((true, false)),
-            StandardOperation::NativeVecAsMutSlice => Some((true, true)),
+            StandardOperation::VecAsSlice => Some((VecSliceRepr::GenericCall, false)),
+            StandardOperation::VecAsMutSlice => Some((VecSliceRepr::GenericCall, true)),
+            StandardOperation::NativeVecAsSlice => Some((
+                if is_native_vec_op {
+                    VecSliceRepr::NativeOp
+                } else {
+                    VecSliceRepr::NativeCall
+                },
+                false,
+            )),
+            StandardOperation::NativeVecAsMutSlice => Some((
+                if is_native_vec_op {
+                    VecSliceRepr::NativeOp
+                } else {
+                    VecSliceRepr::NativeCall
+                },
+                true,
+            )),
             _ => None,
         };
         let can_share_res = self.can_share_val(func, site.res);
         let recv = self.std_recv_key(func, recv_arg);
-        let Some((is_native, is_mut)) = slice_kind else {
+        let Some((slice_repr, is_mut)) = slice_kind else {
             if can_share_res {
                 let key = LoadKey::StdRead {
                     op: read_op,
@@ -1716,12 +1789,12 @@ impl GvnState<'_> {
         if !self.shadow_vals.contains(&site.res)
             && func.values[site.res].carrier == Carrier::Baseline
         {
-            if let Some(&(dom_slice, dom_native, dom_mut)) = self.vec_slices.get(&recv) {
+            if let Some(&(dom_slice, dom_repr, dom_mut)) = self.vec_slices.get(&recv) {
                 let dom_s = self.resolve_subst(dom_slice);
                 let elem_match = slice_elem_ty(self.table, func.values[dom_s].ty)
                     .zip(slice_elem_ty(self.table, site.res_ty))
                     .is_some_and(|(a, b)| a == b);
-                if dom_native == is_native
+                if dom_repr == slice_repr
                     && elem_match
                     && dom_s != site.res
                     && !self.shadow_vals.contains(&dom_s)
@@ -1735,7 +1808,7 @@ impl GvnState<'_> {
                         }
                     } else if dom_mut {
                         // Dominating `&mut [T]` already exists: reborrow directly if never moved,
-                        // or split into `s_dom_mut = Call(...)` + reborrows if `dom_s` is moved.
+                        // or split into `s_dom_mut = Call/NativeVec(...)` + reborrows if `dom_s` is moved.
                         if !self.is_moved(dom_s) && !self.is_mutated(dom_s) {
                             let orig_op = self
                                 .emit_dynamic_witness
@@ -1766,29 +1839,40 @@ impl GvnState<'_> {
                                 func.blocks[dom_bb].plain_ops.get(dom_idx as usize)
                             {
                                 if dom_op.result == Some(dom_s) {
-                                    if let OpKind::Call {
-                                        callee,
-                                        track_caller,
-                                        semantic,
-                                        args,
-                                    } = &dom_op.kind
-                                    {
-                                        if args.len() == 1 {
-                                            self.promoted_vec_slices.insert(
-                                                dom_s,
-                                                PromotedVecSlice {
-                                                    def_bb: dom_bb,
-                                                    callee: *callee,
-                                                    track_caller: *track_caller,
-                                                    semantic: semantic.clone(),
-                                                    mut_slice_ty: func.values[dom_s].ty,
-                                                    orig_mutable: true,
-                                                    vec_source: PromotedVecArg::KeepOriginal,
-                                                    consumers: vec![(site.bb, site.res, is_mut)],
-                                                },
-                                            );
-                                            return;
+                                    let promoted_op = match &dom_op.kind {
+                                        OpKind::Call {
+                                            callee,
+                                            track_caller,
+                                            semantic,
+                                            args,
+                                        } if args.len() == 1 => Some(PromotedVecSliceOp::Call {
+                                            callee: *callee,
+                                            track_caller: *track_caller,
+                                            semantic: semantic.clone(),
+                                        }),
+                                        OpKind::NativeVec(nv)
+                                            if matches!(
+                                                nv.action,
+                                                mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                                            ) =>
+                                        {
+                                            Some(PromotedVecSliceOp::NativeVec(nv.meta))
                                         }
+                                        _ => None,
+                                    };
+                                    if let Some(op) = promoted_op {
+                                        self.promoted_vec_slices.insert(
+                                            dom_s,
+                                            PromotedVecSlice {
+                                                def_bb: dom_bb,
+                                                op,
+                                                mut_slice_ty: func.values[dom_s].ty,
+                                                orig_mutable: true,
+                                                vec_source: PromotedVecArg::KeepOriginal,
+                                                consumers: vec![(site.bb, site.res, is_mut)],
+                                            },
+                                        );
+                                        return;
                                     }
                                 }
                             }
@@ -1812,6 +1896,12 @@ impl GvnState<'_> {
                                         args,
                                         ..
                                     } if args.len() == 1 => Some(args[0]),
+                                    OpKind::NativeVec(nv) => match nv.action {
+                                        mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } => {
+                                            Some(vec)
+                                        }
+                                        _ => None,
+                                    },
                                     _ => None,
                                 });
                             if let Some(v_shr) = dom_v_shr {
@@ -1853,20 +1943,36 @@ impl GvnState<'_> {
                                     None
                                 };
                                 if let Some(vec_source) = vec_source {
-                                    if let OpKind::Call {
-                                        callee,
-                                        track_caller,
-                                        semantic,
-                                        ..
-                                    } = &func.blocks[site.bb].plain_ops[site.idx].kind
+                                    let promoted_op = match &func.blocks[site.bb].plain_ops
+                                        [site.idx]
+                                        .kind
                                     {
+                                        OpKind::Call {
+                                            callee,
+                                            track_caller,
+                                            semantic,
+                                            ..
+                                        } => Some(PromotedVecSliceOp::Call {
+                                            callee: *callee,
+                                            track_caller: *track_caller,
+                                            semantic: semantic.clone(),
+                                        }),
+                                        OpKind::NativeVec(nv)
+                                            if matches!(
+                                                nv.action,
+                                                mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                                            ) =>
+                                        {
+                                            Some(PromotedVecSliceOp::NativeVec(nv.meta))
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(op) = promoted_op {
                                         self.promoted_vec_slices.insert(
                                             dom_s,
                                             PromotedVecSlice {
                                                 def_bb: dom_bb,
-                                                callee: *callee,
-                                                track_caller: *track_caller,
-                                                semantic: semantic.clone(),
+                                                op,
                                                 mut_slice_ty: site.res_ty,
                                                 orig_mutable: false,
                                                 vec_source,
@@ -1891,7 +1997,7 @@ impl GvnState<'_> {
             && func.values[site.res].carrier == Carrier::Baseline
             && slice_elem_ty(self.table, site.res_ty).is_some()
         {
-            self.vec_slices.insert(recv, (site.res, is_native, is_mut));
+            self.vec_slices.insert(recv, (site.res, slice_repr, is_mut));
         }
     }
 
@@ -1950,11 +2056,10 @@ impl GvnState<'_> {
         }
 
         for (dom_s, promo) in std::mem::take(&mut self.promoted_vec_slices) {
-            let Some(pos) = func.blocks[promo.def_bb]
-                .plain_ops
-                .iter()
-                .position(|op| op.result == Some(dom_s) && matches!(op.kind, OpKind::Call { .. }))
-            else {
+            let Some(pos) = func.blocks[promo.def_bb].plain_ops.iter().position(|op| {
+                op.result == Some(dom_s)
+                    && matches!(op.kind, OpKind::Call { .. } | OpKind::NativeVec(_))
+            }) else {
                 continue;
             };
             let dom_vec_arg = match promo.vec_source {
@@ -1963,6 +2068,7 @@ impl GvnState<'_> {
                 PromotedVecArg::KeepOriginal => {
                     match &func.blocks[promo.def_bb].plain_ops[pos].kind {
                         OpKind::Call { args, .. } => args.first().copied(),
+                        OpKind::NativeVec(nv) => nv.action.vec_recv(),
                         _ => None,
                     }
                 }
@@ -1973,6 +2079,26 @@ impl GvnState<'_> {
             let op_origin = func.blocks[promo.def_bb].plain_ops[pos].origin;
             let val_origin = func.values[dom_s].origin;
             let s_dom_mut = func.push_value(promo.mut_slice_ty, Carrier::Baseline, val_origin);
+            let promoted_kind = match promo.op {
+                PromotedVecSliceOp::Call {
+                    callee,
+                    track_caller,
+                    semantic,
+                } => OpKind::Call {
+                    callee,
+                    args: vec![dom_vec_arg],
+                    track_caller,
+                    semantic,
+                },
+                PromotedVecSliceOp::NativeVec(meta) => {
+                    OpKind::NativeVec(Box::new(mires_jir_ssa::repr::NativeVecOp {
+                        meta,
+                        action: mires_jir_ssa::repr::NativeVecAction::AsMutSlice {
+                            vec: dom_vec_arg,
+                        },
+                    }))
+                }
+            };
             {
                 let ops = func.plain_ops_mut(promo.def_bb);
                 ops[pos].kind = OpKind::BorrowView {
@@ -1984,19 +2110,15 @@ impl GvnState<'_> {
                     pos,
                     Op {
                         result: Some(s_dom_mut),
-                        kind: OpKind::Call {
-                            callee: promo.callee,
-                            args: vec![dom_vec_arg],
-                            track_caller: promo.track_caller,
-                            semantic: promo.semantic,
-                        },
+                        kind: promoted_kind,
                         origin: op_origin,
                     },
                 );
             }
             for (c_bb, c_val, c_mut) in promo.consumers {
                 if let Some(c_pos) = func.blocks[c_bb].plain_ops.iter().position(|op| {
-                    op.result == Some(c_val) && matches!(op.kind, OpKind::Call { .. })
+                    op.result == Some(c_val)
+                        && matches!(op.kind, OpKind::Call { .. } | OpKind::NativeVec(_))
                 }) {
                     let orig_op = self
                         .emit_dynamic_witness
@@ -2189,44 +2311,50 @@ impl GvnState<'_> {
                     }
                 }
                 // Cross-link `PtrMetadata(VecAsSlice(v) | VecAsMutSlice(v))` with `VecLen(v)`.
-                if let OpKind::Call {
-                    semantic:
-                        CallSemantic::Standard(
-                            StandardOperation::VecAsSlice
-                            | StandardOperation::NativeVecAsSlice
-                            | StandardOperation::VecAsMutSlice
-                            | StandardOperation::NativeVecAsMutSlice,
-                        ),
-                    args,
-                    ..
-                } = def
-                {
-                    if args.len() == 1 {
-                        let recv = self.std_recv_key(func, args[0]);
-                        let vec_len_key = LoadKey::StdRead {
-                            op: StdReadOp::VecLen,
-                            recv,
-                            ty: res_def.ty,
-                        };
-                        if let Some(&existing) = self.loads.get(&vec_len_key) {
-                            let target = self.resolve_subst(existing);
-                            self.record_subst(func, res, target);
-                            if self.can_emit_gvn_shadow(func, res, target) {
-                                self.changed = true;
-                                self.shadow_checks.push(GvnShadowSite {
-                                    pass: WitnessPass::Gvn,
-                                    block: site.bb,
-                                    anchor_val: res,
-                                    actual: ActualSource::Existing(res),
-                                    expected: target,
-                                    ty: func.values[res].ty,
-                                    origin: func.blocks[site.bb].plain_ops[site.idx].origin,
-                                });
-                            }
-                            return;
+                let vec_slice_recv = match def {
+                    OpKind::Call {
+                        semantic:
+                            CallSemantic::Standard(
+                                StandardOperation::VecAsSlice
+                                | StandardOperation::NativeVecAsSlice
+                                | StandardOperation::VecAsMutSlice
+                                | StandardOperation::NativeVecAsMutSlice,
+                            ),
+                        args,
+                        ..
+                    } if args.len() == 1 => Some(args[0]),
+                    OpKind::NativeVec(nv) => match nv.action {
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec } => Some(vec),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(vec_arg) = vec_slice_recv {
+                    let recv = self.std_recv_key(func, vec_arg);
+                    let vec_len_key = LoadKey::StdRead {
+                        op: StdReadOp::VecLen,
+                        recv,
+                        ty: res_def.ty,
+                    };
+                    if let Some(&existing) = self.loads.get(&vec_len_key) {
+                        let target = self.resolve_subst(existing);
+                        self.record_subst(func, res, target);
+                        if self.can_emit_gvn_shadow(func, res, target) {
+                            self.changed = true;
+                            self.shadow_checks.push(GvnShadowSite {
+                                pass: WitnessPass::Gvn,
+                                block: site.bb,
+                                anchor_val: res,
+                                actual: ActualSource::Existing(res),
+                                expected: target,
+                                ty: func.values[res].ty,
+                                origin: func.blocks[site.bb].plain_ops[site.idx].origin,
+                            });
                         }
-                        self.loads.insert(vec_len_key, res);
+                        return;
                     }
+                    self.loads.insert(vec_len_key, res);
                 }
             }
         }

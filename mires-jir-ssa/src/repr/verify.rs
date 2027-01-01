@@ -1265,6 +1265,15 @@ impl<'a> Verifier<'a> {
                         op_name(&op.kind)
                     )));
                 }
+                if !self.carriers.allows(Carrier::NativeVec)
+                    && matches!(op.kind, OpKind::NativeVec(_))
+                {
+                    return Err(Self::err(format!(
+                        "op {position} of b{} ({}) requires Carrier::NativeVec, which no committed plan allows here",
+                        block_id.0,
+                        op_name(&op.kind)
+                    )));
+                }
                 check_produces(block_id, position, op)?;
                 if let Some(result) = op.result {
                     define(result, DefSite::op(block_id, position), &mut defs)?;
@@ -1272,6 +1281,22 @@ impl<'a> Verifier<'a> {
             }
             if let RTerm::Invoke { op, normal, unwind } = &block.term {
                 self.observed.mark(VerifyObserved::INVOKE);
+                if let OpKind::NativeVec(nv) = &op.kind {
+                    if !self.carriers.allows(Carrier::NativeVec) {
+                        return Err(Self::err(format!(
+                            "invoke of b{} ({}) requires Carrier::NativeVec, which no committed plan allows here",
+                            block_id.0,
+                            nv.op_name()
+                        )));
+                    }
+                    if !nv.may_unwind() {
+                        return Err(Self::err(format!(
+                            "invoke of b{} ({}) cannot unwind and must be lowered to a plain OpKind::NativeVec",
+                            block_id.0,
+                            nv.op_name()
+                        )));
+                    }
+                }
                 self.block(normal.block)?;
                 self.block(unwind.block)?;
                 if normal.block == RBlockId(0)
@@ -1790,8 +1815,157 @@ impl<'a> Verifier<'a> {
             OpKind::NativeRc(rc) => {
                 self.check_native_rc(block, position, rc, result)?;
             }
+            OpKind::NativeVec(nv) => {
+                self.check_native_vec(block, position, nv, result)?;
+            }
             OpKind::Const(_) | OpKind::Host { .. } | OpKind::Assert { .. } => {}
         }
+        Ok(())
+    }
+
+    fn check_native_vec(
+        &mut self,
+        block: RBlockId,
+        position: usize,
+        nv: &super::NativeVecOp,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        use super::{NativeVecAction, NativeVecStorage};
+
+        let name = nv.op_name();
+        if !self.carriers.allows(Carrier::NativeVec) {
+            return Err(Self::err(format!(
+                "op {position} of b{} ({name}) requires Carrier::NativeVec, which no committed plan allows here",
+                block.0
+            )));
+        }
+
+        let mut missing_ty = None;
+        nv.for_each_type(|ty| {
+            if missing_ty.is_none() {
+                if let Err(err) = self.ty(ty, name) {
+                    missing_ty = Some(err);
+                }
+            }
+        });
+        if let Some(err) = missing_ty {
+            return Err(err);
+        }
+
+        let elem_is_zst = self
+            .get_type(nv.meta.elem_ty)
+            .is_some_and(|d| d.layout.is_zst());
+        match nv.meta.storage {
+            NativeVecStorage::Zst if !elem_is_zst => {
+                return Err(Self::err(format!(
+                    "{name}: NativeVecStorage::Zst requires ZST elem_ty {:032x}",
+                    nv.meta.elem_ty.0
+                )));
+            }
+            NativeVecStorage::Utf16Str
+            | NativeVecStorage::TypedArray(_)
+            | NativeVecStorage::JsArray { .. }
+                if elem_is_zst =>
+            {
+                return Err(Self::err(format!(
+                    "{name}: ZST elem_ty {:032x} requires NativeVecStorage::Zst, got {:?}",
+                    nv.meta.elem_ty.0, nv.meta.storage
+                )));
+            }
+            NativeVecStorage::Utf16Str => {
+                let peeled_elem = self.peeled(nv.meta.elem_ty);
+                let is_u16 = matches!(
+                    self.get_type(peeled_elem).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: mires_object::jir::types::IntWidth::W16
+                    })
+                );
+                if !is_u16 {
+                    return Err(Self::err(format!(
+                        "{name}: NativeVecStorage::Utf16Str requires u16 elem_ty, got {:032x}",
+                        nv.meta.elem_ty.0
+                    )));
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(recv) = nv.action.vec_recv() {
+            let recv_ty = self.func.values[recv].ty;
+            let recv_peeled = self.peeled(recv_ty);
+            if matches!(nv.action, NativeVecAction::IntoBoxedSlice { .. }) {
+                if recv_peeled != nv.meta.vec_ty {
+                    return Err(Self::err(format!(
+                        "{name}: by-value Vec operand v{} has peeled type {:032x}, expected {:032x}",
+                        recv.0, recv_peeled.0, nv.meta.vec_ty.0
+                    )));
+                }
+            } else if !matches!(
+                self.get_type(recv_peeled).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+            ) {
+                return Err(Self::err(format!(
+                    "{name}: receiver operand v{} has non-pointer type {:032x}",
+                    recv.0, recv_ty.0
+                )));
+            }
+        }
+
+        match nv.action {
+            NativeVecAction::FromArray { array } => {
+                let arr_ty = self.func.values[array].ty;
+                let peeled_arr = self.peeled(arr_ty);
+                if !matches!(
+                    self.get_type(peeled_arr).map(|d| &d.kind),
+                    Some(TypeKind::Array { .. })
+                ) {
+                    return Err(Self::err(format!(
+                        "{name}: array operand v{} has non-array type {:032x}",
+                        array.0, arr_ty.0
+                    )));
+                }
+            }
+            NativeVecAction::IsEmpty { .. }
+            | NativeVecAction::TryReserve { .. }
+            | NativeVecAction::TryReserveExact { .. }
+            | NativeVecAction::TryShrinkTo { .. } => {
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    ) {
+                        return Err(Self::err(format!(
+                            "{name}: result v{} has non-bool type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
+            NativeVecAction::Len { .. } | NativeVecAction::Capacity { .. } => {
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Integer {
+                            signed: false,
+                            width: mires_object::jir::types::IntWidth::W32
+                                | mires_object::jir::types::IntWidth::W64
+                        })
+                    ) {
+                        return Err(Self::err(format!(
+                            "{name}: result v{} has non-usize type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+
         Ok(())
     }
 
@@ -2657,5 +2831,6 @@ fn op_name(kind: &OpKind) -> &'static str {
         OpKind::NativeMap(_) => "NativeMap",
         OpKind::VtableEq { .. } => "VtableEq",
         OpKind::NativeRc(op) => op.op_name(),
+        OpKind::NativeVec(op) => op.op_name(),
     }
 }

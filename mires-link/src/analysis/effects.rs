@@ -33,7 +33,8 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
-    CellId, Func, NativeRcAction, NativeRcOp, OpKind, Proj, RCallee, RTerm, Root, ValueId,
+    CellId, Func, NativeRcAction, NativeRcOp, NativeVecAction, NativeVecOp, OpKind, Proj, RCallee,
+    RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
@@ -628,6 +629,7 @@ pub(crate) fn extract_local_effects(
                     }
                 }
                 OpKind::NativeRc(rc) => apply_native_rc_effects(&mut summary, rc),
+                OpKind::NativeVec(nv) => apply_native_vec_effects(&mut summary, nv),
                 OpKind::Intrinsic { name, .. } => {
                     if !interns
                         .and_then(|i| i.str(*name))
@@ -1606,6 +1608,18 @@ fn compute_local_storage(
                             | NativeRcAction::FromString { .. } => LocalValState::ShallowLocal,
                             _ => LocalValState::Escaping,
                         },
+                        OpKind::NativeVec(nv) => match nv.action {
+                            NativeVecAction::New
+                            | NativeVecAction::WithCapacity { .. }
+                            | NativeVecAction::FromElemZeroed { .. } => LocalValState::DeepLocal,
+                            NativeVecAction::FromArray { .. }
+                            | NativeVecAction::Clone { .. }
+                            | NativeVecAction::FromElem { .. }
+                            | NativeVecAction::SliceToVec { .. }
+                            | NativeVecAction::SplitOff { .. }
+                            | NativeVecAction::IntoBoxedSlice { .. } => LocalValState::ShallowLocal,
+                            _ => LocalValState::Escaping,
+                        },
                         OpKind::Const(tree) => {
                             if const_has_static_global(tree) {
                                 LocalValState::Escaping
@@ -1722,6 +1736,28 @@ fn apply_native_rc_effects(summary: &mut Summary, rc: &NativeRcOp) {
     }
 }
 
+fn apply_native_vec_effects(summary: &mut Summary, nv: &NativeVecOp) {
+    let fx = nv.effects();
+    if fx.is_pure() {
+        return;
+    }
+    if fx.calls_unknown() || fx.host_visible() {
+        *summary = Summary::top();
+        return;
+    }
+    if fx.may_unwind() {
+        summary.may_unwind = true;
+    }
+    if fx.may_abort() {
+        summary.may_abort = true;
+    }
+    if fx.may_mutate_memory() {
+        summary.purity = summary.purity.max(Purity::Effect);
+    } else if fx.reads_mem() {
+        summary.purity = summary.purity.max(Purity::Read);
+    }
+}
+
 struct Facts {
     summary: Summary,
 }
@@ -1790,6 +1826,7 @@ impl Facts {
                 }
             }
             OpKind::NativeRc(rc) => apply_native_rc_effects(&mut self.summary, rc),
+            OpKind::NativeVec(nv) => apply_native_vec_effects(&mut self.summary, nv),
             OpKind::Intrinsic { name, .. } => {
                 match scan.interns.and_then(|interns| interns.str(*name)) {
                     Some(n) if is_pure_scalar_intrinsic(n) => {}

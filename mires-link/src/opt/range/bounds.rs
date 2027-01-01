@@ -21,10 +21,14 @@ use super::super::witness::{
 };
 use super::domain::ActiveFacts;
 use super::gvn::{
-    is_vec_non_dropping_len_mut_call, is_vec_push_call, type_may_contain_vec, LenOrigin,
+    is_native_vec_non_dropping_len_mut, is_native_vec_push, is_vec_non_dropping_len_mut_call,
+    is_vec_push_call, type_may_contain_vec, LenOrigin,
 };
 use super::iv::width_max;
-use super::metadata::{is_read_only_std_call, same_slice_or_str_pointer};
+use super::metadata::{
+    is_read_only_native_vec, is_read_only_std_call, is_vec_len_preserving_native_vec,
+    same_slice_or_str_pointer,
+};
 use super::{
     is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, Bound, Direction,
     DownwardOrigin, LocalElemBound, OpSite, PlaceBase, PlaceInfo, PlaceStep, RangeInputs, Rel,
@@ -1570,6 +1574,11 @@ impl Analysis {
                         CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
                     ..
                 }) => true,
+                Some(OpKind::NativeVec(nv))
+                    if matches!(nv.action, mires_jir_ssa::repr::NativeVecAction::Len { .. }) =>
+                {
+                    true
+                }
                 Some(OpKind::Field { base, .. }) => func
                     .values
                     .get(*base)
@@ -1714,6 +1723,17 @@ impl Analysis {
                     ..
                 }) => {
                     cur = self.peel_identity(func, table, *args.first()?);
+                    continue;
+                }
+                Some(OpKind::NativeVec(nv))
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                    ) =>
+                {
+                    cur = self.peel_identity(func, table, nv.action.vec_recv()?);
                     continue;
                 }
                 Some(OpKind::Field { base, .. })
@@ -2002,6 +2022,19 @@ impl Analysis {
                 .iter()
                 .zip(a2.iter())
                 .all(|(&x, &y)| self.witness_same_ssa_value(ctx, x, y, depth + 1)),
+            (Some(OpKind::NativeVec(a)), Some(OpKind::NativeVec(b)))
+                if a.action.std_op() == b.action.std_op() =>
+            {
+                let mut b1 = [ValueId(0); 3];
+                let mut b2 = [ValueId(0); 3];
+                let a1 = a.action.args_buf(&mut b1);
+                let a2 = b.action.args_buf(&mut b2);
+                a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(&x, &y)| self.witness_same_ssa_value(ctx, x, y, depth + 1))
+            }
             _ => false,
         }
     }
@@ -2029,6 +2062,15 @@ impl Analysis {
                     ),
                     ..
                 })
+            )
+            && !matches!(
+                self.def_kind(func, ptr),
+                Some(OpKind::NativeVec(nv))
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                    )
             )
     }
 
@@ -2059,6 +2101,11 @@ impl Analysis {
                     ),
                 ..
             }) => true,
+            Some(OpKind::NativeVec(nv))
+                if matches!(nv.action, mires_jir_ssa::repr::NativeVecAction::Len { .. }) =>
+            {
+                true
+            }
             Some(OpKind::Field {
                 base,
                 variant: None,
@@ -2268,6 +2315,9 @@ impl Analysis {
                 ..
             } => is_read_only_callee(target.link_name),
             OpKind::NativeRc(rc) => rc.is_read_only(),
+            OpKind::NativeVec(nv) => {
+                is_read_only_native_vec(&nv.action) || !nv.effects().may_mutate_memory()
+            }
             OpKind::Call {
                 callee,
                 semantic,
@@ -2359,6 +2409,10 @@ impl Analysis {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "range-safety effect dispatch over Call, StoreThrough, SetField, NativeRc, and NativeVec"
+    )]
     fn op_is_len_safe(&self, ctx: RangeInputs<'_>, op: &Op, check: EffectCheck) -> bool {
         let (target_rk, allow_monotone_push, is_slice_metadata, is_length_read) = match check {
             EffectCheck::AnyWrite => return Self::op_has_no_memory_write(ctx, op),
@@ -2546,6 +2600,41 @@ impl Analysis {
                         }
                     }
                 }
+            }
+            OpKind::NativeVec(nv) => {
+                if is_vec_len_preserving_native_vec(&nv.action) || !nv.effects().may_mutate_memory()
+                {
+                    return true;
+                }
+                if is_native_vec_push(&nv.action) {
+                    if allow_monotone_push {
+                        return true;
+                    }
+                    if let (Some(trk), Some(PlaceInfo::Place { key: prk, .. })) = (
+                        target_rk,
+                        nv.action
+                            .vec_recv()
+                            .and_then(|a| self.val_place.get(&a).copied()),
+                    ) {
+                        return prk.provably_disjoint(&trk);
+                    }
+                    return false;
+                }
+                if is_native_vec_non_dropping_len_mut(&nv.action) {
+                    if is_program_monotone_vec {
+                        return true;
+                    }
+                    if let (Some(trk), Some(PlaceInfo::Place { key: mrk, .. })) = (
+                        target_rk,
+                        nv.action
+                            .vec_recv()
+                            .and_then(|a| self.val_place.get(&a).copied()),
+                    ) {
+                        return mrk.provably_disjoint(&trk);
+                    }
+                    return false;
+                }
+                op_is_fe_vec_resize_free(op) || is_program_monotone_vec
             }
             OpKind::Call {
                 callee,

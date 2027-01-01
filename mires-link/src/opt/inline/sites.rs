@@ -1628,6 +1628,39 @@ impl NonNativeVecFacts {
                                 .and_then(|r| func.ty(r))
                                 .is_some_and(|ty| check_by_val(table, ty, &disqualified_vec_tys))
                         }
+                        OpKind::NativeVec(nv) => {
+                            let ta_mut_hit = match nv.action {
+                                mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { vec } => {
+                                    func.ty(vec).is_some_and(|ty| {
+                                        let cand = value::pointee_of(table, table.peeled(ty))
+                                            .unwrap_or(ty);
+                                        let peeled = table.peeled(cand);
+                                        disqualified_vec_tys.contains(&peeled)
+                                            && global_vec_elem_ty(table, cand).is_some_and(|elem| {
+                                                native_vec_ta_kind(table, base_interns, elem)
+                                                    .is_some()
+                                            })
+                                    })
+                                }
+                                _ => false,
+                            };
+                            let mut arg_hit = false;
+                            nv.action.for_each_use(|a| {
+                                if !arg_hit
+                                    && func.ty(a).is_some_and(|ty| {
+                                        check_by_val(table, ty, &disqualified_vec_tys)
+                                    })
+                                {
+                                    arg_hit = true;
+                                }
+                            });
+                            ta_mut_hit
+                                || arg_hit
+                                || op.result.and_then(|r| func.ty(r)).is_some_and(|ty| {
+                                    check_by_val(table, ty, &disqualified_vec_tys)
+                                })
+                        }
                         OpKind::Call {
                             semantic:
                                 CallSemantic::Standard(

@@ -2331,6 +2331,50 @@ impl<'a> JsCx<'a> {
             }
         }
 
+        const fn is_readonly_identity_free_native_vec(
+            action: &mires_jir_ssa::repr::NativeVecAction,
+            v: ValueId,
+        ) -> bool {
+            use mires_jir_ssa::repr::NativeVecAction as A;
+            match *action {
+                A::AsSlice { vec } | A::Capacity { vec } | A::Len { vec } | A::IsEmpty { vec } => {
+                    vec.0 == v.0
+                }
+                A::New
+                | A::WithCapacity { .. }
+                | A::FromElemZeroed { .. }
+                | A::FromArray { .. }
+                | A::FromRawParts { .. }
+                | A::Clone { .. }
+                | A::FromElem { .. }
+                | A::SliceToVec { .. }
+                | A::SplitOff { .. }
+                | A::AsPtr { .. }
+                | A::AsMutPtr { .. }
+                | A::AsMutSlice { .. }
+                | A::TryReserve { .. }
+                | A::TryReserveExact { .. }
+                | A::ShrinkTo { .. }
+                | A::TryShrinkTo { .. }
+                | A::ShrinkToFit { .. }
+                | A::Pop { .. }
+                | A::IntoBoxedSlice { .. }
+                | A::Reserve { .. }
+                | A::ReserveExact { .. }
+                | A::GrowOne { .. }
+                | A::Push { .. }
+                | A::PushMut { .. }
+                | A::Remove { .. }
+                | A::SwapRemove { .. }
+                | A::Append { .. }
+                | A::ExtendFromSlice { .. }
+                | A::Clear { .. }
+                | A::Truncate { .. }
+                | A::Insert { .. }
+                | A::Resize { .. } => false,
+            }
+        }
+
         const MAX_WORKLIST_STEPS: usize = 256;
 
         if seeds.is_empty() {
@@ -2539,6 +2583,8 @@ impl<'a> JsCx<'a> {
                                 } if call_is_readonly_identity_free(callee, semantic, args, v) => {}
                                 OpKind::NativeRc(rc)
                                     if is_readonly_identity_free_native_rc(&rc.action, v) => {}
+                                OpKind::NativeVec(nv)
+                                    if is_readonly_identity_free_native_vec(&nv.action, v) => {}
                                 _ => return false,
                             },
                             LocalRefKind::Elem => match &op.kind {
@@ -2629,6 +2675,8 @@ impl<'a> JsCx<'a> {
                                 } if call_is_readonly_identity_free(callee, semantic, args, v) => {}
                                 OpKind::NativeRc(rc)
                                     if is_readonly_identity_free_native_rc(&rc.action, v) => {}
+                                OpKind::NativeVec(nv)
+                                    if is_readonly_identity_free_native_vec(&nv.action, v) => {}
                                 _ => return false,
                             },
                             LocalRefKind::RefToArray => match &op.kind {

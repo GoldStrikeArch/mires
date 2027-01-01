@@ -270,6 +270,10 @@ impl FieldEffects {
     /// Summarizes the `Vec`-resize and external-call effect of a single `op` in `func`, consulting
     /// `self.fn_effects` for direct callees and failing closed on unknown/indirect/virtual/host
     /// operations.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive per-op effect summary over calls, drops, intrinsics, NativeMap, NativeRc, and NativeVec"
+    )]
     #[must_use]
     pub fn op_effect_summary(
         &self,
@@ -483,6 +487,35 @@ impl FieldEffects {
                 }
                 if let NativeRcAction::FromVec { vec } = rc.action {
                     collect_by_value_vec_tys(table, func.values[vec].ty, &mut summary.vec_resize);
+                }
+                summary
+            }
+            OpKind::NativeVec(nv) => {
+                if nv.effects().calls_unknown() || nv.effects().host_visible() {
+                    return FnEffectSummary::default();
+                }
+                let mut buf = [ValueId(0); 3];
+                let args = nv.action.args_buf(&mut buf);
+                record_call_arg_vec_field_borrows(
+                    func,
+                    table,
+                    interns,
+                    &self.vec_header_owners,
+                    args,
+                    &mut summary.vec_resize,
+                );
+                let handled = classify_std_op_for_fn_effects(
+                    func,
+                    table,
+                    interns,
+                    &self.vec_header_owners,
+                    nv.action.std_op(),
+                    args,
+                    self.has_custom_allocator,
+                    &mut summary,
+                );
+                if !handled && self.has_custom_allocator && nv.effects().allocates() {
+                    return FnEffectSummary::default();
                 }
                 summary
             }
@@ -1871,6 +1904,35 @@ fn scan_op_for_fn_effects(
                 *summary = FnEffectSummary::default();
             } else if let NativeRcAction::FromVec { vec } = rc.action {
                 collect_by_value_vec_tys(table, func.values[vec].ty, &mut summary.vec_resize);
+            }
+        }
+        OpKind::NativeVec(nv) => {
+            if nv.effects().calls_unknown() || nv.effects().host_visible() {
+                *summary = FnEffectSummary::default();
+            } else {
+                let mut buf = [ValueId(0); 3];
+                let args = nv.action.args_buf(&mut buf);
+                record_call_arg_vec_field_borrows(
+                    func,
+                    table,
+                    Some(interns),
+                    vec_header_owners,
+                    args,
+                    &mut summary.vec_resize,
+                );
+                let handled = classify_std_op_for_fn_effects(
+                    func,
+                    table,
+                    Some(interns),
+                    vec_header_owners,
+                    nv.action.std_op(),
+                    args,
+                    has_custom_allocator,
+                    summary,
+                );
+                if !handled && has_custom_allocator && nv.effects().allocates() {
+                    *summary = FnEffectSummary::default();
+                }
             }
         }
         OpKind::NativeMap(_)
@@ -4370,6 +4432,22 @@ fn scan_op_for_immut_fields(
             ) {
                 return false;
             }
+        }
+        OpKind::NativeVec(nv) => {
+            if nv.effects().calls_unknown() || nv.effects().host_visible() {
+                return false;
+            }
+            let mut buf = [ValueId(0); 3];
+            let args = nv.action.args_buf(&mut buf);
+            record_std_op_field_mutations(
+                func,
+                types,
+                nv.action.std_op(),
+                args,
+                op.result,
+                type_overwritten_via_ref,
+                type_mutated_internally,
+            );
         }
         _ => {}
     }

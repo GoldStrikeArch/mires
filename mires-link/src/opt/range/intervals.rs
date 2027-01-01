@@ -1135,6 +1135,23 @@ impl Analysis {
             OpKind::Intrinsic { name, args, .. } => {
                 self.transfer_intrinsic(ctx, block, *name, args, bits)
             }
+            OpKind::NativeVec(nv) => {
+                let iv = if self.mode.is_smi() && bits >= 2 {
+                    match nv.action {
+                        mires_jir_ssa::repr::NativeVecAction::Len { vec } => {
+                            let vec_ty = ctx
+                                .table
+                                .pointee(ctx.func.values[vec].ty)
+                                .unwrap_or(ctx.func.values[vec].ty);
+                            self.vec_len_bound(ctx.table, vec_ty, bits).or(top)
+                        }
+                        _ => top,
+                    }
+                } else {
+                    top
+                };
+                self.apply_nonempty(result, iv)
+            }
             OpKind::Call { semantic, args, .. } => {
                 self.transfer_call(ctx, result, semantic, args, bits)
             }
@@ -1757,6 +1774,15 @@ impl Analysis {
             return None;
         }
         match self.def_kind(func, cur)? {
+            OpKind::NativeVec(nv) => match nv.action {
+                mires_jir_ssa::repr::NativeVecAction::Len { vec } => {
+                    let vec_ty = table
+                        .pointee(func.values[vec].ty)
+                        .unwrap_or(func.values[vec].ty);
+                    self.vec_len_bound(table, vec_ty, bits).map(Iv::hi)
+                }
+                _ => None,
+            },
             OpKind::Call {
                 semantic: CallSemantic::Standard(StandardOperation::VecLen),
                 args,

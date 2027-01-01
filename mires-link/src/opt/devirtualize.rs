@@ -1695,6 +1695,10 @@ fn is_js_boundary_item(item: &LinkItem) -> bool {
         })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "CHA forging scan across all OpKind variants including NativeVec FromRawParts"
+)]
 fn scan_func_for_cha<'a>(
     item: &LinkItem,
     func: &Func,
@@ -1903,6 +1907,42 @@ fn scan_func_for_cha<'a>(
                         }
                     }
                 },
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                    ) =>
+                {
+                    if let Some(res) = op.result {
+                        let Some(ty) = func.ty(res) else {
+                            return false;
+                        };
+                        if !disqualify_dyn_principals_in_table(
+                            ty,
+                            types,
+                            visited,
+                            stack,
+                            disqualified,
+                        ) {
+                            return false;
+                        }
+                    }
+                    let mut buf = [ValueId(0); 3];
+                    for &arg in nv.action.args_buf(&mut buf) {
+                        let Some(ty) = func.ty(arg) else {
+                            return false;
+                        };
+                        if !disqualify_dyn_principals_in_table(
+                            ty,
+                            types,
+                            visited,
+                            stack,
+                            disqualified,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
                 OpKind::Host { args, .. }
                 | OpKind::Call {
                     semantic: CallSemantic::Host(_),
@@ -2526,6 +2566,28 @@ fn scan_func_for_fn_ptrs(
                         }
                     }
                 },
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                    ) =>
+                {
+                    if let Some(res) = op.result {
+                        let Some(ty) = func.ty(res) else {
+                            scan.global_incomplete = true;
+                            return;
+                        };
+                        disqualify_fn_ptrs_in_ty(ty, interns, scan);
+                    }
+                    let mut buf = [ValueId(0); 3];
+                    for &arg in nv.action.args_buf(&mut buf) {
+                        let Some(ty) = func.ty(arg) else {
+                            scan.global_incomplete = true;
+                            return;
+                        };
+                        disqualify_fn_ptrs_in_ty(ty, interns, scan);
+                    }
+                }
                 OpKind::Host { args, .. }
                 | OpKind::Call {
                     semantic: CallSemantic::Host(_),

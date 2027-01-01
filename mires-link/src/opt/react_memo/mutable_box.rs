@@ -1562,6 +1562,14 @@ fn eval_op_param_origins(
             semantic,
             ..
         } => lookup_forwarded_call_origins(ctx, op, callee, args, semantic, val_origins),
+        OpKind::NativeVec(nv) if std_op_forwards_arg0(nv.action.std_op()) => {
+            let mut buf = [ValueId(0); 3];
+            nv.action
+                .args_buf(&mut buf)
+                .first()
+                .map(|&a0| val_origins[a0].clone())
+                .unwrap_or_default()
+        }
         _ => ParamOrigins::new(),
     }
 }
@@ -3382,6 +3390,7 @@ fn is_opaque_host_box_producer(
                 true
             }
         }
+        OpKind::NativeVec(nv) => !std_op_forwards_arg0(nv.action.std_op()),
         _ => false,
     }
 }
@@ -3663,6 +3672,13 @@ fn collect_entry_param_unpacked(
                             _ => false,
                         },
                     },
+                    OpKind::NativeVec(nv) if std_op_forwards_arg0(nv.action.std_op()) => {
+                        let mut buf = [ValueId(0); 3];
+                        nv.action
+                            .args_buf(&mut buf)
+                            .first()
+                            .is_some_and(|&a0| derived[a0])
+                    }
                     _ => false,
                 };
                 if next {
@@ -5678,6 +5694,37 @@ fn step_forward_side_effects(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op
                 }
             }
         }
+        OpKind::NativeVec(nv) => {
+            use mires_jir_ssa::repr::NativeVecAction as A;
+            let dst_and_elem = match nv.action {
+                A::Push { vec, elem } | A::PushMut { vec, elem } => Some((vec, elem)),
+                A::ExtendFromSlice { vec, slice } => Some((vec, slice)),
+                A::Append { dst, src } => Some((dst, src)),
+                A::Insert { vec, elem, .. } => Some((vec, elem)),
+                _ => None,
+            };
+            if let Some((dst, elem)) = dst_and_elem {
+                if st.vals[elem] || st.fields.contains_key(&elem) {
+                    if let Some(&c) = ctx.ptr_to_cell.get(&dst) {
+                        if !st.cell_mut[c] {
+                            st.cell_mut[c] = true;
+                            changed = true;
+                        }
+                    } else {
+                        if !st.vals[dst] {
+                            st.vals[dst] = true;
+                            changed = true;
+                        }
+                        if let Some(&root) = ctx.ptr_to_root.get(&dst) {
+                            if !st.vals[root] {
+                                st.vals[root] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         OpKind::Call { args, semantic, .. } => {
             if args.len() >= 3
                 && matches!(
@@ -6001,6 +6048,14 @@ fn step_forward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) -> 
                             }
                         }
                     }
+                }
+            }
+        }
+        OpKind::NativeVec(nv) if std_op_forwards_arg0(nv.action.std_op()) => {
+            let mut buf = [ValueId(0); 3];
+            if let Some(&a0) = nv.action.args_buf(&mut buf).first() {
+                if forward_arg_taint(a0, &ParamFieldAccess::Whole, res, ctx, st) {
+                    changed = true;
                 }
             }
         }

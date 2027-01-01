@@ -439,6 +439,13 @@ impl Intrinsic<'_, '_> {
                         )
                     );
                 }
+                OpKind::NativeVec(nv) => {
+                    return matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                    );
+                }
                 OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
                     return matches!(
                         path.last(),
@@ -812,6 +819,11 @@ fn is_vec_len_read(cx: &JsCx<'_>, val: ValueId, vec_param: ValueId, len_field: u
         }) => args
             .first()
             .is_some_and(|a| peel_ptr_hops(cx, *a) == vec_param),
+        Some(OpKind::NativeVec(nv)) => matches!(
+            nv.action,
+            mires_jir_ssa::repr::NativeVecAction::Len { vec }
+                if peel_ptr_hops(cx, vec) == vec_param
+        ),
         _ => false,
     }
 }

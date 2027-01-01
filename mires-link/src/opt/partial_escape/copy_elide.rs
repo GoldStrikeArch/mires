@@ -747,6 +747,14 @@ fn root_has_disjoint_fields(
             {
                 !is_ptr_or_ref(table, func.values[root].ty)
             }
+            Some(OpKind::NativeVec(nv))
+                if !matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                ) =>
+            {
+                !is_ptr_or_ref(table, func.values[root].ty)
+            }
             Some(OpKind::Aggregate { fields, .. }) => {
                 let mut seen = BTreeSet::new();
                 fields
@@ -1417,6 +1425,14 @@ fn compute_fresh_owned(
                     {
                         !is_ptr_or_ref(table, def.ty)
                     }
+                    OpKind::NativeVec(nv)
+                        if !matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                        ) =>
+                    {
+                        !is_ptr_or_ref(table, def.ty)
+                    }
                     OpKind::Cast {
                         kind: CastKind::Transmute,
                         v: src,
@@ -1537,6 +1553,14 @@ fn could_ever_be_fresh_src(func: &Func, table: &TypeTable, du: &DefUse, mut v: V
                             | mires_jir_ssa::repr::NativeRcAction::TryTake { .. }
                             | mires_jir_ssa::repr::NativeRcAction::WeakUpgrade { .. }
                     ) =>
+            {
+                return !is_ptr_or_ref(table, def.ty);
+            }
+            Some(OpKind::NativeVec(nv))
+                if !matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                ) =>
             {
                 return !is_ptr_or_ref(table, def.ty);
             }

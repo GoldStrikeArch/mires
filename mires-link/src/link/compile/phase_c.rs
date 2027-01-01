@@ -869,16 +869,27 @@ fn prepare_opt_func_with_plans(
     func: VerifiedFunc<AbiRewritten>,
     interns: &crate::jir::Interns,
     opt_cx: &OptFuncCx<'_>,
-    native_rc_plans: Option<(&WholeProgramPlans<'_>, bool)>,
+    native_plans: Option<(&WholeProgramPlans<'_>, Option<&AbiPlan>, bool)>,
 ) -> Result<(VerifiedFunc<AbiRewritten>, OptStats, Option<String>), Decline> {
-    let func = if let Some((plans, is_fat_str)) = native_rc_plans {
-        if plans.heap.native_rc_enabled() {
+    let func = if let Some((plans, abi, is_fat_str)) = native_plans {
+        let func = if plans.heap.native_rc_enabled() {
             crate::opt::native_rc_lower::lower_native_rc(
                 func,
                 &interns.types,
                 interns,
                 plans,
                 is_fat_str,
+            )?
+        } else {
+            func
+        };
+        if plans.heap.native_vec_enabled() {
+            crate::opt::native_vec_lower::lower_native_vec(
+                func,
+                &interns.types,
+                interns,
+                plans,
+                abi,
             )?
         } else {
             func
@@ -1005,7 +1016,13 @@ pub(super) fn prepare_opt_funcs(
     });
     let prepared = crate::par::map_owned(work, |(name, item, func, interns)| {
         let plans = build_opt_plans(lcx, opt_cx, item);
-        let res = prepare_opt_func_with_plans(&name, func, interns, opt_cx, Some((&plans, false)));
+        let res = prepare_opt_func_with_plans(
+            &name,
+            func,
+            interns,
+            opt_cx,
+            Some((&plans, Some(lcx.plan), false)),
+        );
         (name, res)
     });
     for (name, res) in prepared {
@@ -1223,6 +1240,23 @@ pub(super) fn lower_one_item(
                         } else {
                             Ok(func)
                         };
+                        let func = func.and_then(|func| {
+                            if plans.heap.native_vec_enabled()
+                                && !func
+                                    .carrier_policy()
+                                    .allows(crate::jir::repr::Carrier::NativeVec)
+                            {
+                                crate::opt::native_vec_lower::lower_native_vec(
+                                    func,
+                                    input.table,
+                                    input.interns,
+                                    &plans,
+                                    Some(plan),
+                                )
+                            } else {
+                                Ok(func)
+                            }
+                        });
                         func.map(|f| (f, opt_stats, opt_alloc))
                     }
                     None => {
@@ -1239,7 +1273,7 @@ pub(super) fn lower_one_item(
                             func,
                             input.interns,
                             opt_cx,
-                            Some((&plans, is_fat)),
+                            Some((&plans, Some(plan), is_fat)),
                         )
                     }
                 };

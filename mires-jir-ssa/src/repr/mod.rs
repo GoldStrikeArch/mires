@@ -54,6 +54,7 @@ mod effects;
 mod loc;
 mod native_map;
 mod native_rc;
+mod native_vec;
 mod ops;
 #[cfg(test)]
 mod tests;
@@ -69,6 +70,9 @@ pub use native_map::{
     Tier1ArrayField, Tier1KeyKind, Tier1Layout, Tier1ValKind, TypedArrayKind,
 };
 pub use native_rc::{NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape, NativeRcTier};
+pub use native_vec::{
+    NativeVecAction, NativeVecArrayMode, NativeVecMeta, NativeVecOp, NativeVecStorage,
+};
 pub use ops::{
     CallLikeThrowingOpKind, InvokeOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root,
     ThrowingOpKind, ThrowingOpMut, ThrowingOpRef,
@@ -239,16 +243,21 @@ pub enum Carrier {
     /// A default-allocator `Rc<T>`/`Arc<T>`/`Weak<T>` lowered to explicit [`OpKind::NativeRc`]
     /// operations (handles remain `Carrier::Baseline`; this carrier policy bit gates op legality).
     NativeRc,
+    /// A default-allocator flat `Vec<T, Global>` lowered to explicit [`OpKind::NativeVec`] /
+    /// [`ThrowingOpKind::NativeVec`] operations (handles remain `Carrier::Baseline`; this carrier
+    /// policy bit gates op legality).
+    NativeVec,
 }
 
 impl Carrier {
     /// Every carrier variant in discriminant order.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Baseline,
         Self::FmtKernel,
         Self::NativeBox,
         Self::NativeMap,
         Self::NativeRc,
+        Self::NativeVec,
     ];
 
     /// This carrier's bit in a [`CarrierPolicy`].
@@ -271,6 +280,7 @@ impl Carrier {
             Self::NativeBox => const { checked_bit(Self::NativeBox) },
             Self::NativeMap => const { checked_bit(Self::NativeMap) },
             Self::NativeRc => const { checked_bit(Self::NativeRc) },
+            Self::NativeVec => const { checked_bit(Self::NativeVec) },
         }
     }
 }

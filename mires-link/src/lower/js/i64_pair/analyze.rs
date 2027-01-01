@@ -617,6 +617,9 @@ fn compute_cross_sign_i64_taint(
                     | OpKind::Host { .. }
                     | OpKind::Intrinsic { .. }
                     | OpKind::SpillRead(_)
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                         if heap_tainted =>
                     {
                         if let Some(res) = op.result {
@@ -1063,7 +1066,10 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                 OpKind::Const(_)
                 | OpKind::CellLoad(_)
                 | OpKind::Host { .. }
-                | OpKind::SpillRead(_) => true,
+                | OpKind::SpillRead(_)
+                | OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_) => true,
                 OpKind::Deref(ptr) => {
                     !pair_arrays.elem_ptrs.contains_key(ptr)
                         && !is_split_i64_view_ptr(func, table, defs, cx.split_i64_fields, *ptr)
@@ -1385,7 +1391,7 @@ fn bigint_native_op_consumer_ok(
                 && !is_split_i64_view_ptr(func, table, cx.defs, cx.split_i64_fields, *ptr)
         }
         OpKind::SpillWrite { v, .. } => *v == u,
-        OpKind::NativeMap(_) | OpKind::NativeRc(_) => true,
+        OpKind::NativeMap(_) | OpKind::NativeRc(_) | OpKind::NativeVec(_) => true,
         OpKind::BorrowView {
             root: Root::Value(r),
             path,

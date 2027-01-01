@@ -11,6 +11,7 @@
 //! 3. Eligible flat universal `NativeVec` -> [`VecTier::Native`] / [`VecRepr::Native`].
 
 use mires_jir_ssa::repr::TypedArrayKind;
+pub use mires_jir_ssa::repr::{NativeVecArrayMode, NativeVecStorage};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::types::{TypeId, TypeTable};
 
@@ -19,37 +20,6 @@ use crate::analysis::utf16_str::is_u16_ty;
 use crate::lower::js::ast_util::TypedArrayKindExt;
 use crate::lower::js::value;
 use crate::plan::soa_vec::{SoaLayout, SoaPlan};
-
-/// Exhaustive backing storage representation for a flat (non-SoA) universal `NativeVec`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NativeVecStorage {
-    /// Zero-sized element (`{ buf: undefined, len }`, capacity = `u32::MAX`).
-    Zst,
-    /// Lossless UTF-16 JS `string` backing (`Utf16StrPlan`: `{ buf: string, len }`, `buf.length === len`).
-    Utf16Str,
-    /// Numeric ES2018 TypedArray (`{ buf: new <TA>(cap), len }`; never needs drop or tracking).
-    TypedArray(TypedArrayKind),
-    /// Plain JavaScript `Array` (`{ buf, len }` or bare JS `Array` `arr` when `bare == true`).
-    JsArray {
-        /// Packed-array invariant (`buf.length === len`, grows via `.push`, shrinks via `.length`).
-        packed: bool,
-        /// Wrapper-erased bare JS `Array` (`arr` directly instead of `{ buf: arr, len }`; implies `packed`).
-        bare: bool,
-        /// Whether indirect slot pointees require `__rt.nv_box_track_*` registration.
-        tracked: bool,
-        /// Whether popped elements require clearing the vacated slot to `undefined` for GC.
-        needs_drop: bool,
-    },
-}
-
-impl NativeVecStorage {
-    /// Whether this flat `NativeVec` erases its `{ buf, len }` wrapper to a bare JS `Array`.
-    #[inline]
-    #[must_use]
-    pub const fn is_bare_array(self) -> bool {
-        matches!(self, Self::JsArray { bare: true, .. })
-    }
-}
 
 /// Container-tier decision for a `Vec<T, Global>` when `&Interns` is not needed.
 ///
@@ -308,8 +278,7 @@ impl<'a> VecRepr<'a> {
                     // Promoted recursive/Rc-ADT `Vec<i32>` / `Vec<u32>`: dense `PACKED_SMI_ELEMENTS`
                     // JS `Array` (no `new Array(n)`, grows via `.push`, clones via `.slice()`).
                     NativeVecStorage::JsArray {
-                        packed: true,
-                        bare,
+                        mode: NativeVecArrayMode::from_flags(true, bare),
                         tracked: false,
                         needs_drop: false,
                     }
@@ -323,8 +292,7 @@ impl<'a> VecRepr<'a> {
                         && table.is_indirect(peeled_elem)
                         && value::is_slot_pointee(table, peeled_elem);
                     NativeVecStorage::JsArray {
-                        packed,
-                        bare,
+                        mode: NativeVecArrayMode::from_flags(packed, bare),
                         tracked,
                         needs_drop: elem_desc.layout.needs_drop(),
                     }
@@ -764,8 +732,7 @@ mod tests {
                 vec_ty: f.vec_pair,
                 elem_ty: f.pair_ty,
                 storage: NativeVecStorage::JsArray {
-                    packed: true,
-                    bare: true,
+                    mode: NativeVecArrayMode::Bare,
                     tracked: true,
                     needs_drop: false,
                 },
@@ -780,8 +747,7 @@ mod tests {
                 vec_ty: f.vec_pair,
                 elem_ty: f.pair_ty,
                 storage: NativeVecStorage::JsArray {
-                    packed: true,
-                    bare: true,
+                    mode: NativeVecArrayMode::Bare,
                     tracked: false,
                     needs_drop: false,
                 },
@@ -834,8 +800,7 @@ mod tests {
                 vec_ty: f.vec_i32,
                 elem_ty: f.i32_ty,
                 storage: NativeVecStorage::JsArray {
-                    packed: true,
-                    bare: true,
+                    mode: NativeVecArrayMode::Bare,
                     tracked: false,
                     needs_drop: false,
                 },

@@ -254,6 +254,7 @@ impl<'a> RegionPurityChecker<'a> {
                 semantic,
                 ..
             } => self.audit_call_op(op, callee, args, semantic),
+            OpKind::NativeVec(nv) => (!nv.effects().calls_unknown()).then_some(()),
             _ => None,
         }
     }

@@ -1234,6 +1234,7 @@ fn is_trivial_clone_one_body(func: &Func, interns: &Interns, payload_ty: TypeId)
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -2283,6 +2284,7 @@ fn match_pure_rc_forwarding_wrapper(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -5668,6 +5670,26 @@ fn build_local_noop_drop_dyn_graph<F: Borrow<Func>>(
                                     }
                                 }
                             }
+                            OpKind::NativeVec(nv) => {
+                                if matches!(
+                                    nv.action,
+                                    mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                                ) {
+                                    let mut tys = Vec::new();
+                                    nv.for_each_type(|ty| tys.push(ty));
+                                    if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                                        tys.push(res_ty);
+                                    }
+                                    if !collect_dyn_principals_strict(
+                                        types,
+                                        interns,
+                                        tys,
+                                        &mut graph.disqualified_principals,
+                                    ) {
+                                        return fail_closed();
+                                    }
+                                }
+                            }
                             OpKind::Copy(_)
                             | OpKind::Move(_)
                             | OpKind::Aggregate { .. }
@@ -6282,6 +6304,7 @@ fn is_pure_ephemeral_dyn_rc_ptr_eq_fn(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -6590,6 +6613,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => None,
                 };
                 if let Some((c, is_store, is_raw)) = cell_access {
@@ -6678,6 +6702,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -6842,6 +6867,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if !touches_val_or_ref && !touches_cell {
@@ -7007,6 +7033,7 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => {
                             valid = false;
                             break;
@@ -7106,7 +7133,8 @@ fn find_ephemeral_ptr_eq_weak_ops_wide(
                         | OpKind::Host { .. }
                         | OpKind::Assert { .. }
                         | OpKind::NativeMap(_)
-                        | OpKind::NativeRc(_) => false,
+                        | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_) => false,
                     }
                 });
                 if !window_ok {
@@ -7789,6 +7817,7 @@ pub(super) fn compute_constructed_weaks<F: Borrow<Func>>(
                             | OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
+                            | OpKind::NativeVec(_)
                             | OpKind::VtableEq { .. } => {}
                         }
                     }
@@ -8117,6 +8146,7 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                                     | OpKind::SpillWrite { .. }
                                     | OpKind::NativeMap(_)
                                     | OpKind::NativeRc(_)
+                                    | OpKind::NativeVec(_)
                                     | OpKind::VtableEq { .. } => {}
                                 }
                             }
@@ -9167,6 +9197,7 @@ fn build_local_count_observed_rc<F: Borrow<Func>>(
                             | OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
+                            | OpKind::NativeVec(_)
                             | OpKind::VtableEq { .. } => {}
                         }
                     }

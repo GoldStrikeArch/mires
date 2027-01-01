@@ -1907,6 +1907,24 @@ impl<'a> JsCx<'a> {
                         return U16SlotBacking::Unknown;
                     }
                 }
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) && crate::analysis::utf16_str::is_u16_ty(self.table, nv.meta.elem_ty) =>
+                {
+                    let kind = match nv.meta.storage {
+                        mires_jir_ssa::repr::NativeVecStorage::TypedArray(
+                            mires_jir_ssa::repr::TypedArrayKind::U16,
+                        ) => U16SlotBacking::TypedArray,
+                        mires_jir_ssa::repr::NativeVecStorage::Utf16Str => U16SlotBacking::Utf16Str,
+                        _ => return U16SlotBacking::Unknown,
+                    };
+                    if !merge(kind) {
+                        return U16SlotBacking::Unknown;
+                    }
+                }
                 _ => return U16SlotBacking::Unknown,
             }
         }

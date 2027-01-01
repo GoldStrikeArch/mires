@@ -6172,6 +6172,11 @@ fn callee_is_box_borrow_safe(
                         ..
                     }
                     | OpKind::Intrinsic { .. } => {}
+                    OpKind::NativeVec(nv) => {
+                        if nv.effects().calls_unknown() {
+                            return false;
+                        }
+                    }
                     OpKind::NativeRc(rc) => {
                         use mires_jir_ssa::repr::NativeRcAction as A;
                         if !matches!(

@@ -3216,6 +3216,14 @@ impl<'a> ScopePlanner<'a> {
                 ),
                 ..
             }
+        ) || matches!(
+            &op.kind,
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::SliceToVec { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::Clone { .. }
+                )
         )
     }
 
@@ -3224,6 +3232,10 @@ impl<'a> ScopePlanner<'a> {
     /// container `src` is built inside the slice window, mutated solely through non-escaping local
     /// pure mutators (`Standard(_)` / `arg_mut_pure` / `SetField` / `StoreThrough`), and frozen at
     /// `(bi, oi)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "audits build-mutate-freeze local container patterns across Call and NativeVec ops"
+    )]
     fn match_frozen_mutated_derived_root(
         &self,
         op: &Op,
@@ -3397,6 +3409,20 @@ impl<'a> ScopePlanner<'a> {
                                 {
                                     true
                                 }
+                                OpKind::NativeVec(nv)
+                                    if matches!(
+                                        nv.action,
+                                        mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
+                                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice {
+                                                vec
+                                            }
+                                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr {
+                                                vec
+                                            } if vec == pv
+                                    ) =>
+                                {
+                                    true
+                                }
                                 _ => false,
                             };
                             if is_bridge {
@@ -3411,6 +3437,18 @@ impl<'a> ScopePlanner<'a> {
                             let is_terminal_mut = match &pop.kind {
                                 OpKind::StoreThrough { ptr, v: stored } => {
                                     *ptr == pv && *stored != pv
+                                }
+                                OpKind::NativeVec(nv) => {
+                                    let pure_mut_op = !nv.effects().calls_unknown()
+                                        && !ctx
+                                            .an
+                                            .mutable_box
+                                            .op_reads_mutable_host_box(pop, &box_read_ctx);
+                                    let res_unused = pop.result.is_none_or(|cres| {
+                                        !ctx.an.du.term_uses[cres]
+                                            && ctx.an.du.uses[cres].is_empty()
+                                    });
+                                    pure_mut_op && res_unused
                                 }
                                 OpKind::Call {
                                     callee, semantic, ..
@@ -4156,6 +4194,18 @@ impl<'a> ScopePlanner<'a> {
                                     | crate::jir::semantic::StandardOperation::StringAsStr
                                     | crate::jir::semantic::StandardOperation::NativeStrAsStr
                             )
+                        ) && uop
+                            .result
+                            .is_none_or(|r| !is_identity_observable_ty(func.values[r].ty));
+                        if !is_pure_prim_query {
+                            return true;
+                        }
+                    }
+                    OpKind::NativeVec(nv) => {
+                        let is_pure_prim_query = matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
                         ) && uop
                             .result
                             .is_none_or(|r| !is_identity_observable_ty(func.values[r].ty));
@@ -6624,6 +6674,19 @@ impl<'a> ScopeSliceBuilder<'a> {
             {
                 self.worklist.push(args[0]);
                 Ok(())
+            }
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                ) =>
+            {
+                if let mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } = nv.action {
+                    self.worklist.push(vec);
+                    Ok(())
+                } else {
+                    Err("ext-dep-incomparable-op")
+                }
             }
             _ => Err("ext-dep-incomparable-op"),
         }

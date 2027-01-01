@@ -1404,33 +1404,39 @@ fn compute_vec_has_dominating_push(eval: EvalCx<'_>, len_val: ValueId) -> bool {
             if oi >= limit {
                 break;
             }
-            if let OpKind::Call {
-                semantic:
-                    CallSemantic::Standard(
-                        StandardOperation::VecPush
-                        | StandardOperation::VecPushMut
-                        | StandardOperation::NativeVecPush
-                        | StandardOperation::NativeVecPushMut,
-                    ),
-                args,
-                ..
-            } = &op.kind
-            {
-                if let Some(&a0) = args.first() {
-                    if let Some(push_root) = vec_container_root_of_ref(cx, a0) {
-                        if same_vec_container_root(cx, &push_root, &target_root)
-                            && cx.memory_preserved_between(
-                                OpLoc {
-                                    block: b,
-                                    index: oi,
-                                },
-                                read_loc,
-                                MemoryCheckMode::VecOrSliceLen(check),
-                                eval.arena_facts,
-                            )
-                        {
-                            return true;
-                        }
+            let pushed_vec = match &op.kind {
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::VecPush
+                            | StandardOperation::VecPushMut
+                            | StandardOperation::NativeVecPush
+                            | StandardOperation::NativeVecPushMut,
+                        ),
+                    args,
+                    ..
+                } => args.first().copied(),
+                OpKind::NativeVec(nv) => match nv.action {
+                    mires_jir_ssa::repr::NativeVecAction::Push { vec, .. }
+                    | mires_jir_ssa::repr::NativeVecAction::PushMut { vec, .. } => Some(vec),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(a0) = pushed_vec {
+                if let Some(push_root) = vec_container_root_of_ref(cx, a0) {
+                    if same_vec_container_root(cx, &push_root, &target_root)
+                        && cx.memory_preserved_between(
+                            OpLoc {
+                                block: b,
+                                index: oi,
+                            },
+                            read_loc,
+                            MemoryCheckMode::VecOrSliceLen(check),
+                            eval.arena_facts,
+                        )
+                    {
+                        return true;
                     }
                 }
             }
@@ -1881,6 +1887,25 @@ fn compute_slice_len_bounds_at(
                 let (lo, hi) = sub_trim(vb, trim);
                 return (lo.min(meta_hi), hi.min(meta_hi));
             }
+            Some(OpKind::NativeVec(nv))
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                if let Some(vec_arg) = nv.action.vec_recv() {
+                    let vec_ty = cx
+                        .table
+                        .pointee(cx.func.values[vec_arg].ty)
+                        .unwrap_or(cx.func.values[vec_arg].ty);
+                    let vb =
+                        witness_vec_as_slice_bounds(eval, block, cur, vec_arg, vec_ty, bits, depth);
+                    let (lo, hi) = sub_trim(vb, trim);
+                    return (lo.min(meta_hi), hi.min(meta_hi));
+                }
+                break;
+            }
             Some(
                 OpKind::BorrowView {
                     root: Root::Value(source),
@@ -2123,32 +2148,38 @@ fn witness_vec_as_slice_bounds(
                 if oi >= limit {
                     break;
                 }
-                if let OpKind::Call {
-                    semantic:
-                        CallSemantic::Standard(
-                            StandardOperation::VecPush
-                            | StandardOperation::VecPushMut
-                            | StandardOperation::NativeVecPush
-                            | StandardOperation::NativeVecPushMut,
-                        ),
-                    args,
-                    ..
-                } = &op.kind
-                {
-                    if let Some(&a0) = args.first() {
-                        if let Some(pr) = vec_container_root_of_ref(cx, a0) {
-                            if same_vec_container_root(cx, &pr, &root)
-                                && check_preserved(
-                                    OpLoc {
-                                        block: b,
-                                        index: oi,
-                                    },
-                                    true,
-                                )
-                            {
-                                lo = 1;
-                                break 'dom;
-                            }
+                let pushed_vec = match &op.kind {
+                    OpKind::Call {
+                        semantic:
+                            CallSemantic::Standard(
+                                StandardOperation::VecPush
+                                | StandardOperation::VecPushMut
+                                | StandardOperation::NativeVecPush
+                                | StandardOperation::NativeVecPushMut,
+                            ),
+                        args,
+                        ..
+                    } => args.first().copied(),
+                    OpKind::NativeVec(nv) => match nv.action {
+                        mires_jir_ssa::repr::NativeVecAction::Push { vec, .. }
+                        | mires_jir_ssa::repr::NativeVecAction::PushMut { vec, .. } => Some(vec),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(a0) = pushed_vec {
+                    if let Some(pr) = vec_container_root_of_ref(cx, a0) {
+                        if same_vec_container_root(cx, &pr, &root)
+                            && check_preserved(
+                                OpLoc {
+                                    block: b,
+                                    index: oi,
+                                },
+                                true,
+                            )
+                        {
+                            lo = 1;
+                            break 'dom;
                         }
                     }
                 }
@@ -2396,6 +2427,18 @@ fn bounds_from_def(
             }
             let vb = witness_vec_len_bounds_at(eval, block, p, None, bits, depth);
             out = intersect_bounds(out, vb);
+        }
+        Some(OpKind::NativeVec(nv)) => {
+            if let mires_jir_ssa::repr::NativeVecAction::Len { vec } = nv.action {
+                let vec_ty = cx
+                    .table
+                    .pointee(cx.func.values[vec].ty)
+                    .unwrap_or(cx.func.values[vec].ty);
+                out = intersect_bounds(
+                    out,
+                    witness_vec_len_bounds_at(eval, block, p, Some(vec_ty), bits, depth),
+                );
+            }
         }
         Some(OpKind::Call { semantic, args, .. }) => match semantic {
             CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {

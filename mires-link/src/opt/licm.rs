@@ -630,6 +630,20 @@ fn cloneable_licm_helper_kind(ctx: &LoopHoistCtx<'_>, op: &Op, val: ValueId) -> 
         {
             Some(op.kind.clone())
         }
+        OpKind::NativeVec(nv)
+            if matches!(
+                nv.action,
+                mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+            ) =>
+        {
+            Some(op.kind.clone())
+        }
         OpKind::Call {
             semantic: semantic @ CallSemantic::Host(_),
             args,
@@ -732,6 +746,11 @@ fn is_licm_slice_metadata_op(
             args,
             ..
         } => args.len() == 1,
+        OpKind::NativeVec(nv) => matches!(
+            nv.action,
+            mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+        ),
         _ => false,
     }
 }
@@ -829,6 +848,20 @@ fn shadow_checked_licm_pass(
         } if args.len() == 1
             && (StdReadOp::from_standard(*std_op).is_some()
                 || is_readonly_native_container_op(*std_op)) =>
+        {
+            Some(WitnessPass::Licm)
+        }
+        OpKind::NativeVec(nv)
+            if matches!(
+                nv.action,
+                mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+            ) =>
         {
             Some(WitnessPass::Licm)
         }
@@ -990,22 +1023,28 @@ fn classify_store_through_write(
                 }
                 break;
             }
-            if let Some(OpKind::Call {
-                semantic:
-                    CallSemantic::Standard(
-                        StandardOperation::VecAsMutSlice | StandardOperation::NativeVecAsMutSlice,
-                    ),
-                args,
-                ..
-            }) = def_kind(func, defs, slice_v)
-            {
-                if let Some(&vec_ptr) = args.first() {
-                    let vec_place = resolve_safe_deref_place(func, table, defs, vec_ptr);
-                    return StoreWrite::VecElem {
-                        elem_place,
-                        vec_place,
-                    };
-                }
+            let mut_slice_vec_ptr = match def_kind(func, defs, slice_v) {
+                Some(OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::VecAsMutSlice
+                            | StandardOperation::NativeVecAsMutSlice,
+                        ),
+                    args,
+                    ..
+                }) => args.first().copied(),
+                Some(OpKind::NativeVec(nv)) => match nv.action {
+                    mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec } => Some(vec),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(vec_ptr) = mut_slice_vec_ptr {
+                let vec_place = resolve_safe_deref_place(func, table, defs, vec_ptr);
+                return StoreWrite::VecElem {
+                    elem_place,
+                    vec_place,
+                };
             }
         }
         // Case 2: `VecIndexMut(&mut vec, idx)` followed by element field writes with no extra
@@ -1137,6 +1176,32 @@ fn analyze_loop_effects(
                     }
                     if licm_may_mutate_memory(op, func, table, interns, effects) {
                         fx.has_opaque_write = true;
+                    }
+                }
+                OpKind::NativeVec(nv)
+                    if allow_isolated_vec_push
+                        && matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::Push { .. }
+                        ) =>
+                {
+                    if let mires_jir_ssa::repr::NativeVecAction::Push { vec, .. } = nv.action {
+                        let ty = func.values[vec].ty;
+                        let candidate = table.pointee(ty).unwrap_or(ty);
+                        if is_global_vec_ty(table, candidate) {
+                            let vec_ty = table.peeled(candidate);
+                            let vec_place = resolve_safe_deref_place(func, table, defs, vec);
+                            if let Some((PlaceRoot::Cell(cell), ref path)) = vec_place {
+                                fx.record_cell_path_write(func, table, cell, path);
+                            }
+                            fx.has_any_store_through = true;
+                            if !fx.has_opaque_write {
+                                fx.store_through_writes
+                                    .push(StoreWrite::VecPushOnly { vec_ty, vec_place });
+                            }
+                        } else {
+                            fx.has_opaque_write = true;
+                        }
                     }
                 }
                 OpKind::Call {
@@ -1356,6 +1421,17 @@ fn operands_invariant_or_single_helper(
             mires_jir_ssa::repr::NativeRcAction::Deref { recv } => Some(recv),
             _ => None,
         },
+        OpKind::NativeVec(nv) => {
+            use mires_jir_ssa::repr::NativeVecAction as A;
+            match nv.action {
+                A::Len { vec }
+                | A::IsEmpty { vec }
+                | A::Capacity { vec }
+                | A::AsPtr { vec }
+                | A::AsSlice { vec } => Some(vec),
+                _ => None,
+            }
+        }
         _ => None,
     };
     if let Some(ptr) = single_borrow_ptr {
@@ -1697,6 +1773,7 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
             }
         }
         OpKind::NativeRc(rc) => can_hoist_native_rc(ctx, op, rc, res, is_guaranteed_exec),
+        OpKind::NativeVec(nv) => can_hoist_native_vec(ctx, op, nv, res, is_guaranteed_exec),
         OpKind::Call { .. } => can_hoist_call(ctx, op, res, is_guaranteed_exec),
 
         _ => false,
@@ -2355,20 +2432,32 @@ fn can_hoist_borrow_view(
     )
 }
 
+fn can_hoist_native_vec(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    nv: &mires_jir_ssa::repr::NativeVecOp,
+    res: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    use mires_jir_ssa::repr::NativeVecAction as A;
+    let recv = match nv.action {
+        A::Len { vec }
+        | A::IsEmpty { vec }
+        | A::Capacity { vec }
+        | A::AsPtr { vec }
+        | A::AsMutPtr { vec }
+        | A::AsSlice { vec }
+        | A::AsMutSlice { vec } => vec,
+        _ => return false,
+    };
+    can_hoist_std_read(ctx, op, nv.action.std_op(), recv, res, is_guaranteed_exec)
+}
+
 fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exec: bool) -> bool {
     let LoopHoistCtx {
         func,
         table,
         interns,
-        effects,
-        field_effects,
-        cfg,
-        defs,
-        val_flags,
-        entry_params,
-        func_has_drop,
-        loop_fx,
-        dom_anchor,
         ..
     } = *ctx;
     let res_def = func.values[res];
@@ -2387,144 +2476,66 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                 && (StdReadOp::from_standard(*std_op).is_some()
                     || is_readonly_native_container_op(*std_op)) =>
         {
-            if !is_cse_result_ty(table, res_def)
-                || licm_may_mutate_memory(op, func, table, interns, effects)
-            {
-                return false;
-            }
-            let recv = args[0];
-            if matches!(
-                std_op,
-                StandardOperation::StrLen | StandardOperation::StrIsAscii
-            ) {
-                return is_guaranteed_exec
-                    || (matches!(
-                        peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
-                        Some(TypeKind::Reference { .. })
-                    ) && value_slot_is_non_null_ref(
-                        func,
-                        cfg,
-                        defs,
-                        entry_params,
-                        dom_anchor,
-                        recv,
-                        &[],
-                        0,
-                    ));
-            }
-            let place = resolve_safe_deref_place(func, table, defs, recv);
-            if loop_fx.is_memory_clean() {
-                if is_guaranteed_exec {
-                    return true;
-                }
-                return place.is_some_and(|(rr, rp)| {
-                    if let PlaceRoot::Cell(cell) = rr {
-                        return cell_field_place_initialized_before(
-                            func, table, cfg, cell, &rp, dom_anchor,
-                        );
-                    }
-                    is_guaranteed_deref_place(
-                        func,
-                        table,
-                        cfg,
-                        defs,
-                        entry_params,
-                        func_has_drop,
-                        dom_anchor,
-                        rr,
-                        &rp,
-                    )
-                });
-            }
-            // FieldEffects-backed Vec header hoisting: if the loop cannot call external code and
-            // cannot resize `Vec<T, Global>`, then `VecLen` / `VecAsSlice` / `VecAsMutSlice` /
-            // `NativeVec*` is loop-invariant as long as the `Vec` receiver slot itself is not
-            // overwritten in the loop (either a pre-loop `&[mut] Vec<T>` or a slot-immutable place).
-            let vec_resize_free = StdReadOp::from_standard(*std_op)
-                .is_some_and(StdReadOp::is_vec_read)
-                && field_effects.is_some()
-                && !loop_fx.vec_effects.may_call_external
-                && {
-                    let rty = func.values[recv].ty;
-                    let candidate = table.pointee(rty).unwrap_or(rty);
-                    is_global_vec_ty(table, candidate)
-                        && loop_fx
-                            .vec_effects
-                            .vec_resize
-                            .is_disjoint_from(table.peeled(candidate))
-                };
-            let Some((rr, rp)) = place else {
-                if vec_resize_free
-                    && !loop_fx.mutated_values.contains(&recv)
-                    && matches!(
-                        peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
-                        Some(TypeKind::Reference { .. })
-                    )
-                {
-                    return is_guaranteed_exec
-                        || is_guaranteed_deref_place(
-                            func,
-                            table,
-                            cfg,
-                            defs,
-                            entry_params,
-                            func_has_drop,
-                            dom_anchor,
-                            PlaceRoot::Value(recv),
-                            &[ProjKey::Deref],
-                        );
-                }
-                return false;
-            };
-            let freeze_recv_ty = StdReadOp::from_standard(*std_op)
-                .filter(|op| op.is_shared_ref_read())
-                .and_then(|_| {
-                    peeled_desc(table, func.values[recv].ty).and_then(|d| match d.kind {
-                        TypeKind::Reference {
-                            mutable: false,
-                            pointee,
-                        } => Some(pointee),
-                        _ => None,
-                    })
-                });
-            let readable = if vec_resize_free {
-                place_readable_across_loop(
-                    func,
-                    table,
-                    interns,
-                    defs,
-                    val_flags,
-                    field_effects,
-                    loop_fx,
-                    rr,
-                    &rp,
-                    true,
-                    freeze_recv_ty,
-                ) || (rp == [ProjKey::Deref]
-                    && matches!(rr, PlaceRoot::Value(v) if !loop_fx.mutated_values.contains(&v)))
-                    || mut_param_field_unwritten_in_loop(ctx, rr, &rp, true)
-            } else {
-                place_readable_across_loop(
-                    func,
-                    table,
-                    interns,
-                    defs,
-                    val_flags,
-                    field_effects,
-                    loop_fx,
-                    rr,
-                    &rp,
-                    false,
-                    freeze_recv_ty,
-                ) || (StdReadOp::from_standard(*std_op).is_some_and(StdReadOp::is_vec_read)
-                    && mut_param_field_unwritten_in_loop(ctx, rr, &rp, true))
-            };
-            if !readable {
-                return false;
-            }
-            if is_guaranteed_exec {
-                return true;
-            }
+            can_hoist_std_read(ctx, op, *std_op, args[0], res, is_guaranteed_exec)
+        }
+        _ => false,
+    }
+}
+
+fn can_hoist_std_read(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    std_op: StandardOperation,
+    recv: ValueId,
+    res: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        effects,
+        field_effects,
+        cfg,
+        defs,
+        val_flags,
+        entry_params,
+        func_has_drop,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
+    let res_def = func.values[res];
+    if !is_cse_result_ty(table, res_def)
+        || licm_may_mutate_memory(op, func, table, interns, effects)
+    {
+        return false;
+    }
+    if matches!(
+        std_op,
+        StandardOperation::StrLen | StandardOperation::StrIsAscii
+    ) {
+        return is_guaranteed_exec
+            || (matches!(
+                peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. })
+            ) && value_slot_is_non_null_ref(
+                func,
+                cfg,
+                defs,
+                entry_params,
+                dom_anchor,
+                recv,
+                &[],
+                0,
+            ));
+    }
+    let place = resolve_safe_deref_place(func, table, defs, recv);
+    if loop_fx.is_memory_clean() {
+        if is_guaranteed_exec {
+            return true;
+        }
+        return place.is_some_and(|(rr, rp)| {
             if let PlaceRoot::Cell(cell) = rr {
                 return cell_field_place_initialized_before(
                     func, table, cfg, cell, &rp, dom_anchor,
@@ -2541,9 +2552,110 @@ fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_e
                 rr,
                 &rp,
             )
-        }
-        _ => false,
+        });
     }
+    // FieldEffects-backed Vec header hoisting: if the loop cannot call external code and
+    // cannot resize `Vec<T, Global>`, then `VecLen` / `VecAsSlice` / `VecAsMutSlice` /
+    // `NativeVec*` is loop-invariant as long as the `Vec` receiver slot itself is not
+    // overwritten in the loop (either a pre-loop `&[mut] Vec<T>` or a slot-immutable place).
+    let vec_resize_free = StdReadOp::from_standard(std_op).is_some_and(StdReadOp::is_vec_read)
+        && field_effects.is_some()
+        && !loop_fx.vec_effects.may_call_external
+        && {
+            let rty = func.values[recv].ty;
+            let candidate = table.pointee(rty).unwrap_or(rty);
+            is_global_vec_ty(table, candidate)
+                && loop_fx
+                    .vec_effects
+                    .vec_resize
+                    .is_disjoint_from(table.peeled(candidate))
+        };
+    let Some((rr, rp)) = place else {
+        if vec_resize_free
+            && !loop_fx.mutated_values.contains(&recv)
+            && matches!(
+                peeled_desc(table, func.values[recv].ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. })
+            )
+        {
+            return is_guaranteed_exec
+                || is_guaranteed_deref_place(
+                    func,
+                    table,
+                    cfg,
+                    defs,
+                    entry_params,
+                    func_has_drop,
+                    dom_anchor,
+                    PlaceRoot::Value(recv),
+                    &[ProjKey::Deref],
+                );
+        }
+        return false;
+    };
+    let freeze_recv_ty = StdReadOp::from_standard(std_op)
+        .filter(|op| op.is_shared_ref_read())
+        .and_then(|_| {
+            peeled_desc(table, func.values[recv].ty).and_then(|d| match d.kind {
+                TypeKind::Reference {
+                    mutable: false,
+                    pointee,
+                } => Some(pointee),
+                _ => None,
+            })
+        });
+    let readable = if vec_resize_free {
+        place_readable_across_loop(
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+            field_effects,
+            loop_fx,
+            rr,
+            &rp,
+            true,
+            freeze_recv_ty,
+        ) || (rp == [ProjKey::Deref]
+            && matches!(rr, PlaceRoot::Value(v) if !loop_fx.mutated_values.contains(&v)))
+            || mut_param_field_unwritten_in_loop(ctx, rr, &rp, true)
+    } else {
+        place_readable_across_loop(
+            func,
+            table,
+            interns,
+            defs,
+            val_flags,
+            field_effects,
+            loop_fx,
+            rr,
+            &rp,
+            false,
+            freeze_recv_ty,
+        ) || (StdReadOp::from_standard(std_op).is_some_and(StdReadOp::is_vec_read)
+            && mut_param_field_unwritten_in_loop(ctx, rr, &rp, true))
+    };
+    if !readable {
+        return false;
+    }
+    if is_guaranteed_exec {
+        return true;
+    }
+    if let PlaceRoot::Cell(cell) = rr {
+        return cell_field_place_initialized_before(func, table, cfg, cell, &rp, dom_anchor);
+    }
+    is_guaranteed_deref_place(
+        func,
+        table,
+        cfg,
+        defs,
+        entry_params,
+        func_has_drop,
+        dom_anchor,
+        rr,
+        &rp,
+    )
 }
 
 fn can_hoist_native_rc(

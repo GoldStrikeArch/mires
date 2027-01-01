@@ -797,7 +797,8 @@ fn hash_carrier_policy(hasher: &mut Hasher128, policy: CarrierPolicy) {
             | Carrier::FmtKernel
             | Carrier::NativeBox
             | Carrier::NativeMap
-            | Carrier::NativeRc => {}
+            | Carrier::NativeRc
+            | Carrier::NativeVec => {}
         }
         u8::from(policy.allows(c))
     };
@@ -807,6 +808,7 @@ fn hash_carrier_policy(hasher: &mut Hasher128, policy: CarrierPolicy) {
         check(Carrier::NativeBox),
         check(Carrier::NativeMap),
         check(Carrier::NativeRc),
+        check(Carrier::NativeVec),
     ]);
 }
 
@@ -3198,6 +3200,11 @@ fn hash_op_scan_dual<'a, 'b>(
             hash_std(canon, op.as_ref());
             op.for_each_type(|ty| refs.root_tys.push(ty));
         }
+        OpKind::NativeVec(op) => {
+            canon.write(&[30]);
+            hash_std(canon, op.as_ref());
+            op.for_each_type(|ty| refs.root_tys.push(ty));
+        }
     }
 }
 
@@ -3637,6 +3644,11 @@ fn hash_op_scan<'a, 'b>(
         }
         OpKind::NativeRc(op) => {
             hasher.write(&[29]);
+            hash_std(hasher, op.as_ref());
+            op.for_each_type(|ty| refs.root_tys.push(ty));
+        }
+        OpKind::NativeVec(op) => {
+            hasher.write(&[30]);
             hash_std(hasher, op.as_ref());
             op.for_each_type(|ty| refs.root_tys.push(ty));
         }
@@ -8353,6 +8365,10 @@ fn hash_func_raw_only(h: &mut Hasher128, func: &Func, hash_origins: bool) {
             }
             OpKind::NativeRc(op) => {
                 h.write(&[29]);
+                hash_std(h, op.as_ref());
+            }
+            OpKind::NativeVec(op) => {
+                h.write(&[30]);
                 hash_std(h, op.as_ref());
             }
         }

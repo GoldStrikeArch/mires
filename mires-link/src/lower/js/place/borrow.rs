@@ -1433,6 +1433,19 @@ impl<'a> JsCx<'a> {
                             }
                             _ => return false,
                         },
+                        OpKind::NativeVec(nv) => match nv.action {
+                            mires_jir_ssa::repr::NativeVecAction::FromElemZeroed { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::FromArray { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::FromElem { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::SliceToVec { .. } => {
+                                return true;
+                            }
+                            mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. } => {
+                                return nv.meta.storage.is_packed_array();
+                            }
+                            _ => return false,
+                        },
                         _ => return false,
                     }
                 }

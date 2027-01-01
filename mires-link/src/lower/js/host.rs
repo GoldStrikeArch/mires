@@ -206,7 +206,13 @@ fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
     match cx.vec_repr(vec_ty) {
         crate::plan::vec_repr::VecRepr::Native {
             elem_ty,
-            storage: crate::plan::vec_repr::NativeVecStorage::JsArray { bare: false, .. },
+            storage:
+                crate::plan::vec_repr::NativeVecStorage::JsArray {
+                    mode:
+                        crate::plan::vec_repr::NativeVecArrayMode::Sparse
+                        | crate::plan::vec_repr::NativeVecArrayMode::Packed,
+                    ..
+                },
             ..
         } => {
             crate::analysis::heap::native_vec_ta_kind(cx.table, cx.interns, elem_ty).is_none()
@@ -1934,6 +1940,12 @@ fn is_pure_non_throwing_between_assign(
                 _ => false,
             }
         }
+        OpKind::NativeVec(nv) => matches!(
+            nv.action,
+            mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+        ),
         _ => false,
     }
 }
@@ -5411,30 +5423,41 @@ fn canonical_shared_slice_base(
         TypeKind::Array { element, .. } => element,
         _ => return None,
     };
-    // Always peel `NativeVecAsSlice`/`VecAsSlice` BEFORE checking `is_bound_immutable_ssa_root`
-    // so two separately bound `as_slice()` calls on the same `&Vec<Elem>` share one key.
-    if let Some(OpKind::Call {
-        semantic:
-            CallSemantic::Standard(StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice),
-        args,
-        ..
-    }) = cx.def_of(cur).map(|d| &d.kind)
-    {
-        if let [vec_ref] = args.as_slice() {
-            let vroot = canonical_shared_ref_root(cx, *vec_ref);
-            let vty = cx.ty_of(vroot).ok()?;
-            let is_shared_vec = matches!(
-                cx.table.get(cx.table.peeled(vty)).map(|d| &d.kind),
-                Some(TypeKind::Reference {
-                    mutable: false,
-                    pointee: vec_ty,
-                }) if crate::analysis::heap::global_vec_elem_ty(cx.table, *vec_ty) == Some(elem_ty)
-            );
-            if is_shared_vec {
-                return canonical_slice_base_from_ref(cx, vroot).map(|base| (base, elem_ty));
-            }
-            return None;
+    // Always peel `NativeVecAsSlice`/`VecAsSlice` (and `OpKind::NativeVec(AsSlice)`) BEFORE
+    // checking `is_bound_immutable_ssa_root` so two separately bound `as_slice()` calls on the
+    // same `&Vec<Elem>` share one key.
+    let vec_as_slice_recv = match cx.def_of(cur).map(|d| &d.kind) {
+        Some(OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::NativeVecAsSlice | StandardOperation::VecAsSlice,
+                ),
+            args,
+            ..
+        }) => match args.as_slice() {
+            [vec_ref] => Some(*vec_ref),
+            _ => None,
+        },
+        Some(OpKind::NativeVec(nv)) => match nv.action {
+            mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } => Some(vec),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(vec_ref) = vec_as_slice_recv {
+        let vroot = canonical_shared_ref_root(cx, vec_ref);
+        let vty = cx.ty_of(vroot).ok()?;
+        let is_shared_vec = matches!(
+            cx.table.get(cx.table.peeled(vty)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                mutable: false,
+                pointee: vec_ty,
+            }) if crate::analysis::heap::global_vec_elem_ty(cx.table, *vec_ty) == Some(elem_ty)
+        );
+        if is_shared_vec {
+            return canonical_slice_base_from_ref(cx, vroot).map(|base| (base, elem_ty));
         }
+        return None;
     }
     canonical_slice_base_from_ref(cx, cur).map(|base| (base, elem_ty))
 }
@@ -5590,6 +5613,22 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                             }) =>
                         {
                             l_root = canonical_shared_ref_root(cx, args[0]);
+                        }
+                        OpKind::NativeVec(nv)
+                            if matches!(
+                                nv.action,
+                                mires_jir_ssa::repr::NativeVecAction::AsPtr { vec }
+                                    if cx.ty_of(vec).ok().is_some_and(|t| {
+                                        matches!(
+                                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                                            Some(TypeKind::Reference { mutable: false, .. })
+                                        )
+                                    })
+                            ) =>
+                        {
+                            if let mires_jir_ssa::repr::NativeVecAction::AsPtr { vec } = nv.action {
+                                l_root = canonical_shared_ref_root(cx, vec);
+                            }
                         }
                         _ => break,
                     }
@@ -6273,7 +6312,8 @@ fn bstr_out_unconditional_exec_loc(
             | OpKind::Binary { .. }
             | OpKind::Assert { .. }
             | OpKind::NativeMap(_)
-            | OpKind::NativeRc(_) => true,
+            | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_) => true,
             OpKind::Field { .. } | OpKind::BorrowView { .. } => {
                 !cand.result.is_some_and(|r| cx.is_zst_value(r))
             }

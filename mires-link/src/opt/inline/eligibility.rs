@@ -1103,6 +1103,9 @@ fn is_non_leaf_call(op: &Op) -> bool {
         } => !is_inline_lowered_std_op(*std_op),
         OpKind::Call { .. } => true,
         OpKind::NativeRc(rc) => rc.may_unwind(),
+        OpKind::NativeVec(nv) => {
+            !is_inline_lowered_std_op(nv.action.std_op()) || nv.effects().calls_unknown()
+        }
         _ => false,
     }
 }
@@ -2367,6 +2370,14 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
                 OpKind::NativeMap(map) => !map.may_panic(),
                 // NativeRc ops cannot carry an Invoke edge; fail closed if unwinding or aborting.
                 OpKind::NativeRc(rc) => !rc.may_panic_or_abort(),
+                OpKind::NativeVec(nv) => {
+                    if !nv.may_unwind() || cold_diverging {
+                        true
+                    } else {
+                        non_cold_calls += 1;
+                        non_cold_calls <= 1
+                    }
+                }
                 OpKind::Drop {
                     glue: crate::jir::semantic::DropGlue::None,
                     ..

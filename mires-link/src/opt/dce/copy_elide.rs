@@ -112,7 +112,8 @@ pub(super) fn elide_redundant_copies_with(
                         }
                         | OpKind::Call { .. }
                         | OpKind::NativeMap(_)
-                        | OpKind::NativeRc(_) => {
+                        | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_) => {
                             flags[res] |= FLAG_MAY_FRESH;
                         }
                         _ => {}
@@ -180,7 +181,7 @@ pub(super) fn elide_redundant_copies_with(
         if let Some(invoke_op) = block.invoke_op() {
             if let Some(res) = invoke_op.result {
                 if func.values[res].carrier == Carrier::Baseline
-                    && matches!(invoke_op.kind, OpKind::Call { .. })
+                    && matches!(invoke_op.kind, OpKind::Call { .. } | OpKind::NativeVec(_))
                 {
                     flags[res] |= FLAG_MAY_FRESH;
                 }
@@ -570,11 +571,18 @@ fn elide_cross_block_fresh_copies(
                     if let Some(res) = op.result {
                         let res_def = f.values[res];
                         if res_def.carrier == Carrier::Baseline
-                            && matches!(
+                            && (matches!(
                                 &op.kind,
                                 OpKind::Call { callee, semantic, .. }
                                     if is_fresh_owned_call(callee, semantic)
-                            )
+                            ) || matches!(
+                                &op.kind,
+                                OpKind::NativeVec(nv)
+                                    if !matches!(
+                                        nv.action,
+                                        mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                                    )
+                            ))
                             && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8)
                         {
                             fresh.insert(res);
@@ -637,6 +645,15 @@ fn elide_cross_block_fresh_copies(
                         callee, semantic, ..
                     } if is_fresh_owned_call(callee, semantic)
                         && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
+                    {
+                        fresh.insert(res);
+                        root_block[res] = Some(bb);
+                    }
+                    OpKind::NativeVec(nv)
+                        if !matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                        ) && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
                     {
                         fresh.insert(res);
                         root_block[res] = Some(bb);

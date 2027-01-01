@@ -764,6 +764,7 @@ pub(super) fn ref_val_may_be_field_slot(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return true,
         }
     }
@@ -1023,6 +1024,7 @@ impl<'a> FnRefUses<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -1313,7 +1315,8 @@ fn intervening_op_preserves_containers(
         | OpKind::Host { .. }
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
-        | OpKind::NativeRc(_) => false,
+        | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_) => false,
     }
 }
 
@@ -1430,6 +1433,7 @@ fn step_direct_slot_raw_ptr_op(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => DirectSlotOpStep::Escapes,
     }
 }
@@ -1607,6 +1611,7 @@ pub(super) fn classify_same_block_raw_to_ref_view(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -1750,6 +1755,7 @@ fn is_global_allocator_ref(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -1869,6 +1875,7 @@ fn step_raw_dyn_dealloc_op(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => DirectSlotOpStep::Escapes,
     }
 }
@@ -2121,6 +2128,7 @@ pub(super) fn is_known_buffer_elem_ptr(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -2376,6 +2384,7 @@ fn check_or_collect_field_ref_safety(
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 },
             }

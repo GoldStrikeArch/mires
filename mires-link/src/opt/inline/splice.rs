@@ -25,16 +25,17 @@ impl From<UnmappedCalleeId> for SpliceError {
 }
 
 fn is_splice_throwing_op(kind: &OpKind) -> bool {
-    matches!(
-        kind,
+    match kind {
         OpKind::Call { .. }
-            | OpKind::Drop {
-                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
-                ..
-            }
-            | OpKind::Host { .. }
-            | OpKind::Intrinsic { .. }
-    )
+        | OpKind::Drop {
+            glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+            ..
+        }
+        | OpKind::Host { .. }
+        | OpKind::Intrinsic { .. } => true,
+        OpKind::NativeVec(nv) => nv.may_unwind(),
+        _ => false,
+    }
 }
 
 /// Whether a baseline `TypeKind::Dynamic` data pointer extracted by CHA/PIC (`OpKind::Deref(fat)`)

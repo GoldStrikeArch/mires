@@ -9,7 +9,7 @@ use mires_object::jir::semantic::{
     DropGlue, HostPayload, ItemId, TypeId, UnaryOp,
 };
 
-use super::{CellId, NativeMapOp, NativeRcOp, SpillSlot, ValueId};
+use super::{CellId, NativeMapOp, NativeRcOp, NativeVecOp, SpillSlot, ValueId};
 
 /// The call target of a JIR-R [`OpKind::Call`] (or [`ThrowingOpKind::Call`]).
 ///
@@ -161,6 +161,7 @@ pub enum CallLikeThrowingOpKind {
         payload: HostPayload,
         args: Vec<ValueId>,
     },
+    NativeVec(Box<NativeVecOp>),
 }
 
 impl CallLikeThrowingOpKind {
@@ -181,6 +182,7 @@ impl CallLikeThrowingOpKind {
             Self::Intrinsic { args, .. } | Self::Host { args, .. } => {
                 args.iter().copied().for_each(f);
             }
+            Self::NativeVec(op) => op.action.for_each_use(f),
         }
     }
 
@@ -198,6 +200,7 @@ impl CallLikeThrowingOpKind {
                     f(arg);
                 }
             }
+            Self::NativeVec(op) => op.action.visit_values_mut(f),
         }
     }
 }
@@ -231,6 +234,7 @@ impl From<CallLikeThrowingOpKind> for ThrowingOpKind {
                 track_caller,
             },
             CallLikeThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
+            CallLikeThrowingOpKind::NativeVec(op) => Self::NativeVec(op),
         }
     }
 }
@@ -264,6 +268,7 @@ impl From<CallLikeThrowingOpKind> for OpKind {
                 track_caller,
             },
             CallLikeThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
+            CallLikeThrowingOpKind::NativeVec(op) => Self::NativeVec(op),
         }
     }
 }
@@ -299,6 +304,7 @@ impl TryFrom<ThrowingOpKind> for CallLikeThrowingOpKind {
                 track_caller,
             }),
             ThrowingOpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
+            ThrowingOpKind::NativeVec(op) => Ok(Self::NativeVec(op)),
             other @ (ThrowingOpKind::Drop { .. } | ThrowingOpKind::Assert { .. }) => Err(other),
         }
     }
@@ -335,6 +341,7 @@ impl TryFrom<OpKind> for CallLikeThrowingOpKind {
                 track_caller,
             }),
             OpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
+            OpKind::NativeVec(op) if op.may_unwind() => Ok(Self::NativeVec(op)),
             other => Err(other),
         }
     }
@@ -374,16 +381,18 @@ pub enum ThrowingOpKind {
         msg: RAssertMessage,
         track_caller: CallerLocation,
     },
+    NativeVec(Box<NativeVecOp>),
 }
 
 impl ThrowingOpKind {
     /// Whether an op of this kind defines a value (`None` for call-like ops, `Some(false)` for
-    /// `Drop` and `Assert`).
+    /// `Drop` and `Assert`, fixed per action for `NativeVec`).
     #[inline]
     pub const fn produces_value(&self) -> Option<bool> {
         match self {
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => None,
             Self::Drop { .. } | Self::Assert { .. } => Some(false),
+            Self::NativeVec(op) => Some(op.action.produces_value()),
         }
     }
 
@@ -418,6 +427,7 @@ impl ThrowingOpKind {
                 f(*cond);
                 msg.for_each_use(f);
             }
+            Self::NativeVec(op) => op.action.for_each_use(f),
         }
     }
 
@@ -449,6 +459,7 @@ impl ThrowingOpKind {
                 f(cond);
                 msg.visit_values_mut(f);
             }
+            Self::NativeVec(op) => op.action.visit_values_mut(f),
         }
     }
 
@@ -505,6 +516,7 @@ impl From<ThrowingOpKind> for OpKind {
                 msg,
                 track_caller,
             },
+            ThrowingOpKind::NativeVec(op) => Self::NativeVec(op),
         }
     }
 }
@@ -552,6 +564,7 @@ impl TryFrom<OpKind> for ThrowingOpKind {
                 msg,
                 track_caller,
             }),
+            OpKind::NativeVec(op) if op.may_unwind() => Ok(Self::NativeVec(op)),
             other => Err(other),
         }
     }
@@ -588,6 +601,7 @@ pub enum ThrowingOpRef<'a> {
         msg: &'a RAssertMessage,
         track_caller: &'a CallerLocation,
     },
+    NativeVec(&'a NativeVecOp),
 }
 
 /// Mutable borrowed view of a [`ThrowingOpKind`]'s fields.
@@ -621,6 +635,7 @@ pub enum ThrowingOpMut<'a> {
         msg: &'a mut RAssertMessage,
         track_caller: &'a mut CallerLocation,
     },
+    NativeVec(&'a mut NativeVecOp),
 }
 
 /// An unwind-protected operation embedded inside [`super::RTerm::Invoke`].
@@ -834,6 +849,9 @@ impl InvokeOp {
         let valid = match &op.kind {
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => true,
             OpKind::Drop { .. } | OpKind::Assert { .. } => op.result.is_none(),
+            OpKind::NativeVec(nv) => {
+                nv.may_unwind() && (op.result.is_some() == nv.action.produces_value())
+            }
             _ => false,
         };
         if valid {
@@ -1194,34 +1212,43 @@ pub enum OpKind {
     /// themselves remain `Carrier::Baseline`). Lowered to physical JS operations in Phase C
     /// against final `HeapPlan` and `StrWireRepr`.
     NativeRc(Box<NativeRcOp>),
+    /// First-class typed SSA operation on a committed universal flat `Vec<T, Global>`.
+    ///
+    /// Requires [`super::Carrier::NativeVec`] in the function's [`super::CarrierPolicy`] (handles
+    /// themselves remain `Carrier::Baseline`). Unwinding operations also inhabit
+    /// [`CallLikeThrowingOpKind::NativeVec`] / [`ThrowingOpKind::NativeVec`] inside
+    /// [`super::RTerm::Invoke`].
+    NativeVec(Box<NativeVecOp>),
 }
 
 impl OpKind {
-    /// Whether this operation kind is a call-like throwing op (`Call`, `Intrinsic`, or `Host`)
-    /// that may optionally produce a result value.
+    /// Whether this operation kind is a call-like throwing op (`Call`, `Intrinsic`, `Host`, or an
+    /// unwinding `NativeVec`) that may optionally produce a result value.
     #[inline]
     pub const fn is_call_like_throwing(&self) -> bool {
-        matches!(
-            self,
-            Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. }
-        )
+        match self {
+            Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => true,
+            Self::NativeVec(op) => op.may_unwind(),
+            _ => false,
+        }
     }
 
     /// Whether this operation kind may throw / unwind and is therefore legal inside
     /// [`super::RTerm::Invoke`].
     #[inline]
     pub const fn is_throwing(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Call { .. }
-                | Self::Intrinsic { .. }
-                | Self::Host { .. }
-                | Self::Drop { .. }
-                | Self::Assert { .. }
-        )
+            | Self::Intrinsic { .. }
+            | Self::Host { .. }
+            | Self::Drop { .. }
+            | Self::Assert { .. } => true,
+            Self::NativeVec(op) => op.may_unwind(),
+            _ => false,
+        }
     }
 
-    /// Borrows this operation kind as a [`ThrowingOpRef`] if it is one of the 5 throwing kinds.
+    /// Borrows this operation kind as a [`ThrowingOpRef`] if it is a throwing kind.
     #[inline]
     pub fn as_throwing(&self) -> Option<ThrowingOpRef<'_>> {
         match self {
@@ -1262,12 +1289,12 @@ impl OpKind {
                 msg,
                 track_caller,
             }),
+            Self::NativeVec(op) if op.may_unwind() => Some(ThrowingOpRef::NativeVec(op)),
             _ => None,
         }
     }
 
-    /// Mutably borrows this operation kind as a [`ThrowingOpMut`] if it is one of the 5 throwing
-    /// kinds.
+    /// Mutably borrows this operation kind as a [`ThrowingOpMut`] if it is a throwing kind.
     #[inline]
     pub fn as_throwing_mut(&mut self) -> Option<ThrowingOpMut<'_>> {
         match self {
@@ -1308,6 +1335,7 @@ impl OpKind {
                 msg,
                 track_caller,
             }),
+            Self::NativeVec(op) if op.may_unwind() => Some(ThrowingOpMut::NativeVec(op)),
             _ => None,
         }
     }
@@ -1355,6 +1383,7 @@ impl OpKind {
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => return None,
             Self::NativeMap(op) => return op.action.produces_value(),
             Self::NativeRc(op) => return op.action.produces_value(),
+            Self::NativeVec(op) => op.action.produces_value(),
         })
     }
 
@@ -1433,6 +1462,7 @@ impl OpKind {
             }
             Self::NativeMap(op) => op.action.for_each_use(f),
             Self::NativeRc(op) => op.action.for_each_use(f),
+            Self::NativeVec(op) => op.action.for_each_use(f),
         }
     }
 
@@ -1502,6 +1532,7 @@ impl OpKind {
             }
             Self::NativeMap(op) => op.action.visit_values_mut(f),
             Self::NativeRc(op) => op.action.visit_values_mut(f),
+            Self::NativeVec(op) => op.action.visit_values_mut(f),
         }
     }
 

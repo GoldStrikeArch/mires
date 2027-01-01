@@ -2331,6 +2331,14 @@ fn op_directly_reads_capacity(op: &Op, func: &Func, interns: &Interns) -> bool {
             semantic: CallSemantic::Standard(StandardOperation::VecCapacity),
             ..
         } => true,
+        OpKind::NativeVec(nv)
+            if matches!(
+                nv.action,
+                mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+            ) =>
+        {
+            true
+        }
         OpKind::Field {
             base,
             variant: None,

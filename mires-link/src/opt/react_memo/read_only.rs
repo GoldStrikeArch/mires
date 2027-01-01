@@ -1022,6 +1022,25 @@ pub(super) fn audit_local_mut_container_borrow(
                     }
                     _ => return None,
                 },
+                OpKind::NativeVec(nv) => {
+                    use mires_jir_ssa::repr::NativeVecAction as A;
+                    match nv.action {
+                        A::Len { vec } | A::Capacity { vec } | A::IsEmpty { vec } if vec == v => {
+                            saw_std_read_op = true;
+                        }
+                        A::AsMutPtr { vec } | A::AsPtr { vec } if vec == v => {
+                            let r = op.result?;
+                            saw_std_read_op = true;
+                            derived.push((r, false));
+                        }
+                        A::AsSlice { vec } if vec == v => {
+                            let r = op.result?;
+                            saw_std_read_op = true;
+                            derived.push((r, true));
+                        }
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             }
         }
@@ -1434,6 +1453,11 @@ impl<'a> ReadOnlyGcAnalyzer<'a> {
             } => self.audit_drop_glue(site, *root, drop_path, glue, st),
             OpKind::Discriminant(_) => true,
             OpKind::Call { .. } => self.audit_call_op(site, st, op),
+            OpKind::NativeVec(nv) => {
+                st.path.is_empty()
+                    && is_read_only_std_op(nv.action.std_op())
+                    && !is_mut_ref_or_mut_ptr(types, site.func.values[st.val].ty)
+            }
             _ => false,
         }
     }

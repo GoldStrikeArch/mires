@@ -4959,6 +4959,30 @@ pub(super) fn compute_discr_aliases(
                 {
                     return None;
                 }
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::Push { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::PushMut { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::Insert { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::Resize { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::FromElem { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::FromArray { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) =>
+                {
+                    let mut escapes = false;
+                    nv.action.for_each_use(|u| {
+                        if alias[u].is_ref_or_other() {
+                            escapes = true;
+                        }
+                    });
+                    if escapes {
+                        return None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -5020,6 +5044,21 @@ pub(super) fn op_may_clobber_discr(
                 DiscrAlias::ValAt(_) => table.is_indirect(func.values[a].ty),
                 DiscrAlias::Unrelated | DiscrAlias::SafeSubBorrow => false,
             })
+        }
+        OpKind::NativeVec(nv) => {
+            let mut clobbers = nv.effects().calls_unknown();
+            if !clobbers {
+                nv.action.for_each_use(|a| {
+                    if match alias[a] {
+                        DiscrAlias::RefAt(_) | DiscrAlias::MayAliasOther => true,
+                        DiscrAlias::ValAt(_) => table.is_indirect(func.values[a].ty),
+                        DiscrAlias::Unrelated | DiscrAlias::SafeSubBorrow => false,
+                    } {
+                        clobbers = true;
+                    }
+                });
+            }
+            clobbers
         }
         _ => false,
     }
@@ -6782,6 +6821,7 @@ fn op_is_absent_map_barrier(op: &Op, ctx: &AbsentMapBarrierCtx<'_>) -> bool {
                 | NativeMapAction::Tier1Field { .. }
         ),
         OpKind::NativeRc(rc) => rc.effects().may_mutate_memory(),
+        OpKind::NativeVec(nv) => nv.effects().may_mutate_memory(),
         OpKind::CellAlloc(_) => false,
         OpKind::CellStore { cell, .. } => {
             if matches!(recv_id, MapRecvIdentity::CellDeref(c) if c == *cell) {

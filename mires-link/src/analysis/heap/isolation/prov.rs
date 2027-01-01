@@ -240,6 +240,7 @@ fn seed_alias_states(func: &Func, table: &TypeTable, rpo_blocks: &[RBlockId]) ->
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -698,6 +699,7 @@ fn apply_prov_store_effect(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => {}
     }
     changed
@@ -933,6 +935,7 @@ fn eval_op_prov(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => PtrProv::Top,
     }
 }

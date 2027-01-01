@@ -118,6 +118,15 @@ pub(super) fn len_snapshot_site(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<O
                         ),
                     ..
                 }) => return def_op_loc(cx, cur),
+                Some(OpKind::NativeVec(nv))
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                    ) =>
+                {
+                    return def_op_loc(cx, cur);
+                }
                 Some(OpKind::Cast {
                     kind:
                         CastKind::PtrToPtr
@@ -773,6 +782,32 @@ pub(super) fn witness_vec_ctor_len(
                 Err(root) => WitnessVecLen::SliceOf(root),
             })
         }
+        OpKind::NativeVec(nv) => match nv.action {
+            mires_jir_ssa::repr::NativeVecAction::New
+            | mires_jir_ssa::repr::NativeVecAction::WithCapacity { .. } => {
+                Some(WitnessVecLen::Const(0))
+            }
+            mires_jir_ssa::repr::NativeVecAction::FromArray { array } => {
+                let ty = cx.func.values.get(array)?.ty;
+                let arr_ty = cx.table.pointee(ty).unwrap_or(ty);
+                let TypeKind::Array { length, .. } = &cx.table.get(cx.table.peeled(arr_ty))?.kind
+                else {
+                    return None;
+                };
+                Some(WitnessVecLen::Const(u128::from(*length)))
+            }
+            mires_jir_ssa::repr::NativeVecAction::FromElem { len, .. }
+            | mires_jir_ssa::repr::NativeVecAction::FromElemZeroed { len } => {
+                Some(WitnessVecLen::Dynamic(len))
+            }
+            mires_jir_ssa::repr::NativeVecAction::SliceToVec { slice } => {
+                Some(match peel_witness_slice_source(cx, slice) {
+                    Ok(len) => WitnessVecLen::Dynamic(len),
+                    Err(root) => WitnessVecLen::SliceOf(root),
+                })
+            }
+            _ => None,
+        },
         OpKind::Call {
             callee: RCallee::Direct { item, .. },
             semantic: CallSemantic::Ordinary,
@@ -798,6 +833,14 @@ pub(super) fn is_empty_vec_ctor(cx: &WitnessCheckCx<'_>, v: ValueId) -> bool {
             ),
             ..
         })
+    ) || matches!(
+        cx.def_kind(cx.peel(v)),
+        Some(OpKind::NativeVec(nv))
+            if matches!(
+                nv.action,
+                mires_jir_ssa::repr::NativeVecAction::New
+                    | mires_jir_ssa::repr::NativeVecAction::WithCapacity { .. }
+            )
     )
 }
 
@@ -836,6 +879,17 @@ pub(super) fn witness_vec_len_meta(
     };
     let p = cx.peel(v);
     match cx.def_kind(p) {
+        Some(OpKind::NativeVec(nv))
+            if matches!(nv.action, mires_jir_ssa::repr::NativeVecAction::Len { .. }) =>
+        {
+            let vty = nv
+                .action
+                .vec_recv()
+                .and_then(|a| cx.func.values.get(a))
+                .map(|d| cx.table.pointee(d.ty).unwrap_or(d.ty))
+                .filter(|&t| is_global_vec_ty(cx.table, t));
+            (vty, vty.and_then(elem_def_of_vec), false)
+        }
         Some(OpKind::Call {
             semantic: CallSemantic::Standard(StandardOperation::VecLen),
             args,
@@ -879,6 +933,21 @@ pub(super) fn witness_vec_len_meta(
                         let vty = args
                             .first()
                             .and_then(|&a| cx.func.values.get(a))
+                            .map(|d| cx.table.pointee(d.ty).unwrap_or(d.ty))
+                            .filter(|&t| is_global_vec_ty(cx.table, t));
+                        return (vty, vty.and_then(elem_def_of_vec), false);
+                    }
+                    Some(OpKind::NativeVec(nv))
+                        if matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                        ) =>
+                    {
+                        let vty = nv
+                            .action
+                            .vec_recv()
+                            .and_then(|a| cx.func.values.get(a))
                             .map(|d| cx.table.pointee(d.ty).unwrap_or(d.ty))
                             .filter(|&t| is_global_vec_ty(cx.table, t));
                         return (vty, vty.and_then(elem_def_of_vec), false);
@@ -1408,6 +1477,16 @@ fn container_root_of_slice_or_vec(
                 v = *args.first()?;
                 continue;
             }
+            Some(OpKind::NativeVec(nv))
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                v = nv.action.vec_recv()?;
+                continue;
+            }
             Some(OpKind::Cast {
                 kind:
                     CastKind::PointerCoercion
@@ -1549,6 +1628,17 @@ pub(super) fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<
                 ..
             }) => {
                 cur = cx.peel(*args.first()?);
+                continue;
+            }
+            Some(OpKind::NativeVec(nv))
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                cur = cx.peel(nv.action.vec_recv()?);
                 continue;
             }
             Some(OpKind::Field { base, .. })
@@ -1755,6 +1845,21 @@ pub(super) fn same_ssa_value(
         {
             memory_preserved_between_values(cx, pa, pb, MemoryCheckMode::AnyWrite, None)
         }
+        (Some(OpKind::NativeVec(a)), Some(OpKind::NativeVec(b)))
+            if a.action.std_op() == b.action.std_op()
+                && is_witness_read_only_std_op(a.action.std_op()) =>
+        {
+            let mut b1 = [ValueId(0); 3];
+            let mut b2 = [ValueId(0); 3];
+            let a1 = a.action.args_buf(&mut b1);
+            let a2 = b.action.args_buf(&mut b2);
+            a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| same_ssa_value(cx, x, y, depth + 1))
+                && memory_preserved_between_values(cx, pa, pb, MemoryCheckMode::AnyWrite, None)
+        }
         (
             Some(OpKind::Call {
                 semantic: s1 @ CallSemantic::Host(_),
@@ -1808,6 +1913,11 @@ pub(super) fn is_length_like_expr(cx: &WitnessCheckCx<'_>, v: ValueId) -> bool {
             semantic: CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
             ..
         }) => true,
+        Some(OpKind::NativeVec(nv))
+            if matches!(nv.action, mires_jir_ssa::repr::NativeVecAction::Len { .. }) =>
+        {
+            true
+        }
         Some(OpKind::Field { base, .. }) => cx
             .func
             .values

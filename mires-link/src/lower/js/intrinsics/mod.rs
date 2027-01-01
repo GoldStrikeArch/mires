@@ -779,6 +779,25 @@ fn is_provably_unscaled_byte_slot(cx: &JsCx<'_>, val: ValueId, expected_signed: 
                         expected_signed,
                     );
             }
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                return !matches!(
+                    nv.meta.storage,
+                    mires_jir_ssa::repr::NativeVecStorage::Zst
+                        | mires_jir_ssa::repr::NativeVecStorage::Utf16Str
+                ) && is_exact_byte_pointee_or_container(
+                    table,
+                    cx.func.values[cur].ty,
+                    expected_signed,
+                );
+            }
             OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
                 if path.is_empty()
                     || matches!(
@@ -956,6 +975,37 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                     return Some(inner_expr);
                 }
                 if cx.is_inline(*inner_val) {
+                    if let Some(Op {
+                        kind: OpKind::NativeVec(nv),
+                        ..
+                    }) = cx.def_of(*inner_val)
+                    {
+                        if let mires_jir_ssa::repr::NativeVecAction::AsPtr { vec: vec_arg }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { vec: vec_arg } =
+                            nv.action
+                        {
+                            if !matches!(
+                                nv.meta.storage,
+                                mires_jir_ssa::repr::NativeVecStorage::Zst
+                                    | mires_jir_ssa::repr::NativeVecStorage::Utf16Str
+                            ) && !cx.is_inline(vec_arg)
+                                && cx.ty_of(vec_arg).ok().and_then(|ty| table.pointer_form(ty))
+                                    == Some(mires_object::jir::types::PointerForm::Thin)
+                            {
+                                let is_bare = nv.meta.storage.is_bare_array();
+                                if let Some(vec_name) = cx.env.plan.names.get(&vec_arg) {
+                                    if cx.unique_ssa_ident_value(vec_name) == Some(vec_arg) {
+                                        let buf = if is_bare {
+                                            jsast::id(vec_name.clone())
+                                        } else {
+                                            jsast::member(jsast::id(vec_name.clone()), "buf")
+                                        };
+                                        return Some(js_ptr::slot(buf, jsast::num(0.0)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if cx.heap().native_vec_enabled() {
                         if let Some(Op {
                             kind:

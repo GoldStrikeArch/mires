@@ -1376,6 +1376,7 @@ impl<'a> DropPruner<'a> {
             OpKind::CellAlloc(_) | OpKind::CellStore { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::NativeMap(_) | OpKind::NativeRc(_) => false,
+            OpKind::NativeVec(nv) => self.is_pure_std_op(nv.action.std_op()),
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }
@@ -2056,6 +2057,24 @@ impl<'a> DropPruner<'a> {
                     }
                 }
             },
+            OpKind::NativeVec(nv) => {
+                let mut buf = [ValueId(0); 3];
+                let args = nv.action.args_buf(&mut buf);
+                let call_mention = args_and_res_mention(args, op);
+                let semantic = CallSemantic::Standard(nv.action.std_op());
+                self.scan_call_rc_effects(
+                    func,
+                    &RCallee::Nop,
+                    args,
+                    &semantic,
+                    call_mention,
+                    interns,
+                    types,
+                    funcs,
+                    summary,
+                    deps,
+                );
+            }
             OpKind::Call {
                 callee,
                 args,
@@ -2259,6 +2278,35 @@ impl<'a> DropPruner<'a> {
             m
         };
         match &op.kind {
+            OpKind::NativeVec(nv) => {
+                let mut buf = [ValueId(0); 3];
+                let args = nv.action.args_buf(&mut buf);
+                let call_mention = args_and_res_mention(args, op);
+                match classify_rc_std_op(nv.action.std_op()) {
+                    RcStdOpEffect::PureNonEscaping => return out,
+                    RcStdOpEffect::DropNonEscaping => {
+                        let arg0_pure = nv.meta.drop_is_noop
+                            || args
+                                .first()
+                                .and_then(|&a| func.values.get(a))
+                                .and_then(|v| {
+                                    let t = types.pointee(v.ty).unwrap_or(v.ty);
+                                    self.collect_pure_drop_rc_types(types, t)
+                                })
+                                .is_some();
+                        if !arg0_pure {
+                            collect_filtered(&call_mention, &mut out);
+                        }
+                        return out;
+                    }
+                    RcStdOpEffect::ObservesRcNonEscaping { .. }
+                    | RcStdOpEffect::MakeMutNonEscaping
+                    | RcStdOpEffect::MayEscapeAndObserve => {
+                        collect_filtered(&call_mention, &mut out);
+                        return out;
+                    }
+                }
+            }
             OpKind::Call {
                 callee,
                 args,
@@ -2702,6 +2750,19 @@ impl<'a> DropPruner<'a> {
                 } if args.len() == 1 && match_ref_to_place(args[0], target_root, target_path) => {
                     Some(LenCheckKind::IsEmptyBool)
                 }
+                OpKind::NativeVec(nv) => match nv.action {
+                    mires_jir_ssa::repr::NativeVecAction::Len { vec }
+                        if match_ref_to_place(vec, target_root, target_path) =>
+                    {
+                        Some(LenCheckKind::LenVal)
+                    }
+                    mires_jir_ssa::repr::NativeVecAction::IsEmpty { vec }
+                        if match_ref_to_place(vec, target_root, target_path) =>
+                    {
+                        Some(LenCheckKind::IsEmptyBool)
+                    }
+                    _ => None,
+                },
                 OpKind::Field { base, field, .. }
                     if crate::analysis::heap::is_vec_len_field(table, interns, vec_ty, *field)
                         && match_val_to_place(*base, target_root, target_path) =>
@@ -2749,6 +2810,15 @@ impl<'a> DropPruner<'a> {
                         ),
                     ..
                 }) => true,
+                Some(OpKind::NativeVec(nv))
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::New
+                            | mires_jir_ssa::repr::NativeVecAction::WithCapacity { .. }
+                    ) =>
+                {
+                    true
+                }
                 Some(OpKind::Aggregate {
                     ty,
                     active_field: None,
@@ -2862,6 +2932,7 @@ impl<'a> DropPruner<'a> {
                                     let safe_use = matches!(
                                         &use_op.kind,
                                         OpKind::Call { .. }
+                                            | OpKind::NativeVec(_)
                                             | OpKind::Deref(_)
                                             | OpKind::Drop {
                                                 glue: DropGlue::None,
@@ -2989,6 +3060,25 @@ impl<'a> DropPruner<'a> {
                     OpKind::Call { args, .. } | OpKind::Intrinsic { args, .. } => args.iter().any(
                         |&a| matches!(target_root, Root::Value(tv) if peel_val(a) == peel_val(tv)),
                     ),
+                    OpKind::NativeVec(nv) => {
+                        if matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                        ) {
+                            false
+                        } else {
+                            let mut hits = false;
+                            nv.action.for_each_use(|a| {
+                                if matches!(target_root, Root::Value(tv) if peel_val(a) == peel_val(tv))
+                                {
+                                    hits = true;
+                                }
+                            });
+                            hits
+                        }
+                    }
                     OpKind::Host { .. } => true,
                     OpKind::Drop {
                         root,
@@ -3424,6 +3514,7 @@ impl<'a> DropPruner<'a> {
         match kind {
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::NativeMap(_) | OpKind::NativeRc(_) => false,
+            OpKind::NativeVec(nv) => self.is_pure_std_op(nv.action.std_op()),
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }

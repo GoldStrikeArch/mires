@@ -378,6 +378,7 @@ where
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => Ok(()),
         }
     }
@@ -1395,6 +1396,7 @@ where
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => escape_err(),
         }
     }
@@ -1642,6 +1644,7 @@ fn ptr_param_is_read_only<F: std::borrow::Borrow<Func>>(
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if !op_ok {

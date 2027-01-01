@@ -237,7 +237,8 @@ fn is_unroll_allowed_op(kind: &OpKind, loop_defined_vals: &BTreeSet<ValueId>) ->
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
-        | OpKind::NativeRc(_) => false,
+        | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_) => false,
     }
 }
 

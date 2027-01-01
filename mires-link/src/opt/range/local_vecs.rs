@@ -375,6 +375,24 @@ impl Analysis {
                 {
                     Some(VecInit::ZeroedAt(block))
                 }
+                Some(OpKind::NativeVec(nv)) => match nv.action {
+                    mires_jir_ssa::repr::NativeVecAction::New
+                    | mires_jir_ssa::repr::NativeVecAction::WithCapacity { .. } => {
+                        Some(VecInit::Empty)
+                    }
+                    mires_jir_ssa::repr::NativeVecAction::FromElemZeroed { .. } => {
+                        Some(VecInit::ZeroedAt(block))
+                    }
+                    mires_jir_ssa::repr::NativeVecAction::FromElem { elem, .. }
+                        if matches!(
+                            self.def_kind(func, self.canon(elem)),
+                            Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+                        ) =>
+                    {
+                        Some(VecInit::ZeroedAt(block))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         };
@@ -481,6 +499,19 @@ impl Analysis {
                             }
                         }
                     }
+                    OpKind::NativeVec(nv)
+                        if matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                        ) =>
+                    {
+                        if let (Some(res), Some(vec)) = (op.result, nv.action.vec_recv()) {
+                            if let Some(VecValueRole::RootBorrow(r)) = tracker.role(vec) {
+                                tracker.roles.insert(res, VecValueRole::Slice(r));
+                            }
+                        }
+                    }
                     OpKind::Call {
                         semantic:
                             CallSemantic::Standard(
@@ -555,6 +586,48 @@ impl Analysis {
                         }
                         Some(VecValueRole::LoadedElem(_)) | None => {}
                     },
+                    OpKind::NativeVec(nv) => {
+                        use mires_jir_ssa::repr::NativeVecAction as A;
+                        let mut buf = [ValueId(0); 3];
+                        let args = nv.action.args_buf(&mut buf);
+                        let first_root = args.first().and_then(|&a| match tracker.role(a) {
+                            Some(VecValueRole::RootBorrow(r) | VecValueRole::Slice(r)) => Some(r),
+                            _ => None,
+                        });
+                        let allowed_on_first = matches!(
+                            nv.action,
+                            A::AsSlice { .. }
+                                | A::AsMutSlice { .. }
+                                | A::Len { .. }
+                                | A::IsEmpty { .. }
+                                | A::Push { .. }
+                                | A::Pop { .. }
+                                | A::Clear { .. }
+                                | A::Truncate { .. }
+                                | A::Reserve { .. }
+                                | A::ReserveExact { .. }
+                        );
+                        if let Some(r) = first_root {
+                            if !allowed_on_first {
+                                tracker.disqualify(r);
+                            } else if let A::Push { elem, .. } = nv.action {
+                                tracker.record_write(
+                                    r,
+                                    LocalVecWrite {
+                                        block: b,
+                                        op_idx: oi,
+                                        val: elem,
+                                    },
+                                );
+                            }
+                        }
+                        for (ai, &a) in args.iter().enumerate() {
+                            if ai == 0 && first_root.is_some() {
+                                continue;
+                            }
+                            tracker.disqualify_value(a);
+                        }
+                    }
                     OpKind::Call { semantic, args, .. } => {
                         let first_root = args.first().and_then(|&a| match tracker.role(a) {
                             Some(VecValueRole::RootBorrow(r) | VecValueRole::Slice(r)) => Some(r),

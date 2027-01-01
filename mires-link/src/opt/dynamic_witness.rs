@@ -1649,6 +1649,9 @@ pub fn materialize_enum_repr_checks(
                 | OpKind::Host { .. } => {
                     checked_downcasts.clear();
                 }
+                OpKind::NativeVec(nv) if nv.effects().may_mutate_memory() => {
+                    checked_downcasts.clear();
+                }
                 _ => {}
             }
         }
@@ -2007,6 +2010,13 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
                             private_reads.insert(arg);
                         }
                     }
+                }
+                OpKind::NativeVec(nv) => {
+                    nv.action.for_each_use(|arg| {
+                        if total_uses[arg] == 1 {
+                            private_reads.insert(arg);
+                        }
+                    });
                 }
                 OpKind::SliceView { ptr, len } => {
                     if total_uses[*ptr] == 1 {

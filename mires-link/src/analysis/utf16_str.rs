@@ -15,7 +15,8 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    CellId, Func, NativeRcOp, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    CellId, Func, NativeRcOp, NativeVecAction, NativeVecOp, NativeVecStorage, Op, OpKind, Proj,
+    RBlockId, RCallee, RTerm, Root, TypedArrayKind, ValueId,
 };
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
@@ -845,6 +846,7 @@ fn op_cell_id(kind: &OpKind) -> Option<CellId> {
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => None,
     }
 }
@@ -2363,6 +2365,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -2394,19 +2397,57 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         for (bi, block) in self.func.blocks.iter().enumerate() {
             let blk = RBlockId(bi as u32);
             for (oi, op) in block.all_ops().enumerate() {
-                if let (
-                    Some(res),
+                let Some(res) = op.result else { continue };
+                let vec_ref = match &op.kind {
                     OpKind::Call {
                         semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
                         args,
                         ..
+                    } => match args.as_slice() {
+                        [vec_ref] => Some(*vec_ref),
+                        _ => None,
                     },
-                ) = (op.result, &op.kind)
-                {
-                    if let [vec_ref] = args.as_slice() {
-                        if is_u16_mut_vec_ref_ty(self.table, self.func.values[*vec_ref].ty) {
-                            self.mut_slice_to_vec.insert(res, (*vec_ref, blk, oi));
+                    OpKind::NativeVec(nv) => {
+                        if let NativeVecAction::AsMutSlice { vec } = nv.action {
+                            Some(vec)
+                        } else {
+                            None
                         }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
+                    | OpKind::VtableEq { .. } => None,
+                };
+                if let Some(vec_ref) = vec_ref {
+                    if is_u16_mut_vec_ref_ty(self.table, self.func.values[vec_ref].ty) {
+                        self.mut_slice_to_vec.insert(res, (vec_ref, blk, oi));
                     }
                 }
             }
@@ -2531,6 +2572,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => break,
             }
         }
@@ -3132,6 +3174,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -3297,6 +3340,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -3401,6 +3445,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -3954,6 +3999,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4035,6 +4081,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4235,6 +4282,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4392,6 +4440,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4492,6 +4541,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4626,6 +4676,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4739,6 +4790,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4875,6 +4927,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -5117,6 +5170,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -5176,6 +5230,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -5381,6 +5436,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -5451,69 +5507,86 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             return self.fail("foreign call with u16 container");
         }
         if let CallSemantic::Standard(std_op) = semantic {
-            if *std_op == StandardOperation::SliceReverse
-                && args
+            return self.audit_std_op(is_invoke, op, *std_op, args);
+        }
+        true
+    }
+
+    fn audit_std_op(
+        &mut self,
+        is_invoke: bool,
+        op: &mires_jir_ssa::repr::Op,
+        std_op: StandardOperation,
+        args: &[ValueId],
+    ) -> bool {
+        if std_op == StandardOperation::SliceReverse
+            && args
+                .first()
+                .is_some_and(|&a| is_u16_mut_slice_ref(self.table, self.func.values[a].ty))
+        {
+            if is_invoke
+                || !args
                     .first()
-                    .is_some_and(|&a| is_u16_mut_slice_ref(self.table, self.func.values[a].ty))
+                    .is_some_and(|a| self.out.reverse_chains.contains_key(a))
             {
-                if is_invoke
-                    || !args
-                        .first()
-                        .is_some_and(|a| self.out.reverse_chains.contains_key(a))
-                {
-                    return self.fail("unmatched u16 SliceReverse");
-                }
-            } else if matches!(
-                *std_op,
-                StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr
-            ) && args
-                .first()
-                .is_some_and(|&a| is_u16_vec_ref_ty(self.table, self.func.values[a].ty))
+                return self.fail("unmatched u16 SliceReverse");
+            }
+        } else if matches!(
+            std_op,
+            StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr
+        ) && args
+            .first()
+            .is_some_and(|&a| is_u16_vec_ref_ty(self.table, self.func.values[a].ty))
+        {
+            let vec_ty = self
+                .table
+                .pointee(self.func.values[args[0]].ty)
+                .unwrap_or(self.func.values[args[0]].ty);
+            if !op
+                .result
+                .is_none_or(|res| self.is_read_only_u16_raw_ptr(res, vec_ty))
             {
-                let vec_ty = self
-                    .table
-                    .pointee(self.func.values[args[0]].ty)
-                    .unwrap_or(self.func.values[args[0]].ty);
-                if !op
-                    .result
-                    .is_none_or(|res| self.is_read_only_u16_raw_ptr(res, vec_ty))
-                {
-                    if self.debug {
-                        self.out.illegal_detail = Some(format!(
-                            "std_op={std_op:?} (mutating or escaping u16 raw ptr)"
-                        ));
-                    }
-                    return self.fail("forbidden std op on u16 container");
-                }
-            } else if matches!(
-                *std_op,
-                StandardOperation::NativeVecCapacity | StandardOperation::VecCapacity
-            ) && args
-                .first()
-                .is_some_and(|&a| is_u16_vec_ref_ty(self.table, self.func.values[a].ty))
-            {
-                let alloc_cid = self
-                    .table
-                    .pointee(self.func.values[args[0]].ty)
-                    .and_then(|vt| vec_u16_alloc_crate_id(self.table, vt));
-                if !op
-                    .result
-                    .is_none_or(|res| self.is_dead_or_dealloc_only_u16_capacity(res, alloc_cid))
-                {
-                    if self.debug {
-                        self.out.illegal_detail =
-                            Some(format!("std_op={std_op:?} (observed u16 Vec capacity)"));
-                    }
-                    return self.fail("forbidden std op on u16 container");
-                }
-            } else if is_forbidden_u16_std_op(*std_op, args, op.result, self.func, self.table) {
                 if self.debug {
-                    self.out.illegal_detail = Some(format!("std_op={std_op:?}"));
+                    self.out.illegal_detail = Some(format!(
+                        "std_op={std_op:?} (mutating or escaping u16 raw ptr)"
+                    ));
                 }
                 return self.fail("forbidden std op on u16 container");
             }
+        } else if matches!(
+            std_op,
+            StandardOperation::NativeVecCapacity | StandardOperation::VecCapacity
+        ) && args
+            .first()
+            .is_some_and(|&a| is_u16_vec_ref_ty(self.table, self.func.values[a].ty))
+        {
+            let alloc_cid = self
+                .table
+                .pointee(self.func.values[args[0]].ty)
+                .and_then(|vt| vec_u16_alloc_crate_id(self.table, vt));
+            if !op
+                .result
+                .is_none_or(|res| self.is_dead_or_dealloc_only_u16_capacity(res, alloc_cid))
+            {
+                if self.debug {
+                    self.out.illegal_detail =
+                        Some(format!("std_op={std_op:?} (observed u16 Vec capacity)"));
+                }
+                return self.fail("forbidden std op on u16 container");
+            }
+        } else if is_forbidden_u16_std_op(std_op, args, op.result, self.func, self.table) {
+            if self.debug {
+                self.out.illegal_detail = Some(format!("std_op={std_op:?}"));
+            }
+            return self.fail("forbidden std op on u16 container");
         }
         true
+    }
+
+    fn audit_native_vec(&mut self, is_invoke: bool, op: &Op, nv: &NativeVecOp) -> bool {
+        let mut buf = [ValueId(0); 3];
+        let args = nv.action.args_buf(&mut buf);
+        self.audit_std_op(is_invoke, op, nv.action.std_op(), args)
     }
 
     fn audit_op(&mut self, is_invoke: bool, op: &mires_jir_ssa::repr::Op) -> bool {
@@ -5737,6 +5810,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 ..
             } => return self.audit_call(is_invoke, op, callee, args, semantic),
             OpKind::NativeRc(rc) => return self.audit_native_rc(op, rc),
+            OpKind::NativeVec(nv) => return self.audit_native_vec(is_invoke, op, nv),
             // Value forwarding, cells (types audited above), read-only `SliceView` (handled by
             // `emit_slice_view_op`), reads, unary/discriminant/drop/assert/spill/vtable ops,
             // and `NativeMap` (whose lowering handles `utf16_str_enabled`) are compatible with
@@ -5903,6 +5977,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -5971,6 +6046,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => break,
                     }
                 }
@@ -6265,6 +6341,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                                 | OpKind::SpillWrite { .. }
                                 | OpKind::NativeMap(_)
                                 | OpKind::NativeRc(_)
+                                | OpKind::NativeVec(_)
                                 | OpKind::VtableEq { .. } => break,
                             }
                         }
@@ -6362,6 +6439,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {
                         cell_splittable = false;
                         break;
@@ -6428,6 +6506,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
 
         let mut disqualified = vec![false; total];
         let mut has_loop_push = vec![false; total];
+        let mut committed_ta_u16 = vec![false; total];
         let mut init_blocks: Vec<Vec<RBlockId>> = vec![Vec::new(); total];
         let mut materialize_blocks: Vec<Vec<RBlockId>> = vec![Vec::new(); total];
         let cyclic = self.cyclic_blocks();
@@ -6634,6 +6713,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -6739,6 +6819,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {
                         disqualified[ci] = true;
                     }
@@ -6800,6 +6881,27 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                             );
                             if is_init {
                                 init_blocks[vn].push(blk);
+                            }
+                            is_init
+                        }
+                        OpKind::NativeVec(nv) => {
+                            let is_init = matches!(
+                                nv.action.std_op(),
+                                StandardOperation::NativeVecNew
+                                    | StandardOperation::NativeVecWithCapacity
+                                    | StandardOperation::NativeVecFromElemZeroed
+                                    | StandardOperation::NativeVecFromArray
+                                    | StandardOperation::VecFromElem
+                            );
+                            if is_init {
+                                init_blocks[vn].push(blk);
+                            }
+                            if nv.meta.storage == NativeVecStorage::TypedArray(TypedArrayKind::U16)
+                            {
+                                has_loop_push[vn] = true;
+                                committed_ta_u16[vn] = true;
+                            } else if nv.meta.storage == NativeVecStorage::Utf16Str {
+                                disqualified[vn] = true;
                             }
                             is_init
                         }
@@ -6937,6 +7039,81 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                             disqualified[vn] = true;
                         }
                     }
+                    OpKind::NativeVec(nv) => {
+                        const TA_U16_ALLOWED_NOOP_OR_MUT: &[StandardOperation] = &[
+                            StandardOperation::NativeVecPop,
+                            StandardOperation::NativeVecReserve,
+                            StandardOperation::NativeVecReserveExact,
+                            StandardOperation::NativeVecTryReserve,
+                            StandardOperation::NativeVecTryReserveExact,
+                            StandardOperation::NativeVecShrinkTo,
+                            StandardOperation::NativeVecTryShrinkTo,
+                            StandardOperation::NativeVecGrowOne,
+                            StandardOperation::NativeVecCapacity,
+                            StandardOperation::VecCapacity,
+                            StandardOperation::VecLen,
+                            StandardOperation::VecIsEmpty,
+                            StandardOperation::VecShrinkToFit,
+                            StandardOperation::VecTruncate,
+                            StandardOperation::VecClear,
+                            StandardOperation::VecResize,
+                            StandardOperation::VecExtendFromSlice,
+                        ];
+                        let mut buf = [ValueId(0); 3];
+                        let args = nv.action.args_buf(&mut buf);
+                        if args.first() == Some(&v) && !args[1..].contains(&v) {
+                            if nv.meta.storage == NativeVecStorage::TypedArray(TypedArrayKind::U16)
+                            {
+                                has_loop_push[vn] = true;
+                                committed_ta_u16[vn] = true;
+                            } else if nv.meta.storage == NativeVecStorage::Utf16Str {
+                                disqualified[vn] = true;
+                            }
+                            let std_op = nv.action.std_op();
+                            if std_op == StandardOperation::NativeVecPush {
+                                if cyclic[blk.0 as usize] {
+                                    has_loop_push[vn] = true;
+                                }
+                            } else if TA_U16_ALLOWED_NOOP_OR_MUT.contains(&std_op) {
+                                if std_op == StandardOperation::VecClear {
+                                    init_blocks[vn].push(blk);
+                                }
+                            } else if std_op == StandardOperation::NativeVecAsPtr
+                                || std_op == StandardOperation::NativeVecAsMutPtr
+                            {
+                                if !op
+                                    .result
+                                    .is_none_or(|res| self.is_direct_ta_u16_ptr_only(res))
+                                {
+                                    disqualified[vn] = true;
+                                }
+                            } else if std_op == StandardOperation::NativeVecIntoBoxedSlice {
+                                if cyclic[blk.0 as usize] {
+                                    materialize_blocks[vn].push(blk);
+                                }
+                            } else if std_op == StandardOperation::NativeVecAsSlice
+                                || std_op == StandardOperation::VecAsSlice
+                            {
+                                if let Some(raw_slice_v) = op.result {
+                                    if let Some(final_arg_v) =
+                                        self.direct_from_utf16_slice_target(raw_slice_v, blk, oi)
+                                    {
+                                        slice_elisions_by_node[vn].push((
+                                            raw_slice_v,
+                                            final_arg_v,
+                                            v,
+                                        ));
+                                    } else if cyclic[blk.0 as usize] {
+                                        materialize_blocks[vn].push(blk);
+                                    }
+                                }
+                            } else {
+                                disqualified[vn] = true;
+                            }
+                        } else {
+                            disqualified[vn] = true;
+                        }
+                    }
                     OpKind::Const(_)
                     | OpKind::Aggregate { .. }
                     | OpKind::Repeat { .. }
@@ -6971,6 +7148,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         // Phase 3: Aggregate per-component flags and commit qualifying components.
         let mut comp_disqualified = vec![false; total];
         let mut comp_has_loop_push = vec![false; total];
+        let mut comp_committed_ta_u16 = vec![false; total];
         let mut comp_inits: Vec<Vec<RBlockId>> = vec![Vec::new(); total];
         let mut comp_materializes: Vec<Vec<RBlockId>> = vec![Vec::new(); total];
         for i in 0..total {
@@ -6983,6 +7161,9 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             }
             if has_loop_push[i] {
                 comp_has_loop_push[r] = true;
+            }
+            if committed_ta_u16[i] {
+                comp_committed_ta_u16[r] = true;
             }
             if !init_blocks[i].is_empty() {
                 comp_inits[r].extend_from_slice(&init_blocks[i]);
@@ -6997,7 +7178,11 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         // (e.g. an outer loop creates a fresh `Vec<u16>`, an inner loop pushes into it, and the
         // outer loop calls `as_slice()` once after the inner loop finishes).
         for r in 0..total {
-            if comp_disqualified[r] || !comp_has_loop_push[r] || comp_materializes[r].is_empty() {
+            if comp_disqualified[r]
+                || !comp_has_loop_push[r]
+                || comp_committed_ta_u16[r]
+                || comp_materializes[r].is_empty()
+            {
                 continue;
             }
             for &m_blk in &comp_materializes[r] {
@@ -7157,6 +7342,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -7227,6 +7413,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => return None,
                 }
             }
@@ -7283,6 +7470,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -7383,6 +7571,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => {
                         cell_safe = false;
                         break;
@@ -7473,6 +7662,55 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                                 }
                             } else if !NON_MUTATING_U16_VEC_OPS.contains(std_op) {
                                 mut_locs.insert((blk, oi));
+                            }
+                        }
+                        OpKind::NativeVec(nv) => {
+                            const NON_MUTATING_U16_VEC_OPS: &[StandardOperation] = &[
+                                StandardOperation::VecLen,
+                                StandardOperation::VecIsEmpty,
+                                StandardOperation::VecCapacity,
+                                StandardOperation::NativeVecCapacity,
+                                StandardOperation::NativeVecAsSlice,
+                                StandardOperation::VecAsSlice,
+                                StandardOperation::VecClone,
+                                StandardOperation::VecShrinkToFit,
+                                StandardOperation::NativeVecReserve,
+                                StandardOperation::NativeVecReserveExact,
+                                StandardOperation::NativeVecTryReserve,
+                                StandardOperation::NativeVecTryReserveExact,
+                                StandardOperation::NativeVecShrinkTo,
+                                StandardOperation::NativeVecTryShrinkTo,
+                                StandardOperation::NativeVecGrowOne,
+                            ];
+                            let mut buf = [ValueId(0); 3];
+                            let args = nv.action.args_buf(&mut buf);
+                            if nv.meta.storage == NativeVecStorage::Utf16Str
+                                && args.first() == Some(&rv)
+                                && !args[1..].contains(&rv)
+                            {
+                                let std_op = nv.action.std_op();
+                                let is_invoke = self.func.blocks[blk].is_invoke_op(oi);
+                                if std_op == StandardOperation::NativeVecPush {
+                                    mut_locs.insert((blk, oi));
+                                    if !is_invoke {
+                                        push_locs.push((blk, oi));
+                                    }
+                                } else if std_op == StandardOperation::NativeVecPop {
+                                    mut_locs.insert((blk, oi));
+                                    if !is_invoke && op.result.is_some() {
+                                        pop_locs.push((blk, oi));
+                                    }
+                                } else if std_op == StandardOperation::VecTruncate {
+                                    mut_locs.insert((blk, oi));
+                                    if !is_invoke {
+                                        trunc_locs.push((blk, oi));
+                                    }
+                                } else if !NON_MUTATING_U16_VEC_OPS.contains(&std_op) {
+                                    mut_locs.insert((blk, oi));
+                                }
+                            } else {
+                                cell_safe = false;
+                                break;
                             }
                         }
                         OpKind::Const(_)
@@ -7857,6 +8095,7 @@ fn trace_u16_ptr_origin(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return Some(U16PtrOrigin::Value(cur)),
         }
     }
@@ -7915,6 +8154,7 @@ fn trace_iter_container(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return Some(U16PtrOrigin::Value(v)),
         }
     }
@@ -8014,6 +8254,7 @@ fn steps_from_param(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -8475,6 +8716,32 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         Ok(())
     }
 
+    fn scan_native_vec_op(
+        &mut self,
+        func: &Func,
+        types: &TypeTable,
+        interns: &Interns,
+        nv: &NativeVecOp,
+    ) -> Result<(), &'static str> {
+        let mut buf = [ValueId(0); 3];
+        let args = nv.action.args_buf(&mut buf);
+        self.enqueue_call_arg_callables(func, types, interns, args, false);
+        let str_from_utf16_enabled = self.heap.native_string_enabled() && !self.fat_str;
+        if Self::is_strong_utf16_str_profitability_op(
+            nv.action.std_op(),
+            args,
+            func,
+            types,
+            str_from_utf16_enabled,
+        ) {
+            self.win_signal.upgrade(Utf16WinSignal::Strong);
+        }
+        if nv.effects().calls_unknown() {
+            return Err("NativeVec non-noop drop glue not indexed in utf16 reachability");
+        }
+        Ok(())
+    }
+
     fn scan_func_ops(
         &mut self,
         func: &Func,
@@ -8585,6 +8852,7 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                         }
                     }
                     OpKind::NativeRc(rc) => self.scan_native_rc_op(func, types, interns, rc)?,
+                    OpKind::NativeVec(nv) => self.scan_native_vec_op(func, types, interns, nv)?,
                     OpKind::Drop { glue, .. } => {
                         if let DropGlue::Direct(target) = glue {
                             if let Some(s) = interns.str(target.link_name) {
@@ -8798,15 +9066,23 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                 let has_unpromoted_push = scc.iter().any(|&bi| {
                     let blk = RBlockId(bi as u32);
                     func.blocks[blk].all_ops().enumerate().any(|(oi, op)| {
-                        let OpKind::Call {
+                        let vec_ref = if let OpKind::Call {
                             semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
                             args,
                             ..
                         } = &op.kind
-                        else {
-                            return false;
+                        {
+                            args.first().copied()
+                        } else if let OpKind::NativeVec(nv) = &op.kind {
+                            if let NativeVecAction::Push { vec, .. } = nv.action {
+                                Some(vec)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         };
-                        args.first().is_some_and(|&vec_ref| {
+                        vec_ref.is_some_and(|vec_ref| {
                             is_u16_vec_ref_ty(types, func.values[vec_ref].ty)
                                 && !chains.typed_array_u16_values.contains(&vec_ref)
                                 && !chains.push_saves.contains_key(&(blk, oi as u32))
@@ -9487,6 +9763,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             }
@@ -9593,6 +9870,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -9682,6 +9960,53 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
         }
     }
 
+    fn audit_std_vec_op(
+        &self,
+        blk: RBlockId,
+        op: &Op,
+        std_op: StandardOperation,
+        args: &[ValueId],
+        sites: &mut CollectSites,
+    ) -> bool {
+        if matches!(
+            std_op,
+            StandardOperation::NativeVecNew | StandardOperation::NativeVecWithCapacity
+        ) {
+            let Some(res) = op.result else {
+                return false;
+            };
+            if !is_u16_vec_ty(self.table, self.func.values[res].ty) || sites.vec_init.is_some() {
+                return false;
+            }
+            sites.vec_init = Some((blk, res));
+            true
+        } else if matches!(
+            std_op,
+            StandardOperation::NativeVecReserve
+                | StandardOperation::NativeVecReserveExact
+                | StandardOperation::NativeVecTryReserve
+                | StandardOperation::NativeVecTryReserveExact
+                | StandardOperation::VecLen
+                | StandardOperation::VecIsEmpty
+        ) {
+            args.first()
+                .is_some_and(|&a| is_u16_vec_ref_ty(self.table, self.func.values[a].ty))
+        } else if std_op == StandardOperation::NativeVecPush {
+            let [v_ref, elem] = args else {
+                return false;
+            };
+            if !is_u16_mut_vec_ref_ty(self.table, self.func.values[*v_ref].ty)
+                || sites.push_call.is_some()
+            {
+                return false;
+            }
+            sites.push_call = Some((blk, *v_ref, *elem));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Pass 2: Audits every op in `func`, locating the single `length`, `charCodeAt`, `Vec` init,
     /// and `NativeVecPush`.
     fn audit_ops_and_locate_sites(&self) -> Option<ResolvedCollectSites> {
@@ -9702,43 +10027,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                             }
                         }
                         CallSemantic::Standard(std_op) => {
-                            if matches!(
-                                std_op,
-                                StandardOperation::NativeVecNew
-                                    | StandardOperation::NativeVecWithCapacity
-                            ) {
-                                let res = op.result?;
-                                if !is_u16_vec_ty(self.table, self.func.values[res].ty)
-                                    || sites.vec_init.is_some()
-                                {
-                                    return None;
-                                }
-                                sites.vec_init = Some((blk, res));
-                            } else if matches!(
-                                std_op,
-                                StandardOperation::NativeVecReserve
-                                    | StandardOperation::NativeVecReserveExact
-                                    | StandardOperation::NativeVecTryReserve
-                                    | StandardOperation::NativeVecTryReserveExact
-                                    | StandardOperation::VecLen
-                                    | StandardOperation::VecIsEmpty
-                            ) {
-                                if !args.first().is_some_and(|&a| {
-                                    is_u16_vec_ref_ty(self.table, self.func.values[a].ty)
-                                }) {
-                                    return None;
-                                }
-                            } else if *std_op == StandardOperation::NativeVecPush {
-                                let [v_ref, elem] = args.as_slice() else {
-                                    return None;
-                                };
-                                if !is_u16_mut_vec_ref_ty(self.table, self.func.values[*v_ref].ty)
-                                    || sites.push_call.is_some()
-                                {
-                                    return None;
-                                }
-                                sites.push_call = Some((blk, *v_ref, *elem));
-                            } else {
+                            if !self.audit_std_vec_op(blk, op, *std_op, args, &mut sites) {
                                 return None;
                             }
                         }
@@ -9746,6 +10035,16 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                         | CallSemantic::GlobalAllocator
                         | CallSemantic::RawParts => return None,
                     },
+                    OpKind::NativeVec(nv) => {
+                        if nv.meta.storage != NativeVecStorage::Utf16Str {
+                            return None;
+                        }
+                        let mut buf = [ValueId(0); 3];
+                        let args = nv.action.args_buf(&mut buf);
+                        if !self.audit_std_vec_op(blk, op, nv.action.std_op(), args, &mut sites) {
+                            return None;
+                        }
+                    }
                     OpKind::Intrinsic { name, .. } => {
                         if !matches!(
                             self.interns.str(*name),
@@ -9924,6 +10223,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => None,
         };
         let (idx_root, idx_path) = idx_slot?;
@@ -10200,16 +10500,47 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
     ) -> bool {
         for &bb in blocks {
             for op in self.func.blocks[bb].all_ops() {
-                let OpKind::Call {
-                    semantic: CallSemantic::Standard(std_op),
-                    args,
-                    ..
-                } = &op.kind
-                else {
-                    continue;
+                let mut nv_buf = [ValueId(0); 3];
+                let (std_op, args): (StandardOperation, &[ValueId]) = match &op.kind {
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(std_op),
+                        args,
+                        ..
+                    } => (*std_op, args.as_slice()),
+                    OpKind::NativeVec(nv) => (nv.action.std_op(), nv.action.args_buf(&mut nv_buf)),
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
+                    | OpKind::VtableEq { .. } => continue,
                 };
-                if *std_op == StandardOperation::NativeVecWithCapacity {
-                    let [cap] = args.as_slice() else {
+                if std_op == StandardOperation::NativeVecWithCapacity {
+                    let [cap] = args else {
                         return false;
                     };
                     if !self.is_bounded_entry_capacity(*cap, blocks, sites) {
@@ -10228,7 +10559,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                     if !self.value_traces_to(vec_ref, &|x| x == sites.vec_init_val) {
                         return false;
                     }
-                    match args.as_slice() {
+                    match args {
                         [_, additional] => {
                             if !self.is_bounded_entry_capacity(*additional, blocks, sites) {
                                 return false;
@@ -10279,6 +10610,13 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                         } => args
                             .first()
                             .is_some_and(|&a| self.value_traces_to(a, &|y| y == vec_init_val)),
+                        OpKind::NativeVec(nv) => {
+                            if let NativeVecAction::Len { vec } = nv.action {
+                                self.value_traces_to(vec, &|y| y == vec_init_val)
+                            } else {
+                                false
+                            }
+                        }
                         OpKind::Field {
                             base,
                             variant: None,
@@ -10647,6 +10985,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -10732,6 +11071,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -10812,6 +11152,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         };
         if !is_lt_len || cases.len() != 1 {

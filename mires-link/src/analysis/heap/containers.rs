@@ -3321,6 +3321,19 @@ pub(super) fn collect_unowned_vec_consumers(
                         record_vecs(ty, out_types);
                     }
                 }
+                OpKind::NativeVec(nv) => {
+                    if matches!(
+                        nv.action,
+                        mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    ) {
+                        if let Some(elem) = global_vec_elem_ty(table, nv.meta.vec_ty) {
+                            if native_vec_ta_kind(table, interns, elem).is_some() {
+                                out_types.insert(table.peeled(nv.meta.vec_ty));
+                            }
+                        }
+                    }
+                }
                 OpKind::Call {
                     semantic:
                         CallSemantic::Standard(

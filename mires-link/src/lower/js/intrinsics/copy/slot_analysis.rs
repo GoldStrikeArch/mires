@@ -256,6 +256,34 @@ pub(super) fn is_plain_unscaled_slot_val(
                     }
                 });
             }
+            OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                if matches!(
+                    nv.meta.storage,
+                    mires_jir_ssa::repr::NativeVecStorage::Zst
+                        | mires_jir_ssa::repr::NativeVecStorage::Utf16Str
+                ) || (matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                ) && cx.utf16_str_enabled()
+                    && crate::analysis::utf16_str::is_u16_ty(table, nv.meta.elem_ty))
+                {
+                    return false;
+                }
+                return value::pointee_of(table, table.peeled(cur_ty)).is_some_and(|pt| {
+                    match value::kind(table, table.peeled(pt)) {
+                        Some(TypeKind::Slice(el)) => elem_matches(*el),
+                        _ => elem_matches(pt),
+                    }
+                });
+            }
             OpKind::Call {
                 semantic:
                     mires_object::jir::semantic::CallSemantic::Standard(

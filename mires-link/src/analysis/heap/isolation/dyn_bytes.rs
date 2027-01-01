@@ -368,6 +368,7 @@ fn propagate_erased_dyn_byte_vals(
                     | OpKind::Host { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                     | OpKind::SliceView { .. }
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. } => {}
@@ -526,6 +527,20 @@ fn has_erased_dyn_byte_use(
                     if uses_erased {
                         if debug_verbose() {
                             eprintln!("[heap.dyn_byte] NativeRc in {:?}", func.item);
+                        }
+                        return true;
+                    }
+                }
+                OpKind::NativeVec(nv) => {
+                    let mut uses_erased = false;
+                    nv.action.for_each_use(|u| {
+                        if is_erased(u) {
+                            uses_erased = true;
+                        }
+                    });
+                    if uses_erased {
+                        if debug_verbose() {
+                            eprintln!("[heap.dyn_byte] NativeVec in {:?}", func.item);
                         }
                         return true;
                     }

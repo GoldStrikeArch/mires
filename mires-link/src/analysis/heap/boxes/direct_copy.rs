@@ -265,6 +265,7 @@ fn record_direct_ref_copy_op_uses(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => {
             op.kind.for_each_use(|u| {
                 bad_uses[u] = true;
@@ -576,6 +577,7 @@ pub(super) fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> Di
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => break,
             }
         }
@@ -720,6 +722,7 @@ pub(super) fn local_non_zst_ptr_origin(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return None,
         }
     }

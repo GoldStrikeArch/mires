@@ -353,6 +353,9 @@ fn is_empty_string_init_val(
         OpKind::Copy(inner) | OpKind::Move(inner) => {
             is_empty_string_init_val(func, interns, items, def_info, *inner, depth + 1)
         }
+        OpKind::NativeVec(nv) if matches!(nv.action, mires_jir_ssa::repr::NativeVecAction::New) => {
+            true
+        }
         OpKind::Call {
             callee, semantic, ..
         } => {
@@ -670,6 +673,7 @@ fn resolve_dyn_write_string_target(
                     | OpKind::Intrinsic { .. }
                     | OpKind::Host { .. }
                     | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
                         if init_store_idx.is_some() =>
                     {
                         let mut aliases_str = false;

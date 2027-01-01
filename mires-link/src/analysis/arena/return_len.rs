@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    CellId, Dominators, Func, NativeRcAction, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
-    SwitchCase, ValueId,
+    CellId, Dominators, Func, NativeRcAction, NativeVecAction, OpKind, Proj, RBlockId, RCallee,
+    RTerm, Root, SwitchCase, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
@@ -1427,6 +1427,12 @@ pub(crate) fn adt_slice_field_of_slice<'a>(
                     v = recv;
                 }
             }
+            OpKind::NativeVec(nv) => match nv.action {
+                NativeVecAction::AsSlice { vec } | NativeVecAction::AsMutSlice { vec } => {
+                    v = vec;
+                }
+                _ => return None,
+            },
             _ => return None,
         }
     }
@@ -1567,6 +1573,10 @@ fn is_readonly_intrinsic(name: &str) -> bool {
 /// Summarizes functions `f(args...) -> Box<[T]> | Vec<T> | Rc<[T]> | Arc<[T]> | &[T]` whose every
 /// return value preserves the exact length of slice-like parameter `args[pi]` (e.g.
 /// `<Box<[T]> as From<&[T]>>::from`, `Vec::from(&[T])`, `into_boxed_slice` wrappers).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass fixpoint over direct calls, NativeVec ops, and slice-like return provenance"
+)]
 fn compute_preserves_param_slice_len(program: &LiveProgram<'_>) -> BTreeMap<ItemId, usize> {
     let mut map: BTreeMap<ItemId, usize> = BTreeMap::new();
     for _ in 0..4 {
@@ -1714,6 +1724,28 @@ fn compute_preserves_param_slice_len(program: &LiveProgram<'_>) -> BTreeMap<Item
                             OpKind::NativeRc(rc) => {
                                 cur = native_rc_preserves_slice_source(&rc.action)?;
                             }
+                            OpKind::NativeVec(nv) => match nv.action {
+                                NativeVecAction::SliceToVec { slice: s }
+                                | NativeVecAction::IntoBoxedSlice { vec: s }
+                                | NativeVecAction::Clone { vec: s }
+                                | NativeVecAction::AsSlice { vec: s } => {
+                                    cur = s;
+                                }
+                                NativeVecAction::FromElemZeroed { len }
+                                | NativeVecAction::FromElem { len, .. } => {
+                                    let lp = peel_copy_move_local(func, defs.as_slice(), len);
+                                    let (lb, li) = defs[lp]?;
+                                    match &func.blocks[lb].op(li)?.kind {
+                                        OpKind::Unary {
+                                            op: UnaryOp::PtrMetadata,
+                                            v: s,
+                                            ..
+                                        } => cur = *s,
+                                        _ => return None,
+                                    }
+                                }
+                                _ => return None,
+                            },
                             OpKind::Call {
                                 callee,
                                 semantic,
@@ -2140,6 +2172,13 @@ impl<'a> NonEmptyFuncCx<'a> {
                     rc.is_read_only()
                         && !matches!(rc.action, NativeRcAction::GetMutUnchecked { .. })
                 }
+                OpKind::NativeVec(nv) => matches!(
+                    nv.action,
+                    NativeVecAction::AsSlice { .. }
+                        | NativeVecAction::AsMutSlice { .. }
+                        | NativeVecAction::Len { .. }
+                        | NativeVecAction::IsEmpty { .. }
+                ),
                 _ => false,
             }
         };
@@ -2688,6 +2727,10 @@ impl<'a> NonEmptyFuncCx<'a> {
 
     /// Checks whether a slice-like SSA value `val` (`&[T]`, `Box<[T]>`, `Rc<[T]>`, `Arc<[T]>`,
     /// `Vec<T>`) is proven to have `len >= 1` at `(at_block, at_op)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "recursive non-empty slice proof covering calls, NativeVec ops, and dominating guards"
+    )]
     fn is_proven_nonempty_slice(
         &self,
         at_block: RBlockId,
@@ -2829,6 +2872,21 @@ impl<'a> NonEmptyFuncCx<'a> {
             }
             Some(OpKind::NativeRc(rc)) => native_rc_preserves_slice_source(&rc.action)
                 .is_some_and(|s| self.is_proven_nonempty_slice(at_block, at_op, s, env, depth + 1)),
+            Some(OpKind::NativeVec(nv)) => match nv.action {
+                NativeVecAction::SliceToVec { slice: s }
+                | NativeVecAction::IntoBoxedSlice { vec: s }
+                | NativeVecAction::Clone { vec: s }
+                | NativeVecAction::AsSlice { vec: s } => {
+                    self.is_proven_nonempty_slice(at_block, at_op, s, env, depth + 1)
+                }
+                NativeVecAction::FromElemZeroed { len } | NativeVecAction::FromElem { len, .. } => {
+                    self.is_proven_nonzero_uint(at_block, at_op, len, env, depth + 1)
+                }
+                NativeVecAction::New | NativeVecAction::WithCapacity { .. } => {
+                    self.ssa_vec_is_proven_nonempty(p, at_block, at_op, env, depth + 1)
+                }
+                _ => false,
+            },
             Some(OpKind::Call {
                 callee,
                 semantic,
@@ -3686,6 +3744,21 @@ pub(super) fn analyze_nonempty_adt_slice_fields(
                             } if args.first() == Some(&u) && !args[1..].contains(&u) => true,
                             OpKind::NativeRc(rc) if matches!(rc.action, NativeRcAction::Deref { recv } if recv == u) => {
                                 true
+                            }
+                            OpKind::NativeVec(nv) => {
+                                let mut buf = [ValueId(0); 3];
+                                let args = nv.action.args_buf(&mut buf);
+                                args.first() == Some(&u)
+                                    && !args[1..].contains(&u)
+                                    && matches!(
+                                        nv.action,
+                                        NativeVecAction::Len { .. }
+                                            | NativeVecAction::IsEmpty { .. }
+                                            | NativeVecAction::AsSlice { .. }
+                                            | NativeVecAction::Push { .. }
+                                            | NativeVecAction::Reserve { .. }
+                                            | NativeVecAction::ReserveExact { .. }
+                                    )
                             }
                             _ => false,
                         };

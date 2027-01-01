@@ -4400,3 +4400,369 @@ fn native_rc_verifier_rejects_handle_raw_ptr_arity_and_result_type_violations() 
         );
     }
 }
+
+#[test]
+fn native_vec_verifier_enforces_carrier_storage_operands_results_and_invoke_unwind() {
+    use std::num::NonZeroU64;
+
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::types::{JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor};
+
+    use super::{
+        BlockTarget, CallLikeThrowingOpKind, InvokeOp, NativeVecAction, NativeVecArrayMode,
+        NativeVecMeta, NativeVecOp, NativeVecStorage, TypedArrayKind,
+    };
+
+    let mut table = native_rc_test_type_table();
+    const UNIT: TypeId = TypeId(0);
+    const I32: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(3);
+    let vec_ty = TypeId(400);
+    let ref_vec_ty = TypeId(401);
+    let u16_ty = TypeId(402);
+    let vec_u16_ty = TypeId(403);
+    let vec_zst_ty = TypeId(404);
+    let arr_ty = TypeId(405);
+
+    table.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(UNIT),
+    });
+    table.insert(TypeDescriptor {
+        id: u16_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        },
+        layout: LayoutFacts::sized(2, NonZeroU64::new(2).unwrap()),
+        js: JsFacts::plain(u16_ty),
+    });
+    for id in [vec_ty, vec_u16_ty, vec_zst_ty] {
+        let mut js = JsFacts::plain(id);
+        js.is_indirect = true;
+        table.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(vec![USIZE]),
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js,
+        });
+    }
+    let mut ref_js = JsFacts::plain(ref_vec_ty);
+    ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+    table.insert(TypeDescriptor {
+        id: ref_vec_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: vec_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: ref_js,
+    });
+    let mut arr_js = JsFacts::plain(arr_ty);
+    arr_js.is_indirect = true;
+    table.insert(TypeDescriptor {
+        id: arr_ty,
+        name: None,
+        kind: TypeKind::Array {
+            element: I32,
+            length: 2,
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        js: arr_js,
+    });
+
+    let vec_policy = CarrierPolicy::BASELINE.with(Carrier::NativeVec);
+    let i32_meta = NativeVecMeta {
+        vec_ty,
+        elem_ty: I32,
+        storage: NativeVecStorage::TypedArray(TypedArrayKind::I32),
+        drop_is_noop: true,
+    };
+
+    // 1. Valid plain NativeVec::Len accepted under Carrier::NativeVec, rejected under BASELINE.
+    let len_func = verify_single_block_func(vec![ref_vec_ty], USIZE, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: i32_meta,
+                action: NativeVecAction::Len { vec: ValueId(0) },
+            })),
+            USIZE,
+            OriginId(0),
+        )
+    });
+    assert!(len_func.verify(&table).is_err());
+    assert!(len_func.verify_carriers(&table, vec_policy).is_ok());
+
+    // 2. ZST mismatch rejected both directions; Utf16Str on non-u16 rejected.
+    let zst_bad = verify_single_block_func(vec![], vec_ty, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: NativeVecMeta {
+                    vec_ty,
+                    elem_ty: I32,
+                    storage: NativeVecStorage::Zst,
+                    drop_is_noop: true,
+                },
+                action: NativeVecAction::New,
+            })),
+            vec_ty,
+            OriginId(0),
+        )
+    });
+    assert!(zst_bad.verify_carriers(&table, vec_policy).is_err());
+
+    let non_zst_on_unit = verify_single_block_func(vec![], vec_zst_ty, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: NativeVecMeta {
+                    vec_ty: vec_zst_ty,
+                    elem_ty: UNIT,
+                    storage: NativeVecStorage::JsArray {
+                        mode: NativeVecArrayMode::Bare,
+                        tracked: false,
+                        needs_drop: false,
+                    },
+                    drop_is_noop: true,
+                },
+                action: NativeVecAction::New,
+            })),
+            vec_zst_ty,
+            OriginId(0),
+        )
+    });
+    assert!(non_zst_on_unit.verify_carriers(&table, vec_policy).is_err());
+
+    let utf16_bad = verify_single_block_func(vec![], vec_ty, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: NativeVecMeta {
+                    vec_ty,
+                    elem_ty: I32,
+                    storage: NativeVecStorage::Utf16Str,
+                    drop_is_noop: true,
+                },
+                action: NativeVecAction::New,
+            })),
+            vec_ty,
+            OriginId(0),
+        )
+    });
+    assert!(utf16_bad.verify_carriers(&table, vec_policy).is_err());
+
+    // 3. Throwing Invoke(NativeVec::Push) accepted under Carrier::NativeVec, rejected for
+    //    infallible Clear(drop_is_noop=true) or missing Carrier::NativeVec.
+    let build_invoke = |nv: NativeVecOp| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_vec_ty, I32],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _p_vec = b.param(ref_vec_ty, OriginId(0));
+        let _p_elem = b.param(I32, OriginId(0));
+        let normal = b.block();
+        let unwind = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Invoke {
+                op: Box::new(InvokeOp::call_like(
+                    None,
+                    OriginId(0),
+                    CallLikeThrowingOpKind::NativeVec(Box::new(nv)),
+                )),
+                normal: BlockTarget::bare(normal),
+                unwind: BlockTarget::bare(unwind),
+            },
+        );
+        let u = b.op(normal, OpKind::Const(ConstTree::Unit), UNIT, OriginId(0));
+        b.terminate(normal, RTerm::Return(Some(u)));
+        b.terminate(unwind, RTerm::Throw(None));
+        b.finish()
+    };
+
+    let push_invoke = build_invoke(NativeVecOp {
+        meta: i32_meta,
+        action: NativeVecAction::Push {
+            vec: ValueId(0),
+            elem: ValueId(1),
+        },
+    });
+    assert!(push_invoke.verify(&table).is_err());
+    assert!(push_invoke.verify_carriers(&table, vec_policy).is_ok());
+
+    let clear_noop_invoke = build_invoke(NativeVecOp {
+        meta: i32_meta,
+        action: NativeVecAction::Clear { vec: ValueId(0) },
+    });
+    assert!(
+        clear_noop_invoke
+            .verify_carriers(&table, vec_policy)
+            .is_err(),
+        "infallible Clear(drop_is_noop=true) must be rejected inside RTerm::Invoke"
+    );
+
+    let clear_drop_invoke = build_invoke(NativeVecOp {
+        meta: NativeVecMeta {
+            drop_is_noop: false,
+            ..i32_meta
+        },
+        action: NativeVecAction::Clear { vec: ValueId(0) },
+    });
+    assert!(
+        clear_drop_invoke
+            .verify_carriers(&table, vec_policy)
+            .is_ok(),
+        "Clear(drop_is_noop=false) may unwind and is valid inside RTerm::Invoke"
+    );
+}
+
+#[test]
+fn native_vec_effects_and_may_unwind_agree_across_all_actions() {
+    use super::{NativeVecAction, NativeVecMeta, NativeVecOp, NativeVecStorage, TypedArrayKind};
+
+    const I32: TypeId = TypeId(1);
+    let vec_ty = TypeId(400);
+    let i32_meta = NativeVecMeta {
+        vec_ty,
+        elem_ty: I32,
+        storage: NativeVecStorage::TypedArray(TypedArrayKind::I32),
+        drop_is_noop: true,
+    };
+
+    // Consistency between `NativeVecOp::may_unwind` and `NativeVecOp::effects().may_unwind()`.
+    let all_actions = [
+        NativeVecAction::New,
+        NativeVecAction::WithCapacity { cap: ValueId(0) },
+        NativeVecAction::FromElemZeroed { len: ValueId(0) },
+        NativeVecAction::FromArray { array: ValueId(0) },
+        NativeVecAction::FromRawParts {
+            ptr: ValueId(0),
+            len: ValueId(1),
+            cap: ValueId(2),
+        },
+        NativeVecAction::Clone { vec: ValueId(0) },
+        NativeVecAction::FromElem {
+            elem: ValueId(0),
+            len: ValueId(1),
+        },
+        NativeVecAction::SliceToVec { slice: ValueId(0) },
+        NativeVecAction::SplitOff {
+            vec: ValueId(0),
+            at: ValueId(1),
+        },
+        NativeVecAction::Len { vec: ValueId(0) },
+        NativeVecAction::IsEmpty { vec: ValueId(0) },
+        NativeVecAction::Capacity { vec: ValueId(0) },
+        NativeVecAction::AsPtr { vec: ValueId(0) },
+        NativeVecAction::AsMutPtr { vec: ValueId(0) },
+        NativeVecAction::AsSlice { vec: ValueId(0) },
+        NativeVecAction::AsMutSlice { vec: ValueId(0) },
+        NativeVecAction::TryReserve {
+            vec: ValueId(0),
+            used_len: ValueId(1),
+            additional: ValueId(2),
+        },
+        NativeVecAction::TryReserveExact {
+            vec: ValueId(0),
+            used_len: ValueId(1),
+            additional: ValueId(2),
+        },
+        NativeVecAction::ShrinkTo {
+            vec: ValueId(0),
+            target_cap: ValueId(1),
+        },
+        NativeVecAction::TryShrinkTo {
+            vec: ValueId(0),
+            target_cap: ValueId(1),
+        },
+        NativeVecAction::ShrinkToFit { vec: ValueId(0) },
+        NativeVecAction::Pop { vec: ValueId(0) },
+        NativeVecAction::IntoBoxedSlice { vec: ValueId(0) },
+        NativeVecAction::Reserve {
+            vec: ValueId(0),
+            used_len: ValueId(1),
+            additional: ValueId(2),
+        },
+        NativeVecAction::ReserveExact {
+            vec: ValueId(0),
+            used_len: ValueId(1),
+            additional: ValueId(2),
+        },
+        NativeVecAction::GrowOne { vec: ValueId(0) },
+        NativeVecAction::Push {
+            vec: ValueId(0),
+            elem: ValueId(1),
+        },
+        NativeVecAction::PushMut {
+            vec: ValueId(0),
+            elem: ValueId(1),
+        },
+        NativeVecAction::Remove {
+            vec: ValueId(0),
+            index: ValueId(1),
+        },
+        NativeVecAction::SwapRemove {
+            vec: ValueId(0),
+            index: ValueId(1),
+        },
+        NativeVecAction::Append {
+            dst: ValueId(0),
+            src: ValueId(1),
+        },
+        NativeVecAction::ExtendFromSlice {
+            vec: ValueId(0),
+            slice: ValueId(1),
+        },
+        NativeVecAction::Clear { vec: ValueId(0) },
+        NativeVecAction::Truncate {
+            vec: ValueId(0),
+            new_len: ValueId(1),
+        },
+        NativeVecAction::Insert {
+            vec: ValueId(0),
+            index: ValueId(1),
+            elem: ValueId(2),
+        },
+        NativeVecAction::Resize {
+            vec: ValueId(0),
+            new_len: ValueId(1),
+            fill: ValueId(2),
+        },
+    ];
+    for drop_is_noop in [true, false] {
+        let meta = NativeVecMeta {
+            drop_is_noop,
+            ..i32_meta
+        };
+        for action in all_actions {
+            let op = NativeVecOp { meta, action };
+            assert_eq!(
+                op.may_unwind(),
+                op.effects().may_unwind(),
+                "may_unwind mismatch for {} (drop_is_noop={drop_is_noop})",
+                op.op_name()
+            );
+        }
+    }
+}

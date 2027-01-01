@@ -418,6 +418,7 @@ fn collect_raw_alloc_call_sites_and_addr_taken(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -1293,6 +1294,7 @@ fn classify_alloc_flow(
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => {}
                     }
                 }
@@ -1525,6 +1527,7 @@ fn op_escapes_fresh(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => false,
     }
 }
@@ -1778,6 +1781,7 @@ fn is_guaranteed_byte_init_barrier(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => false,
     }
 }
@@ -1912,6 +1916,7 @@ fn is_provably_nonzero_count(cx: &ByteViewFuncCx<'_>, val: ValueId) -> bool {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -2029,6 +2034,7 @@ fn is_provably_bounded_at_most(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => false,
     }
 }

@@ -160,6 +160,7 @@ impl<'a> ByteViewFuncCx<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -218,6 +219,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -295,6 +297,7 @@ impl<'a> ByteViewFuncCx<'a> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => false,
         };
         is_ptr_to_int && self.only_used_for_zero_equality(res)
@@ -370,6 +373,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -535,6 +539,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }

@@ -880,6 +880,14 @@ impl<'a> JsCx<'a> {
                 ),
                 ..
             }
+        ) || matches!(
+            &def.kind,
+            mires_jir_ssa::repr::OpKind::NativeVec(nv)
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                )
         );
         if !is_vec_as_slice {
             return false;

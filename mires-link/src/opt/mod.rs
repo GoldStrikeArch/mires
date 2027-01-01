@@ -30,6 +30,7 @@ pub mod licm;
 pub(crate) mod memo_slots;
 pub(crate) mod native_map_fold;
 pub(crate) mod native_rc_lower;
+pub(crate) mod native_vec_lower;
 pub mod partial_escape;
 pub mod pass_config;
 pub mod pipeline;

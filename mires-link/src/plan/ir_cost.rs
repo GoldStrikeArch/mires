@@ -1966,7 +1966,10 @@ impl EstimateCx<'_> {
                 if let Some(def) = self.func.values.get(*v) {
                     if !matches!(
                         def.carrier,
-                        Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+                        Carrier::FmtKernel
+                            | Carrier::NativeMap
+                            | Carrier::NativeRc
+                            | Carrier::NativeVec
                     ) && table.needs_clone(def.ty)
                     {
                         *needs_rt = true;
@@ -1994,6 +1997,17 @@ impl EstimateCx<'_> {
             | OpKind::NativeMap(_) => {}
             OpKind::NativeRc(rc) => {
                 if rc.meta.needs_raw_map() || rc.may_abort() || rc.effects().calls_unknown() {
+                    *needs_rt = true;
+                }
+            }
+            OpKind::NativeVec(nv) => {
+                if nv.effects().may_panic_or_abort()
+                    || nv.effects().calls_unknown()
+                    || matches!(
+                        nv.meta.storage,
+                        mires_jir_ssa::repr::NativeVecStorage::JsArray { tracked: true, .. }
+                    )
+                {
                     *needs_rt = true;
                 }
             }
@@ -2074,7 +2088,10 @@ impl EstimateCx<'_> {
                 Some(def)
                     if !matches!(
                         def.carrier,
-                        Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+                        Carrier::FmtKernel
+                            | Carrier::NativeMap
+                            | Carrier::NativeRc
+                            | Carrier::NativeVec
                     ) && table.needs_clone(def.ty) =>
                 {
                     12
@@ -2086,7 +2103,10 @@ impl EstimateCx<'_> {
                     self.func.values.get(v).is_some_and(|def| {
                         matches!(
                             def.carrier,
-                            Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc
+                            Carrier::FmtKernel
+                                | Carrier::NativeMap
+                                | Carrier::NativeRc
+                                | Carrier::NativeVec
                         )
                     })
                 }) {
@@ -2304,6 +2324,49 @@ impl EstimateCx<'_> {
                 | mires_jir_ssa::repr::NativeMapAction::Remove { .. } => 24,
             },
             OpKind::NativeRc(op) => Self::native_rc_op_bytes(op),
+            OpKind::NativeVec(op) => Self::native_vec_op_bytes(op),
+        }
+    }
+
+    fn native_vec_op_bytes(op: &mires_jir_ssa::repr::NativeVecOp) -> u64 {
+        use mires_jir_ssa::repr::NativeVecAction as A;
+        match &op.action {
+            A::New
+            | A::Len { .. }
+            | A::IsEmpty { .. }
+            | A::Capacity { .. }
+            | A::AsPtr { .. }
+            | A::AsMutPtr { .. }
+            | A::AsSlice { .. }
+            | A::AsMutSlice { .. } => 8,
+            A::WithCapacity { .. }
+            | A::FromElemZeroed { .. }
+            | A::FromRawParts { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::ShrinkToFit { .. }
+            | A::Pop { .. }
+            | A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::GrowOne { .. }
+            | A::Push { .. }
+            | A::PushMut { .. }
+            | A::Clear { .. }
+            | A::Truncate { .. } => 16,
+            A::FromArray { .. }
+            | A::Clone { .. }
+            | A::FromElem { .. }
+            | A::SliceToVec { .. }
+            | A::SplitOff { .. }
+            | A::IntoBoxedSlice { .. }
+            | A::Remove { .. }
+            | A::SwapRemove { .. }
+            | A::Append { .. }
+            | A::ExtendFromSlice { .. }
+            | A::Insert { .. }
+            | A::Resize { .. } => 28,
         }
     }
 

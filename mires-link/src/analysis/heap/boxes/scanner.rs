@@ -351,6 +351,16 @@ impl<'a> BoxFuncScanner<'a> {
                     }
                 }
             }
+            OpKind::NativeVec(nv) => {
+                let mut buf = [ValueId(0); 3];
+                let args = nv.action.args_buf(&mut buf);
+                self.scan_call(
+                    op.result,
+                    &RCallee::Nop,
+                    &CallSemantic::Standard(nv.action.std_op()),
+                    args,
+                );
+            }
             // Pure value, cell alloc/load, aggregate, deref, unary, drop, assert, spill,
             // native-map, and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`,
             // raw pointer address/identity observation, or in-place slot overwrites.
@@ -707,6 +717,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -797,6 +808,7 @@ impl<'a> BoxFuncScanner<'a> {
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
                             | OpKind::NativeRc(_)
+                            | OpKind::NativeVec(_)
                             | OpKind::VtableEq { .. } => return None,
                         },
                     }
@@ -1036,6 +1048,7 @@ impl<'a> BoxFuncScanner<'a> {
                                         | OpKind::SpillWrite { .. }
                                         | OpKind::NativeMap(_)
                                         | OpKind::NativeRc(_)
+                                        | OpKind::NativeVec(_)
                                         | OpKind::VtableEq { .. } => {}
                                     }
                                 }
@@ -1126,6 +1139,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return IdentityFromRefKind::None,
                     },
                 }
@@ -1273,6 +1287,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -1468,6 +1483,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -2300,6 +2316,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::NativeVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -3245,6 +3262,7 @@ fn has_concrete_formatter_fn(
                             | OpKind::SpillWrite { .. }
                             | OpKind::NativeMap(_)
                             | OpKind::NativeRc(_)
+                            | OpKind::NativeVec(_)
                             | OpKind::VtableEq { .. } => {}
                         }
                     }
@@ -3306,6 +3324,7 @@ fn has_concrete_formatter_fn(
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::NativeVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }

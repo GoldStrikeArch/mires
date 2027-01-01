@@ -470,6 +470,45 @@ impl Analysis {
             OpKind::Deref(ptr) => {
                 self.propagate_deref_arena_ref(af, res, res_c, *ptr, state);
             }
+            OpKind::NativeVec(nv) => {
+                use mires_jir_ssa::repr::NativeVecAction as A;
+                match nv.action {
+                    A::AsSlice { vec } | A::AsMutSlice { vec } => {
+                        match state.arena_refs.get(&vec) {
+                            Some(&ar @ ArenaRef::Arena { .. }) => {
+                                state.arena_refs.insert(res, ar);
+                            }
+                            Some(&ArenaRef::Field {
+                                elem_def,
+                                field,
+                                handle,
+                            }) => {
+                                state.arena_refs.insert(
+                                    res,
+                                    ArenaRef::InnerVecSlice {
+                                        elem_def,
+                                        field,
+                                        handle,
+                                    },
+                                );
+                            }
+                            _ => {
+                                if let Some(&rb) = state.ret_vec_bound_val.get(&vec) {
+                                    state.ret_vec_bound_val.insert(res, rb);
+                                }
+                            }
+                        }
+                    }
+                    A::Len { vec } => {
+                        if let Some(&ArenaRef::Arena { elem_def, handle }) =
+                            state.arena_refs.get(&vec)
+                        {
+                            self.record_arena_len_handle(res_c, (elem_def, handle));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             OpKind::Call {
                 callee,
                 semantic,

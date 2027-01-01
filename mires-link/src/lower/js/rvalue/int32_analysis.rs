@@ -1175,7 +1175,29 @@ fn collect_modular_ta_write_bits(
             }
 
             // Seed 2: `NativeVecAsMutSlice` / `NativeVecAsMutPtr` on modular-integer TypedArrays.
-            if native_vec_enabled {
+            if let OpKind::NativeVec(nv) = &op.kind {
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                ) {
+                    if let mires_jir_ssa::repr::NativeVecStorage::TypedArray(kind) = nv.meta.storage
+                    {
+                        let mb = modular_ta_bits_from_raw_kind(kind.raw_tag());
+                        if mb != 0 {
+                            slice_bits[res] = mb;
+                            if matches!(
+                                nv.action,
+                                mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                            ) && pointee_scalar_modular_bits(table, res_ty) == mb
+                            {
+                                ptr_bits[res] = mb;
+                            }
+                            any_seed = true;
+                        }
+                    }
+                }
+            } else if native_vec_enabled {
                 if let OpKind::Call {
                     args,
                     semantic:
@@ -1600,6 +1622,22 @@ fn collect_native_vec_u32_write_ptrs(
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
+            if let OpKind::NativeVec(nv) = &op.kind {
+                if matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                        | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                ) && matches!(
+                    nv.meta.storage,
+                    mires_jir_ssa::repr::NativeVecStorage::TypedArray(
+                        mires_jir_ssa::repr::TypedArrayKind::U32
+                    )
+                ) {
+                    nv_u32_slice[res] = true;
+                    has_slice = true;
+                }
+                continue;
+            }
             let OpKind::Call {
                 args,
                 semantic:

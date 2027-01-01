@@ -1221,6 +1221,7 @@ fn is_benign_between_sep(op: &Op, allow_cell_store: bool, func: &Func, types: &T
             semantic: CallSemantic::Standard(std_op),
             ..
         } => !track_caller.is_tracked() && is_pure_read_only_std_op(*std_op),
+        OpKind::NativeVec(nv) => is_pure_read_only_std_op(nv.action.std_op()),
         OpKind::CellStore { .. } => allow_cell_store,
         _ => false,
     }
@@ -1269,6 +1270,9 @@ fn is_benign_between_join(op: &Op, tracked: ValueId, func: &Func, types: &TypeTa
             !op_uses_val(op, tracked)
                 && !track_caller.is_tracked()
                 && is_pure_read_only_std_op(*std_op)
+        }
+        OpKind::NativeVec(nv) => {
+            !op_uses_val(op, tracked) && is_pure_read_only_std_op(nv.action.std_op())
         }
         _ => false,
     }
@@ -3521,6 +3525,12 @@ pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig_with_memo(
                         .handle_ty
                         .is_some_and(|ty| memo.carries_js_str(types, ty))
                         || memo.carries_js_str(types, rc.meta.pointee_ty) =>
+                {
+                    return true;
+                }
+                OpKind::NativeVec(nv)
+                    if memo.carries_js_str(types, nv.meta.vec_ty)
+                        || memo.carries_js_str(types, nv.meta.elem_ty) =>
                 {
                     return true;
                 }
@@ -10835,6 +10845,18 @@ impl FuncScanCx<'_> {
             }
             OpKind::NativeRc(rc) => {
                 rc.for_each_type(|ty| {
+                    if self.str_cache.carries(ty) {
+                        if self.str_cache.contains_real(ty) {
+                            scan.str_presence.mark_real();
+                        } else {
+                            scan.str_presence.mark_erased();
+                        }
+                        scan.str_repr_types.insert(ty);
+                    }
+                });
+            }
+            OpKind::NativeVec(nv) => {
+                nv.for_each_type(|ty| {
                     if self.str_cache.carries(ty) {
                         if self.str_cache.contains_real(ty) {
                             scan.str_presence.mark_real();

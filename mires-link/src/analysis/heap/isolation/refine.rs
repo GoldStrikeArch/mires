@@ -614,6 +614,7 @@ fn eval_pure_const_callee<F: std::borrow::Borrow<Func>>(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -1613,6 +1614,7 @@ fn resolve_op_prov<F: std::borrow::Borrow<Func>>(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_)
         | OpKind::VtableEq { .. } => fallback(),
     }
 }
@@ -1746,7 +1748,8 @@ fn op_is_non_mutating_for_pred<F: std::borrow::Borrow<Func>>(
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
-        | OpKind::NativeRc(_) => false,
+        | OpKind::NativeRc(_)
+        | OpKind::NativeVec(_) => false,
     }
 }
 

@@ -47,7 +47,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{
-    Func, NativeRcAction, NativeRcPointeeShape, OpKind, Proj, RCallee, Root,
+    Func, NativeRcAction, NativeRcPointeeShape, NativeVecAction, OpKind, Proj, RCallee, Root,
 };
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::hash::Hasher128;
@@ -6009,6 +6009,17 @@ fn jir_callees_with_reached<'a>(
                     if let NativeRcPointeeShape::Slice { elem_ty } = rc.meta.pointee {
                         skipped_rc_drops.push(elem_ty);
                     }
+                }
+                OpKind::NativeVec(nv)
+                    if matches!(
+                        nv.action,
+                        NativeVecAction::Clear { .. }
+                            | NativeVecAction::Truncate { .. }
+                            | NativeVecAction::Insert { .. }
+                            | NativeVecAction::Resize { .. }
+                    ) && !nv.meta.drop_is_noop =>
+                {
+                    skipped_rc_drops.push(nv.meta.elem_ty);
                 }
                 _ => {}
             }
