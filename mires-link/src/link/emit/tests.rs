@@ -30,7 +30,8 @@ use super::runtime::{
     collect_idents_borrowed, collect_program_idents, format_wasm_bindgen_error, has_bare_rt_ref,
     host_call_may_expose_box_sym, is_wasm_bindgen_symbol, items_have_bare_rt_ref,
     select_box_sym_mode, select_box_sym_mode_with_prescan, shim_import,
-    source_may_use_signed_byte_views, InlineRuntime,
+    source_may_use_signed_byte_views, source_may_use_write_array_indirect,
+    source_may_use_write_bytes_agg, InlineRuntime,
 };
 use super::stubs::{
     stub_missing_checked, stub_missing_checked_with_live, GETRANDOM_V02_CUSTOM,
@@ -1912,8 +1913,10 @@ fn signed_byte_view_lexical_scan_elides_unsigned_and_fails_closed_on_signed_or_e
         "function f(p, n) { return __rt.byte_slice_ref(__rt.slice_from_parts(p, n, 1)); }",
         "function f(p, n) { return __rt.byte_slice_ref(p, false); }",
         "function f(p, n) { return __rt.slice_from_parts(p, n); }",
+        "function f(p, n) { return __rt.slice_from_parts(p, n, 0); }",
         "function f(p) { return __rt.thin(p, 8); }",
         "function f(p) { return __rt.thin(p, 1, false); }",
+        "function f(p) { return __rt.thin(p, 4, 2); }",
         "function f(p) { return __rt.scale_scalar(p, 4, \"u32\"); }",
         "function f(p) { return __rt.scale_scalar(p, 4, \"u32\", false); }",
         "__rt._bv_enable;\n",
@@ -1942,6 +1945,56 @@ fn signed_byte_view_lexical_scan_elides_unsigned_and_fails_closed_on_signed_or_e
         assert!(
             source_may_use_signed_byte_views(unsafe_js),
             "signed/dynamic/escaped JS MUST fail closed: {unsafe_js}"
+        );
+    }
+}
+
+#[test]
+fn write_bytes_agg_and_write_array_indirect_lexical_scans_fail_closed() {
+    for safe in [
+        "function f(p, b, n) { __rt.write_bytes(p, b, n); }",
+        "function f(p) { return __rt.offset(p, 1, 1); }",
+    ] {
+        assert!(
+            !source_may_use_write_bytes_agg(safe),
+            "1-byte write_bytes should allow elision: {safe}"
+        );
+    }
+    for unsafe_js in [
+        "function f(p, b, n) { __rt.write_bytes(p, b, n, 0); }",
+        "function f(p, b, n) { __rt.write_bytes(p, b, n, [0, 0], 8); }",
+        "const g = __rt.write_bytes;",
+        "function f(a) { __rt.write_bytes(...a); }",
+        "const r = __rt; r.write_bytes(p, 0, 1, 0);",
+    ] {
+        assert!(
+            source_may_use_write_bytes_agg(unsafe_js),
+            "multi-byte/escaped write_bytes MUST fail closed: {unsafe_js}"
+        );
+    }
+
+    for safe in [
+        "function f(p, v) { __rt.write_array(p, v); }",
+        "function f(p, v) { __rt.write_array(p, v, false); }",
+        "function f(p, v) { __rt.write_array(p, v, true, true); }",
+        "function f(p, v, flag) { __rt.write_array(p, v, flag, true); }",
+    ] {
+        assert!(
+            !source_may_use_write_array_indirect(safe),
+            "direct/plain write_array should allow elision: {safe}"
+        );
+    }
+    for unsafe_js in [
+        "function f(p, v) { __rt.write_array(p, v, true); }",
+        "function f(p, v, ind) { __rt.write_array(p, v, ind); }",
+        "function f(p, v, p2) { __rt.write_array(p, v, true, p2); }",
+        "const g = __rt.write_array;",
+        "function f(a) { __rt.write_array(...a); }",
+        "const r = __rt; r.write_array(p, v, true);",
+    ] {
+        assert!(
+            source_may_use_write_array_indirect(unsafe_js),
+            "indirect/dynamic/escaped write_array MUST fail closed: {unsafe_js}"
         );
     }
 }

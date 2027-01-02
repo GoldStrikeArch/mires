@@ -2852,9 +2852,7 @@ fn bv_enable_modular_pruning_drops_unused_subsystems() {
         minify: true,
         box_sym_mode: BoxSymMode::FastDirect,
         elide_window_slots: true,
-        elide_signed_byte_views: false,
-        elide_box_child_proxy_guard: false,
-        include_devtools_formatters: false,
+        ..RuntimeBundleOptions::default()
     };
     let opts_no_sign = RuntimeBundleOptions {
         elide_signed_byte_views: true,
@@ -3779,6 +3777,162 @@ if (cParent.sub !== cChild || cChild.x !== 99 || cParent.n !== 2) {
     assert!(
         out.status.success(),
         "node box_child_proxy_guard check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn write_bytes_agg_and_write_array_indirect_knobs_prune_dead_helpers() {
+    let set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| (*s).to_owned()).collect() };
+
+    let wb_full = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["write_bytes"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit default write_bytes");
+    assert!(
+        wb_full.names.iter().any(|n| n == "_wb_pattern")
+            && wb_full.names.iter().any(|n| n == "_wb_fill_obj")
+            && wb_full.names.iter().any(|n| n == "overwrite"),
+        "conservative write_bytes must keep aggregate helpers & overwrite: {:?}",
+        wb_full.names
+    );
+
+    let wb_byte_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["write_bytes"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            elide_write_bytes_agg: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit 1-byte write_bytes");
+    for dead in [
+        "_wb_has_agg",
+        "_wb_pattern",
+        "_wb_fill_obj",
+        "write_array",
+        "overwrite",
+        "_put",
+    ] {
+        assert!(
+            !wb_byte_only.names.iter().any(|n| n == dead),
+            "elide_write_bytes_agg=true must prune `{dead}`: {:?}",
+            wb_byte_only.names
+        );
+    }
+    assert!(
+        wb_byte_only.source.len() + 2500 < wb_full.source.len(),
+        "elide_write_bytes_agg=true must substantially shrink write_bytes ({} vs {})",
+        wb_byte_only.source.len(),
+        wb_full.source.len(),
+    );
+
+    let wa_full = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["write_array"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit default write_array");
+    assert!(
+        wa_full.names.iter().any(|n| n == "_put") && wa_full.names.iter().any(|n| n == "overwrite"),
+        "conservative write_array must keep _put & overwrite: {:?}",
+        wa_full.names
+    );
+
+    let wa_direct = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["write_array"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            elide_write_array_indirect: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit direct write_array");
+    for dead in ["_wa_has_indirect", "_put", "overwrite"] {
+        assert!(
+            !wa_direct.names.iter().any(|n| n == dead),
+            "elide_write_array_indirect=true without copy must prune `{dead}`: {:?}",
+            wa_direct.names
+        );
+    }
+    assert!(
+        wa_direct.source.len() + 1500 < wa_full.source.len(),
+        "elide_write_array_indirect=true must substantially shrink write_array ({} vs {})",
+        wa_direct.source.len(),
+        wa_full.source.len(),
+    );
+
+    // With `copy` + window slots active, `_copy_window` can still call `write_array(..., indirect)`
+    // so `WaHasIndirect` MUST stay active even when `elide_write_array_indirect = true`.
+    let wa_with_copy_window = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["write_array", "copy"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            elide_window_slots: false,
+            elide_write_array_indirect: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit write_array + copy with windows");
+    assert!(
+        wa_with_copy_window.names.iter().any(|n| n == "_put"),
+        "write_array + copy with windows must retain _put: {:?}",
+        wa_with_copy_window.names
+    );
+
+    let dir = temp_dir("wb-wa-elision-exec");
+    fs::write(dir.join("wb.mjs"), &wb_byte_only.source).expect("write wb.mjs");
+    fs::write(dir.join("wa.mjs"), &wa_direct.source).expect("write wa.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        r#"
+import * as wb from './wb.mjs';
+import * as wa from './wa.mjs';
+
+const bytes = new Uint8Array(6);
+wb.write_bytes({ $b: bytes, $o: 1 }, 0xab, 4);
+if (bytes[0] !== 0 || bytes[1] !== 0xab || bytes[4] !== 0xab || bytes[5] !== 0) {
+  throw new Error('wb u8 failed: ' + Array.from(bytes));
+}
+const obj = { f: 0 };
+wb.write_bytes({ $b: obj, $o: 'f' }, 7, 1);
+if (obj.f !== 7) throw new Error('wb field failed: ' + obj.f);
+
+const win = new Uint32Array(6);
+wa.write_array({ $b: win, $o: 2, $w: 3 }, new Uint32Array([10, 20, 30]));
+if (win[2] !== 10 || win[3] !== 20 || win[4] !== 30 || win[5] !== 0) {
+  throw new Error('wa window failed: ' + Array.from(win));
+}
+"#,
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node wb/wa elision check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

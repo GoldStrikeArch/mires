@@ -1029,11 +1029,21 @@ mod tests {
              const r5 = soavec_e2e(5);\n\
              if (r0 !== 74 || r1 !== 34 || r5 !== 999) throw new Error('unexpected: ' + [r0, r1, r5]);\n"
         );
-        let output = Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .expect("run node");
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new("node")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn node");
+        child
+            .stdin
+            .take()
+            .expect("node stdin")
+            .write_all(script.as_bytes())
+            .expect("write script to node stdin");
+        let output = child.wait_with_output().expect("wait for node");
         assert!(
             output.status.success(),
             "Node execution failed:\nstdout: {}\nstderr: {}\nHelpers:\n{helpers_js}\nJS:\n{js}",

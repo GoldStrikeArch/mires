@@ -310,6 +310,12 @@ impl ElisionPlan {
                         has(ShimHelper::Overwrite) && !options.elide_box_child_proxy_guard
                     }
                     RuntimeKnob::HasW => has_w,
+                    RuntimeKnob::WbHasAgg => !options.elide_write_bytes_agg,
+                    RuntimeKnob::WaHasIndirect => {
+                        !options.elide_write_array_indirect
+                            || (has_w
+                                && (has(ShimHelper::Copy) || has(ShimHelper::CopyNonoverlapping)))
+                    }
                     RuntimeKnob::BvHasSk => bv_has_sk,
                     RuntimeKnob::BvHasScale => has(ShimHelper::Scale),
                     RuntimeKnob::BvHasFb => bv_has_sk && has(ShimHelper::ExtractFieldBack),

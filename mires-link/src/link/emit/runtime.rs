@@ -59,6 +59,8 @@ fn hash_runtime_bundle_options(hasher: &mut Hasher128, options: RuntimeBundleOpt
         u8::from(options.elide_window_slots),
         u8::from(options.elide_signed_byte_views),
         u8::from(options.elide_box_child_proxy_guard),
+        u8::from(options.elide_write_bytes_agg),
+        u8::from(options.elide_write_array_indirect),
         u8::from(options.include_devtools_formatters),
     ]);
 }
@@ -236,6 +238,8 @@ impl SharedRuntime {
                 minify: opts.minify().is_enabled(),
                 elide_window_slots: true,
                 elide_signed_byte_views: true,
+                elide_write_bytes_agg: true,
+                elide_write_array_indirect: true,
                 include_devtools_formatters: should_include_devtools_formatters(opts),
                 ..RuntimeBundleOptions::default()
             },
@@ -257,6 +261,8 @@ impl SharedRuntime {
         self.options.elide_window_slots &= !unit_may_construct_window_slots(items, tails, &members);
         self.options.elide_signed_byte_views &=
             !unit_may_use_signed_byte_views(items, tails, &members);
+        self.options.elide_write_bytes_agg &= !unit_may_use_write_bytes_agg(items, tails);
+        self.options.elide_write_array_indirect &= !unit_may_use_write_array_indirect(items, tails);
         self.direct.extend(inline_members(dcx, members, false)?);
         Some(self.import.js.clone())
     }
@@ -1957,6 +1963,16 @@ pub(super) fn prepare_inline_runtime(
         let refs = prepared.as_refs();
         !unit_may_use_signed_byte_views(&refs, &extra_tails, &direct)
     };
+    let elide_write_bytes_agg = whole_program
+        && (!direct.contains("write_bytes") || {
+            let refs = prepared.as_refs();
+            !unit_may_use_write_bytes_agg(&refs, &extra_tails)
+        });
+    let elide_write_array_indirect = whole_program
+        && (!direct.contains("write_array") || {
+            let refs = prepared.as_refs();
+            !unit_may_use_write_array_indirect(&refs, &extra_tails)
+        });
     let minify_runtime = opts.minify() != crate::opts::MinifyMode::Off;
     let bundle_options = RuntimeBundleOptions {
         minify: minify_runtime,
@@ -1964,6 +1980,8 @@ pub(super) fn prepare_inline_runtime(
         elide_window_slots,
         elide_signed_byte_views,
         elide_box_child_proxy_guard: whole_program && local_spec.elide_box_child_proxy_guard,
+        elide_write_bytes_agg,
+        elide_write_array_indirect,
         include_devtools_formatters,
     };
     if minify_runtime {
@@ -2126,18 +2144,22 @@ fn unit_may_construct_window_slots(
     found.load(Ordering::Relaxed)
 }
 
-/// Fail-closed lexical scan proving whether a closed whole-program unit can ever request a
-/// signed byte view (`byte_sign`, `pod_byte_*`, `byte_slice_ref(p, truthy)`,
-/// `slice_from_parts(p, len, -1 | non-1)`, `thin(p, size, truthy)`, or
-/// `scale_scalar(p, size, kind, truthy)`).
-pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
+/// Fail-closed lexical scan over `__rt.<member>(...)` calls for `target_members`.
+///
+/// Returns `true` whenever bare `__rt`, computed `__rt[...]`, an escaping helper value, a spread
+/// argument, an unclosed call, or any call failing `is_safe_call` is observed.
+fn source_has_unsafe_rt_call(
+    source: &str,
+    target_members: &[&str],
+    is_safe_call: impl Fn(&str, &[crate::jslex::Token], &str, &[(usize, usize)]) -> bool,
+) -> bool {
     if !source.contains(SHIM_NAMESPACE) {
         return false;
     }
     // Streaming 3-token lookahead avoids allocating a full `Vec<Token>` for ~99% of items that
     // only call unrelated `__rt.*` helpers, while still failing closed on bare `__rt`,
     // `__rt[...]`, or `__rt?.foo` and falling through to exact argument parsing whenever one of
-    // the 4 signed-byte-capable helpers is actually referenced.
+    // `target_members` is actually referenced.
     let mut found_candidate_helper = false;
     {
         let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
@@ -2155,10 +2177,7 @@ pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
                 if member_tok.kind != TokenKind::Ident {
                     return true;
                 }
-                if matches!(
-                    member_tok.text(source),
-                    "byte_slice_ref" | "slice_from_parts" | "thin" | "scale_scalar"
-                ) {
+                if target_members.contains(&member_tok.text(source)) {
                     found_candidate_helper = true;
                     break;
                 }
@@ -2181,11 +2200,8 @@ pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
         if tok.kind != TokenKind::Ident || tok.text(source) != SHIM_NAMESPACE {
             continue;
         }
-        // Ignore property access like `globalThis.__rt` (the `.__rt` is a property name, not the
-        // receiver of a standalone bare reference unless followed by `.` below).
         let next_dot = tokens.get(i + 1).map(|t| (t.kind, t.text(source)));
         if !matches!(next_dot, Some((TokenKind::Punct, "."))) {
-            // Bare `__rt` reference or computed lookup `__rt[...]` — fail closed.
             return true;
         }
         let Some(member_tok) = tokens.get(i + 2) else {
@@ -2195,21 +2211,15 @@ pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
             return true;
         }
         let member = member_tok.text(source);
-        if !matches!(
-            member,
-            "byte_slice_ref" | "slice_from_parts" | "thin" | "scale_scalar"
-        ) {
+        if !target_members.contains(&member) {
             continue;
         }
         let Some(open_tok) = tokens.get(i + 3) else {
             return true;
         };
         if open_tok.kind != TokenKind::Punct || open_tok.text(source) != "(" {
-            // Helper function value escapes without an immediate call — fail closed.
             return true;
         }
-        // Parse top-level arguments inside `(...)` without skipping nested `__rt.*` checks in the
-        // outer loop.
         let mut depth = 1usize;
         let mut arg_ranges: Vec<(usize, usize)> = Vec::new();
         let mut arg_start = i + 4;
@@ -2241,39 +2251,141 @@ pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
             }
             j += 1;
         }
-        if !closed {
-            return true;
-        }
-        let arg_is_literal = |idx: usize, kind: TokenKind, expected: &str| -> bool {
-            let Some(&(s, e)) = arg_ranges.get(idx) else {
-                return false;
-            };
-            e == s + 1 && tokens[s].kind == kind && tokens[s].text(source) == expected
-        };
-        let safe = match member {
-            "byte_slice_ref" => {
-                arg_ranges.len() <= 1
-                    || (arg_ranges.len() == 2 && arg_is_literal(1, TokenKind::Ident, "false"))
-            }
-            "slice_from_parts" => {
-                arg_ranges.len() <= 2
-                    || (arg_ranges.len() == 3 && arg_is_literal(2, TokenKind::Number, "1"))
-            }
-            "thin" => {
-                arg_ranges.len() <= 2
-                    || (arg_ranges.len() == 3 && arg_is_literal(2, TokenKind::Ident, "false"))
-            }
-            "scale_scalar" => {
-                arg_ranges.len() <= 3
-                    || (arg_ranges.len() == 4 && arg_is_literal(3, TokenKind::Ident, "false"))
-            }
-            _ => false,
-        };
-        if !safe {
+        if !closed || !is_safe_call(source, &tokens, member, &arg_ranges) {
             return true;
         }
     }
     false
+}
+
+fn rt_arg_is_literal(
+    source: &str,
+    tokens: &[crate::jslex::Token],
+    arg_ranges: &[(usize, usize)],
+    idx: usize,
+    kind: TokenKind,
+    expected: &str,
+) -> bool {
+    let Some(&(s, e)) = arg_ranges.get(idx) else {
+        return false;
+    };
+    e == s + 1 && tokens[s].kind == kind && tokens[s].text(source) == expected
+}
+
+/// Fail-closed lexical scan proving whether a closed whole-program unit can ever request a
+/// signed byte view (`byte_sign`, `pod_byte_*`, `byte_slice_ref(p, truthy)`,
+/// `slice_from_parts(p, len, -1 | non-{0,1})`, `thin(p, size, true | non-{false,2})`, or
+/// `scale_scalar(p, size, kind, truthy)`).
+pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
+    source_has_unsafe_rt_call(
+        source,
+        &["byte_slice_ref", "slice_from_parts", "thin", "scale_scalar"],
+        |src, tokens, member, arg_ranges| match member {
+            "byte_slice_ref" => {
+                arg_ranges.len() <= 1
+                    || (arg_ranges.len() == 2
+                        && rt_arg_is_literal(src, tokens, arg_ranges, 1, TokenKind::Ident, "false"))
+            }
+            "slice_from_parts" => {
+                arg_ranges.len() <= 2
+                    || (arg_ranges.len() == 3
+                        && (rt_arg_is_literal(src, tokens, arg_ranges, 2, TokenKind::Number, "1")
+                            || rt_arg_is_literal(
+                                src,
+                                tokens,
+                                arg_ranges,
+                                2,
+                                TokenKind::Number,
+                                "0",
+                            )))
+            }
+            "thin" => {
+                arg_ranges.len() <= 2
+                    || (arg_ranges.len() == 3
+                        && (rt_arg_is_literal(
+                            src,
+                            tokens,
+                            arg_ranges,
+                            2,
+                            TokenKind::Ident,
+                            "false",
+                        ) || rt_arg_is_literal(
+                            src,
+                            tokens,
+                            arg_ranges,
+                            2,
+                            TokenKind::Number,
+                            "2",
+                        )))
+            }
+            "scale_scalar" => {
+                arg_ranges.len() <= 3
+                    || (arg_ranges.len() == 4
+                        && rt_arg_is_literal(src, tokens, arg_ranges, 3, TokenKind::Ident, "false"))
+            }
+            _ => false,
+        },
+    )
+}
+
+/// Fail-closed lexical scan proving whether a closed whole-program unit can call
+/// `__rt.write_bytes` with a 4th (`zero`) argument for multi-byte/aggregate pointees.
+pub(crate) fn source_may_use_write_bytes_agg(source: &str) -> bool {
+    source_has_unsafe_rt_call(source, &["write_bytes"], |_src, _tokens, _member, args| {
+        args.len() <= 3
+    })
+}
+
+/// Fail-closed lexical scan proving whether a closed whole-program unit can call
+/// `__rt.write_array` with a truthy `indirect` argument and non-`true` `plain` flag.
+pub(crate) fn source_may_use_write_array_indirect(source: &str) -> bool {
+    source_has_unsafe_rt_call(source, &["write_array"], |src, tokens, _member, args| {
+        args.len() <= 2
+            || (args.len() == 3
+                && rt_arg_is_literal(src, tokens, args, 2, TokenKind::Ident, "false"))
+            || (args.len() == 4
+                && (rt_arg_is_literal(src, tokens, args, 2, TokenKind::Ident, "false")
+                    || rt_arg_is_literal(src, tokens, args, 3, TokenKind::Ident, "true")))
+    })
+}
+
+fn scan_items_parallel(
+    items: &[&EmittedItem],
+    extra_slices: &[&str],
+    pred: impl Fn(&str) -> bool + Sync,
+) -> bool {
+    if extra_slices.iter().any(|slice| pred(slice)) {
+        return true;
+    }
+    if items.is_empty() {
+        return false;
+    }
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items.iter().any(|item| pred(&item.js));
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if pred(&item.js) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+fn unit_may_use_write_bytes_agg(items: &[&EmittedItem], extra_slices: &[&str]) -> bool {
+    scan_items_parallel(items, extra_slices, source_may_use_write_bytes_agg)
+}
+
+fn unit_may_use_write_array_indirect(items: &[&EmittedItem], extra_slices: &[&str]) -> bool {
+    scan_items_parallel(items, extra_slices, source_may_use_write_array_indirect)
 }
 
 fn unit_may_use_signed_byte_views(

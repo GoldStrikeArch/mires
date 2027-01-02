@@ -1,6 +1,9 @@
 // Compile-time knob folded to `false` by `mires-runtime` when whole-program
 // analysis proves no `{ ..., $w: ... }` array window slot can be constructed.
 globalThis.__rt._has_w = true;
+// Compile-time knob folded to `false` by `mires-runtime` when whole-program
+// analysis proves every `write_bytes` call is 1-byte (`zero === undefined`).
+globalThis.__rt._wb_has_agg = true;
 globalThis.__rt._untyped_raw_sym = Symbol("mires.untyped_raw");
 
 // offset_from(a, b): how many elements `a` is past `b`, for an *aggregate*
@@ -2226,11 +2229,11 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
     dst = globalThis.__rt.resolve_addr(dst, zero === undefined ? 1 : undefined);
   }
   let value = byte;
-  if (zero !== undefined) {
+  if (globalThis.__rt._wb_has_agg && zero !== undefined) {
     if (typeof zero === "function") {
       value = zero(byte & 255);
     } else if (byte !== 0) {
-      const filled = _write_bytes_pattern(dst, byte, zero, es);
+      const filled = globalThis.__rt._wb_pattern(dst, byte, zero, es);
       if (filled === undefined) {
         throw __rt.abort_error(new Error(
           "mires: `write_bytes` of the byte " + byte +
@@ -2249,7 +2252,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
       const blk = globalThis.__rt._blk_get(dst.$b);
       if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
     }
-    if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (globalThis.__rt._wb_has_agg && (Array.isArray(value) || ArrayBuffer.isView(value))) {
       for (let i = 0; i < count; i++) {
         globalThis.__rt.write_array({ $b: dst.$b, $o: dst.$o + i * w, $w: w }, value);
       }
@@ -2319,48 +2322,30 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
   const d = globalThis.__rt._run(dst, count, "write_bytes");
   if (typeof d.off === "string") {
     if (d.n > 0) {
-      const cur = Object.prototype.hasOwnProperty.call(d.buf, d.off) ? d.buf[d.off] : undefined;
-      if (ArrayBuffer.isView(value) && ArrayBuffer.isView(cur) && cur.length === value.length) {
-        cur.set(value);
-      } else if (
-        ArrayBuffer.isView(value) &&
-        Array.isArray(cur) &&
-        cur.length === value.length &&
-        !(_has_boxed && globalThis.__rt._boxed.has(cur))
-      ) {
-        for (let j = 0; j < value.length; j++) cur[j] = value[j];
-      } else if (
-        Array.isArray(value) &&
-        Array.isArray(cur) &&
-        cur.length === value.length &&
-        !(_has_boxed && globalThis.__rt._boxed.has(cur))
-      ) {
-        _write_bytes_assign_arr(cur, value);
+      if (globalThis.__rt._wb_has_agg) {
+        globalThis.__rt._wb_fill_obj(d.buf, d.off, d.n, value, true);
       } else {
-        globalThis.__rt._set_prop(d.buf, d.off, _write_bytes_clone(value));
+        globalThis.__rt._set_prop(d.buf, d.off, value);
       }
     }
     return;
   }
   _write_bytes_fill(d.buf, d.off, d.n, value);
 };
-function _write_bytes_is_bool_zero(v) {
-  if (!Array.isArray(v) || v.length === 0) return false;
-  for (let i = 0; i < v.length; i++) {
-    const el = v[i];
-    if (el !== false && !_write_bytes_is_bool_zero(el)) return false;
+function _write_bytes_fill(buf, off, n, value) {
+  if (value === null || typeof value !== "object") {
+    if (Array.isArray(buf) || (ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
+      buf.fill(value, off, off + n);
+    } else {
+      for (let i = 0; i < n; i++) buf[off + i] = value;
+    }
+    return;
   }
-  return true;
-}
-function _write_bytes_fill_bool_arr(v, bval) {
-  const n = v.length;
-  const out = new Array(n);
-  for (let i = 0; i < n; i++) {
-    out[i] = Array.isArray(v[i]) ? _write_bytes_fill_bool_arr(v[i], bval) : bval;
+  if (globalThis.__rt._wb_has_agg) {
+    globalThis.__rt._wb_fill_obj(buf, off, n, value, false);
   }
-  return out;
 }
-function _write_bytes_pattern(dst, byte, zero, es) {
+globalThis.__rt._wb_pattern = (dst, byte, zero, es) => {
   const ub = byte & 255;
   if (ArrayBuffer.isView(zero) && !(zero instanceof DataView) && zero.BYTES_PER_ELEMENT === 1) {
     const name = zero.constructor && zero.constructor.name;
@@ -2388,7 +2373,7 @@ function _write_bytes_pattern(dst, byte, zero, es) {
       const nested = new Array(zero.length);
       let allNested = true;
       for (let i = 0; i < zero.length; i++) {
-        const sub = _write_bytes_pattern(undefined, byte, zero[i], undefined);
+        const sub = globalThis.__rt._wb_pattern(undefined, byte, zero[i], undefined);
         if (sub === undefined) {
           allNested = false;
           break;
@@ -2424,45 +2409,44 @@ function _write_bytes_pattern(dst, byte, zero, es) {
     }
   }
   return undefined;
-}
-function _write_bytes_assign_arr(dstArr, srcArr) {
-  for (let j = 0; j < srcArr.length; j++) {
-    const sv = srcArr[j];
-    const dv = dstArr[j];
-    if (
-      Array.isArray(sv) &&
-      Array.isArray(dv) &&
-      dv.length === sv.length &&
-      !(_has_boxed && globalThis.__rt._boxed.has(dv))
-    ) {
-      _write_bytes_assign_arr(dv, sv);
-    } else if (ArrayBuffer.isView(sv) && ArrayBuffer.isView(dv) && dv.length === sv.length) {
-      dv.set(sv);
-    } else {
-      dstArr[j] = _write_bytes_clone(sv);
-    }
+};
+function _write_bytes_is_bool_zero(v) {
+  if (!Array.isArray(v) || v.length === 0) return false;
+  for (let i = 0; i < v.length; i++) {
+    const el = v[i];
+    if (el !== false && !_write_bytes_is_bool_zero(el)) return false;
   }
+  return true;
 }
-function _write_bytes_clone(v) {
-  if (v === null || typeof v !== "object") return v;
-  if (ArrayBuffer.isView(v)) return v.slice();
-  if (Array.isArray(v)) {
-    const n = v.length, out = new Array(n);
-    for (let i = 0; i < n; i++) out[i] = _write_bytes_clone(v[i]);
-    return out;
-  }
-  const out = {};
-  for (const k in v) {
-    if (Object.prototype.hasOwnProperty.call(v, k)) globalThis.__rt._set_prop(out, k, _write_bytes_clone(v[k]));
+function _write_bytes_fill_bool_arr(v, bval) {
+  const n = v.length;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = Array.isArray(v[i]) ? _write_bytes_fill_bool_arr(v[i], bval) : bval;
   }
   return out;
 }
-function _write_bytes_fill(buf, off, n, value) {
-  if (value === null || typeof value !== "object") {
-    if (Array.isArray(buf) || (ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
-      buf.fill(value, off, off + n);
+globalThis.__rt._wb_fill_obj = (buf, off, n, value, isStr) => {
+  if (isStr) {
+    const cur = Object.prototype.hasOwnProperty.call(buf, off) ? buf[off] : undefined;
+    if (ArrayBuffer.isView(value) && ArrayBuffer.isView(cur) && cur.length === value.length) {
+      cur.set(value);
+    } else if (
+      ArrayBuffer.isView(value) &&
+      Array.isArray(cur) &&
+      cur.length === value.length &&
+      !(_has_boxed && globalThis.__rt._boxed.has(cur))
+    ) {
+      for (let j = 0; j < value.length; j++) cur[j] = value[j];
+    } else if (
+      Array.isArray(value) &&
+      Array.isArray(cur) &&
+      cur.length === value.length &&
+      !(_has_boxed && globalThis.__rt._boxed.has(cur))
+    ) {
+      _write_bytes_assign_arr(cur, value);
     } else {
-      for (let i = 0; i < n; i++) buf[off + i] = value;
+      globalThis.__rt._set_prop(buf, off, _write_bytes_clone(value));
     }
     return;
   }
@@ -2518,6 +2502,38 @@ function _write_bytes_fill(buf, off, n, value) {
       buf[off + i] = _write_bytes_clone(value);
     }
   }
+};
+function _write_bytes_assign_arr(dstArr, srcArr) {
+  for (let j = 0; j < srcArr.length; j++) {
+    const sv = srcArr[j];
+    const dv = dstArr[j];
+    if (
+      Array.isArray(sv) &&
+      Array.isArray(dv) &&
+      dv.length === sv.length &&
+      !(_has_boxed && globalThis.__rt._boxed.has(dv))
+    ) {
+      _write_bytes_assign_arr(dv, sv);
+    } else if (ArrayBuffer.isView(sv) && ArrayBuffer.isView(dv) && dv.length === sv.length) {
+      dv.set(sv);
+    } else {
+      dstArr[j] = _write_bytes_clone(sv);
+    }
+  }
+}
+function _write_bytes_clone(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (ArrayBuffer.isView(v)) return v.slice();
+  if (Array.isArray(v)) {
+    const n = v.length, out = new Array(n);
+    for (let i = 0; i < n; i++) out[i] = _write_bytes_clone(v[i]);
+    return out;
+  }
+  const out = {};
+  for (const k in v) {
+    if (Object.prototype.hasOwnProperty.call(v, k)) globalThis.__rt._set_prop(out, k, _write_bytes_clone(v[k]));
+  }
+  return out;
 }
 
 // _bytes(p): a byte pointer as the byte view of its buffer. Usually it is one

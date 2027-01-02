@@ -572,6 +572,12 @@ fn render_script_shim(
             Some(RuntimeKnob::HasW) if !plan.knob_value(RuntimeKnob::HasW) => {
                 lines.push("globalThis.__rt._has_w = false;");
             }
+            Some(RuntimeKnob::WbHasAgg) if !plan.knob_value(RuntimeKnob::WbHasAgg) => {
+                lines.push("globalThis.__rt._wb_has_agg = false;");
+            }
+            Some(RuntimeKnob::WaHasIndirect) if !plan.knob_value(RuntimeKnob::WaHasIndirect) => {
+                lines.push("globalThis.__rt._wa_has_indirect = false;");
+            }
             _ if ShimHelper::from_name(name) == Some(ShimHelper::UnwindPanic)
                 && plan.is_null_replaced(ShimHelper::UnwindPanic) =>
             {

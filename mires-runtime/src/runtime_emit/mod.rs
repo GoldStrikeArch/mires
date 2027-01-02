@@ -288,6 +288,10 @@ define_runtime_knobs! {
     BoxChildProxyGuard => ("_box_child_proxy_guard", true),
     /// `_has_w`: `$w` array-window slot dispatch.
     HasW => ("_has_w", true),
+    /// `_wb_has_agg`: multi-byte/aggregate `write_bytes` pattern & clone/overwrite dispatch.
+    WbHasAgg => ("_wb_has_agg", true),
+    /// `_wa_has_indirect`: indirect non-plain `write_array` `_put` / `overwrite` dispatch.
+    WaHasIndirect => ("_wa_has_indirect", true),
     /// `_bv_has_sk`: wide-byte-view scalar/POD-byte view support.
     BvHasSk => ("_bv_has_sk", true),
     /// `_bv_has_scale`: wide-byte-view `scale` hook.
@@ -342,6 +346,14 @@ pub struct RuntimeBundleOptions {
     /// whole-program analysis proves no external host JS object or user `Proxy` can enter Rust
     /// storage. Defaults to `false` (conservative).
     pub elide_box_child_proxy_guard: bool,
+    /// Elide aggregate/multi-byte `write_bytes` pattern synthesis, cloning, and `overwrite`
+    /// dispatch when whole-program analysis proves every `write_bytes` call is 1-byte
+    /// (`zero === undefined`). Defaults to `false` (conservative).
+    pub elide_write_bytes_agg: bool,
+    /// Elide indirect non-plain `_put` / `overwrite` dispatch inside `write_array` when
+    /// whole-program analysis proves no caller passes a truthy `indirect` without `plain = true`
+    /// (and `_copy_window` is not reachable). Defaults to `false` (conservative).
+    pub elide_write_array_indirect: bool,
     /// Include [`DEVTOOLS_FORMATTERS_MEMBER`] to install Mires custom formatters on
     /// `globalThis.devtoolsFormatters` at runtime load. Defaults to `false` so release and
     /// minimal shims emit 0 bytes of DevTools formatter code.
@@ -414,10 +426,7 @@ pub fn emit_inline_direct_prelude_with_box_sym(
         RuntimeBundleOptions {
             minify: true,
             box_sym_mode,
-            elide_window_slots: false,
-            elide_signed_byte_views: false,
-            elide_box_child_proxy_guard: false,
-            include_devtools_formatters: false,
+            ..RuntimeBundleOptions::default()
         },
     )
 }

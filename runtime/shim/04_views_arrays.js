@@ -315,6 +315,10 @@ function _ev_write_slice(buf, at, n, value) {
   }
 }
 
+// Compile-time knob folded to `false` by `mires-runtime` when whole-program
+// analysis proves no indirect non-plain `write_array` call can occur.
+globalThis.__rt._wa_has_indirect = true;
+
 // write_array(p, values): stores `values` element by element at `p`, the write
 // half of read_array. Element by element, never a rebind: the elements live in
 // somebody else's buffer and every alias of it has to see the new contents.
@@ -382,7 +386,7 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
   if (buf === undefined) {
     buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(p.$b) : p.$b;
   }
-  if (indirect && !plain) {
+  if (globalThis.__rt._wa_has_indirect && indirect && !plain) {
     const put = globalThis.__rt._put;
     const heap = globalThis.__rt._boxes !== null && globalThis.__rt._blk_get(buf) !== undefined;
     for (let i = 0; i < values.length; i++) put(buf, wOff + i, values[i], heap);
