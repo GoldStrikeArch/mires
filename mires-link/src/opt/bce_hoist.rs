@@ -1174,6 +1174,13 @@ fn vec_len_container_root(
                     }
                     _ => None,
                 },
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { vec }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec } => {
+                        Some((peel_ref_root(func, table, defs, vec), sp))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -1216,6 +1223,17 @@ fn is_readonly_between_len_reads(kind: &OpKind) -> bool {
                     nv.action,
                     mires_jir_ssa::repr::NativeVecAction::Len { .. }
                         | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                )
+        )
+        || matches!(
+            kind,
+            OpKind::SoaVec(soa)
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
                 )
         )
 }

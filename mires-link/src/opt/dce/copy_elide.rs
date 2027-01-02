@@ -113,7 +113,8 @@ pub(super) fn elide_redundant_copies_with(
                         | OpKind::Call { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
-                        | OpKind::NativeVec(_) => {
+                        | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_) => {
                             flags[res] |= FLAG_MAY_FRESH;
                         }
                         _ => {}
@@ -181,7 +182,10 @@ pub(super) fn elide_redundant_copies_with(
         if let Some(invoke_op) = block.invoke_op() {
             if let Some(res) = invoke_op.result {
                 if func.values[res].carrier == Carrier::Baseline
-                    && matches!(invoke_op.kind, OpKind::Call { .. } | OpKind::NativeVec(_))
+                    && matches!(
+                        invoke_op.kind,
+                        OpKind::Call { .. } | OpKind::NativeVec(_) | OpKind::SoaVec(_)
+                    )
                 {
                     flags[res] |= FLAG_MAY_FRESH;
                 }
@@ -582,7 +586,7 @@ fn elide_cross_block_fresh_copies(
                                         nv.action,
                                         mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
                                     )
-                            ))
+                            ) || matches!(&op.kind, OpKind::SoaVec(_)))
                             && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8)
                         {
                             fresh.insert(res);
@@ -654,6 +658,12 @@ fn elide_cross_block_fresh_copies(
                             nv.action,
                             mires_jir_ssa::repr::NativeVecAction::FromRawParts { .. }
                         ) && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
+                    {
+                        fresh.insert(res);
+                        root_block[res] = Some(bb);
+                    }
+                    OpKind::SoaVec(_)
+                        if is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
                     {
                         fresh.insert(res);
                         root_block[res] = Some(bb);

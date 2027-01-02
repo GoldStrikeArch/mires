@@ -424,6 +424,7 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => Ok(()),
         }
     }

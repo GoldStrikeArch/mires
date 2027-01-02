@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
     CellId, Func, NativeRcOp, NativeVecAction, NativeVecOp, NativeVecStorage, Op, OpKind, Proj,
-    RBlockId, RCallee, RTerm, Root, TypedArrayKind, ValueId,
+    RBlockId, RCallee, RTerm, Root, SoaVecAction, SoaVecOp, TypedArrayKind, ValueId,
 };
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
@@ -847,6 +847,7 @@ fn op_cell_id(kind: &OpKind) -> Option<CellId> {
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => None,
     }
 }
@@ -2366,6 +2367,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -2409,6 +2411,13 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     },
                     OpKind::NativeVec(nv) => {
                         if let NativeVecAction::AsMutSlice { vec } = nv.action {
+                            Some(vec)
+                        } else {
+                            None
+                        }
+                    }
+                    OpKind::SoaVec(soa) => {
+                        if let SoaVecAction::AsMutSlice { vec } = soa.action {
                             Some(vec)
                         } else {
                             None
@@ -2573,6 +2582,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => break,
             }
         }
@@ -3175,6 +3185,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -3341,6 +3352,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -3446,6 +3458,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -4000,6 +4013,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4082,6 +4096,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4283,6 +4298,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4441,6 +4457,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4542,6 +4559,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4677,6 +4695,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4791,6 +4810,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -4928,6 +4948,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -5171,6 +5192,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -5231,6 +5253,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -5437,6 +5460,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
         true
@@ -5587,6 +5611,41 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
         let mut buf = [ValueId(0); 3];
         let args = nv.action.args_buf(&mut buf);
         self.audit_std_op(is_invoke, op, nv.action.std_op(), args)
+    }
+
+    fn audit_soa_vec(&mut self, is_invoke: bool, op: &Op, soa: &SoaVecOp) -> bool {
+        let mut buf = [ValueId(0); 3];
+        let args = soa.action.args_buf(&mut buf);
+        if let Some(std_op) = soa.action.std_op() {
+            return self.audit_std_op(is_invoke, op, std_op, args);
+        }
+        let mut touches_u16 = false;
+        soa.for_each_type(|ty| {
+            if ty_contains_u16_container(self.table, ty)
+                || ty_contains_encode_utf16(self.table, self.interns, ty)
+            {
+                touches_u16 = true;
+            }
+        });
+        for &a in args {
+            let aty = self.func.values[a].ty;
+            if ty_contains_u16_container(self.table, aty)
+                || ty_contains_encode_utf16(self.table, self.interns, aty)
+            {
+                touches_u16 = true;
+            }
+        }
+        if op.result.is_some_and(|r| {
+            let rty = self.func.values[r].ty;
+            ty_contains_u16_container(self.table, rty)
+                || ty_contains_encode_utf16(self.table, self.interns, rty)
+        }) {
+            touches_u16 = true;
+        }
+        if touches_u16 {
+            return self.fail("SoaVec intrinsic op crosses u16 container");
+        }
+        true
     }
 
     fn audit_op(&mut self, is_invoke: bool, op: &mires_jir_ssa::repr::Op) -> bool {
@@ -5811,6 +5870,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             } => return self.audit_call(is_invoke, op, callee, args, semantic),
             OpKind::NativeRc(rc) => return self.audit_native_rc(op, rc),
             OpKind::NativeVec(nv) => return self.audit_native_vec(is_invoke, op, nv),
+            OpKind::SoaVec(soa) => return self.audit_soa_vec(is_invoke, op, soa),
             // Value forwarding, cells (types audited above), read-only `SliceView` (handled by
             // `emit_slice_view_op`), reads, unary/discriminant/drop/assert/spill/vtable ops,
             // and `NativeMap` (whose lowering handles `utf16_str_enabled`) are compatible with
@@ -5978,6 +6038,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -6047,6 +6108,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => break,
                     }
                 }
@@ -6342,6 +6404,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                                 | OpKind::NativeMap(_)
                                 | OpKind::NativeRc(_)
                                 | OpKind::NativeVec(_)
+                                | OpKind::SoaVec(_)
                                 | OpKind::VtableEq { .. } => break,
                             }
                         }
@@ -6440,6 +6503,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {
                         cell_splittable = false;
                         break;
@@ -6714,6 +6778,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -6820,6 +6885,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {
                         disqualified[ci] = true;
                     }
@@ -6934,6 +7000,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if !def_ok {
@@ -7138,6 +7205,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {
                         disqualified[vn] = true;
                     }
@@ -7343,6 +7411,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -7414,6 +7483,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return None,
                 }
             }
@@ -7471,6 +7541,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -7572,6 +7643,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {
                         cell_safe = false;
                         break;
@@ -7740,6 +7812,7 @@ impl<'a> Utf16FuncChainAnalyzer<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => {
                             cell_safe = false;
                             break;
@@ -8096,6 +8169,7 @@ fn trace_u16_ptr_origin(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return Some(U16PtrOrigin::Value(cur)),
         }
     }
@@ -8155,6 +8229,7 @@ fn trace_iter_container(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return Some(U16PtrOrigin::Value(v)),
         }
     }
@@ -8255,6 +8330,7 @@ fn steps_from_param(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -8742,6 +8818,34 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
         Ok(())
     }
 
+    fn scan_soa_vec_op(
+        &mut self,
+        func: &Func,
+        types: &TypeTable,
+        interns: &Interns,
+        soa: &SoaVecOp,
+    ) -> Result<(), &'static str> {
+        let mut buf = [ValueId(0); 3];
+        let args = soa.action.args_buf(&mut buf);
+        self.enqueue_call_arg_callables(func, types, interns, args, false);
+        let str_from_utf16_enabled = self.heap.native_string_enabled() && !self.fat_str;
+        if let Some(std_op) = soa.action.std_op() {
+            if Self::is_strong_utf16_str_profitability_op(
+                std_op,
+                args,
+                func,
+                types,
+                str_from_utf16_enabled,
+            ) {
+                self.win_signal.upgrade(Utf16WinSignal::Strong);
+            }
+        }
+        if soa.effects().calls_unknown() {
+            return Err("SoaVec non-noop drop glue not indexed in utf16 reachability");
+        }
+        Ok(())
+    }
+
     fn scan_func_ops(
         &mut self,
         func: &Func,
@@ -8853,6 +8957,7 @@ impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
                     }
                     OpKind::NativeRc(rc) => self.scan_native_rc_op(func, types, interns, rc)?,
                     OpKind::NativeVec(nv) => self.scan_native_vec_op(func, types, interns, nv)?,
+                    OpKind::SoaVec(soa) => self.scan_soa_vec_op(func, types, interns, soa)?,
                     OpKind::Drop { glue, .. } => {
                         if let DropGlue::Direct(target) = glue {
                             if let Some(s) = interns.str(target.link_name) {
@@ -9764,6 +9869,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             }
@@ -9871,6 +9977,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -10045,6 +10152,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                             return None;
                         }
                     }
+                    OpKind::SoaVec(_) => return None,
                     OpKind::Intrinsic { name, .. } => {
                         if !matches!(
                             self.interns.str(*name),
@@ -10224,6 +10332,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => None,
         };
         let (idx_root, idx_path) = idx_slot?;
@@ -10508,6 +10617,12 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                         ..
                     } => (*std_op, args.as_slice()),
                     OpKind::NativeVec(nv) => (nv.action.std_op(), nv.action.args_buf(&mut nv_buf)),
+                    OpKind::SoaVec(soa) => {
+                        let Some(std_op) = soa.action.std_op() else {
+                            continue;
+                        };
+                        (std_op, soa.action.args_buf(&mut nv_buf))
+                    }
                     OpKind::Const(_)
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
@@ -10668,6 +10783,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => false,
                     }
                 })
@@ -10986,6 +11102,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -11072,6 +11189,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -11153,6 +11271,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         };
         if !is_lt_len || cases.len() != 1 {

@@ -1274,6 +1274,13 @@ impl<'a> Verifier<'a> {
                         op_name(&op.kind)
                     )));
                 }
+                if !self.carriers.allows(Carrier::SoaVec) && matches!(op.kind, OpKind::SoaVec(_)) {
+                    return Err(Self::err(format!(
+                        "op {position} of b{} ({}) requires Carrier::SoaVec, which no committed plan allows here",
+                        block_id.0,
+                        op_name(&op.kind)
+                    )));
+                }
                 check_produces(block_id, position, op)?;
                 if let Some(result) = op.result {
                     define(result, DefSite::op(block_id, position), &mut defs)?;
@@ -1294,6 +1301,22 @@ impl<'a> Verifier<'a> {
                             "invoke of b{} ({}) cannot unwind and must be lowered to a plain OpKind::NativeVec",
                             block_id.0,
                             nv.op_name()
+                        )));
+                    }
+                }
+                if let OpKind::SoaVec(soa) = &op.kind {
+                    if !self.carriers.allows(Carrier::SoaVec) {
+                        return Err(Self::err(format!(
+                            "invoke of b{} ({}) requires Carrier::SoaVec, which no committed plan allows here",
+                            block_id.0,
+                            soa.op_name()
+                        )));
+                    }
+                    if !soa.may_unwind() {
+                        return Err(Self::err(format!(
+                            "invoke of b{} ({}) cannot unwind and must be lowered to a plain OpKind::SoaVec",
+                            block_id.0,
+                            soa.op_name()
                         )));
                     }
                 }
@@ -1818,6 +1841,9 @@ impl<'a> Verifier<'a> {
             OpKind::NativeVec(nv) => {
                 self.check_native_vec(block, position, nv, result)?;
             }
+            OpKind::SoaVec(soa) => {
+                self.check_soa_vec(block, position, soa, result)?;
+            }
             OpKind::Const(_) | OpKind::Host { .. } | OpKind::Assert { .. } => {}
         }
         Ok(())
@@ -1966,6 +1992,153 @@ impl<'a> Verifier<'a> {
             _ => {}
         }
 
+        Ok(())
+    }
+
+    fn check_soa_vec(
+        &mut self,
+        block: RBlockId,
+        position: usize,
+        soa: &super::SoaVecOp,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        use super::SoaVecAction;
+
+        let name = soa.op_name();
+        if !self.carriers.allows(Carrier::SoaVec) {
+            return Err(Self::err(format!(
+                "op {position} of b{} ({name}) requires Carrier::SoaVec, which no committed plan allows here",
+                block.0
+            )));
+        }
+
+        let mut missing_ty = None;
+        soa.for_each_type(|ty| {
+            if missing_ty.is_none() {
+                if let Err(err) = self.ty(ty, name) {
+                    missing_ty = Some(err);
+                }
+            }
+        });
+        if let Some(err) = missing_ty {
+            return Err(err);
+        }
+
+        if self
+            .get_type(soa.meta.elem_ty)
+            .is_some_and(|d| d.layout.is_zst())
+        {
+            return Err(Self::err(format!(
+                "{name}: SoA element type {:032x} cannot be zero-sized",
+                soa.meta.elem_ty.0
+            )));
+        }
+
+        let needs_vec_ty = soa.action.requires_vec_ty();
+        if soa.meta.vec_ty.is_some() != needs_vec_ty {
+            return Err(Self::err(format!(
+                "{name}: meta.vec_ty presence ({}) disagrees with action requirement ({needs_vec_ty})",
+                soa.meta.vec_ty.is_some()
+            )));
+        }
+
+        if let Some(recv) = soa.action.vec_recv() {
+            if matches!(soa.action, SoaVecAction::IntoBoxedSlice { .. }) {
+                let recv_ty = self.func.values[recv].ty;
+                let recv_peeled = self.peeled(recv_ty);
+                let expected = soa.meta.vec_ty.expect("requires_vec_ty checked above");
+                if recv_peeled != expected {
+                    return Err(Self::err(format!(
+                        "{name}: by-value Vec operand v{} has peeled type {:032x}, expected {:032x}",
+                        recv.0, recv_peeled.0, expected.0
+                    )));
+                }
+            } else {
+                self.check_soa_ptr_val(name, recv, "receiver")?;
+            }
+        }
+
+        match soa.action {
+            SoaVecAction::FromArray { array } => {
+                let arr_ty = self.func.values[array].ty;
+                let peeled_arr = self.peeled(arr_ty);
+                if !matches!(
+                    self.get_type(peeled_arr).map(|d| &d.kind),
+                    Some(TypeKind::Array { .. })
+                ) {
+                    return Err(Self::err(format!(
+                        "{name}: array operand v{} has non-array type {:032x}",
+                        array.0, arr_ty.0
+                    )));
+                }
+            }
+            SoaVecAction::SliceReverse { slice }
+            | SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                self.check_soa_ptr_val(name, slice, "slice")?;
+            }
+            SoaVecAction::SliceRevSwap { a, b, .. }
+            | SoaVecAction::TypedSwapNonoverlapping { a, b } => {
+                self.check_soa_ptr_val(name, a, "first pointer")?;
+                self.check_soa_ptr_val(name, b, "second pointer")?;
+            }
+            SoaVecAction::PtrCopy { src, dst, .. } => {
+                self.check_soa_ptr_val(name, src, "src pointer")?;
+                self.check_soa_ptr_val(name, dst, "dst pointer")?;
+            }
+            SoaVecAction::TryReserve { .. }
+            | SoaVecAction::TryReserveExact { .. }
+            | SoaVecAction::TryShrinkTo { .. } => {
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    ) {
+                        return Err(Self::err(format!(
+                            "{name}: result v{} has non-bool type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
+            SoaVecAction::Capacity { .. } => {
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Integer {
+                            signed: false,
+                            width: mires_object::jir::types::IntWidth::W32
+                                | mires_object::jir::types::IntWidth::W64
+                        })
+                    ) {
+                        return Err(Self::err(format!(
+                            "{name}: result v{} has non-usize type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn check_soa_ptr_val(&mut self, name: &str, v: ValueId, role: &str) -> Result<(), VerifyError> {
+        let v_ty = self.func.values[v].ty;
+        let v_peeled = self.peeled(v_ty);
+        if !matches!(
+            self.get_type(v_peeled).map(|d| &d.kind),
+            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+        ) {
+            return Err(Self::err(format!(
+                "{name}: {role} operand v{} has non-pointer type {:032x}",
+                v.0, v_ty.0
+            )));
+        }
         Ok(())
     }
 
@@ -2832,5 +3005,6 @@ fn op_name(kind: &OpKind) -> &'static str {
         OpKind::VtableEq { .. } => "VtableEq",
         OpKind::NativeRc(op) => op.op_name(),
         OpKind::NativeVec(op) => op.op_name(),
+        OpKind::SoaVec(op) => op.op_name(),
     }
 }

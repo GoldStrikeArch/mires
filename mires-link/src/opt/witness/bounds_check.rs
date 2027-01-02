@@ -2608,6 +2608,19 @@ fn index_has_arena_vec_field_origin(
                     break;
                 }
             }
+            Some(OpKind::SoaVec(soa))
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                if let Some(vec) = soa.action.vec_recv() {
+                    cur = cx.peel(vec);
+                } else {
+                    break;
+                }
+            }
             Some(OpKind::Cast {
                 kind: CastKind::Subtype | CastKind::PointerCoercion,
                 v,
@@ -2697,6 +2710,19 @@ fn verify_return_vec_elem_origin(
                 ) =>
             {
                 if let Some(vec) = nv.action.vec_recv() {
+                    cur = cx.peel(vec);
+                } else {
+                    break;
+                }
+            }
+            Some(OpKind::SoaVec(soa))
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                if let Some(vec) = soa.action.vec_recv() {
                     cur = cx.peel(vec);
                 } else {
                     break;
@@ -3112,6 +3138,16 @@ fn discover_local_vec_roots(cx: &WitnessCheckCx<'_>) -> WitnessLocalVecTracker {
                 }
                 _ => None,
             },
+            Some(OpKind::SoaVec(soa)) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::New
+                | mires_jir_ssa::repr::SoaVecAction::WithCapacity { .. } => {
+                    Some(WitnessVecInit::Empty)
+                }
+                mires_jir_ssa::repr::SoaVecAction::FromElemZeroed { .. } => {
+                    Some(WitnessVecInit::ZeroedAt(block))
+                }
+                _ => None,
+            },
             _ => None,
         }
     };
@@ -3216,6 +3252,21 @@ fn discover_local_vec_roots(cx: &WitnessCheckCx<'_>) -> WitnessLocalVecTracker {
                         }
                     }
                 }
+                OpKind::SoaVec(soa)
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    ) =>
+                {
+                    if let (Some(res), Some(vec)) = (op.result, soa.action.vec_recv()) {
+                        if let Some(WitnessVecRole::RootBorrow(r)) =
+                            tracker.roles.get(&vec).copied()
+                        {
+                            tracker.roles.insert(res, WitnessVecRole::Slice(r));
+                        }
+                    }
+                }
                 OpKind::Call {
                     semantic:
                         CallSemantic::Standard(
@@ -3305,6 +3356,43 @@ fn collect_local_vec_writes(cx: &WitnessCheckCx<'_>, tracker: &mut WitnessLocalV
                         if !allowed_on_first {
                             tracker.disqualify(r);
                         } else if let A::Push { elem, .. } = nv.action {
+                            tracker.record_write(r, b, elem);
+                        }
+                    }
+                    for (ai, &a) in args.iter().enumerate() {
+                        if ai == 0 && first_root.is_some() {
+                            continue;
+                        }
+                        tracker.disqualify_value(a);
+                    }
+                }
+                OpKind::SoaVec(soa) => {
+                    use mires_jir_ssa::repr::SoaVecAction as A;
+                    let mut buf = [ValueId(0); 3];
+                    let args = soa.action.args_buf(&mut buf);
+                    let first_root =
+                        args.first()
+                            .and_then(|a| match tracker.roles.get(a).copied() {
+                                Some(WitnessVecRole::RootBorrow(r) | WitnessVecRole::Slice(r)) => {
+                                    Some(r)
+                                }
+                                _ => None,
+                            });
+                    let allowed_on_first = matches!(
+                        soa.action,
+                        A::AsSlice { .. }
+                            | A::AsMutSlice { .. }
+                            | A::Push { .. }
+                            | A::Pop { .. }
+                            | A::Clear { .. }
+                            | A::Truncate { .. }
+                            | A::Reserve { .. }
+                            | A::ReserveExact { .. }
+                    );
+                    if let Some(r) = first_root {
+                        if !allowed_on_first {
+                            tracker.disqualify(r);
+                        } else if let A::Push { elem, .. } = soa.action {
                             tracker.record_write(r, b, elem);
                         }
                     }

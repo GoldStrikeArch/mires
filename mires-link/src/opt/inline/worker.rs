@@ -6177,6 +6177,11 @@ fn callee_is_box_borrow_safe(
                             return false;
                         }
                     }
+                    OpKind::SoaVec(soa) => {
+                        if soa.effects().calls_unknown() {
+                            return false;
+                        }
+                    }
                     OpKind::NativeRc(rc) => {
                         use mires_jir_ssa::repr::NativeRcAction as A;
                         if !matches!(

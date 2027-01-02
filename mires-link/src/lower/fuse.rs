@@ -1308,6 +1308,7 @@ impl<'a> Inliner<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                 ) && !cand_bits[r_idx]
                 {
                     cand_bits[r_idx] = true;
@@ -1840,6 +1841,15 @@ impl<'a> Inliner<'a> {
                                     nv.meta.elem_ty,
                                 ));
                         }
+                        OpKind::SoaVec(soa)
+                            if matches!(
+                                soa.action,
+                                mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                            ) =>
+                        {
+                            return true;
+                        }
                         OpKind::BorrowView { root, path, .. }
                         | OpKind::RawView { root, path, .. } => {
                             return self.is_plain_indexed_view(*root, path, ptr)
@@ -1925,6 +1935,15 @@ impl<'a> Inliner<'a> {
                                     nv.meta.elem_ty,
                                 ));
                         }
+                        OpKind::SoaVec(soa)
+                            if matches!(
+                                soa.action,
+                                mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                            ) =>
+                        {
+                            return true;
+                        }
                         OpKind::BorrowView { root, path, .. }
                         | OpKind::RawView { root, path, .. } => {
                             return self.is_plain_array_or_subslice_view(*root, path, true)
@@ -1933,6 +1952,7 @@ impl<'a> Inliner<'a> {
                         OpKind::Call { .. }
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::Deref(_)
                         | OpKind::CellLoad(_) => {
                             return is_safe_ref && byte_views.elide_scale_scalar();
@@ -1954,6 +1974,7 @@ impl<'a> Inliner<'a> {
                                             | OpKind::Call { .. }
                                             | OpKind::NativeRc(_)
                                             | OpKind::NativeVec(_)
+                                            | OpKind::SoaVec(_)
                                             | OpKind::CellLoad(_)
                                             | OpKind::BorrowView { .. }
                                     )
@@ -2950,6 +2971,7 @@ impl<'a> Inliner<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
         ) && op
             .result
             .is_some_and(|result| self.table.is_zst(func.values[result].ty))
@@ -3023,6 +3045,12 @@ impl<'a> Inliner<'a> {
                 }
             }
             return OperandEvaluation::intrinsic(name_str) == OperandEvaluation::Materialize;
+        }
+        if matches!(
+            &op.kind,
+            OpKind::SoaVec(soa) if soa.action.intrinsic_name().is_some()
+        ) {
+            return true;
         }
         if matches!(op.kind, OpKind::Host { .. }) {
             return true;
@@ -3238,6 +3266,19 @@ impl<'a> Inliner<'a> {
                 let recv = nv.action.vec_recv();
                 let mut used_non_recv = false;
                 nv.action.for_each_use(|u| {
+                    if u == value && Some(u) != recv {
+                        used_non_recv = true;
+                    }
+                });
+                used_non_recv
+            }
+            OpKind::SoaVec(soa) => {
+                if !soa.effects().writes_mem() {
+                    return false;
+                }
+                let recv = soa.action.vec_recv();
+                let mut used_non_recv = false;
+                soa.action.for_each_use(|u| {
                     if u == value && Some(u) != recv {
                         used_non_recv = true;
                     }

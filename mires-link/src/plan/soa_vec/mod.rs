@@ -657,6 +657,12 @@ impl SoaPlan {
         if self.is_noop_drop_fn(name) {
             return true;
         }
+        if func.blocks.iter().any(|b| {
+            b.all_ops()
+                .any(|op| matches!(op.kind, crate::jir::repr::OpKind::SoaVec(_)))
+        }) {
+            return true;
+        }
         let check_ty = |ty: TypeId| -> bool {
             let mut touched = false;
             interns.types.visit_types(

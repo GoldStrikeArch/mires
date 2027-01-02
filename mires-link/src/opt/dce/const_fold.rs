@@ -4983,6 +4983,32 @@ pub(super) fn compute_discr_aliases(
                         return None;
                     }
                 }
+                OpKind::SoaVec(soa)
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::Push { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::PushMut { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::Resize { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::FromArray { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::SliceReverse { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::SliceRevSwap { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::TypedSwapNonoverlapping { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::PtrCopy { .. }
+                    ) =>
+                {
+                    let mut escapes = false;
+                    soa.action.for_each_use(|u| {
+                        if alias[u].is_ref_or_other() {
+                            escapes = true;
+                        }
+                    });
+                    if escapes {
+                        return None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -5049,6 +5075,21 @@ pub(super) fn op_may_clobber_discr(
             let mut clobbers = nv.effects().calls_unknown();
             if !clobbers {
                 nv.action.for_each_use(|a| {
+                    if match alias[a] {
+                        DiscrAlias::RefAt(_) | DiscrAlias::MayAliasOther => true,
+                        DiscrAlias::ValAt(_) => table.is_indirect(func.values[a].ty),
+                        DiscrAlias::Unrelated | DiscrAlias::SafeSubBorrow => false,
+                    } {
+                        clobbers = true;
+                    }
+                });
+            }
+            clobbers
+        }
+        OpKind::SoaVec(soa) => {
+            let mut clobbers = soa.effects().calls_unknown();
+            if !clobbers {
+                soa.action.for_each_use(|a| {
                     if match alias[a] {
                         DiscrAlias::RefAt(_) | DiscrAlias::MayAliasOther => true,
                         DiscrAlias::ValAt(_) => table.is_indirect(func.values[a].ty),
@@ -6822,6 +6863,7 @@ fn op_is_absent_map_barrier(op: &Op, ctx: &AbsentMapBarrierCtx<'_>) -> bool {
         ),
         OpKind::NativeRc(rc) => rc.effects().may_mutate_memory(),
         OpKind::NativeVec(nv) => nv.effects().may_mutate_memory(),
+        OpKind::SoaVec(soa) => soa.effects().may_mutate_memory(),
         OpKind::CellAlloc(_) => false,
         OpKind::CellStore { cell, .. } => {
             if matches!(recv_id, MapRecvIdentity::CellDeref(c) if c == *cell) {

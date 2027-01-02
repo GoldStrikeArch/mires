@@ -42,6 +42,7 @@ pub mod range;
 pub(crate) mod react_memo;
 pub mod slice_forward;
 pub mod slice_iter;
+pub(crate) mod soa_vec_lower;
 #[cfg(test)]
 mod ssa_fuzz;
 pub mod tail_call;

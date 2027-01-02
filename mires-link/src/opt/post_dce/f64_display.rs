@@ -674,6 +674,7 @@ fn resolve_dyn_write_string_target(
                     | OpKind::Host { .. }
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                         if init_store_idx.is_some() =>
                     {
                         let mut aliases_str = false;

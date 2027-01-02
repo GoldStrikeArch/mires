@@ -72,7 +72,9 @@ use gvn::LenOrigin;
 use intervals::{Phase2Ctx, SwitchSpec};
 use iv::{width_max, Iv};
 pub(super) use metadata::{is_slice_pointer, same_slice_or_str_pointer};
-use metadata::{is_vec_len_preserving_call, is_vec_len_preserving_native_vec};
+use metadata::{
+    is_vec_len_preserving_call, is_vec_len_preserving_native_vec, is_vec_len_preserving_soa_vec,
+};
 use signed::SignedAnalysis;
 
 /// What the narrow range pass proved in one function.

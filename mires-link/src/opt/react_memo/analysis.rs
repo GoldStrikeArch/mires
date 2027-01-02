@@ -2339,6 +2339,14 @@ fn op_directly_reads_capacity(op: &Op, func: &Func, interns: &Interns) -> bool {
         {
             true
         }
+        OpKind::SoaVec(soa)
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+            ) =>
+        {
+            true
+        }
         OpKind::Field {
             base,
             variant: None,

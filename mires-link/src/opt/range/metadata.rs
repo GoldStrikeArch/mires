@@ -1065,6 +1065,37 @@ pub(super) fn is_read_only_native_vec(action: &mires_jir_ssa::repr::NativeVecAct
     )
 }
 
+/// Whether a `SoaVecAction` cannot change any `Vec` length (and invokes no user callbacks).
+pub(super) fn is_vec_len_preserving_soa_vec(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    matches!(
+        action,
+        A::Capacity { .. }
+            | A::AsSlice { .. }
+            | A::AsMutSlice { .. }
+            | A::AsPtr { .. }
+            | A::AsMutPtr { .. }
+            | A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::GrowOne { .. }
+            | A::SliceGetUnchecked { .. }
+    )
+}
+
+/// Whether a `SoaVecAction` is strictly memory-read-only (never mutates any slot or invokes user
+/// callbacks), safe across arbitrary re-read scalars (`EffectCheck::AnyWrite`).
+pub(super) fn is_read_only_soa_vec(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    matches!(
+        action,
+        A::Capacity { .. } | A::AsSlice { .. } | A::AsPtr { .. } | A::SliceGetUnchecked { .. }
+    )
+}
+
 /// Whether a call semantic cannot change any `Vec` length (and invokes no user callbacks).
 pub(super) fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
     matches!(

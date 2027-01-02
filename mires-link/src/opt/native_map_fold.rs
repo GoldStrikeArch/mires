@@ -681,6 +681,7 @@ fn op_is_rehash_barrier(kind: &OpKind) -> bool {
         OpKind::NativeMap(m) => m.action.may_rehash_or_remove(),
         OpKind::NativeRc(rc) => rc.may_unwind(),
         OpKind::NativeVec(nv) => nv.may_unwind(),
+        OpKind::SoaVec(soa) => soa.may_unwind(),
         OpKind::Call { .. }
         | OpKind::Intrinsic { .. }
         | OpKind::Host { .. }
@@ -697,6 +698,7 @@ fn op_is_key_mem_barrier(kind: &OpKind, facts: &IndexVec<ValueId, ValueFact>) ->
         OpKind::SetField { .. } | OpKind::CellStore { .. } => true,
         OpKind::NativeRc(rc) => rc.effects().may_mutate_memory(),
         OpKind::NativeVec(nv) => nv.effects().may_mutate_memory(),
+        OpKind::SoaVec(soa) => soa.effects().may_mutate_memory(),
         OpKind::StoreThrough { ptr, .. } => !matches!(facts[*ptr], ValueFact::SlotRef(_)),
         _ => false,
     }

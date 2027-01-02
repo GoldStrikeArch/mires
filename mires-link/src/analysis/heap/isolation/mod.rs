@@ -1063,6 +1063,7 @@ pub(super) fn collect_func_rc_retyped_types(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }

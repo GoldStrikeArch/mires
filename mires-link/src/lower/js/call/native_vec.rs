@@ -5179,6 +5179,7 @@ impl JsCx<'_> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::Call {
                         semantic: mires_object::jir::semantic::CallSemantic::Ordinary
                             | mires_object::jir::semantic::CallSemantic::Standard(_),

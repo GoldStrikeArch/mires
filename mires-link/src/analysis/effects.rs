@@ -34,7 +34,7 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
     CellId, Func, NativeRcAction, NativeRcOp, NativeVecAction, NativeVecOp, OpKind, Proj, RCallee,
-    RTerm, Root, ValueId,
+    RTerm, Root, SoaVecAction, SoaVecOp, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
@@ -630,6 +630,7 @@ pub(crate) fn extract_local_effects(
                 }
                 OpKind::NativeRc(rc) => apply_native_rc_effects(&mut summary, rc),
                 OpKind::NativeVec(nv) => apply_native_vec_effects(&mut summary, nv),
+                OpKind::SoaVec(soa) => apply_soa_vec_effects(&mut summary, soa),
                 OpKind::Intrinsic { name, .. } => {
                     if !interns
                         .and_then(|i| i.str(*name))
@@ -1428,6 +1429,33 @@ fn is_scalar_non_aliasable(ty: Option<TypeId>, types: Option<&TypeTable>) -> boo
         )
 }
 
+fn native_vec_local_val_state(nv: &NativeVecOp) -> LocalValState {
+    match nv.action {
+        NativeVecAction::New
+        | NativeVecAction::WithCapacity { .. }
+        | NativeVecAction::FromElemZeroed { .. } => LocalValState::DeepLocal,
+        NativeVecAction::FromArray { .. }
+        | NativeVecAction::Clone { .. }
+        | NativeVecAction::FromElem { .. }
+        | NativeVecAction::SliceToVec { .. }
+        | NativeVecAction::SplitOff { .. }
+        | NativeVecAction::IntoBoxedSlice { .. } => LocalValState::ShallowLocal,
+        _ => LocalValState::Escaping,
+    }
+}
+
+fn soa_vec_local_val_state(soa: &SoaVecOp) -> LocalValState {
+    match soa.action {
+        SoaVecAction::New
+        | SoaVecAction::WithCapacity { .. }
+        | SoaVecAction::FromElemZeroed { .. } => LocalValState::DeepLocal,
+        SoaVecAction::FromArray { .. } | SoaVecAction::IntoBoxedSlice { .. } => {
+            LocalValState::ShallowLocal
+        }
+        _ => LocalValState::Escaping,
+    }
+}
+
 /// Computes which SSA values are proven pointers into this frame's own storage (`local_ptrs`) and
 /// which SSA object values own frame-private storage (`local_vals`) so `Deref`, `StoreThrough`,
 /// `SetField`, and `SetDiscriminant` distinguish local assembly from caller-visible mutations.
@@ -1608,18 +1636,8 @@ fn compute_local_storage(
                             | NativeRcAction::FromString { .. } => LocalValState::ShallowLocal,
                             _ => LocalValState::Escaping,
                         },
-                        OpKind::NativeVec(nv) => match nv.action {
-                            NativeVecAction::New
-                            | NativeVecAction::WithCapacity { .. }
-                            | NativeVecAction::FromElemZeroed { .. } => LocalValState::DeepLocal,
-                            NativeVecAction::FromArray { .. }
-                            | NativeVecAction::Clone { .. }
-                            | NativeVecAction::FromElem { .. }
-                            | NativeVecAction::SliceToVec { .. }
-                            | NativeVecAction::SplitOff { .. }
-                            | NativeVecAction::IntoBoxedSlice { .. } => LocalValState::ShallowLocal,
-                            _ => LocalValState::Escaping,
-                        },
+                        OpKind::NativeVec(nv) => native_vec_local_val_state(nv),
+                        OpKind::SoaVec(soa) => soa_vec_local_val_state(soa),
                         OpKind::Const(tree) => {
                             if const_has_static_global(tree) {
                                 LocalValState::Escaping
@@ -1758,6 +1776,28 @@ fn apply_native_vec_effects(summary: &mut Summary, nv: &NativeVecOp) {
     }
 }
 
+fn apply_soa_vec_effects(summary: &mut Summary, soa: &SoaVecOp) {
+    let fx = soa.effects();
+    if fx.is_pure() {
+        return;
+    }
+    if fx.calls_unknown() || fx.host_visible() {
+        *summary = Summary::top();
+        return;
+    }
+    if fx.may_unwind() {
+        summary.may_unwind = true;
+    }
+    if fx.may_abort() {
+        summary.may_abort = true;
+    }
+    if fx.may_mutate_memory() {
+        summary.purity = summary.purity.max(Purity::Effect);
+    } else if fx.reads_mem() {
+        summary.purity = summary.purity.max(Purity::Read);
+    }
+}
+
 struct Facts {
     summary: Summary,
 }
@@ -1827,6 +1867,7 @@ impl Facts {
             }
             OpKind::NativeRc(rc) => apply_native_rc_effects(&mut self.summary, rc),
             OpKind::NativeVec(nv) => apply_native_vec_effects(&mut self.summary, nv),
+            OpKind::SoaVec(soa) => apply_soa_vec_effects(&mut self.summary, soa),
             OpKind::Intrinsic { name, .. } => {
                 match scan.interns.and_then(|interns| interns.str(*name)) {
                     Some(n) if is_pure_scalar_intrinsic(n) => {}

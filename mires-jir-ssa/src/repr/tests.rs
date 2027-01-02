@@ -4766,3 +4766,355 @@ fn native_vec_effects_and_may_unwind_agree_across_all_actions() {
         }
     }
 }
+
+#[test]
+fn soa_vec_verifier_enforces_carrier_meta_operands_and_invoke_unwind() {
+    use std::num::NonZeroU64;
+
+    use mires_object::jir::types::{JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
+
+    use super::{
+        BlockTarget, CallLikeThrowingOpKind, InvokeOp, SoaVecAction, SoaVecMeta, SoaVecOp,
+    };
+
+    let mut table = native_rc_test_type_table();
+    const UNIT: TypeId = TypeId(0);
+    const I32: TypeId = TypeId(1);
+    const USIZE: TypeId = TypeId(3);
+    let pair_ty = TypeId(500);
+    let vec_ty = TypeId(501);
+    let ref_vec_ty = TypeId(502);
+    let ref_pair_ty = TypeId(503);
+
+    table.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(UNIT),
+    });
+    let mut pair_js = JsFacts::plain(pair_ty);
+    pair_js.is_indirect = true;
+    table.insert(TypeDescriptor {
+        id: pair_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![I32, I32]),
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        js: pair_js,
+    });
+    let mut vec_js = JsFacts::plain(vec_ty);
+    vec_js.is_indirect = true;
+    table.insert(TypeDescriptor {
+        id: vec_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![USIZE]),
+        layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+        js: vec_js,
+    });
+    let mut ref_vec_js = JsFacts::plain(ref_vec_ty);
+    ref_vec_js.shape = JsShape::Pointer(PointerForm::Thin);
+    table.insert(TypeDescriptor {
+        id: ref_vec_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: vec_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: ref_vec_js,
+    });
+    let mut ref_pair_js = JsFacts::plain(ref_pair_ty);
+    ref_pair_js.shape = JsShape::Pointer(PointerForm::Thin);
+    table.insert(TypeDescriptor {
+        id: ref_pair_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: pair_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: ref_pair_js,
+    });
+
+    let soa_policy = CarrierPolicy::BASELINE.with(Carrier::SoaVec);
+    let vec_meta = SoaVecMeta {
+        vec_ty: Some(vec_ty),
+        elem_ty: pair_ty,
+        has_js_ref_cols: false,
+    };
+    let slice_meta = SoaVecMeta {
+        vec_ty: None,
+        elem_ty: pair_ty,
+        has_js_ref_cols: false,
+    };
+
+    // 1. Valid plain SoaVec::Capacity accepted under Carrier::SoaVec, rejected under BASELINE
+    //    and under Carrier::NativeVec alone.
+    let cap_func = verify_single_block_func(vec![ref_vec_ty], USIZE, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::SoaVec(Box::new(SoaVecOp {
+                meta: vec_meta,
+                action: SoaVecAction::Capacity { vec: ValueId(0) },
+            })),
+            USIZE,
+            OriginId(0),
+        )
+    });
+    assert!(cap_func.verify(&table).is_err());
+    assert!(cap_func
+        .verify_carriers(&table, CarrierPolicy::BASELINE.with(Carrier::NativeVec))
+        .is_err());
+    assert!(cap_func.verify_carriers(&table, soa_policy).is_ok());
+
+    // 2. ZST elem_ty rejected; vec_ty presence mismatch rejected both ways.
+    let zst_bad = verify_single_block_func(vec![], vec_ty, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::SoaVec(Box::new(SoaVecOp {
+                meta: SoaVecMeta {
+                    vec_ty: Some(vec_ty),
+                    elem_ty: UNIT,
+                    has_js_ref_cols: false,
+                },
+                action: SoaVecAction::New,
+            })),
+            vec_ty,
+            OriginId(0),
+        )
+    });
+    assert!(zst_bad.verify_carriers(&table, soa_policy).is_err());
+
+    let missing_vec_ty = verify_single_block_func(vec![], vec_ty, |b, _| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::SoaVec(Box::new(SoaVecOp {
+                meta: slice_meta,
+                action: SoaVecAction::New,
+            })),
+            vec_ty,
+            OriginId(0),
+        )
+    });
+    assert!(missing_vec_ty.verify_carriers(&table, soa_policy).is_err());
+
+    let unexpected_vec_ty =
+        verify_single_block_func(vec![ref_pair_ty, USIZE], ref_pair_ty, |b, _| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::SoaVec(Box::new(SoaVecOp {
+                    meta: vec_meta,
+                    action: SoaVecAction::SliceGetUnchecked {
+                        slice: ValueId(0),
+                        index: ValueId(1),
+                    },
+                })),
+                ref_pair_ty,
+                OriginId(0),
+            )
+        });
+    assert!(unexpected_vec_ty
+        .verify_carriers(&table, soa_policy)
+        .is_err());
+
+    let valid_slice_get =
+        verify_single_block_func(vec![ref_pair_ty, USIZE], ref_pair_ty, |b, _| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::SoaVec(Box::new(SoaVecOp {
+                    meta: slice_meta,
+                    action: SoaVecAction::SliceGetUnchecked {
+                        slice: ValueId(0),
+                        index: ValueId(1),
+                    },
+                })),
+                ref_pair_ty,
+                OriginId(0),
+            )
+        });
+    assert!(valid_slice_get.verify_carriers(&table, soa_policy).is_ok());
+
+    // 3. Throwing Invoke(SoaVec::Push) accepted; infallible Invoke(SoaVec::Clear) rejected.
+    let build_invoke = |soa: SoaVecOp| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 88,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_vec_ty, pair_ty],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _p_vec = b.param(ref_vec_ty, OriginId(0));
+        let _p_elem = b.param(pair_ty, OriginId(0));
+        let normal = b.block();
+        let unwind = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Invoke {
+                op: Box::new(InvokeOp::call_like(
+                    None,
+                    OriginId(0),
+                    CallLikeThrowingOpKind::SoaVec(Box::new(soa)),
+                )),
+                normal: BlockTarget::bare(normal),
+                unwind: BlockTarget::bare(unwind),
+            },
+        );
+        let u = b.op(normal, OpKind::Const(ConstTree::Unit), UNIT, OriginId(0));
+        b.terminate(normal, RTerm::Return(Some(u)));
+        b.terminate(unwind, RTerm::Throw(None));
+        b.finish()
+    };
+
+    let push_invoke = build_invoke(SoaVecOp {
+        meta: vec_meta,
+        action: SoaVecAction::Push {
+            vec: ValueId(0),
+            elem: ValueId(1),
+        },
+    });
+    assert!(push_invoke.verify(&table).is_err());
+    assert!(push_invoke.verify_carriers(&table, soa_policy).is_ok());
+
+    let clear_invoke = build_invoke(SoaVecOp {
+        meta: vec_meta,
+        action: SoaVecAction::Clear { vec: ValueId(0) },
+    });
+    assert!(
+        clear_invoke.verify_carriers(&table, soa_policy).is_err(),
+        "infallible SoaVec::Clear must be rejected inside RTerm::Invoke"
+    );
+}
+
+#[test]
+fn soa_vec_effects_and_may_unwind_agree_across_all_actions() {
+    use super::{SoaVecAction, SoaVecMeta, SoaVecOp};
+
+    let elem_ty = TypeId(500);
+    let vec_ty = TypeId(501);
+    let all_actions = [
+        SoaVecAction::New,
+        SoaVecAction::WithCapacity { cap: ValueId(0) },
+        SoaVecAction::FromElemZeroed { len: ValueId(0) },
+        SoaVecAction::FromArray { array: ValueId(0) },
+        SoaVecAction::Capacity { vec: ValueId(0) },
+        SoaVecAction::AsPtr { vec: ValueId(0) },
+        SoaVecAction::AsMutPtr { vec: ValueId(0) },
+        SoaVecAction::AsSlice { vec: ValueId(0) },
+        SoaVecAction::AsMutSlice { vec: ValueId(0) },
+        SoaVecAction::Reserve {
+            vec: ValueId(0),
+            used: ValueId(1),
+            additional: ValueId(2),
+        },
+        SoaVecAction::ReserveExact {
+            vec: ValueId(0),
+            used: ValueId(1),
+            additional: ValueId(2),
+        },
+        SoaVecAction::TryReserve {
+            vec: ValueId(0),
+            used: ValueId(1),
+            additional: ValueId(2),
+        },
+        SoaVecAction::TryReserveExact {
+            vec: ValueId(0),
+            used: ValueId(1),
+            additional: ValueId(2),
+        },
+        SoaVecAction::ShrinkTo {
+            vec: ValueId(0),
+            target: ValueId(1),
+        },
+        SoaVecAction::TryShrinkTo {
+            vec: ValueId(0),
+            target: ValueId(1),
+        },
+        SoaVecAction::GrowOne { vec: ValueId(0) },
+        SoaVecAction::Push {
+            vec: ValueId(0),
+            elem: ValueId(1),
+        },
+        SoaVecAction::PushMut {
+            vec: ValueId(0),
+            elem: ValueId(1),
+        },
+        SoaVecAction::Pop { vec: ValueId(0) },
+        SoaVecAction::IntoBoxedSlice { vec: ValueId(0) },
+        SoaVecAction::Clear { vec: ValueId(0) },
+        SoaVecAction::Truncate {
+            vec: ValueId(0),
+            len: ValueId(1),
+        },
+        SoaVecAction::SwapRemove {
+            vec: ValueId(0),
+            index: ValueId(1),
+        },
+        SoaVecAction::Resize {
+            vec: ValueId(0),
+            new_len: ValueId(1),
+            val: ValueId(2),
+        },
+        SoaVecAction::SliceReverse { slice: ValueId(0) },
+        SoaVecAction::SliceRevSwap {
+            a: ValueId(0),
+            b: ValueId(1),
+            count: ValueId(2),
+        },
+        SoaVecAction::SliceGetUnchecked {
+            slice: ValueId(0),
+            index: ValueId(1),
+        },
+        SoaVecAction::TypedSwapNonoverlapping {
+            a: ValueId(0),
+            b: ValueId(1),
+        },
+        SoaVecAction::PtrCopy {
+            src: ValueId(0),
+            dst: ValueId(1),
+            count: ValueId(2),
+            nonoverlapping: false,
+            volatile: false,
+        },
+        SoaVecAction::PtrCopy {
+            src: ValueId(0),
+            dst: ValueId(1),
+            count: ValueId(2),
+            nonoverlapping: true,
+            volatile: true,
+        },
+    ];
+    for action in all_actions {
+        let meta = SoaVecMeta {
+            vec_ty: action.requires_vec_ty().then_some(vec_ty),
+            elem_ty,
+            has_js_ref_cols: false,
+        };
+        let op = SoaVecOp { meta, action };
+        assert_eq!(
+            op.may_unwind(),
+            op.effects().may_unwind(),
+            "may_unwind mismatch for {}",
+            op.op_name()
+        );
+        assert!(
+            !op.effects().calls_unknown(),
+            "SoA op {} must never call unknown user code",
+            op.op_name()
+        );
+        assert!(
+            op.std_op().is_some() ^ op.intrinsic_name().is_some(),
+            "SoA op {} must map to exactly one of std_op or intrinsic_name",
+            op.op_name()
+        );
+    }
+}

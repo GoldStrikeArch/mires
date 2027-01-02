@@ -68,16 +68,26 @@ pub(super) enum PromotedVecArg {
 }
 
 /// Representation of a dominating `Vec` slice producer so cross-mutability promotion never
-/// mixes generic `VecAsSlice` calls, legacy `NativeVecAsSlice` calls, and explicit
-/// `OpKind::NativeVec` ops.
+/// mixes generic `VecAsSlice` calls, legacy `NativeVecAsSlice` calls, explicit
+/// `OpKind::NativeVec` ops, and explicit `OpKind::SoaVec` ops.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum VecSliceRepr {
     GenericCall,
     NativeCall,
     NativeOp,
+    SoaOp,
 }
 
-/// Op template for materializing a promoted dominating `VecAsMutSlice` / `NativeVec::AsMutSlice`.
+/// Source representation of a `gvn_std_read` site.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StdReadSource {
+    Call,
+    NativeVec,
+    SoaVec,
+}
+
+/// Op template for materializing a promoted dominating `VecAsMutSlice` / `NativeVec::AsMutSlice` /
+/// `SoaVec::AsMutSlice`.
 pub(super) enum PromotedVecSliceOp {
     Call {
         callee: RCallee,
@@ -85,6 +95,7 @@ pub(super) enum PromotedVecSliceOp {
         semantic: CallSemantic,
     },
     NativeVec(mires_jir_ssa::repr::NativeVecMeta),
+    SoaVec(mires_jir_ssa::repr::SoaVecMeta),
 }
 
 /// Queued post-walk promotion hoisting a `VecAsMutSlice` / `NativeVecAsMutSlice` call or
@@ -328,7 +339,8 @@ impl GvnState<'_> {
                 && is_cse_result_ty(self.table, cur_def))
                 || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap)
                 || (cur_def.carrier == Carrier::NativeRc && src_def.carrier == Carrier::NativeRc)
-                || (cur_def.carrier == Carrier::NativeVec && src_def.carrier == Carrier::NativeVec);
+                || (cur_def.carrier == Carrier::NativeVec && src_def.carrier == Carrier::NativeVec)
+                || (cur_def.carrier == Carrier::SoaVec && src_def.carrier == Carrier::SoaVec);
             if !carrier_ok
                 || cur_def.ty != src_def.ty
                 || self.is_mutated(cur)
@@ -636,7 +648,27 @@ impl GvnState<'_> {
                     _ => None,
                 } {
                     let std_op = nv.action.std_op();
-                    self.gvn_std_read(func, site, std_op, recv_arg, true);
+                    self.gvn_std_read(func, site, std_op, recv_arg, StdReadSource::NativeVec);
+                }
+            }
+            OpKind::SoaVec(soa) => {
+                use mires_jir_ssa::repr::SoaVecAction as A;
+                match soa.action {
+                    A::Capacity { vec }
+                    | A::AsPtr { vec }
+                    | A::AsMutPtr { vec }
+                    | A::AsSlice { vec }
+                    | A::AsMutSlice { vec } => {
+                        if let Some(std_op) = soa.action.std_op() {
+                            self.gvn_std_read(func, site, std_op, vec, StdReadSource::SoaVec);
+                        }
+                    }
+                    A::SliceGetUnchecked { slice, index } => {
+                        self.gvn_soa_slice_get_unchecked(
+                            func, res, res_def.ty, soa.meta, slice, index,
+                        );
+                    }
+                    _ => {}
                 }
             }
             OpKind::Call {
@@ -646,7 +678,7 @@ impl GvnState<'_> {
             } if args.len() == 1 => {
                 let std_op = *std_op;
                 let recv_arg = args[0];
-                self.gvn_std_read(func, site, std_op, recv_arg, false);
+                self.gvn_std_read(func, site, std_op, recv_arg, StdReadSource::Call);
             }
             OpKind::Call {
                 semantic: semantic @ CallSemantic::Host(_),
@@ -1170,6 +1202,15 @@ impl GvnState<'_> {
                     | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
                     | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
             ),
+            OpKind::SoaVec(soa) => matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+            ),
             _ => false,
         };
         let allow_native_map_carrier = matches!(
@@ -1183,9 +1224,9 @@ impl GvnState<'_> {
         ) && res_def.carrier == Carrier::NativeMap;
         let allow_indirect_enum_field = matches!(&op.kind, OpKind::Field { variant: None, .. })
             && self.can_share_indirect_enum_field(func, res);
-        // `VecAsMutSlice` / `NativeVecAsMutSlice` results (`&mut [T]`) are typically moved by
-        // downstream MIR uses, so `can_share_val` is false for them; allow them into
-        // `gvn_std_read` so they can reborrow from a dominating slice via `BorrowView` promotion.
+        // `VecAsMutSlice` / `NativeVecAsMutSlice` / `SoaVec::AsMutSlice` results (`&mut [T]`) are
+        // typically moved by downstream MIR uses, so `can_share_val` is false for them; allow them
+        // into `gvn_std_read` so they can reborrow from a dominating slice via `BorrowView` promotion.
         let allow_vec_slice_call = (matches!(
             &op.kind,
             OpKind::Call {
@@ -1205,6 +1246,14 @@ impl GvnState<'_> {
                     nv.action,
                     mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
                         | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                )
+        ) || matches!(
+            &op.kind,
+            OpKind::SoaVec(soa)
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
                 )
         )) && !self.is_excluded(res)
             && !self.is_mutated(res)
@@ -1261,6 +1310,32 @@ impl GvnState<'_> {
             name,
             args: op_args,
             arity,
+            res_ty,
+        };
+        self.record_or_subst_expr(func, key, res);
+    }
+
+    fn gvn_soa_slice_get_unchecked(
+        &mut self,
+        func: &Func,
+        res: ValueId,
+        res_ty: TypeId,
+        meta: mires_jir_ssa::repr::SoaVecMeta,
+        slice: ValueId,
+        index: ValueId,
+    ) {
+        // Never share `&mut T` results of pointer-indexing ops (`SliceGetUnchecked`) across
+        // dominated uses.
+        if matches!(
+            peeled_desc(self.table, res_ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { mutable: true, .. })
+        ) {
+            return;
+        }
+        let key = ExprKey::SoaSliceGetUnchecked {
+            meta,
+            slice: self.operand_key(func, slice),
+            index: self.operand_key(func, index),
             res_ty,
         };
         self.record_or_subst_expr(func, key, res);
@@ -1713,7 +1788,7 @@ impl GvnState<'_> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "shared GVN read-key CSE and cross-mutability slice promotion across Call and NativeVec ops"
+        reason = "shared GVN read-key CSE and cross-mutability slice promotion across Call, NativeVec, and SoaVec ops"
     )]
     fn gvn_std_read(
         &mut self,
@@ -1721,7 +1796,7 @@ impl GvnState<'_> {
         site: OpSite,
         std_op: StandardOperation,
         recv_arg: ValueId,
-        is_native_vec_op: bool,
+        source: StdReadSource,
     ) {
         let Some(read_op) = StdReadOp::from_standard(std_op) else {
             return;
@@ -1730,18 +1805,18 @@ impl GvnState<'_> {
             StandardOperation::VecAsSlice => Some((VecSliceRepr::GenericCall, false)),
             StandardOperation::VecAsMutSlice => Some((VecSliceRepr::GenericCall, true)),
             StandardOperation::NativeVecAsSlice => Some((
-                if is_native_vec_op {
-                    VecSliceRepr::NativeOp
-                } else {
-                    VecSliceRepr::NativeCall
+                match source {
+                    StdReadSource::Call => VecSliceRepr::NativeCall,
+                    StdReadSource::NativeVec => VecSliceRepr::NativeOp,
+                    StdReadSource::SoaVec => VecSliceRepr::SoaOp,
                 },
                 false,
             )),
             StandardOperation::NativeVecAsMutSlice => Some((
-                if is_native_vec_op {
-                    VecSliceRepr::NativeOp
-                } else {
-                    VecSliceRepr::NativeCall
+                match source {
+                    StdReadSource::Call => VecSliceRepr::NativeCall,
+                    StdReadSource::NativeVec => VecSliceRepr::NativeOp,
+                    StdReadSource::SoaVec => VecSliceRepr::SoaOp,
                 },
                 true,
             )),
@@ -1858,6 +1933,14 @@ impl GvnState<'_> {
                                         {
                                             Some(PromotedVecSliceOp::NativeVec(nv.meta))
                                         }
+                                        OpKind::SoaVec(soa)
+                                            if matches!(
+                                                soa.action,
+                                                mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                                            ) =>
+                                        {
+                                            Some(PromotedVecSliceOp::SoaVec(soa.meta))
+                                        }
                                         _ => None,
                                     };
                                     if let Some(op) = promoted_op {
@@ -1898,6 +1981,12 @@ impl GvnState<'_> {
                                     } if args.len() == 1 => Some(args[0]),
                                     OpKind::NativeVec(nv) => match nv.action {
                                         mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } => {
+                                            Some(vec)
+                                        }
+                                        _ => None,
+                                    },
+                                    OpKind::SoaVec(soa) => match soa.action {
+                                        mires_jir_ssa::repr::SoaVecAction::AsSlice { vec } => {
                                             Some(vec)
                                         }
                                         _ => None,
@@ -1964,6 +2053,14 @@ impl GvnState<'_> {
                                             ) =>
                                         {
                                             Some(PromotedVecSliceOp::NativeVec(nv.meta))
+                                        }
+                                        OpKind::SoaVec(soa)
+                                            if matches!(
+                                                soa.action,
+                                                mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                                            ) =>
+                                        {
+                                            Some(PromotedVecSliceOp::SoaVec(soa.meta))
                                         }
                                         _ => None,
                                     };
@@ -2058,7 +2155,10 @@ impl GvnState<'_> {
         for (dom_s, promo) in std::mem::take(&mut self.promoted_vec_slices) {
             let Some(pos) = func.blocks[promo.def_bb].plain_ops.iter().position(|op| {
                 op.result == Some(dom_s)
-                    && matches!(op.kind, OpKind::Call { .. } | OpKind::NativeVec(_))
+                    && matches!(
+                        op.kind,
+                        OpKind::Call { .. } | OpKind::NativeVec(_) | OpKind::SoaVec(_)
+                    )
             }) else {
                 continue;
             };
@@ -2069,6 +2169,7 @@ impl GvnState<'_> {
                     match &func.blocks[promo.def_bb].plain_ops[pos].kind {
                         OpKind::Call { args, .. } => args.first().copied(),
                         OpKind::NativeVec(nv) => nv.action.vec_recv(),
+                        OpKind::SoaVec(soa) => soa.action.vec_recv(),
                         _ => None,
                     }
                 }
@@ -2098,6 +2199,12 @@ impl GvnState<'_> {
                         },
                     }))
                 }
+                PromotedVecSliceOp::SoaVec(meta) => {
+                    OpKind::SoaVec(Box::new(mires_jir_ssa::repr::SoaVecOp {
+                        meta,
+                        action: mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec: dom_vec_arg },
+                    }))
+                }
             };
             {
                 let ops = func.plain_ops_mut(promo.def_bb);
@@ -2118,7 +2225,10 @@ impl GvnState<'_> {
             for (c_bb, c_val, c_mut) in promo.consumers {
                 if let Some(c_pos) = func.blocks[c_bb].plain_ops.iter().position(|op| {
                     op.result == Some(c_val)
-                        && matches!(op.kind, OpKind::Call { .. } | OpKind::NativeVec(_))
+                        && matches!(
+                            op.kind,
+                            OpKind::Call { .. } | OpKind::NativeVec(_) | OpKind::SoaVec(_)
+                        )
                 }) {
                     let orig_op = self
                         .emit_dynamic_witness
@@ -2326,6 +2436,11 @@ impl GvnState<'_> {
                     OpKind::NativeVec(nv) => match nv.action {
                         mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
                         | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec } => Some(vec),
+                        _ => None,
+                    },
+                    OpKind::SoaVec(soa) => match soa.action {
+                        mires_jir_ssa::repr::SoaVecAction::AsSlice { vec }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec } => Some(vec),
                         _ => None,
                     },
                     _ => None,

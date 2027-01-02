@@ -515,6 +515,15 @@ fn is_mut_or_effect_for_p0(kind: &OpKind) -> bool {
                 | mires_jir_ssa::repr::NativeVecAction::Len { .. }
                 | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
         ),
+        OpKind::SoaVec(soa) => !matches!(
+            soa.action,
+            mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+        ),
         OpKind::BorrowView { mutable: true, .. }
         | OpKind::RawView { mutable: true, .. }
         | OpKind::Drop { .. }
@@ -2028,6 +2037,9 @@ fn collect_op_direct_types(kind: &OpKind, push: &mut impl FnMut(TypeId)) {
         OpKind::NativeVec(op) => {
             op.for_each_type(push);
         }
+        OpKind::SoaVec(op) => {
+            op.for_each_type(push);
+        }
         _ => {}
     }
 }
@@ -2355,6 +2367,9 @@ impl<'s, 't> DropRemap<'s, 't> {
             ThrowingOpMut::NativeVec(op) => {
                 op.for_each_type(|ty| self.need_type(ty));
             }
+            ThrowingOpMut::SoaVec(op) => {
+                op.for_each_type(|ty| self.need_type(ty));
+            }
         }
         Some(())
     }
@@ -2407,6 +2422,9 @@ impl<'s, 't> DropRemap<'s, 't> {
                                     op.for_each_type(|ty| self.need_type(ty));
                                 }
                                 OpKind::NativeVec(op) => {
+                                    op.for_each_type(|ty| self.need_type(ty));
+                                }
+                                OpKind::SoaVec(op) => {
                                     op.for_each_type(|ty| self.need_type(ty));
                                 }
                                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => return None,
@@ -2772,6 +2790,7 @@ fn op_may_throw_under_invoke(kind: &OpKind) -> bool {
         | OpKind::Intrinsic { .. }
         | OpKind::Assert { .. } => true,
         OpKind::NativeVec(nv) => nv.may_unwind(),
+        OpKind::SoaVec(soa) => soa.may_unwind(),
         _ => false,
     }
 }
@@ -3563,6 +3582,20 @@ fn rc_get_mut_safe_against_clone(
                 }
                 _ => return false,
             },
+            OpKind::SoaVec(soa) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::AsSlice { vec }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec }
+                | mires_jir_ssa::repr::SoaVecAction::AsPtr { vec }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { vec } => {
+                    stepped_inside_payload = true;
+                    cur = vec;
+                }
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                    stepped_inside_payload = true;
+                    cur = slice;
+                }
+                _ => return false,
+            },
             OpKind::Call { args, .. } => match effective_call_std_op(op, interns, table) {
                 Some(StandardOperation::RcDeref) if args.len() == 1 => {
                     return stepped_inside_payload
@@ -3699,6 +3732,15 @@ fn op_is_safe_intervening_for_clone(
                 | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
                 | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
                 | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+        ),
+        OpKind::SoaVec(soa) => matches!(
+            soa.action,
+            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                | mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
         ),
         OpKind::Call { args, .. } => match effective_call_std_op(op, ctx.interns, ctx.table) {
             Some(

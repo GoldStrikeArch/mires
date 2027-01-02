@@ -127,6 +127,15 @@ pub(super) fn len_snapshot_site(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<O
                 {
                     return def_op_loc(cx, cur);
                 }
+                Some(OpKind::SoaVec(soa))
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    ) =>
+                {
+                    return def_op_loc(cx, cur);
+                }
                 Some(OpKind::Cast {
                     kind:
                         CastKind::PtrToPtr
@@ -808,6 +817,25 @@ pub(super) fn witness_vec_ctor_len(
             }
             _ => None,
         },
+        OpKind::SoaVec(soa) => match soa.action {
+            mires_jir_ssa::repr::SoaVecAction::New
+            | mires_jir_ssa::repr::SoaVecAction::WithCapacity { .. } => {
+                Some(WitnessVecLen::Const(0))
+            }
+            mires_jir_ssa::repr::SoaVecAction::FromArray { array } => {
+                let ty = cx.func.values.get(array)?.ty;
+                let arr_ty = cx.table.pointee(ty).unwrap_or(ty);
+                let TypeKind::Array { length, .. } = &cx.table.get(cx.table.peeled(arr_ty))?.kind
+                else {
+                    return None;
+                };
+                Some(WitnessVecLen::Const(u128::from(*length)))
+            }
+            mires_jir_ssa::repr::SoaVecAction::FromElemZeroed { len } => {
+                Some(WitnessVecLen::Dynamic(len))
+            }
+            _ => None,
+        },
         OpKind::Call {
             callee: RCallee::Direct { item, .. },
             semantic: CallSemantic::Ordinary,
@@ -840,6 +868,14 @@ pub(super) fn is_empty_vec_ctor(cx: &WitnessCheckCx<'_>, v: ValueId) -> bool {
                 nv.action,
                 mires_jir_ssa::repr::NativeVecAction::New
                     | mires_jir_ssa::repr::NativeVecAction::WithCapacity { .. }
+            )
+    ) || matches!(
+        cx.def_kind(cx.peel(v)),
+        Some(OpKind::SoaVec(soa))
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::New
+                    | mires_jir_ssa::repr::SoaVecAction::WithCapacity { .. }
             )
     )
 }
@@ -945,6 +981,21 @@ pub(super) fn witness_vec_len_meta(
                         ) =>
                     {
                         let vty = nv
+                            .action
+                            .vec_recv()
+                            .and_then(|a| cx.func.values.get(a))
+                            .map(|d| cx.table.pointee(d.ty).unwrap_or(d.ty))
+                            .filter(|&t| is_global_vec_ty(cx.table, t));
+                        return (vty, vty.and_then(elem_def_of_vec), false);
+                    }
+                    Some(OpKind::SoaVec(soa))
+                        if matches!(
+                            soa.action,
+                            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                        ) =>
+                    {
+                        let vty = soa
                             .action
                             .vec_recv()
                             .and_then(|a| cx.func.values.get(a))
@@ -1387,6 +1438,12 @@ pub(super) fn elem_ptr_container_root(
                 let &slice = args.first()?;
                 return container_root_of_slice_or_vec(cx, slice);
             }
+            Some(OpKind::SoaVec(soa)) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                    return container_root_of_slice_or_vec(cx, slice);
+                }
+                _ => return None,
+            },
             Some(OpKind::Call {
                 semantic:
                     CallSemantic::Standard(StandardOperation::VecIndex | StandardOperation::VecIndexMut),
@@ -1485,6 +1542,16 @@ fn container_root_of_slice_or_vec(
                 ) =>
             {
                 v = nv.action.vec_recv()?;
+                continue;
+            }
+            Some(OpKind::SoaVec(soa))
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                v = soa.action.vec_recv()?;
                 continue;
             }
             Some(OpKind::Cast {
@@ -1639,6 +1706,16 @@ pub(super) fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<
                 ) =>
             {
                 cur = cx.peel(nv.action.vec_recv()?);
+                continue;
+            }
+            Some(OpKind::SoaVec(soa))
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                ) =>
+            {
+                cur = cx.peel(soa.action.vec_recv()?);
                 continue;
             }
             Some(OpKind::Field { base, .. })
@@ -1859,6 +1936,25 @@ pub(super) fn same_ssa_value(
                     .zip(a2.iter())
                     .all(|(&x, &y)| same_ssa_value(cx, x, y, depth + 1))
                 && memory_preserved_between_values(cx, pa, pb, MemoryCheckMode::AnyWrite, None)
+        }
+        (Some(OpKind::SoaVec(a)), Some(OpKind::SoaVec(b)))
+            if a.meta == b.meta
+                && a.action.std_op() == b.action.std_op()
+                && a.action.intrinsic_name() == b.action.intrinsic_name()
+                && super::anchored::is_witness_read_only_soa_vec(&a.action) =>
+        {
+            let mut b1 = [ValueId(0); 3];
+            let mut b2 = [ValueId(0); 3];
+            let a1 = a.action.args_buf(&mut b1);
+            let a2 = b.action.args_buf(&mut b2);
+            let args_eq = a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| same_ssa_value(cx, x, y, depth + 1));
+            args_eq
+                && (a.effects().is_pure()
+                    || memory_preserved_between_values(cx, pa, pb, MemoryCheckMode::AnyWrite, None))
         }
         (
             Some(OpKind::Call {

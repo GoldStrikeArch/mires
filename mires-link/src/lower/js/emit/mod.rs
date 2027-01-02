@@ -11,6 +11,7 @@ mod native_vec;
 mod ops;
 pub(in crate::lower::js) mod places;
 mod sentinel;
+mod soa_vec;
 mod terms;
 
 #[cfg(test)]

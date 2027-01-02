@@ -1446,6 +1446,13 @@ impl<'a> JsCx<'a> {
                             }
                             _ => return false,
                         },
+                        OpKind::SoaVec(soa) => match soa.action {
+                            mires_jir_ssa::repr::SoaVecAction::FromElemZeroed { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::FromArray { .. } => {
+                                return true;
+                            }
+                            _ => return false,
+                        },
                         _ => return false,
                     }
                 }

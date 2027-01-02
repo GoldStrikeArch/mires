@@ -2465,6 +2465,17 @@ impl<'a> JsCx<'a> {
                         return false;
                     }
                 }
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::PushMut { .. } => {}
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                        work.push(slice);
+                    }
+                    _ => return false,
+                },
                 OpKind::Intrinsic { name, args, .. }
                     if self.interns.str(*name) == Some("aggregate_raw_ptr")
                         && args.len() == 2
@@ -2730,6 +2741,17 @@ impl<'a> JsCx<'a> {
                 {
                     return self.is_active_native_vec_meta(nv.meta);
                 }
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::PushMut { .. } => return true,
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                        v = slice;
+                    }
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -2862,6 +2884,17 @@ impl<'a> JsCx<'a> {
                 {
                     return self.is_active_native_vec_meta(nv.meta);
                 }
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::PushMut { .. } => return true,
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                        v = slice;
+                    }
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -3352,6 +3385,21 @@ impl<'a> JsCx<'a> {
                         return true;
                     }
                 }
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::PushMut { .. } => {}
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                        work.push(slice);
+                    }
+                    _ => {
+                        if self.program_may_have_escaping_field_slot_ptrs() {
+                            return true;
+                        }
+                    }
+                },
                 OpKind::Deref(_)
                 | OpKind::Host { .. }
                 | OpKind::SpillRead(_)
@@ -3448,6 +3496,17 @@ impl<'a> JsCx<'a> {
                 {
                     return self.is_active_native_vec_meta(nv.meta);
                 }
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::PushMut { .. } => return true,
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                        v = slice;
+                    }
+                    _ => return false,
+                },
                 _ => return false,
             }
         }

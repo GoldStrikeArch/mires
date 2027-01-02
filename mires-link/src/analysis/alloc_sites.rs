@@ -55,7 +55,8 @@ use mires_object::index_vec::IndexVec;
 
 use crate::analysis::graph;
 use crate::jir::repr::{
-    Carrier, Dominators, Func, NativeRcAction, NativeVecAction, Op, OpKind, RBlockId, ValueId,
+    Carrier, Dominators, Func, NativeRcAction, NativeVecAction, Op, OpKind, RBlockId, SoaVecAction,
+    ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CallSemantic};
 use crate::jir::types::{PointerForm, TypeKind};
@@ -189,7 +190,11 @@ fn has_non_allocating_carrier(func: &Func, value: ValueId) -> bool {
     func.values.get(value).is_some_and(|def| {
         matches!(
             def.carrier,
-            Carrier::FmtKernel | Carrier::NativeMap | Carrier::NativeRc | Carrier::NativeVec
+            Carrier::FmtKernel
+                | Carrier::NativeMap
+                | Carrier::NativeRc
+                | Carrier::NativeVec
+                | Carrier::SoaVec
         )
     })
 }
@@ -354,6 +359,42 @@ pub(crate) fn classify(
             | NativeVecAction::Truncate { .. }
             | NativeVecAction::Insert { .. }
             | NativeVecAction::Resize { .. } => None,
+        },
+        OpKind::SoaVec(soa) => match soa.action {
+            SoaVecAction::New
+            | SoaVecAction::WithCapacity { .. }
+            | SoaVecAction::FromElemZeroed { .. }
+            | SoaVecAction::FromArray { .. }
+            | SoaVecAction::IntoBoxedSlice { .. } => Some((
+                AllocKind::Alloc,
+                result_type(func, op)
+                    .or(soa.meta.vec_ty)
+                    .or(Some(soa.meta.elem_ty)),
+            )),
+            SoaVecAction::Capacity { .. }
+            | SoaVecAction::AsPtr { .. }
+            | SoaVecAction::AsMutPtr { .. }
+            | SoaVecAction::AsSlice { .. }
+            | SoaVecAction::AsMutSlice { .. }
+            | SoaVecAction::Reserve { .. }
+            | SoaVecAction::ReserveExact { .. }
+            | SoaVecAction::TryReserve { .. }
+            | SoaVecAction::TryReserveExact { .. }
+            | SoaVecAction::ShrinkTo { .. }
+            | SoaVecAction::TryShrinkTo { .. }
+            | SoaVecAction::GrowOne { .. }
+            | SoaVecAction::Push { .. }
+            | SoaVecAction::PushMut { .. }
+            | SoaVecAction::Pop { .. }
+            | SoaVecAction::Clear { .. }
+            | SoaVecAction::Truncate { .. }
+            | SoaVecAction::SwapRemove { .. }
+            | SoaVecAction::Resize { .. }
+            | SoaVecAction::SliceReverse { .. }
+            | SoaVecAction::SliceRevSwap { .. }
+            | SoaVecAction::SliceGetUnchecked { .. }
+            | SoaVecAction::TypedSwapNonoverlapping { .. }
+            | SoaVecAction::PtrCopy { .. } => None,
         },
         _ => None,
     }

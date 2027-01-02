@@ -509,6 +509,35 @@ impl Analysis {
                     _ => {}
                 }
             }
+            OpKind::SoaVec(soa) => {
+                use mires_jir_ssa::repr::SoaVecAction as A;
+                if let A::AsSlice { vec } | A::AsMutSlice { vec } = soa.action {
+                    match state.arena_refs.get(&vec) {
+                        Some(&ar @ ArenaRef::Arena { .. }) => {
+                            state.arena_refs.insert(res, ar);
+                        }
+                        Some(&ArenaRef::Field {
+                            elem_def,
+                            field,
+                            handle,
+                        }) => {
+                            state.arena_refs.insert(
+                                res,
+                                ArenaRef::InnerVecSlice {
+                                    elem_def,
+                                    field,
+                                    handle,
+                                },
+                            );
+                        }
+                        _ => {
+                            if let Some(&rb) = state.ret_vec_bound_val.get(&vec) {
+                                state.ret_vec_bound_val.insert(res, rb);
+                            }
+                        }
+                    }
+                }
+            }
             OpKind::Call {
                 callee,
                 semantic,

@@ -2223,7 +2223,8 @@ pub(super) fn scalar_leaf_op(table: &TypeTable, func: &Func, op: &Op) -> bool {
         | OpKind::Host { .. }
         | OpKind::Drop { .. }
         | OpKind::NativeRc(_)
-        | OpKind::NativeVec(_) => false,
+        | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_) => false,
         _ => true,
     }
 }

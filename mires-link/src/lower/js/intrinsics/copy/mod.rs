@@ -446,6 +446,13 @@ impl Intrinsic<'_, '_> {
                             | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
                     );
                 }
+                OpKind::SoaVec(soa) => {
+                    return matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    );
+                }
                 OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
                     return matches!(
                         path.last(),

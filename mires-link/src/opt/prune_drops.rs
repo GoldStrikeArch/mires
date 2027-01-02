@@ -1377,6 +1377,13 @@ impl<'a> DropPruner<'a> {
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::NativeMap(_) | OpKind::NativeRc(_) => false,
             OpKind::NativeVec(nv) => self.is_pure_std_op(nv.action.std_op()),
+            OpKind::SoaVec(soa) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. } => true,
+                _ => soa
+                    .action
+                    .std_op()
+                    .is_some_and(|std_op| self.is_pure_std_op(std_op)),
+            },
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }
@@ -2075,6 +2082,28 @@ impl<'a> DropPruner<'a> {
                     deps,
                 );
             }
+            OpKind::SoaVec(soa) => {
+                let mut buf = [ValueId(0); 3];
+                let args = soa.action.args_buf(&mut buf);
+                let call_mention = args_and_res_mention(args, op);
+                if let Some(std_op) = soa.action.std_op() {
+                    let semantic = CallSemantic::Standard(std_op);
+                    self.scan_call_rc_effects(
+                        func,
+                        &RCallee::Nop,
+                        args,
+                        &semantic,
+                        call_mention,
+                        interns,
+                        types,
+                        funcs,
+                        summary,
+                        deps,
+                    );
+                } else {
+                    summary.mark_escape_and_observe(&call_mention);
+                }
+            }
             OpKind::Call {
                 callee,
                 args,
@@ -2302,6 +2331,26 @@ impl<'a> DropPruner<'a> {
                     RcStdOpEffect::ObservesRcNonEscaping { .. }
                     | RcStdOpEffect::MakeMutNonEscaping
                     | RcStdOpEffect::MayEscapeAndObserve => {
+                        collect_filtered(&call_mention, &mut out);
+                        return out;
+                    }
+                }
+            }
+            OpKind::SoaVec(soa) => {
+                let mut buf = [ValueId(0); 3];
+                let args = soa.action.args_buf(&mut buf);
+                let call_mention = args_and_res_mention(args, op);
+                match soa.action.std_op().map(classify_rc_std_op) {
+                    // Every committed SoA element type is drop-free (enforced by `SoaPlan`).
+                    Some(RcStdOpEffect::PureNonEscaping | RcStdOpEffect::DropNonEscaping) => {
+                        return out;
+                    }
+                    Some(
+                        RcStdOpEffect::ObservesRcNonEscaping { .. }
+                        | RcStdOpEffect::MakeMutNonEscaping
+                        | RcStdOpEffect::MayEscapeAndObserve,
+                    )
+                    | None => {
                         collect_filtered(&call_mention, &mut out);
                         return out;
                     }
@@ -2819,6 +2868,15 @@ impl<'a> DropPruner<'a> {
                 {
                     true
                 }
+                Some(OpKind::SoaVec(soa))
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::New
+                            | mires_jir_ssa::repr::SoaVecAction::WithCapacity { .. }
+                    ) =>
+                {
+                    true
+                }
                 Some(OpKind::Aggregate {
                     ty,
                     active_field: None,
@@ -2933,6 +2991,7 @@ impl<'a> DropPruner<'a> {
                                         &use_op.kind,
                                         OpKind::Call { .. }
                                             | OpKind::NativeVec(_)
+                                            | OpKind::SoaVec(_)
                                             | OpKind::Deref(_)
                                             | OpKind::Drop {
                                                 glue: DropGlue::None,
@@ -3071,6 +3130,24 @@ impl<'a> DropPruner<'a> {
                         } else {
                             let mut hits = false;
                             nv.action.for_each_use(|a| {
+                                if matches!(target_root, Root::Value(tv) if peel_val(a) == peel_val(tv))
+                                {
+                                    hits = true;
+                                }
+                            });
+                            hits
+                        }
+                    }
+                    OpKind::SoaVec(soa) => {
+                        if matches!(
+                            soa.action,
+                            mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                                | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                        ) {
+                            false
+                        } else {
+                            let mut hits = false;
+                            soa.action.for_each_use(|a| {
                                 if matches!(target_root, Root::Value(tv) if peel_val(a) == peel_val(tv))
                                 {
                                     hits = true;
@@ -3515,6 +3592,13 @@ impl<'a> DropPruner<'a> {
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::NativeMap(_) | OpKind::NativeRc(_) => false,
             OpKind::NativeVec(nv) => self.is_pure_std_op(nv.action.std_op()),
+            OpKind::SoaVec(soa) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. } => true,
+                _ => soa
+                    .action
+                    .std_op()
+                    .is_some_and(|std_op| self.is_pure_std_op(std_op)),
+            },
             OpKind::Intrinsic { name, .. } => {
                 IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
             }

@@ -501,7 +501,8 @@ fn collect_func_region_refs<'a, 'n>(
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
-                    | OpKind::NativeVec(_) => {}
+                    | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_) => {}
                 }
             }
         }

@@ -644,6 +644,19 @@ fn cloneable_licm_helper_kind(ctx: &LoopHoistCtx<'_>, op: &Op, val: ValueId) -> 
         {
             Some(op.kind.clone())
         }
+        OpKind::SoaVec(soa)
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+            ) =>
+        {
+            Some(op.kind.clone())
+        }
         OpKind::Call {
             semantic: semantic @ CallSemantic::Host(_),
             args,
@@ -750,6 +763,11 @@ fn is_licm_slice_metadata_op(
             nv.action,
             mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
                 | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+        ),
+        OpKind::SoaVec(soa) => matches!(
+            soa.action,
+            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
         ),
         _ => false,
     }
@@ -861,6 +879,18 @@ fn shadow_checked_licm_pass(
                     | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
                     | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
                     | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+            ) =>
+        {
+            Some(WitnessPass::Licm)
+        }
+        OpKind::SoaVec(soa)
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
             ) =>
         {
             Some(WitnessPass::Licm)
@@ -1037,6 +1067,10 @@ fn classify_store_through_write(
                     mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec } => Some(vec),
                     _ => None,
                 },
+                Some(OpKind::SoaVec(soa)) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec } => Some(vec),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(vec_ptr) = mut_slice_vec_ptr {
@@ -1186,6 +1220,29 @@ fn analyze_loop_effects(
                         ) =>
                 {
                     if let mires_jir_ssa::repr::NativeVecAction::Push { vec, .. } = nv.action {
+                        let ty = func.values[vec].ty;
+                        let candidate = table.pointee(ty).unwrap_or(ty);
+                        if is_global_vec_ty(table, candidate) {
+                            let vec_ty = table.peeled(candidate);
+                            let vec_place = resolve_safe_deref_place(func, table, defs, vec);
+                            if let Some((PlaceRoot::Cell(cell), ref path)) = vec_place {
+                                fx.record_cell_path_write(func, table, cell, path);
+                            }
+                            fx.has_any_store_through = true;
+                            if !fx.has_opaque_write {
+                                fx.store_through_writes
+                                    .push(StoreWrite::VecPushOnly { vec_ty, vec_place });
+                            }
+                        } else {
+                            fx.has_opaque_write = true;
+                        }
+                    }
+                }
+                OpKind::SoaVec(soa)
+                    if allow_isolated_vec_push
+                        && matches!(soa.action, mires_jir_ssa::repr::SoaVecAction::Push { .. }) =>
+                {
+                    if let mires_jir_ssa::repr::SoaVecAction::Push { vec, .. } = soa.action {
                         let ty = func.values[vec].ty;
                         let candidate = table.pointee(ty).unwrap_or(ty);
                         if is_global_vec_ty(table, candidate) {
@@ -1429,6 +1486,13 @@ fn operands_invariant_or_single_helper(
                 | A::Capacity { vec }
                 | A::AsPtr { vec }
                 | A::AsSlice { vec } => Some(vec),
+                _ => None,
+            }
+        }
+        OpKind::SoaVec(soa) => {
+            use mires_jir_ssa::repr::SoaVecAction as A;
+            match soa.action {
+                A::Capacity { vec } | A::AsPtr { vec } | A::AsSlice { vec } => Some(vec),
                 _ => None,
             }
         }
@@ -1774,6 +1838,7 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
         }
         OpKind::NativeRc(rc) => can_hoist_native_rc(ctx, op, rc, res, is_guaranteed_exec),
         OpKind::NativeVec(nv) => can_hoist_native_vec(ctx, op, nv, res, is_guaranteed_exec),
+        OpKind::SoaVec(soa) => can_hoist_soa_vec(ctx, op, soa, res, is_guaranteed_exec),
         OpKind::Call { .. } => can_hoist_call(ctx, op, res, is_guaranteed_exec),
 
         _ => false,
@@ -2451,6 +2516,40 @@ fn can_hoist_native_vec(
         _ => return false,
     };
     can_hoist_std_read(ctx, op, nv.action.std_op(), recv, res, is_guaranteed_exec)
+}
+
+fn can_hoist_soa_vec(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    soa: &mires_jir_ssa::repr::SoaVecOp,
+    res: ValueId,
+    is_guaranteed_exec: bool,
+) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    match soa.action {
+        A::Capacity { vec }
+        | A::AsPtr { vec }
+        | A::AsMutPtr { vec }
+        | A::AsSlice { vec }
+        | A::AsMutSlice { vec } => {
+            let Some(std_op) = soa.action.std_op() else {
+                return false;
+            };
+            can_hoist_std_read(ctx, op, std_op, vec, res, is_guaranteed_exec)
+        }
+        A::SliceGetUnchecked { slice, .. } => {
+            let res_def = ctx.func.values[res];
+            is_guaranteed_exec
+                && res_def.carrier == Carrier::Baseline
+                && is_cse_result_ty(ctx.table, res_def)
+                && !ctx.loop_fx.mutated_values.contains(&slice)
+                && !matches!(
+                    peeled_desc(ctx.table, res_def.ty).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: true, .. })
+                )
+        }
+        _ => false,
+    }
 }
 
 fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exec: bool) -> bool {

@@ -20,8 +20,9 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    CellId, Func, NativeMapAction, NativeRcAction, NativeRcOp, NativeRcPointeeShape, Op, OpKind,
-    Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    CellId, Func, NativeMapAction, NativeRcAction, NativeRcOp, NativeRcPointeeShape,
+    NativeVecAction, NativeVecOp, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SoaVecAction,
+    SoaVecOp, ValueId,
 };
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
@@ -517,6 +518,18 @@ impl FieldEffects {
                 if !handled && self.has_custom_allocator && nv.effects().allocates() {
                     return FnEffectSummary::default();
                 }
+                summary
+            }
+            OpKind::SoaVec(soa) => {
+                scan_soa_vec_for_fn_effects(
+                    func,
+                    table,
+                    interns,
+                    &self.vec_header_owners,
+                    soa,
+                    self.has_custom_allocator,
+                    &mut summary,
+                );
                 summary
             }
             OpKind::NativeMap(_)
@@ -1906,35 +1919,24 @@ fn scan_op_for_fn_effects(
                 collect_by_value_vec_tys(table, func.values[vec].ty, &mut summary.vec_resize);
             }
         }
-        OpKind::NativeVec(nv) => {
-            if nv.effects().calls_unknown() || nv.effects().host_visible() {
-                *summary = FnEffectSummary::default();
-            } else {
-                let mut buf = [ValueId(0); 3];
-                let args = nv.action.args_buf(&mut buf);
-                record_call_arg_vec_field_borrows(
-                    func,
-                    table,
-                    Some(interns),
-                    vec_header_owners,
-                    args,
-                    &mut summary.vec_resize,
-                );
-                let handled = classify_std_op_for_fn_effects(
-                    func,
-                    table,
-                    Some(interns),
-                    vec_header_owners,
-                    nv.action.std_op(),
-                    args,
-                    has_custom_allocator,
-                    summary,
-                );
-                if !handled && has_custom_allocator && nv.effects().allocates() {
-                    *summary = FnEffectSummary::default();
-                }
-            }
-        }
+        OpKind::NativeVec(nv) => scan_native_vec_for_fn_effects(
+            func,
+            table,
+            Some(interns),
+            vec_header_owners,
+            nv,
+            has_custom_allocator,
+            summary,
+        ),
+        OpKind::SoaVec(soa) => scan_soa_vec_for_fn_effects(
+            func,
+            table,
+            Some(interns),
+            vec_header_owners,
+            soa,
+            has_custom_allocator,
+            summary,
+        ),
         OpKind::NativeMap(_)
         | OpKind::Const(_)
         | OpKind::Copy(_)
@@ -1958,6 +1960,100 @@ fn scan_op_for_fn_effects(
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. }
         | OpKind::VtableEq { .. } => {}
+    }
+}
+
+fn scan_native_vec_for_fn_effects(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    nv: &NativeVecOp,
+    has_custom_allocator: bool,
+    summary: &mut FnEffectSummary,
+) {
+    if nv.effects().calls_unknown() || nv.effects().host_visible() {
+        *summary = FnEffectSummary::default();
+        return;
+    }
+    let mut buf = [ValueId(0); 3];
+    let args = nv.action.args_buf(&mut buf);
+    record_call_arg_vec_field_borrows(
+        func,
+        table,
+        interns,
+        vec_header_owners,
+        args,
+        &mut summary.vec_resize,
+    );
+    let handled = classify_std_op_for_fn_effects(
+        func,
+        table,
+        interns,
+        vec_header_owners,
+        nv.action.std_op(),
+        args,
+        has_custom_allocator,
+        summary,
+    );
+    if !handled && has_custom_allocator && nv.effects().allocates() {
+        *summary = FnEffectSummary::default();
+    }
+}
+
+fn scan_soa_vec_for_fn_effects(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    soa: &SoaVecOp,
+    has_custom_allocator: bool,
+    summary: &mut FnEffectSummary,
+) {
+    if soa.effects().calls_unknown() {
+        *summary = FnEffectSummary::default();
+        return;
+    }
+    let mut buf = [ValueId(0); 3];
+    let args = soa.action.args_buf(&mut buf);
+    record_call_arg_vec_field_borrows(
+        func,
+        table,
+        interns,
+        vec_header_owners,
+        args,
+        &mut summary.vec_resize,
+    );
+    if let Some(std_op) = soa.action.std_op() {
+        let handled = classify_std_op_for_fn_effects(
+            func,
+            table,
+            interns,
+            vec_header_owners,
+            std_op,
+            args,
+            has_custom_allocator,
+            summary,
+        );
+        if !handled && has_custom_allocator && soa.effects().allocates() {
+            *summary = FnEffectSummary::default();
+        }
+    } else if let Some(iname) = soa.action.intrinsic_name() {
+        if is_pure_or_read_intrinsic(iname) {
+            // Pure or read-only SoA intrinsic cannot resize any Vec.
+        } else if is_mem_write_intrinsic(iname) {
+            record_mem_write_intrinsic_vec_effect(
+                func,
+                table,
+                interns,
+                vec_header_owners,
+                iname,
+                args,
+                &mut summary.vec_resize,
+            );
+        } else {
+            *summary = FnEffectSummary::default();
+        }
     }
 }
 
@@ -3084,6 +3180,14 @@ fn is_vec_as_mut_slice_value(func: &Func, mut val: ValueId) -> bool {
                     ),
                 ..
             }) => return true,
+            Some(OpKind::NativeVec(nv))
+                if matches!(nv.action, NativeVecAction::AsMutSlice { .. }) =>
+            {
+                return true;
+            }
+            Some(OpKind::SoaVec(soa)) if matches!(soa.action, SoaVecAction::AsMutSlice { .. }) => {
+                return true;
+            }
             _ => return false,
         }
     }
@@ -4412,44 +4516,142 @@ fn scan_op_for_immut_fields(
                 }
             }
         }
-        OpKind::NativeMap(nmap) => match &nmap.action {
-            NativeMapAction::SlotWriteVal { val, .. } | NativeMapAction::Insert { val, .. } => {
-                type_overwritten_via_ref.insert(types.peeled(func.values[*val].ty));
-            }
-            NativeMapAction::Remove { map, .. } | NativeMapAction::Clear { map } => {
-                let mty = func.values[*map].ty;
-                type_mutated_internally.insert(types.peeled(types.pointee(mty).unwrap_or(mty)));
-            }
-            _ => {}
-        },
+        OpKind::NativeMap(nmap) => scan_native_map_for_immut_fields(
+            func,
+            types,
+            nmap,
+            type_overwritten_via_ref,
+            type_mutated_internally,
+        ),
         OpKind::NativeRc(rc) => {
-            if !scan_native_rc_for_immut_fields(
+            return scan_native_rc_for_immut_fields(
                 func,
                 types,
                 rc,
                 type_overwritten_via_ref,
                 type_mutated_internally,
-            ) {
-                return false;
-            }
+            );
         }
         OpKind::NativeVec(nv) => {
-            if nv.effects().calls_unknown() || nv.effects().host_visible() {
-                return false;
-            }
-            let mut buf = [ValueId(0); 3];
-            let args = nv.action.args_buf(&mut buf);
-            record_std_op_field_mutations(
+            return scan_native_vec_for_immut_fields(
                 func,
                 types,
-                nv.action.std_op(),
-                args,
+                nv,
+                op.result,
+                type_overwritten_via_ref,
+                type_mutated_internally,
+            );
+        }
+        OpKind::SoaVec(soa) => {
+            return scan_soa_vec_for_immut_fields(
+                func,
+                types,
+                defs,
+                soa,
                 op.result,
                 type_overwritten_via_ref,
                 type_mutated_internally,
             );
         }
         _ => {}
+    }
+    true
+}
+
+fn scan_native_map_for_immut_fields(
+    func: &Func,
+    types: &TypeTable,
+    nmap: &mires_jir_ssa::repr::NativeMapOp,
+    type_overwritten_via_ref: &mut BTreeSet<TypeId>,
+    type_mutated_internally: &mut BTreeSet<TypeId>,
+) {
+    match &nmap.action {
+        NativeMapAction::SlotWriteVal { val, .. } | NativeMapAction::Insert { val, .. } => {
+            type_overwritten_via_ref.insert(types.peeled(func.values[*val].ty));
+        }
+        NativeMapAction::Remove { map, .. } | NativeMapAction::Clear { map } => {
+            let mty = func.values[*map].ty;
+            type_mutated_internally.insert(types.peeled(types.pointee(mty).unwrap_or(mty)));
+        }
+        _ => {}
+    }
+}
+
+fn scan_native_vec_for_immut_fields(
+    func: &Func,
+    types: &TypeTable,
+    nv: &NativeVecOp,
+    result: Option<ValueId>,
+    type_overwritten_via_ref: &mut BTreeSet<TypeId>,
+    type_mutated_internally: &mut BTreeSet<TypeId>,
+) -> bool {
+    if nv.effects().calls_unknown() || nv.effects().host_visible() {
+        return false;
+    }
+    let mut buf = [ValueId(0); 3];
+    let args = nv.action.args_buf(&mut buf);
+    record_std_op_field_mutations(
+        func,
+        types,
+        nv.action.std_op(),
+        args,
+        result,
+        type_overwritten_via_ref,
+        type_mutated_internally,
+    );
+    true
+}
+
+fn scan_soa_vec_for_immut_fields(
+    func: &Func,
+    types: &TypeTable,
+    defs: &[Option<&OpKind>],
+    soa: &SoaVecOp,
+    result: Option<ValueId>,
+    type_overwritten_via_ref: &mut BTreeSet<TypeId>,
+    type_mutated_internally: &mut BTreeSet<TypeId>,
+) -> bool {
+    if soa.effects().calls_unknown() {
+        return false;
+    }
+    let mut buf = [ValueId(0); 3];
+    let args = soa.action.args_buf(&mut buf);
+    if let Some(std_op) = soa.action.std_op() {
+        record_std_op_field_mutations(
+            func,
+            types,
+            std_op,
+            args,
+            result,
+            type_overwritten_via_ref,
+            type_mutated_internally,
+        );
+    } else if let Some(iname) = soa.action.intrinsic_name() {
+        if is_pure_or_read_intrinsic(iname) {
+            // Pure or read-only SoA intrinsic cannot mutate struct fields.
+        } else if is_mem_write_intrinsic(iname) {
+            let dest_args: &[ValueId] = if iname == "typed_swap_nonoverlapping" {
+                &args[..args.len().min(2)]
+            } else if matches!(iname, "copy" | "copy_nonoverlapping") {
+                args.get(1..2).unwrap_or(&[])
+            } else {
+                &args[..args.len().min(1)]
+            };
+            if dest_args.is_empty() {
+                return false;
+            }
+            for &dst in dest_args {
+                let pt = resolve_store_through_pointee(func, types, Some(defs), dst)
+                    .or_else(|| deref_place_ty(types, func.values[dst].ty));
+                if let Some(pt) = pt {
+                    type_overwritten_via_ref.insert(types.peeled(pt));
+                } else {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
     }
     true
 }

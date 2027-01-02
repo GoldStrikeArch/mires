@@ -686,6 +686,25 @@ fn is_caller_rooted_shared_ref(cx: FreezeReadCx<'_>, cur_v: ValueId, depth: u8) 
                 false
             }
         }
+        Some(OpKind::SoaVec(soa))
+            if matches!(soa.action, crate::jir::repr::SoaVecAction::AsSlice { .. }) =>
+        {
+            if let crate::jir::repr::SoaVecAction::AsSlice { vec: recv_ref } = soa.action {
+                shared_ref_pointee_unpeeled(cx.table, cx.func.values[recv_ref].ty).is_some_and(
+                    |container_ty| {
+                        is_shared_read_place_path_at(
+                            cx,
+                            PlaceRoot::Value(recv_ref),
+                            &[ProjKey::Deref],
+                            container_ty,
+                            depth + 1,
+                        )
+                    },
+                )
+            } else {
+                false
+            }
+        }
         Some(OpKind::NativeMap(nm)) => match &nm.action {
             crate::jir::repr::NativeMapAction::SlotReadRef {
                 map,
@@ -1716,7 +1735,8 @@ impl GvnDiscrCtx<'_> {
                 && is_cse_result_ty(self.table, cur_def))
                 || (cur_def.carrier == Carrier::NativeMap && src_def.carrier == Carrier::NativeMap)
                 || (cur_def.carrier == Carrier::NativeRc && src_def.carrier == Carrier::NativeRc)
-                || (cur_def.carrier == Carrier::NativeVec && src_def.carrier == Carrier::NativeVec);
+                || (cur_def.carrier == Carrier::NativeVec && src_def.carrier == Carrier::NativeVec)
+                || (cur_def.carrier == Carrier::SoaVec && src_def.carrier == Carrier::SoaVec);
             if !carrier_ok
                 || cur_def.ty != src_def.ty
                 || (self.val_flags[cur] & FLAG_MUTATED) != 0

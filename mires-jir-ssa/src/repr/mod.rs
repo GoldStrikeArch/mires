@@ -56,6 +56,7 @@ mod native_map;
 mod native_rc;
 mod native_vec;
 mod ops;
+mod soa_vec;
 #[cfg(test)]
 mod tests;
 mod verified;
@@ -77,6 +78,7 @@ pub use ops::{
     CallLikeThrowingOpKind, InvokeOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root,
     ThrowingOpKind, ThrowingOpMut, ThrowingOpRef,
 };
+pub use soa_vec::{SoaVecAction, SoaVecMeta, SoaVecOp};
 pub use verified::{
     AbiRewritten, AnyStage, CarrierCommit, Decision, FuncMut, FuncStage, InitialStage, PreAbi,
     RBlockMut, VerifiedFunc,
@@ -247,17 +249,22 @@ pub enum Carrier {
     /// [`ThrowingOpKind::NativeVec`] operations (handles remain `Carrier::Baseline`; this carrier
     /// policy bit gates op legality).
     NativeVec,
+    /// A Structure-of-Arrays (SoA) `Vec<T, Global>`, slice, or pointer lowered to explicit
+    /// [`OpKind::SoaVec`] / [`ThrowingOpKind::SoaVec`] operations (handles remain
+    /// `Carrier::Baseline`; this carrier policy bit gates op legality).
+    SoaVec,
 }
 
 impl Carrier {
     /// Every carrier variant in discriminant order.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Baseline,
         Self::FmtKernel,
         Self::NativeBox,
         Self::NativeMap,
         Self::NativeRc,
         Self::NativeVec,
+        Self::SoaVec,
     ];
 
     /// This carrier's bit in a [`CarrierPolicy`].
@@ -281,6 +288,7 @@ impl Carrier {
             Self::NativeMap => const { checked_bit(Self::NativeMap) },
             Self::NativeRc => const { checked_bit(Self::NativeRc) },
             Self::NativeVec => const { checked_bit(Self::NativeVec) },
+            Self::SoaVec => const { checked_bit(Self::SoaVec) },
         }
     }
 }

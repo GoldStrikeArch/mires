@@ -188,6 +188,7 @@ fn mut_borrow_escapes(func: &Func, types: &TypeTable, du: &DefsAndUses, root_val
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return true,
             }
         }
@@ -272,6 +273,7 @@ fn collect_host_escape_info(func: &Func, types: &TypeTable) -> (HostEscapeInfo, 
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -693,6 +695,7 @@ impl HostProvenance {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => (false, false, 0, 0),
         }
     }
@@ -836,6 +839,7 @@ fn slice_fresh_return_sources(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return None,
                 }
             } else {
@@ -950,6 +954,7 @@ fn forward_close_tracked_host_aliases(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 };
                 if alias {
@@ -1113,6 +1118,7 @@ fn tracked_host_op_does_not_escape(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => false,
     }
 }
@@ -1525,6 +1531,38 @@ impl LocalProvenance {
                     }
                 }
             }
+            OpKind::SoaVec(soa) => {
+                if !is_any_ref_or_ptr(types, func.values[res].ty) {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+                if let mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } =
+                    soa.action
+                {
+                    if mode == ProvenanceMode::Render {
+                        self.copy_ptr_flags(slice, res, changed);
+                    }
+                } else if soa.action.std_op().is_some_and(is_mut_std_return) {
+                    if let Some(recv) = soa.action.vec_recv() {
+                        let recv_local = match mode {
+                            ProvenanceMode::Render => {
+                                self.is_local_ptr[recv]
+                                    || self.is_local_obj[recv]
+                                    || self.is_owned_param[recv]
+                            }
+                            ProvenanceMode::Clone => self.is_local_ptr[recv],
+                        };
+                        if recv_local {
+                            Self::set_val(&mut self.is_local_ptr, res, changed);
+                        }
+                        if self.is_mut_param_ptr[recv] {
+                            Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+                        }
+                        if self.is_static_ptr[recv] {
+                            Self::set_val(&mut self.is_static_ptr, res, changed);
+                        }
+                    }
+                }
+            }
             // Pure scalar/predicate ops and effect-only/disqualified ops produce no
             // pointer/local-object provenance (disqualified ops are rejected in the audit).
             OpKind::SetField { .. }
@@ -1592,6 +1630,7 @@ impl LocalProvenance {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return,
         };
         let single_field_match = plain_field.is_some_and(|field| {
@@ -2297,6 +2336,72 @@ fn check_local_render_pure_with(
                         audit.nontrivial = true;
                     }
                 }
+                OpKind::SoaVec(soa) => {
+                    use mires_jir_ssa::repr::SoaVecAction as A;
+                    match soa.action {
+                        A::PtrCopy { volatile: true, .. } => return None,
+                        A::PtrCopy {
+                            dst,
+                            volatile: false,
+                            ..
+                        } => {
+                            if !prov.is_allowed_write_dst(dst) {
+                                return None;
+                            }
+                            audit.nontrivial = true;
+                        }
+                        A::TypedSwapNonoverlapping { a, b } => {
+                            if !prov.is_allowed_write_dst(a) || !prov.is_allowed_write_dst(b) {
+                                return None;
+                            }
+                            audit.nontrivial = true;
+                        }
+                        A::SliceGetUnchecked { slice, index } => {
+                            if prov.is_static_ptr[slice] || prov.is_static_ptr[index] {
+                                return None;
+                            }
+                        }
+                        A::New
+                        | A::WithCapacity { .. }
+                        | A::FromElemZeroed { .. }
+                        | A::FromArray { .. }
+                        | A::Capacity { .. }
+                        | A::AsPtr { .. }
+                        | A::AsMutPtr { .. }
+                        | A::AsSlice { .. }
+                        | A::AsMutSlice { .. }
+                        | A::Reserve { .. }
+                        | A::ReserveExact { .. }
+                        | A::TryReserve { .. }
+                        | A::TryReserveExact { .. }
+                        | A::ShrinkTo { .. }
+                        | A::TryShrinkTo { .. }
+                        | A::GrowOne { .. }
+                        | A::Push { .. }
+                        | A::PushMut { .. }
+                        | A::Pop { .. }
+                        | A::IntoBoxedSlice { .. }
+                        | A::Clear { .. }
+                        | A::Truncate { .. }
+                        | A::SwapRemove { .. }
+                        | A::Resize { .. }
+                        | A::SliceReverse { .. }
+                        | A::SliceRevSwap { .. } => {
+                            let mut buf = [ValueId(0); 3];
+                            let args = soa.action.args_buf(&mut buf);
+                            if !prov.audit_mut_args(func, interns, args) {
+                                return None;
+                            }
+                            if soa
+                                .action
+                                .std_op()
+                                .is_none_or(|std_op| !is_trivial_std_accessor(std_op))
+                            {
+                                audit.nontrivial = true;
+                            }
+                        }
+                    }
+                }
                 OpKind::Drop { root, path, glue } => match glue {
                     DropGlue::None => {}
                     DropGlue::Dynamic => return None,
@@ -2707,6 +2812,11 @@ pub(super) fn check_local_host_args_readonly(
                         return None;
                     }
                 }
+                OpKind::SoaVec(soa) => {
+                    if soa.effects().calls_unknown() {
+                        return None;
+                    }
+                }
                 OpKind::NativeRc(_) => return None,
             }
         }
@@ -2849,6 +2959,7 @@ pub(super) fn func_only_formats_primitive_display(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         })
     });
@@ -2960,6 +3071,7 @@ pub(super) fn func_only_formats_primitive_display(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -3213,6 +3325,7 @@ fn peel_placeholder_value_ref(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return None,
         }
     }
@@ -3292,6 +3405,7 @@ fn is_verified_stdlib_display_formatter(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -3500,6 +3614,63 @@ fn check_local_clone_pure_with(
                     let args = nv.action.args_buf(&mut buf);
                     if !prov.audit_mut_args(func, interns, args) {
                         return None;
+                    }
+                }
+                OpKind::SoaVec(soa) => {
+                    use mires_jir_ssa::repr::SoaVecAction as A;
+                    match soa.action {
+                        A::PtrCopy { volatile: true, .. } => return None,
+                        A::PtrCopy {
+                            dst,
+                            volatile: false,
+                            ..
+                        } => {
+                            if !prov.is_allowed_write_dst(dst) {
+                                return None;
+                            }
+                        }
+                        A::TypedSwapNonoverlapping { a, b } => {
+                            if !prov.is_allowed_write_dst(a) || !prov.is_allowed_write_dst(b) {
+                                return None;
+                            }
+                        }
+                        A::SliceGetUnchecked { slice, index } => {
+                            if prov.is_static_ptr[slice] || prov.is_static_ptr[index] {
+                                return None;
+                            }
+                        }
+                        A::New
+                        | A::WithCapacity { .. }
+                        | A::FromElemZeroed { .. }
+                        | A::FromArray { .. }
+                        | A::Capacity { .. }
+                        | A::AsPtr { .. }
+                        | A::AsMutPtr { .. }
+                        | A::AsSlice { .. }
+                        | A::AsMutSlice { .. }
+                        | A::Reserve { .. }
+                        | A::ReserveExact { .. }
+                        | A::TryReserve { .. }
+                        | A::TryReserveExact { .. }
+                        | A::ShrinkTo { .. }
+                        | A::TryShrinkTo { .. }
+                        | A::GrowOne { .. }
+                        | A::Push { .. }
+                        | A::PushMut { .. }
+                        | A::Pop { .. }
+                        | A::IntoBoxedSlice { .. }
+                        | A::Clear { .. }
+                        | A::Truncate { .. }
+                        | A::SwapRemove { .. }
+                        | A::Resize { .. }
+                        | A::SliceReverse { .. }
+                        | A::SliceRevSwap { .. } => {
+                            let mut buf = [ValueId(0); 3];
+                            let args = soa.action.args_buf(&mut buf);
+                            if !prov.audit_mut_args(func, interns, args) {
+                                return None;
+                            }
+                        }
                     }
                 }
                 OpKind::Drop { root, path, glue } => match glue {
@@ -3888,6 +4059,7 @@ impl VecStrTaint {
                     | A::Resize { .. } => {}
                 }
             }
+            OpKind::SoaVec(soa) => self.propagate_soa_vec(res, soa, changed),
             // Constants, repeats, predicates, and effect-only/disqualified ops carry no
             // source-element pointer or element taint.
             OpKind::Const(_)
@@ -3907,6 +4079,53 @@ impl VecStrTaint {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::VtableEq { .. } => {}
+        }
+    }
+
+    fn propagate_soa_vec(
+        &mut self,
+        res: ValueId,
+        soa: &mires_jir_ssa::repr::SoaVecOp,
+        changed: &mut bool,
+    ) {
+        use mires_jir_ssa::repr::SoaVecAction as A;
+        match soa.action {
+            A::AsSlice { vec } | A::AsPtr { vec } => {
+                if self.ptr_from_src[vec] {
+                    self.mark_ptr(res, changed);
+                }
+            }
+            A::SliceGetUnchecked { slice, .. } => {
+                if self.ptr_from_src[slice] {
+                    self.mark_ptr(res, changed);
+                }
+            }
+            A::New
+            | A::WithCapacity { .. }
+            | A::FromElemZeroed { .. }
+            | A::FromArray { .. }
+            | A::AsMutSlice { .. }
+            | A::AsMutPtr { .. }
+            | A::Capacity { .. }
+            | A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::GrowOne { .. }
+            | A::Push { .. }
+            | A::PushMut { .. }
+            | A::Pop { .. }
+            | A::IntoBoxedSlice { .. }
+            | A::Clear { .. }
+            | A::Truncate { .. }
+            | A::SwapRemove { .. }
+            | A::Resize { .. }
+            | A::SliceReverse { .. }
+            | A::SliceRevSwap { .. }
+            | A::TypedSwapNonoverlapping { .. }
+            | A::PtrCopy { .. } => {}
         }
     }
 }
@@ -3995,6 +4214,7 @@ pub(super) fn is_identity_vec_or_str_clone_body(
                 | OpKind::Cast { .. }
                 | OpKind::Call { .. }
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::Intrinsic { .. }
                 | OpKind::Drop { .. }
                 | OpKind::Assert { .. }
@@ -4177,6 +4397,7 @@ pub(super) fn value_matches_root_path(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -4346,6 +4567,7 @@ impl CloneRootCtx<'_> {
             | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }

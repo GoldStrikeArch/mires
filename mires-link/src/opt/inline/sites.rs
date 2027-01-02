@@ -1661,6 +1661,22 @@ impl NonNativeVecFacts {
                                     check_by_val(table, ty, &disqualified_vec_tys)
                                 })
                         }
+                        OpKind::SoaVec(soa) => {
+                            let mut arg_hit = false;
+                            soa.action.for_each_use(|a| {
+                                if !arg_hit
+                                    && func.ty(a).is_some_and(|ty| {
+                                        check_by_val(table, ty, &disqualified_vec_tys)
+                                    })
+                                {
+                                    arg_hit = true;
+                                }
+                            });
+                            arg_hit
+                                || op.result.and_then(|r| func.ty(r)).is_some_and(|ty| {
+                                    check_by_val(table, ty, &disqualified_vec_tys)
+                                })
+                        }
                         OpKind::Call {
                             semantic:
                                 CallSemantic::Standard(

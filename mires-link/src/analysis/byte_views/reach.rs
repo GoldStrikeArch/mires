@@ -306,7 +306,8 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
                         | OpKind::SpillWrite { .. }
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
-                        | OpKind::NativeVec(_) => {}
+                        | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_) => {}
                     }
                 }
             }
@@ -464,6 +465,7 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }

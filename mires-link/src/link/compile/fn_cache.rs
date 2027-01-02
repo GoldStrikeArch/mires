@@ -798,7 +798,8 @@ fn hash_carrier_policy(hasher: &mut Hasher128, policy: CarrierPolicy) {
             | Carrier::NativeBox
             | Carrier::NativeMap
             | Carrier::NativeRc
-            | Carrier::NativeVec => {}
+            | Carrier::NativeVec
+            | Carrier::SoaVec => {}
         }
         u8::from(policy.allows(c))
     };
@@ -809,6 +810,7 @@ fn hash_carrier_policy(hasher: &mut Hasher128, policy: CarrierPolicy) {
         check(Carrier::NativeMap),
         check(Carrier::NativeRc),
         check(Carrier::NativeVec),
+        check(Carrier::SoaVec),
     ]);
 }
 
@@ -3181,31 +3183,60 @@ fn hash_op_scan_dual<'a, 'b>(
             canon.write(&index.get().to_le_bytes());
             canon.write(&v.0.to_le_bytes());
         }
-        OpKind::NativeMap(op) => {
-            canon.write(&[27]);
-            hash_std(canon, op.as_ref());
-            refs.root_tys.push(op.meta.map_ty);
-            refs.root_tys.push(op.meta.key_ty);
-            if let Some(vty) = op.meta.val_ty() {
-                refs.root_tys.push(vty);
-            }
-        }
+        OpKind::NativeMap(op) => hash_native_map_op_scan(canon, op, &mut refs.root_tys),
         OpKind::VtableEq { fat, vtable } => {
             canon.write(&[28]);
             canon.write(&fat.0.to_le_bytes());
             hash_resolved_str_dual(canon, raw, *vtable, interns);
         }
-        OpKind::NativeRc(op) => {
-            canon.write(&[29]);
-            hash_std(canon, op.as_ref());
-            op.for_each_type(|ty| refs.root_tys.push(ty));
-        }
-        OpKind::NativeVec(op) => {
-            canon.write(&[30]);
-            hash_std(canon, op.as_ref());
-            op.for_each_type(|ty| refs.root_tys.push(ty));
-        }
+        OpKind::NativeRc(op) => hash_native_rc_op_scan(canon, op, &mut refs.root_tys),
+        OpKind::NativeVec(op) => hash_native_vec_op_scan(canon, op, &mut refs.root_tys),
+        OpKind::SoaVec(op) => hash_soa_vec_op_scan(canon, op, &mut refs.root_tys),
     }
+}
+
+fn hash_native_map_op_scan(
+    hasher: &mut Hasher128,
+    op: &mires_jir_ssa::repr::NativeMapOp,
+    root_tys: &mut Vec<TypeId>,
+) {
+    hasher.write(&[27]);
+    hash_std(hasher, op);
+    root_tys.push(op.meta.map_ty);
+    root_tys.push(op.meta.key_ty);
+    if let Some(vty) = op.meta.val_ty() {
+        root_tys.push(vty);
+    }
+}
+
+fn hash_native_rc_op_scan(
+    hasher: &mut Hasher128,
+    op: &mires_jir_ssa::repr::NativeRcOp,
+    root_tys: &mut Vec<TypeId>,
+) {
+    hasher.write(&[29]);
+    hash_std(hasher, op);
+    op.for_each_type(|ty| root_tys.push(ty));
+}
+
+fn hash_native_vec_op_scan(
+    hasher: &mut Hasher128,
+    op: &mires_jir_ssa::repr::NativeVecOp,
+    root_tys: &mut Vec<TypeId>,
+) {
+    hasher.write(&[30]);
+    hash_std(hasher, op);
+    op.for_each_type(|ty| root_tys.push(ty));
+}
+
+fn hash_soa_vec_op_scan(
+    hasher: &mut Hasher128,
+    op: &mires_jir_ssa::repr::SoaVecOp,
+    root_tys: &mut Vec<TypeId>,
+) {
+    hasher.write(&[31]);
+    hash_std(hasher, op);
+    op.for_each_type(|ty| root_tys.push(ty));
 }
 
 #[expect(
@@ -3628,30 +3659,15 @@ fn hash_op_scan<'a, 'b>(
             hasher.write(&index.get().to_le_bytes());
             hasher.write(&v.0.to_le_bytes());
         }
-        OpKind::NativeMap(op) => {
-            hasher.write(&[27]);
-            hash_std(hasher, op.as_ref());
-            refs.root_tys.push(op.meta.map_ty);
-            refs.root_tys.push(op.meta.key_ty);
-            if let Some(vty) = op.meta.val_ty() {
-                refs.root_tys.push(vty);
-            }
-        }
+        OpKind::NativeMap(op) => hash_native_map_op_scan(hasher, op, &mut refs.root_tys),
         OpKind::VtableEq { fat, vtable } => {
             hasher.write(&[28]);
             hasher.write(&fat.0.to_le_bytes());
             hash_resolved_str(hasher, *vtable, interns, mode);
         }
-        OpKind::NativeRc(op) => {
-            hasher.write(&[29]);
-            hash_std(hasher, op.as_ref());
-            op.for_each_type(|ty| refs.root_tys.push(ty));
-        }
-        OpKind::NativeVec(op) => {
-            hasher.write(&[30]);
-            hash_std(hasher, op.as_ref());
-            op.for_each_type(|ty| refs.root_tys.push(ty));
-        }
+        OpKind::NativeRc(op) => hash_native_rc_op_scan(hasher, op, &mut refs.root_tys),
+        OpKind::NativeVec(op) => hash_native_vec_op_scan(hasher, op, &mut refs.root_tys),
+        OpKind::SoaVec(op) => hash_soa_vec_op_scan(hasher, op, &mut refs.root_tys),
     }
 }
 
@@ -8369,6 +8385,10 @@ fn hash_func_raw_only(h: &mut Hasher128, func: &Func, hash_origins: bool) {
             }
             OpKind::NativeVec(op) => {
                 h.write(&[30]);
+                hash_std(h, op.as_ref());
+            }
+            OpKind::SoaVec(op) => {
+                h.write(&[31]);
                 hash_std(h, op.as_ref());
             }
         }

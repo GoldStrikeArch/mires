@@ -709,6 +709,13 @@ fn std_op_forwards_arg0(op: StandardOperation) -> bool {
     )
 }
 
+fn soa_vec_forwards_arg0(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    matches!(
+        action,
+        mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+    ) || action.std_op().is_some_and(std_op_forwards_arg0)
+}
+
 /// Returns `true` iff `ty` peels (through references) to a value-carrying `TypeKind::Closure`
 /// whose body takes the captured environment as parameter 0 (excluding `FnDef`).
 fn is_closure_env_ty(types: &TypeTable, ty: TypeId) -> bool {
@@ -1565,6 +1572,14 @@ fn eval_op_param_origins(
         OpKind::NativeVec(nv) if std_op_forwards_arg0(nv.action.std_op()) => {
             let mut buf = [ValueId(0); 3];
             nv.action
+                .args_buf(&mut buf)
+                .first()
+                .map(|&a0| val_origins[a0].clone())
+                .unwrap_or_default()
+        }
+        OpKind::SoaVec(soa) if soa_vec_forwards_arg0(&soa.action) => {
+            let mut buf = [ValueId(0); 3];
+            soa.action
                 .args_buf(&mut buf)
                 .first()
                 .map(|&a0| val_origins[a0].clone())
@@ -3391,6 +3406,7 @@ fn is_opaque_host_box_producer(
             }
         }
         OpKind::NativeVec(nv) => !std_op_forwards_arg0(nv.action.std_op()),
+        OpKind::SoaVec(soa) => !soa_vec_forwards_arg0(&soa.action),
         _ => false,
     }
 }
@@ -3675,6 +3691,13 @@ fn collect_entry_param_unpacked(
                     OpKind::NativeVec(nv) if std_op_forwards_arg0(nv.action.std_op()) => {
                         let mut buf = [ValueId(0); 3];
                         nv.action
+                            .args_buf(&mut buf)
+                            .first()
+                            .is_some_and(|&a0| derived[a0])
+                    }
+                    OpKind::SoaVec(soa) if soa_vec_forwards_arg0(&soa.action) => {
+                        let mut buf = [ValueId(0); 3];
+                        soa.action
                             .args_buf(&mut buf)
                             .first()
                             .is_some_and(|&a0| derived[a0])
@@ -5725,6 +5748,37 @@ fn step_forward_side_effects(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op
                 }
             }
         }
+        OpKind::SoaVec(soa) => {
+            use mires_jir_ssa::repr::SoaVecAction as A;
+            let dst_and_elem = match soa.action {
+                A::Push { vec, elem }
+                | A::PushMut { vec, elem }
+                | A::Resize { vec, val: elem, .. } => Some((vec, elem)),
+                A::PtrCopy { src, dst, .. } => Some((dst, src)),
+                _ => None,
+            };
+            if let Some((dst, elem)) = dst_and_elem {
+                if st.vals[elem] || st.fields.contains_key(&elem) {
+                    if let Some(&c) = ctx.ptr_to_cell.get(&dst) {
+                        if !st.cell_mut[c] {
+                            st.cell_mut[c] = true;
+                            changed = true;
+                        }
+                    } else {
+                        if !st.vals[dst] {
+                            st.vals[dst] = true;
+                            changed = true;
+                        }
+                        if let Some(&root) = ctx.ptr_to_root.get(&dst) {
+                            if !st.vals[root] {
+                                st.vals[root] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         OpKind::Call { args, semantic, .. } => {
             if args.len() >= 3
                 && matches!(
@@ -6054,6 +6108,14 @@ fn step_forward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) -> 
         OpKind::NativeVec(nv) if std_op_forwards_arg0(nv.action.std_op()) => {
             let mut buf = [ValueId(0); 3];
             if let Some(&a0) = nv.action.args_buf(&mut buf).first() {
+                if forward_arg_taint(a0, &ParamFieldAccess::Whole, res, ctx, st) {
+                    changed = true;
+                }
+            }
+        }
+        OpKind::SoaVec(soa) if soa_vec_forwards_arg0(&soa.action) => {
+            let mut buf = [ValueId(0); 3];
+            if let Some(&a0) = soa.action.args_buf(&mut buf).first() {
                 if forward_arg_taint(a0, &ParamFieldAccess::Whole, res, ctx, st) {
                     changed = true;
                 }

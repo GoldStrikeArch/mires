@@ -333,6 +333,7 @@ where
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => Err(format!("{fname}: unsupported op producing ptr")),
         }
     }

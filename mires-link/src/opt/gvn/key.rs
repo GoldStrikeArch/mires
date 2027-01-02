@@ -319,6 +319,13 @@ pub(super) enum ExprKey {
         arity: u8,
         res_ty: TypeId,
     },
+    /// Pure SoA `slice_get_unchecked(slice, index)` pointer offset.
+    SoaSliceGetUnchecked {
+        meta: mires_jir_ssa::repr::SoaVecMeta,
+        slice: OperandKey,
+        index: OperandKey,
+        res_ty: TypeId,
+    },
 }
 
 /// Key identifying a condition or bounds check already established by a dominating

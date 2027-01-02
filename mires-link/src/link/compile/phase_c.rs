@@ -883,7 +883,7 @@ fn prepare_opt_func_with_plans(
         } else {
             func
         };
-        if plans.heap.native_vec_enabled() {
+        let func = if plans.heap.native_vec_enabled() {
             crate::opt::native_vec_lower::lower_native_vec(
                 func,
                 &interns.types,
@@ -891,6 +891,11 @@ fn prepare_opt_func_with_plans(
                 plans,
                 abi,
             )?
+        } else {
+            func
+        };
+        if plans.heap.native_vec_enabled() && plans.soa.is_some_and(|soa| !soa.is_empty()) {
+            crate::opt::soa_vec_lower::lower_soa_vec(func, &interns.types, interns, plans, abi)?
         } else {
             func
         }
@@ -1247,6 +1252,24 @@ pub(super) fn lower_one_item(
                                     .allows(crate::jir::repr::Carrier::NativeVec)
                             {
                                 crate::opt::native_vec_lower::lower_native_vec(
+                                    func,
+                                    input.table,
+                                    input.interns,
+                                    &plans,
+                                    Some(plan),
+                                )
+                            } else {
+                                Ok(func)
+                            }
+                        });
+                        let func = func.and_then(|func| {
+                            if plans.heap.native_vec_enabled()
+                                && plans.soa.is_some_and(|soa| !soa.is_empty())
+                                && !func
+                                    .carrier_policy()
+                                    .allows(crate::jir::repr::Carrier::SoaVec)
+                            {
+                                crate::opt::soa_vec_lower::lower_soa_vec(
                                     func,
                                     input.table,
                                     input.interns,

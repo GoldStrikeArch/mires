@@ -2375,6 +2375,43 @@ impl<'a> JsCx<'a> {
             }
         }
 
+        const fn is_readonly_identity_free_soa_vec(
+            action: &mires_jir_ssa::repr::SoaVecAction,
+            v: ValueId,
+        ) -> bool {
+            use mires_jir_ssa::repr::SoaVecAction as A;
+            match *action {
+                A::AsSlice { vec } | A::Capacity { vec } => vec.0 == v.0,
+                A::New
+                | A::WithCapacity { .. }
+                | A::FromElemZeroed { .. }
+                | A::FromArray { .. }
+                | A::AsPtr { .. }
+                | A::AsMutPtr { .. }
+                | A::AsMutSlice { .. }
+                | A::Reserve { .. }
+                | A::ReserveExact { .. }
+                | A::TryReserve { .. }
+                | A::TryReserveExact { .. }
+                | A::ShrinkTo { .. }
+                | A::TryShrinkTo { .. }
+                | A::GrowOne { .. }
+                | A::Push { .. }
+                | A::PushMut { .. }
+                | A::Pop { .. }
+                | A::IntoBoxedSlice { .. }
+                | A::Clear { .. }
+                | A::Truncate { .. }
+                | A::SwapRemove { .. }
+                | A::Resize { .. }
+                | A::SliceReverse { .. }
+                | A::SliceRevSwap { .. }
+                | A::SliceGetUnchecked { .. }
+                | A::TypedSwapNonoverlapping { .. }
+                | A::PtrCopy { .. } => false,
+            }
+        }
+
         const MAX_WORKLIST_STEPS: usize = 256;
 
         if seeds.is_empty() {
@@ -2538,6 +2575,18 @@ impl<'a> JsCx<'a> {
                                     let Some(res) = op.result else { return false };
                                     queue.push((res, LocalRefKind::Elem));
                                 }
+                                OpKind::SoaVec(soa)
+                                    if matches!(
+                                        soa.action,
+                                        mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked {
+                                            slice,
+                                            index,
+                                        } if slice == v && index != v
+                                    ) =>
+                                {
+                                    let Some(res) = op.result else { return false };
+                                    queue.push((res, LocalRefKind::Elem));
+                                }
                                 OpKind::BorrowView {
                                     root: Root::Value(r),
                                     path,
@@ -2585,6 +2634,8 @@ impl<'a> JsCx<'a> {
                                     if is_readonly_identity_free_native_rc(&rc.action, v) => {}
                                 OpKind::NativeVec(nv)
                                     if is_readonly_identity_free_native_vec(&nv.action, v) => {}
+                                OpKind::SoaVec(soa)
+                                    if is_readonly_identity_free_soa_vec(&soa.action, v) => {}
                                 _ => return false,
                             },
                             LocalRefKind::Elem => match &op.kind {
@@ -2633,6 +2684,18 @@ impl<'a> JsCx<'a> {
                                     let Some(res) = op.result else { return false };
                                     queue.push((res, LocalRefKind::Elem));
                                 }
+                                OpKind::SoaVec(soa)
+                                    if matches!(
+                                        soa.action,
+                                        mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked {
+                                            slice,
+                                            index,
+                                        } if slice == v && index != v
+                                    ) =>
+                                {
+                                    let Some(res) = op.result else { return false };
+                                    queue.push((res, LocalRefKind::Elem));
+                                }
                                 OpKind::BorrowView {
                                     root: Root::Value(r),
                                     path,
@@ -2677,6 +2740,8 @@ impl<'a> JsCx<'a> {
                                     if is_readonly_identity_free_native_rc(&rc.action, v) => {}
                                 OpKind::NativeVec(nv)
                                     if is_readonly_identity_free_native_vec(&nv.action, v) => {}
+                                OpKind::SoaVec(soa)
+                                    if is_readonly_identity_free_soa_vec(&soa.action, v) => {}
                                 _ => return false,
                             },
                             LocalRefKind::RefToArray => match &op.kind {

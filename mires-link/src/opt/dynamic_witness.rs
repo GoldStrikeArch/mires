@@ -1652,6 +1652,9 @@ pub fn materialize_enum_repr_checks(
                 OpKind::NativeVec(nv) if nv.effects().may_mutate_memory() => {
                     checked_downcasts.clear();
                 }
+                OpKind::SoaVec(soa) if soa.effects().may_mutate_memory() => {
+                    checked_downcasts.clear();
+                }
                 _ => {}
             }
         }
@@ -2013,6 +2016,13 @@ pub fn collect_shadow_protected(func: &Func, interns: Option<&Interns>) -> Shado
                 }
                 OpKind::NativeVec(nv) => {
                     nv.action.for_each_use(|arg| {
+                        if total_uses[arg] == 1 {
+                            private_reads.insert(arg);
+                        }
+                    });
+                }
+                OpKind::SoaVec(soa) => {
+                    soa.action.for_each_use(|arg| {
                         if total_uses[arg] == 1 {
                             private_reads.insert(arg);
                         }

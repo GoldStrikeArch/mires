@@ -21,13 +21,14 @@ use super::super::witness::{
 };
 use super::domain::ActiveFacts;
 use super::gvn::{
-    is_native_vec_non_dropping_len_mut, is_native_vec_push, is_vec_non_dropping_len_mut_call,
-    is_vec_push_call, type_may_contain_vec, LenOrigin,
+    is_native_vec_non_dropping_len_mut, is_native_vec_push, is_soa_vec_non_dropping_len_mut,
+    is_soa_vec_push, is_vec_non_dropping_len_mut_call, is_vec_push_call, type_may_contain_vec,
+    LenOrigin,
 };
 use super::iv::width_max;
 use super::metadata::{
-    is_read_only_native_vec, is_read_only_std_call, is_vec_len_preserving_native_vec,
-    same_slice_or_str_pointer,
+    is_read_only_native_vec, is_read_only_soa_vec, is_read_only_std_call,
+    is_vec_len_preserving_native_vec, is_vec_len_preserving_soa_vec, same_slice_or_str_pointer,
 };
 use super::{
     is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, Bound, Direction,
@@ -1736,6 +1737,16 @@ impl Analysis {
                     cur = self.peel_identity(func, table, nv.action.vec_recv()?);
                     continue;
                 }
+                Some(OpKind::SoaVec(soa))
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    ) =>
+                {
+                    cur = self.peel_identity(func, table, soa.action.vec_recv()?);
+                    continue;
+                }
                 Some(OpKind::Field { base, .. })
                     if func
                         .values
@@ -2035,6 +2046,21 @@ impl Analysis {
                         .zip(a2.iter())
                         .all(|(&x, &y)| self.witness_same_ssa_value(ctx, x, y, depth + 1))
             }
+            (Some(OpKind::SoaVec(a)), Some(OpKind::SoaVec(b)))
+                if a.meta == b.meta
+                    && a.action.std_op() == b.action.std_op()
+                    && a.action.intrinsic_name() == b.action.intrinsic_name() =>
+            {
+                let mut b1 = [ValueId(0); 3];
+                let mut b2 = [ValueId(0); 3];
+                let a1 = a.action.args_buf(&mut b1);
+                let a2 = b.action.args_buf(&mut b2);
+                a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(&x, &y)| self.witness_same_ssa_value(ctx, x, y, depth + 1))
+            }
             _ => false,
         }
     }
@@ -2070,6 +2096,15 @@ impl Analysis {
                         nv.action,
                         mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
                             | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                    )
+            )
+            && !matches!(
+                self.def_kind(func, ptr),
+                Some(OpKind::SoaVec(soa))
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
                     )
             )
     }
@@ -2181,6 +2216,17 @@ impl Analysis {
                         )
                     })
             }
+            Some(OpKind::SoaVec(soa)) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                    func.values.get(slice).is_some_and(|d| {
+                        matches!(
+                            table.get(table.peeled(d.ty)).map(|td| &td.kind),
+                            Some(TypeKind::Reference { .. })
+                        )
+                    })
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -2317,6 +2363,9 @@ impl Analysis {
             OpKind::NativeRc(rc) => rc.is_read_only(),
             OpKind::NativeVec(nv) => {
                 is_read_only_native_vec(&nv.action) || !nv.effects().may_mutate_memory()
+            }
+            OpKind::SoaVec(soa) => {
+                is_read_only_soa_vec(&soa.action) || !soa.effects().may_mutate_memory()
             }
             OpKind::Call {
                 callee,
@@ -2627,6 +2676,41 @@ impl Analysis {
                     if let (Some(trk), Some(PlaceInfo::Place { key: mrk, .. })) = (
                         target_rk,
                         nv.action
+                            .vec_recv()
+                            .and_then(|a| self.val_place.get(&a).copied()),
+                    ) {
+                        return mrk.provably_disjoint(&trk);
+                    }
+                    return false;
+                }
+                op_is_fe_vec_resize_free(op) || is_program_monotone_vec
+            }
+            OpKind::SoaVec(soa) => {
+                if is_vec_len_preserving_soa_vec(&soa.action) || !soa.effects().may_mutate_memory()
+                {
+                    return true;
+                }
+                if is_soa_vec_push(&soa.action) {
+                    if allow_monotone_push {
+                        return true;
+                    }
+                    if let (Some(trk), Some(PlaceInfo::Place { key: prk, .. })) = (
+                        target_rk,
+                        soa.action
+                            .vec_recv()
+                            .and_then(|a| self.val_place.get(&a).copied()),
+                    ) {
+                        return prk.provably_disjoint(&trk);
+                    }
+                    return false;
+                }
+                if is_soa_vec_non_dropping_len_mut(&soa.action) {
+                    if is_program_monotone_vec {
+                        return true;
+                    }
+                    if let (Some(trk), Some(PlaceInfo::Place { key: mrk, .. })) = (
+                        target_rk,
+                        soa.action
                             .vec_recv()
                             .and_then(|a| self.val_place.get(&a).copied()),
                     ) {

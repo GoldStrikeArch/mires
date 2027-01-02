@@ -3423,6 +3423,17 @@ impl<'a> ScopePlanner<'a> {
                                 {
                                     true
                                 }
+                                OpKind::SoaVec(soa)
+                                    if matches!(
+                                        soa.action,
+                                        mires_jir_ssa::repr::SoaVecAction::AsSlice { vec }
+                                            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec }
+                                            | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { vec }
+                                            if vec == pv
+                                    ) =>
+                                {
+                                    true
+                                }
                                 _ => false,
                             };
                             if is_bridge {
@@ -3440,6 +3451,18 @@ impl<'a> ScopePlanner<'a> {
                                 }
                                 OpKind::NativeVec(nv) => {
                                     let pure_mut_op = !nv.effects().calls_unknown()
+                                        && !ctx
+                                            .an
+                                            .mutable_box
+                                            .op_reads_mutable_host_box(pop, &box_read_ctx);
+                                    let res_unused = pop.result.is_none_or(|cres| {
+                                        !ctx.an.du.term_uses[cres]
+                                            && ctx.an.du.uses[cres].is_empty()
+                                    });
+                                    pure_mut_op && res_unused
+                                }
+                                OpKind::SoaVec(soa) => {
+                                    let pure_mut_op = !soa.effects().calls_unknown()
                                         && !ctx
                                             .an
                                             .mutable_box
@@ -4213,6 +4236,7 @@ impl<'a> ScopePlanner<'a> {
                             return true;
                         }
                     }
+                    OpKind::SoaVec(_) => return true,
                     _ => {}
                 }
             }
@@ -6682,6 +6706,19 @@ impl<'a> ScopeSliceBuilder<'a> {
                 ) =>
             {
                 if let mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } = nv.action {
+                    self.worklist.push(vec);
+                    Ok(())
+                } else {
+                    Err("ext-dep-incomparable-op")
+                }
+            }
+            OpKind::SoaVec(soa)
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                ) =>
+            {
+                if let mires_jir_ssa::repr::SoaVecAction::AsSlice { vec } = soa.action {
                     self.worklist.push(vec);
                     Ok(())
                 } else {

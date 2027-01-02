@@ -1970,6 +1970,7 @@ impl EstimateCx<'_> {
                             | Carrier::NativeMap
                             | Carrier::NativeRc
                             | Carrier::NativeVec
+                            | Carrier::SoaVec
                     ) && table.needs_clone(def.ty)
                     {
                         *needs_rt = true;
@@ -2008,6 +2009,11 @@ impl EstimateCx<'_> {
                         mires_jir_ssa::repr::NativeVecStorage::JsArray { tracked: true, .. }
                     )
                 {
+                    *needs_rt = true;
+                }
+            }
+            OpKind::SoaVec(soa) => {
+                if soa.effects().may_panic_or_abort() || soa.effects().calls_unknown() {
                     *needs_rt = true;
                 }
             }
@@ -2092,6 +2098,7 @@ impl EstimateCx<'_> {
                             | Carrier::NativeMap
                             | Carrier::NativeRc
                             | Carrier::NativeVec
+                            | Carrier::SoaVec
                     ) && table.needs_clone(def.ty) =>
                 {
                     12
@@ -2107,6 +2114,7 @@ impl EstimateCx<'_> {
                                 | Carrier::NativeMap
                                 | Carrier::NativeRc
                                 | Carrier::NativeVec
+                                | Carrier::SoaVec
                         )
                     })
                 }) {
@@ -2325,6 +2333,42 @@ impl EstimateCx<'_> {
             },
             OpKind::NativeRc(op) => Self::native_rc_op_bytes(op),
             OpKind::NativeVec(op) => Self::native_vec_op_bytes(op),
+            OpKind::SoaVec(op) => Self::soa_vec_op_bytes(op),
+        }
+    }
+
+    fn soa_vec_op_bytes(op: &mires_jir_ssa::repr::SoaVecOp) -> u64 {
+        use mires_jir_ssa::repr::SoaVecAction as A;
+        match &op.action {
+            A::New
+            | A::Capacity { .. }
+            | A::AsPtr { .. }
+            | A::AsMutPtr { .. }
+            | A::AsSlice { .. }
+            | A::AsMutSlice { .. }
+            | A::SliceGetUnchecked { .. } => 8,
+            A::WithCapacity { .. }
+            | A::FromElemZeroed { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::Pop { .. }
+            | A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::GrowOne { .. }
+            | A::Push { .. }
+            | A::PushMut { .. }
+            | A::Clear { .. }
+            | A::Truncate { .. } => 16,
+            A::FromArray { .. }
+            | A::IntoBoxedSlice { .. }
+            | A::SwapRemove { .. }
+            | A::Resize { .. }
+            | A::SliceReverse { .. }
+            | A::SliceRevSwap { .. }
+            | A::TypedSwapNonoverlapping { .. }
+            | A::PtrCopy { .. } => 28,
         }
     }
 

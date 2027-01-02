@@ -152,6 +152,12 @@ pub(crate) fn is_pure_op_no_memory_write(op: &OpKind) -> bool {
             mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
                 | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
         ),
+        OpKind::SoaVec(soa) => !matches!(
+            soa.action,
+            mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+        ),
         _ => true,
     }
 }
@@ -698,6 +704,7 @@ impl FreshOwnedTypeCache {
             {
                 self.is_fresh_owned_or_container_ty(table, res_ty)
             }
+            OpKind::SoaVec(_) => self.is_fresh_owned_or_container_ty(table, res_ty),
             _ => false,
         }
     }
@@ -1249,6 +1256,7 @@ fn is_pure_between_take_and_store(kind: &OpKind) -> bool {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
     )
 }
 
@@ -2931,6 +2939,76 @@ impl PathSensitiveWindow<'_> {
                             return false;
                         }
                     }
+                    OpKind::SoaVec(soa) => {
+                        if let mires_jir_ssa::repr::SoaVecAction::PtrCopy {
+                            src,
+                            dst,
+                            count,
+                            volatile: false,
+                            ..
+                        } = soa.action
+                        {
+                            if (src == cur || dst == cur) && count != cur {
+                                pending_copies.push((src, dst, Some(soa.meta.elem_ty)));
+                            } else {
+                                return false;
+                            }
+                        } else if let Some(std_op) = soa.action.std_op() {
+                            let mut buf = [ValueId(0); 3];
+                            let args = soa.action.args_buf(&mut buf);
+                            if args.first() == Some(&cur) && !args[1..].contains(&cur) {
+                                if is_non_escaping_std_container_op(std_op) {
+                                    if args[1..].iter().any(|a| owned_chain.contains(a)) {
+                                        return false;
+                                    }
+                                    pending_stored_vals.extend_from_slice(&args[1..]);
+                                    if let Some(res) = u_op.result {
+                                        let r_ty = self.func.values[res].ty;
+                                        if self.table.needs_clone(r_ty)
+                                            || is_ptr_or_ref(self.table, r_ty)
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                } else if is_derived_slice_borrow_std_op(std_op) {
+                                    if let Some(res) = u_op.result {
+                                        if depth >= MAX_BORROW_DEPTH
+                                            || seen.len() >= MAX_BORROW_NODES
+                                        {
+                                            return false;
+                                        }
+                                        if seen.insert(res) {
+                                            queue.push_back((res, depth + 1));
+                                        }
+                                    }
+                                } else if allow_needs_drop_calls {
+                                    if !call_result_has_no_ref(
+                                        self.func,
+                                        self.table,
+                                        ref_cache,
+                                        u_op.result,
+                                    ) {
+                                        return false;
+                                    }
+                                } else {
+                                    return false;
+                                }
+                            } else if allow_needs_drop_calls {
+                                if !call_result_has_no_ref(
+                                    self.func,
+                                    self.table,
+                                    ref_cache,
+                                    u_op.result,
+                                ) {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
                     OpKind::Call {
                         semantic: CallSemantic::Standard(std_op),
                         args,
@@ -3784,6 +3862,69 @@ fn is_dead_cell_borrow_before_copy(
                             {
                                 return false;
                             }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                OpKind::SoaVec(soa) => {
+                    if let mires_jir_ssa::repr::SoaVecAction::PtrCopy {
+                        src,
+                        dst,
+                        count,
+                        volatile: false,
+                        ..
+                    } = soa.action
+                    {
+                        if (src == cur || dst == cur) && count != cur {
+                            pending_copies.push((src, dst, Some(soa.meta.elem_ty)));
+                        } else {
+                            return false;
+                        }
+                    } else if let Some(std_op) = soa.action.std_op() {
+                        let mut buf = [ValueId(0); 3];
+                        let args = soa.action.args_buf(&mut buf);
+                        if args.first() == Some(&cur) && !args[1..].contains(&cur) {
+                            if is_non_escaping_std_container_op(std_op) {
+                                pending_stored_vals.extend_from_slice(&args[1..]);
+                                if let Some(res) = u_op.result {
+                                    let r_ty = func.values[res].ty;
+                                    if table.needs_clone(r_ty) || is_ptr_or_ref(table, r_ty) {
+                                        return false;
+                                    }
+                                }
+                            } else if is_derived_slice_borrow_std_op(std_op) {
+                                if let Some(res) = u_op.result {
+                                    if depth >= MAX_BORROW_DEPTH || seen.len() >= MAX_BORROW_NODES {
+                                        return false;
+                                    }
+                                    if seen.insert(res) {
+                                        queue.push_back((res, depth + 1));
+                                    }
+                                }
+                            } else if allow_needs_drop_calls {
+                                if let Some(res) = u_op.result {
+                                    let r_ty = func.values[res].ty;
+                                    if is_ptr_or_ref(table, r_ty)
+                                        || ref_cache.contains_reference(table, r_ty)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            } else {
+                                return false;
+                            }
+                        } else if allow_needs_drop_calls {
+                            if let Some(res) = u_op.result {
+                                let r_ty = func.values[res].ty;
+                                if is_ptr_or_ref(table, r_ty)
+                                    || ref_cache.contains_reference(table, r_ty)
+                                {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            return false;
                         }
                     } else {
                         return false;

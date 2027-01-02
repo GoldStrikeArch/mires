@@ -13932,6 +13932,7 @@ fn random_state_only_feeds_discarding_hasher(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -14049,6 +14050,7 @@ fn random_state_only_feeds_discarding_hasher(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }

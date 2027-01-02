@@ -61,6 +61,57 @@ pub(super) use memory::{
     FLAG_MUTATED, FLAG_NON_PROJ_USE, FLAG_WRITTEN,
 };
 
+fn classify_typed_gvn_work_op(kind: &OpKind) -> (bool, bool) {
+    match kind {
+        OpKind::NativeMap(m) => (
+            matches!(
+                m.action,
+                mires_jir_ssa::repr::NativeMapAction::Len { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::IsEmpty { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::Has { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { mutable: false, .. }
+                    | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
+            ),
+            false,
+        ),
+        OpKind::NativeRc(rc) => (
+            matches!(
+                rc.action,
+                mires_jir_ssa::repr::NativeRcAction::Deref { .. }
+                    | mires_jir_ssa::repr::NativeRcAction::PtrEq { .. }
+                    | mires_jir_ssa::repr::NativeRcAction::WeakPtrEq { .. }
+            ),
+            false,
+        ),
+        OpKind::NativeVec(nv) => (
+            matches!(
+                nv.action,
+                mires_jir_ssa::repr::NativeVecAction::Len { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+            ),
+            false,
+        ),
+        OpKind::SoaVec(soa) => match soa.action {
+            mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+            | mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+            | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+            | mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. } => (true, false),
+            mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. } => (false, true),
+            _ => (false, false),
+        },
+        _ => (false, false),
+    }
+}
+
 /// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger
 /// any GVN expression deduplication, pure-load CSE, direct identity substitution, or dominated
 /// switch fold.
@@ -204,58 +255,24 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
-                OpKind::NativeMap(m)
-                    if op.result.is_some()
-                        && matches!(
-                            m.action,
-                            mires_jir_ssa::repr::NativeMapAction::Len { .. }
-                                | mires_jir_ssa::repr::NativeMapAction::IsEmpty { .. }
-                                | mires_jir_ssa::repr::NativeMapAction::Has { .. }
-                                | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
-                                | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
-                                | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
-                                | mires_jir_ssa::repr::NativeMapAction::SlotReadRef {
-                                    mutable: false,
-                                    ..
-                                }
-                                | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
-                        ) =>
+                OpKind::NativeMap(_)
+                | OpKind::NativeRc(_)
+                | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
+                    if op.result.is_some() =>
                 {
-                    std_reads += 1;
-                    if std_reads >= 2 {
-                        return true;
+                    let (is_std, is_intr) = classify_typed_gvn_work_op(&op.kind);
+                    if is_std {
+                        std_reads += 1;
+                        if std_reads >= 2 {
+                            return true;
+                        }
                     }
-                }
-                OpKind::NativeRc(rc)
-                    if op.result.is_some()
-                        && matches!(
-                            rc.action,
-                            mires_jir_ssa::repr::NativeRcAction::Deref { .. }
-                                | mires_jir_ssa::repr::NativeRcAction::PtrEq { .. }
-                                | mires_jir_ssa::repr::NativeRcAction::WeakPtrEq { .. }
-                        ) =>
-                {
-                    std_reads += 1;
-                    if std_reads >= 2 {
-                        return true;
-                    }
-                }
-                OpKind::NativeVec(nv)
-                    if op.result.is_some()
-                        && matches!(
-                            nv.action,
-                            mires_jir_ssa::repr::NativeVecAction::Len { .. }
-                                | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
-                                | mires_jir_ssa::repr::NativeVecAction::Capacity { .. }
-                                | mires_jir_ssa::repr::NativeVecAction::AsPtr { .. }
-                                | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
-                                | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
-                                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
-                        ) =>
-                {
-                    std_reads += 1;
-                    if std_reads >= 2 {
-                        return true;
+                    if is_intr {
+                        intrinsics = intrinsics.saturating_add(1);
+                        if intrinsics >= 2 {
+                            return true;
+                        }
                     }
                 }
                 OpKind::Call {

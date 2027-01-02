@@ -600,6 +600,9 @@ fn scan_dead_ops_inputs(
                     OpKind::NativeVec(nv) if !nv.effects().required_when_unused() => {
                         initial_dead.push((block_id, op_idx));
                     }
+                    OpKind::SoaVec(soa) if !soa.effects().required_when_unused() => {
+                        initial_dead.push((block_id, op_idx));
+                    }
                     OpKind::Call {
                         semantic: semantic @ CallSemantic::Host(_),
                         args,

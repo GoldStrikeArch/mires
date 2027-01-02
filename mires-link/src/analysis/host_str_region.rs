@@ -1222,6 +1222,13 @@ fn is_benign_between_sep(op: &Op, allow_cell_store: bool, func: &Func, types: &T
             ..
         } => !track_caller.is_tracked() && is_pure_read_only_std_op(*std_op),
         OpKind::NativeVec(nv) => is_pure_read_only_std_op(nv.action.std_op()),
+        OpKind::SoaVec(soa) => {
+            soa.action.std_op().is_some_and(is_pure_read_only_std_op)
+                || matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                )
+        }
         OpKind::CellStore { .. } => allow_cell_store,
         _ => false,
     }
@@ -1273,6 +1280,14 @@ fn is_benign_between_join(op: &Op, tracked: ValueId, func: &Func, types: &TypeTa
         }
         OpKind::NativeVec(nv) => {
             !op_uses_val(op, tracked) && is_pure_read_only_std_op(nv.action.std_op())
+        }
+        OpKind::SoaVec(soa) => {
+            !op_uses_val(op, tracked)
+                && (soa.action.std_op().is_some_and(is_pure_read_only_std_op)
+                    || matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                    ))
         }
         _ => false,
     }
@@ -3531,6 +3546,15 @@ pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig_with_memo(
                 OpKind::NativeVec(nv)
                     if memo.carries_js_str(types, nv.meta.vec_ty)
                         || memo.carries_js_str(types, nv.meta.elem_ty) =>
+                {
+                    return true;
+                }
+                OpKind::SoaVec(soa)
+                    if soa
+                        .meta
+                        .vec_ty
+                        .is_some_and(|ty| memo.carries_js_str(types, ty))
+                        || memo.carries_js_str(types, soa.meta.elem_ty) =>
                 {
                     return true;
                 }
@@ -10857,6 +10881,18 @@ impl FuncScanCx<'_> {
             }
             OpKind::NativeVec(nv) => {
                 nv.for_each_type(|ty| {
+                    if self.str_cache.carries(ty) {
+                        if self.str_cache.contains_real(ty) {
+                            scan.str_presence.mark_real();
+                        } else {
+                            scan.str_presence.mark_erased();
+                        }
+                        scan.str_repr_types.insert(ty);
+                    }
+                });
+            }
+            OpKind::SoaVec(soa) => {
+                soa.for_each_type(|ty| {
                     if self.str_cache.carries(ty) {
                         if self.str_cache.contains_real(ty) {
                             scan.str_presence.mark_real();

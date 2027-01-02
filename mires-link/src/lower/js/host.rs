@@ -1946,6 +1946,12 @@ fn is_pure_non_throwing_between_assign(
                 | mires_jir_ssa::repr::NativeVecAction::IsEmpty { .. }
                 | mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
         ),
+        OpKind::SoaVec(soa) => matches!(
+            soa.action,
+            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                | mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+        ),
         _ => false,
     }
 }
@@ -5442,6 +5448,10 @@ fn canonical_shared_slice_base(
             mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } => Some(vec),
             _ => None,
         },
+        Some(OpKind::SoaVec(soa)) => match soa.action {
+            mires_jir_ssa::repr::SoaVecAction::AsSlice { vec } => Some(vec),
+            _ => None,
+        },
         _ => None,
     };
     if let Some(vec_ref) = vec_as_slice_recv {
@@ -5627,6 +5637,22 @@ fn canonical_projected_shared_ptr(cx: &JsCx<'_>, ptr_root: ValueId) -> Option<Pr
                             ) =>
                         {
                             if let mires_jir_ssa::repr::NativeVecAction::AsPtr { vec } = nv.action {
+                                l_root = canonical_shared_ref_root(cx, vec);
+                            }
+                        }
+                        OpKind::SoaVec(soa)
+                            if matches!(
+                                soa.action,
+                                mires_jir_ssa::repr::SoaVecAction::AsPtr { vec }
+                                    if cx.ty_of(vec).ok().is_some_and(|t| {
+                                        matches!(
+                                            cx.table.get(cx.table.peeled(t)).map(|d| &d.kind),
+                                            Some(TypeKind::Reference { mutable: false, .. })
+                                        )
+                                    })
+                            ) =>
+                        {
+                            if let mires_jir_ssa::repr::SoaVecAction::AsPtr { vec } = soa.action {
                                 l_root = canonical_shared_ref_root(cx, vec);
                             }
                         }
@@ -6313,7 +6339,8 @@ fn bstr_out_unconditional_exec_loc(
             | OpKind::Assert { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
-            | OpKind::NativeVec(_) => true,
+            | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_) => true,
             OpKind::Field { .. } | OpKind::BorrowView { .. } => {
                 !cand.result.is_some_and(|r| cx.is_zst_value(r))
             }

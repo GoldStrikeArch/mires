@@ -858,6 +858,13 @@ fn is_empty_container_alloc(ctx: &SliceFuncCtx<'_>, op: &Op) -> bool {
             }
             _ => false,
         },
+        OpKind::SoaVec(soa) => match soa.action {
+            mires_jir_ssa::repr::SoaVecAction::New => true,
+            mires_jir_ssa::repr::SoaVecAction::WithCapacity { cap } => {
+                const_u32_val(func, types, &ctx.du.defs, cap) == Some(0)
+            }
+            _ => false,
+        },
         OpKind::Aggregate { fields, .. } => {
             types.get(types.peeled(res_ty)).is_some_and(|d| {
                 d.candidate() == mires_object::jir::types::RepresentationCandidate::Vec
@@ -1510,6 +1517,17 @@ pub(super) fn add_value_or_ref_dep(
                         ) =>
                     {
                         if let mires_jir_ssa::repr::NativeVecAction::AsSlice { vec } = nv.action {
+                            worklist.push(vec);
+                            return Ok(());
+                        }
+                    }
+                    OpKind::SoaVec(soa)
+                        if matches!(
+                            soa.action,
+                            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        ) =>
+                    {
+                        if let mires_jir_ssa::repr::SoaVecAction::AsSlice { vec } = soa.action {
                             worklist.push(vec);
                             return Ok(());
                         }

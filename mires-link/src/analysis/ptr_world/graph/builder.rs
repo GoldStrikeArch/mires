@@ -282,6 +282,7 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => None,
                     };
                     if let Some(pt) = found {
@@ -403,6 +404,13 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                 // and results so no World-2 linear-memory pointer can flow across it.
                 let mut buf = [ValueId(0); 3];
                 let uses = nv.action.args_buf(&mut buf);
+                self.taint_call_opaque(uses, op.result);
+            }
+            OpKind::SoaVec(soa) => {
+                // SoaVec is a World-1 JS managed column container; fail closed on all pointer
+                // operands and results so no World-2 linear-memory pointer can flow across it.
+                let mut buf = [ValueId(0); 3];
+                let uses = soa.action.args_buf(&mut buf);
                 self.taint_call_opaque(uses, op.result);
             }
             OpKind::SpillRead(_) => {

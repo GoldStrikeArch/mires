@@ -34,6 +34,7 @@ fn is_splice_throwing_op(kind: &OpKind) -> bool {
         | OpKind::Host { .. }
         | OpKind::Intrinsic { .. } => true,
         OpKind::NativeVec(nv) => nv.may_unwind(),
+        OpKind::SoaVec(soa) => soa.may_unwind(),
         _ => false,
     }
 }

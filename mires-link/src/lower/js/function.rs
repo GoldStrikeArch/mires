@@ -45,6 +45,73 @@ struct LoweredBody {
     local_names: HashSet<String>,
 }
 
+/// O(1)-guarded fallback lowering for universal flat `NativeVec` and Structure-of-Arrays
+/// (`SoaVec`) operations in `dev`, `SizeProbe`, and standalone unit tests where Phase C's
+/// pre-pass did not already commit those carriers. Zero-clone when neither pass rewrites.
+fn ensure_vec_carriers_lowered<S: FuncStage>(
+    input: &LowerInput<'_>,
+    func: &VerifiedFunc<S>,
+    abi: Option<&crate::plan::abi_flat::AbiPlan>,
+) -> Result<Option<VerifiedFunc<S>>, Decline> {
+    if !input.plans.heap.native_vec_enabled() {
+        return Ok(None);
+    }
+    let mut owned = if !func
+        .carrier_policy()
+        .allows(mires_jir_ssa::repr::Carrier::NativeVec)
+        && crate::opt::native_vec_lower::has_any_candidate_op(func.as_func())
+    {
+        crate::opt::native_vec_lower::lower_native_vec_borrowed(
+            func,
+            input.table,
+            input.interns,
+            input.plans,
+            abi,
+        )?
+    } else {
+        None
+    };
+    if input.plans.soa.is_some_and(|soa| !soa.is_empty()) {
+        owned = match owned {
+            Some(f) => {
+                if !f
+                    .carrier_policy()
+                    .allows(mires_jir_ssa::repr::Carrier::SoaVec)
+                    && crate::opt::soa_vec_lower::has_any_candidate_op(f.as_func())
+                {
+                    Some(crate::opt::soa_vec_lower::lower_soa_vec(
+                        f,
+                        input.table,
+                        input.interns,
+                        input.plans,
+                        abi,
+                    )?)
+                } else {
+                    Some(f)
+                }
+            }
+            None => {
+                if !func
+                    .carrier_policy()
+                    .allows(mires_jir_ssa::repr::Carrier::SoaVec)
+                    && crate::opt::soa_vec_lower::has_any_candidate_op(func.as_func())
+                {
+                    crate::opt::soa_vec_lower::lower_soa_vec_borrowed(
+                        func,
+                        input.table,
+                        input.interns,
+                        input.plans,
+                        abi,
+                    )?
+                } else {
+                    None
+                }
+            }
+        };
+    }
+    Ok(owned)
+}
+
 /// Full final function-lowering entrypoint requiring a verified post-ABI function
 /// ([`VerifiedFunc<AbiRewritten>`]) and explicit [`FinalPhase`] module bindings.
 pub(crate) fn lower_final_verified(
@@ -55,23 +122,8 @@ pub(crate) fn lower_final_verified(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
-    let lowered_nv = if input.plans.heap.native_vec_enabled()
-        && !func
-            .carrier_policy()
-            .allows(mires_jir_ssa::repr::Carrier::NativeVec)
-        && crate::opt::native_vec_lower::has_any_candidate_op(func.as_func())
-    {
-        crate::opt::native_vec_lower::lower_native_vec_borrowed(
-            func,
-            input.table,
-            input.interns,
-            input.plans,
-            phase.abi.map(ActiveAbi::plan),
-        )?
-    } else {
-        None
-    };
-    let func = lowered_nv.as_ref().unwrap_or(func);
+    let lowered_vecs = ensure_vec_carriers_lowered(input, func, phase.abi.map(ActiveAbi::plan))?;
+    let func = lowered_vecs.as_ref().unwrap_or(func);
     let fuse_origins = (!input.opts.minify().is_enabled() || input.opts.source_map())
         .then_some(input.origins)
         .flatten();
@@ -102,23 +154,8 @@ pub(crate) fn lower_probe_verified<S: FuncStage>(
     if let Some(lowered) = try_lower_float_from_str(input) {
         return lowered;
     }
-    let lowered_nv = if input.plans.heap.native_vec_enabled()
-        && !func
-            .carrier_policy()
-            .allows(mires_jir_ssa::repr::Carrier::NativeVec)
-        && crate::opt::native_vec_lower::has_any_candidate_op(func.as_func())
-    {
-        crate::opt::native_vec_lower::lower_native_vec_borrowed(
-            func,
-            input.table,
-            input.interns,
-            input.plans,
-            None,
-        )?
-    } else {
-        None
-    };
-    let func = lowered_nv.as_ref().unwrap_or(func);
+    let lowered_vecs = ensure_vec_carriers_lowered(input, func, None)?;
+    let func = lowered_vecs.as_ref().unwrap_or(func);
     let fuse_origins = (!input.opts.minify().is_enabled() || input.opts.source_map())
         .then_some(input.origins)
         .flatten();

@@ -795,6 +795,7 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => {}
         }
 
@@ -1023,6 +1024,7 @@ pub(super) fn dispatch_op_sinks<S: ProvenanceOpSink>(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => sink.on_other_op(op)?,
     }
     ControlFlow::Continue(())
@@ -1207,6 +1209,7 @@ impl SummarySink<'_> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -1624,6 +1627,7 @@ fn func_has_unbounded_subslice_to_bytes(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
                 if let Some(res) = op.result {
@@ -1662,6 +1666,7 @@ fn func_has_unbounded_subslice_to_bytes(
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if next && !val_t[res.0 as usize] {
@@ -1925,6 +1930,7 @@ impl ValueTransfer<WholeParamMask> for WholeParamTransfer<'_> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => WholeParamMask(0),
         }
     }

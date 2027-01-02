@@ -576,6 +576,7 @@ impl<'env, 'a> AddrObserveAudit<'env, 'a> {
             OpKind::NativeMap(nm) => visit_direct_ref_native_map(cur, &nm.action),
             OpKind::NativeRc(rc) => visit_direct_ref_native_rc(cur, &rc.action),
             OpKind::NativeVec(nv) => visit_direct_ref_native_vec(cur, &nv.action),
+            OpKind::SoaVec(soa) => visit_direct_ref_soa_vec(cur, &soa.action),
             _ => false,
         }
     }
@@ -1213,6 +1214,66 @@ fn visit_direct_ref_native_vec(
         | A::FromRawParts { .. }
         | A::FromElem { .. }
         | A::SliceToVec { .. } => false,
+    }
+}
+
+/// Exhaustive address-observation check for `OpKind::SoaVec` when `cur` is a `DirectRef`,
+/// matching `analysis::heap::addr_free::std_op::std_op_addr_free_arg_mode`:
+/// - `Vec` receiver operands (`&Vec` / `&mut Vec` / by-value `IntoBoxedSlice`) read/mutate the
+///   header without observing its slot address.
+/// - Non-receiver operands, constructors, and slice/pointer actions fail closed (`false`).
+fn visit_direct_ref_soa_vec(cur: ValueId, action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    match *action {
+        A::Capacity { vec }
+        | A::AsPtr { vec }
+        | A::AsMutPtr { vec }
+        | A::AsSlice { vec }
+        | A::AsMutSlice { vec }
+        | A::GrowOne { vec }
+        | A::Pop { vec }
+        | A::IntoBoxedSlice { vec }
+        | A::Clear { vec } => vec == cur,
+        A::ShrinkTo { vec, target: other }
+        | A::TryShrinkTo { vec, target: other }
+        | A::Push { vec, elem: other }
+        | A::PushMut { vec, elem: other }
+        | A::Truncate { vec, len: other }
+        | A::SwapRemove { vec, index: other } => vec == cur && other != cur,
+        A::Reserve {
+            vec,
+            used: a,
+            additional: b,
+        }
+        | A::ReserveExact {
+            vec,
+            used: a,
+            additional: b,
+        }
+        | A::TryReserve {
+            vec,
+            used: a,
+            additional: b,
+        }
+        | A::TryReserveExact {
+            vec,
+            used: a,
+            additional: b,
+        }
+        | A::Resize {
+            vec,
+            new_len: a,
+            val: b,
+        } => vec == cur && a != cur && b != cur,
+        A::New
+        | A::WithCapacity { .. }
+        | A::FromElemZeroed { .. }
+        | A::FromArray { .. }
+        | A::SliceReverse { .. }
+        | A::SliceRevSwap { .. }
+        | A::SliceGetUnchecked { .. }
+        | A::TypedSwapNonoverlapping { .. }
+        | A::PtrCopy { .. } => false,
     }
 }
 

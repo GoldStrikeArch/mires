@@ -1943,6 +1943,37 @@ fn scan_func_for_cha<'a>(
                         }
                     }
                 }
+                OpKind::SoaVec(soa)
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::PtrCopy { volatile: true, .. }
+                    ) =>
+                {
+                    let mut buf = [ValueId(0); 3];
+                    for &arg in soa.action.args_buf(&mut buf) {
+                        let Some(ty) = func.ty(arg) else {
+                            return false;
+                        };
+                        let mutable_ptr = matches!(
+                            types.get(types.peeled(ty)).map(|d| &d.kind),
+                            Some(
+                                TypeKind::Reference { mutable: true, .. }
+                                    | TypeKind::RawPointer { mutable: true, .. }
+                            )
+                        );
+                        if mutable_ptr
+                            && !disqualify_dyn_principals_in_table(
+                                ty,
+                                types,
+                                visited,
+                                stack,
+                                disqualified,
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                }
                 OpKind::Host { args, .. }
                 | OpKind::Call {
                     semantic: CallSemantic::Host(_),
@@ -2383,6 +2414,31 @@ fn scan_live_item_for_fn_ptrs<S>(
     }
 }
 
+fn disqualify_fn_ptrs_in_mut_ptr_args(
+    func: &Func,
+    interns: &Interns,
+    args: &[ValueId],
+    scan: &mut FnPtrWorldScan,
+) -> bool {
+    let types = &interns.types;
+    for &arg in args {
+        let Some(ty) = func.ty(arg) else {
+            scan.global_incomplete = true;
+            return false;
+        };
+        if matches!(
+            types.get(types.peeled(ty)).map(|d| &d.kind),
+            Some(
+                TypeKind::Reference { mutable: true, .. }
+                    | TypeKind::RawPointer { mutable: true, .. }
+            )
+        ) {
+            disqualify_fn_ptrs_in_ty(ty, interns, scan);
+        }
+    }
+    true
+}
+
 fn scan_func_for_fn_ptrs(
     item: &LinkItem,
     func: &Func,
@@ -2586,6 +2642,22 @@ fn scan_func_for_fn_ptrs(
                             return;
                         };
                         disqualify_fn_ptrs_in_ty(ty, interns, scan);
+                    }
+                }
+                OpKind::SoaVec(soa)
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::PtrCopy { volatile: true, .. }
+                    ) =>
+                {
+                    let mut buf = [ValueId(0); 3];
+                    if !disqualify_fn_ptrs_in_mut_ptr_args(
+                        func,
+                        interns,
+                        soa.action.args_buf(&mut buf),
+                        scan,
+                    ) {
+                        return;
                     }
                 }
                 OpKind::Host { args, .. }

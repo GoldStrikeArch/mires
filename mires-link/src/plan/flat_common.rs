@@ -632,6 +632,9 @@ pub(crate) fn expand_post_o_func_refs(
                 OpKind::NativeVec(nv) if nv.effects().calls_unknown() => {
                     fallback_to_item_refs = true;
                 }
+                OpKind::SoaVec(soa) if soa.effects().calls_unknown() => {
+                    fallback_to_item_refs = true;
+                }
                 OpKind::Cast { kind, from, to, .. } => {
                     match value::kind(&interns.types, interns.types.peeled(*from)) {
                         Some(TypeKind::FnDef {

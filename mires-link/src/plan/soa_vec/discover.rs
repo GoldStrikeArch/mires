@@ -518,6 +518,7 @@ fn scan_func_for_dyn_principals(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -931,6 +932,9 @@ pub(super) fn for_each_func_referenced_type(func: &Func, mut f: impl FnMut(TypeI
                 }
                 OpKind::NativeVec(nv) => {
                     nv.for_each_type(&mut f);
+                }
+                OpKind::SoaVec(soa) => {
+                    soa.for_each_type(&mut f);
                 }
                 OpKind::Const(_)
                 | OpKind::Copy(_)
@@ -1378,6 +1382,17 @@ fn func_may_touch_soa_candidates(func: &Func, touching_types: &HashSet<TypeId>) 
                 OpKind::NativeVec(nv) => {
                     let mut touched = false;
                     nv.for_each_type(|ty| {
+                        if touching_types.contains(&ty) {
+                            touched = true;
+                        }
+                    });
+                    if touched {
+                        return true;
+                    }
+                }
+                OpKind::SoaVec(soa) => {
+                    let mut touched = false;
+                    soa.for_each_type(|ty| {
                         if touching_types.contains(&ty) {
                             touched = true;
                         }
@@ -1992,6 +2007,7 @@ fn expand_soa_non_intercepted_refs<F, V>(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -2064,6 +2080,7 @@ fn expand_soa_non_intercepted_refs<F, V>(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -4057,6 +4074,7 @@ impl<'a, 'b, V: ReprBodyAudit> DeallocBodyChecker<'a, 'b, V> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 };
                 if !ok {

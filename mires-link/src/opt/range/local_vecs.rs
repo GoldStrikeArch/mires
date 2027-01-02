@@ -393,6 +393,16 @@ impl Analysis {
                     }
                     _ => None,
                 },
+                Some(OpKind::SoaVec(soa)) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::New
+                    | mires_jir_ssa::repr::SoaVecAction::WithCapacity { .. } => {
+                        Some(VecInit::Empty)
+                    }
+                    mires_jir_ssa::repr::SoaVecAction::FromElemZeroed { .. } => {
+                        Some(VecInit::ZeroedAt(block))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         };
@@ -512,6 +522,19 @@ impl Analysis {
                             }
                         }
                     }
+                    OpKind::SoaVec(soa)
+                        if matches!(
+                            soa.action,
+                            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                        ) =>
+                    {
+                        if let (Some(res), Some(vec)) = (op.result, soa.action.vec_recv()) {
+                            if let Some(VecValueRole::RootBorrow(r)) = tracker.role(vec) {
+                                tracker.roles.insert(res, VecValueRole::Slice(r));
+                            }
+                        }
+                    }
                     OpKind::Call {
                         semantic:
                             CallSemantic::Standard(
@@ -611,6 +634,46 @@ impl Analysis {
                             if !allowed_on_first {
                                 tracker.disqualify(r);
                             } else if let A::Push { elem, .. } = nv.action {
+                                tracker.record_write(
+                                    r,
+                                    LocalVecWrite {
+                                        block: b,
+                                        op_idx: oi,
+                                        val: elem,
+                                    },
+                                );
+                            }
+                        }
+                        for (ai, &a) in args.iter().enumerate() {
+                            if ai == 0 && first_root.is_some() {
+                                continue;
+                            }
+                            tracker.disqualify_value(a);
+                        }
+                    }
+                    OpKind::SoaVec(soa) => {
+                        use mires_jir_ssa::repr::SoaVecAction as A;
+                        let mut buf = [ValueId(0); 3];
+                        let args = soa.action.args_buf(&mut buf);
+                        let first_root = args.first().and_then(|&a| match tracker.role(a) {
+                            Some(VecValueRole::RootBorrow(r) | VecValueRole::Slice(r)) => Some(r),
+                            _ => None,
+                        });
+                        let allowed_on_first = matches!(
+                            soa.action,
+                            A::AsSlice { .. }
+                                | A::AsMutSlice { .. }
+                                | A::Push { .. }
+                                | A::Pop { .. }
+                                | A::Clear { .. }
+                                | A::Truncate { .. }
+                                | A::Reserve { .. }
+                                | A::ReserveExact { .. }
+                        );
+                        if let Some(r) = first_root {
+                            if !allowed_on_first {
+                                tracker.disqualify(r);
+                            } else if let A::Push { elem, .. } = soa.action {
                                 tracker.record_write(
                                     r,
                                     LocalVecWrite {

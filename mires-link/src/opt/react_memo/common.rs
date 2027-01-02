@@ -2982,6 +2982,21 @@ impl HostMutationGraph {
             OpKind::Intrinsic { name, args, .. } => {
                 self.record_intrinsic(ctx, op, *name, args);
             }
+            OpKind::SoaVec(soa) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::PtrCopy { src, dst, .. }
+                    if may_hold_host(func.values[src].ty) =>
+                {
+                    self.add_dir(HostAliasNode::Val(src), HostAliasNode::Val(dst));
+                }
+                mires_jir_ssa::repr::SoaVecAction::TypedSwapNonoverlapping { a, b }
+                | mires_jir_ssa::repr::SoaVecAction::SliceRevSwap { a, b, .. }
+                    if may_hold_host(func.values[a].ty) =>
+                {
+                    self.add_dir(HostAliasNode::Val(a), HostAliasNode::Val(b));
+                    self.add_dir(HostAliasNode::Val(b), HostAliasNode::Val(a));
+                }
+                _ => {}
+            },
             OpKind::Host { .. } => {
                 op.kind.for_each_use(|u| {
                     if may_hold_host(func.values[u].ty) {

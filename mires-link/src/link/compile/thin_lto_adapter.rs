@@ -1177,7 +1177,8 @@ fn remap_op_interns(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
-        | OpKind::NativeVec(_) => {}
+        | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_) => {}
     }
     Some(())
 }
@@ -1231,7 +1232,7 @@ fn remap_invoke_op_interns(
         ThrowingOpMut::Assert { track_caller, .. } => {
             remap_caller_loc_interns(track_caller, old, new)?
         }
-        ThrowingOpMut::NativeVec(_) => {}
+        ThrowingOpMut::NativeVec(_) | ThrowingOpMut::SoaVec(_) => {}
     }
     Some(())
 }
@@ -1633,6 +1634,7 @@ fn is_pure_noop_drop_op(
         | OpKind::VtableEq { .. } => true,
         OpKind::NativeRc(rc) => rc.effects().is_pure(),
         OpKind::NativeVec(nv) => nv.effects().is_pure(),
+        OpKind::SoaVec(soa) => soa.effects().is_pure(),
         OpKind::Drop {
             glue: DropGlue::None,
             ..
@@ -2553,6 +2555,7 @@ fn is_authenticated_abort_only_panic_item(
                 },
                 OpKind::NativeRc(rc) => rc.effects().calls_unknown(),
                 OpKind::NativeVec(nv) => nv.effects().calls_unknown(),
+                OpKind::SoaVec(soa) => soa.effects().calls_unknown(),
                 _ => false,
             })
         });
@@ -2819,6 +2822,11 @@ fn compute_thin_lto_host_box_effects(
                     }
                     OpKind::NativeVec(nv) => {
                         if nv.effects().calls_unknown() {
+                            eff = HostBoxEffects::OPAQUE;
+                        }
+                    }
+                    OpKind::SoaVec(soa) => {
+                        if soa.effects().calls_unknown() {
                             eff = HostBoxEffects::OPAQUE;
                         }
                     }

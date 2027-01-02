@@ -558,6 +558,13 @@ pub(crate) fn classify_op_throw<'a>(
                 OpThrow::CannotThrow
             }
         }
+        OpKind::SoaVec(soa) if !soa.effects().calls_unknown() => {
+            if has_unwinding_panic() {
+                OpThrow::DirectThrow(DirectThrowReason::UnwindingOp)
+            } else {
+                OpThrow::CannotThrow
+            }
+        }
         OpKind::Assert { .. } => {
             if !has_unwinding_panic() {
                 OpThrow::CannotThrow

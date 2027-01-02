@@ -435,6 +435,13 @@ fn classify_local_op<'a>(
                 LocalOpThrow::Never
             }
         }
+        OpKind::SoaVec(soa) if !soa.effects().calls_unknown() => {
+            if has_unwinding_panic {
+                LocalOpThrow::Always
+            } else {
+                LocalOpThrow::Never
+            }
+        }
         OpKind::Assert { .. } => {
             if has_unwinding_panic {
                 LocalOpThrow::Always

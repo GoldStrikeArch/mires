@@ -379,6 +379,7 @@ where
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => Ok(()),
         }
     }
@@ -1397,6 +1398,7 @@ where
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => escape_err(),
         }
     }
@@ -1645,6 +1647,7 @@ fn ptr_param_is_read_only<F: std::borrow::Borrow<Func>>(
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if !op_ok {

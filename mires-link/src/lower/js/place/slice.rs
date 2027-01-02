@@ -888,6 +888,14 @@ impl<'a> JsCx<'a> {
                     mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
                         | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
                 )
+        ) || matches!(
+            &def.kind,
+            mires_jir_ssa::repr::OpKind::SoaVec(soa)
+                if matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                )
         );
         if !is_vec_as_slice {
             return false;

@@ -1041,6 +1041,25 @@ pub(super) fn audit_local_mut_container_borrow(
                         _ => return None,
                     }
                 }
+                OpKind::SoaVec(soa) => {
+                    use mires_jir_ssa::repr::SoaVecAction as A;
+                    match soa.action {
+                        A::Capacity { vec } if vec == v => {
+                            saw_std_read_op = true;
+                        }
+                        A::AsMutPtr { vec } | A::AsPtr { vec } if vec == v => {
+                            let r = op.result?;
+                            saw_std_read_op = true;
+                            derived.push((r, false));
+                        }
+                        A::AsSlice { vec } if vec == v => {
+                            let r = op.result?;
+                            saw_std_read_op = true;
+                            derived.push((r, true));
+                        }
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             }
         }
@@ -1458,6 +1477,33 @@ impl<'a> ReadOnlyGcAnalyzer<'a> {
                     && is_read_only_std_op(nv.action.std_op())
                     && !is_mut_ref_or_mut_ptr(types, site.func.values[st.val].ty)
             }
+            OpKind::SoaVec(soa) => match soa.action {
+                mires_jir_ssa::repr::SoaVecAction::PtrCopy {
+                    src,
+                    dst,
+                    volatile: false,
+                    ..
+                } => src == st.val && dst != st.val && st.is_shared_ref && st.path.is_empty(),
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                    if slice == st.val
+                        && st.path.is_empty()
+                        && !is_mut_ref_or_mut_ptr(types, site.func.values[st.val].ty)
+                    {
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    st.path.is_empty()
+                        && soa.action.std_op().is_some_and(is_read_only_std_op)
+                        && !is_mut_ref_or_mut_ptr(types, site.func.values[st.val].ty)
+                }
+            },
             _ => false,
         }
     }

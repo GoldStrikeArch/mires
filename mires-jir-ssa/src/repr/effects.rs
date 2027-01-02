@@ -16,7 +16,7 @@ use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, Un
 
 use super::{
     InvokeOp, NativeMapAction, NativeMapOp, NativeRcAction, NativeRcOp, NativeRcPointeeShape,
-    NativeVecAction, NativeVecOp, Op, OpKind, RCallee,
+    NativeVecAction, NativeVecOp, Op, OpKind, RCallee, SoaVecAction, SoaVecOp,
 };
 
 /// Coarse observability and reordering purity lattice (`Const < Read < Effect`).
@@ -655,6 +655,79 @@ impl NativeVecOp {
     }
 }
 
+impl SoaVecOp {
+    /// Conservative, context-free observable effects of this SoA `Vec`/slice/pointer operation.
+    ///
+    /// Every [`SoaVecAction`] variant is matched exhaustively so adding a new action forces an
+    /// explicit effect classification at compile time. `effects().may_unwind()` matches
+    /// [`Self::may_unwind`] identically.
+    #[inline]
+    #[must_use]
+    pub const fn effects(&self) -> OpEffects {
+        match self.action {
+            SoaVecAction::SliceGetUnchecked { .. } => OpEffects::NONE,
+            SoaVecAction::New => OpEffects::ALLOCATES,
+            SoaVecAction::Capacity { .. }
+            | SoaVecAction::AsPtr { .. }
+            | SoaVecAction::AsMutPtr { .. }
+            | SoaVecAction::AsSlice { .. }
+            | SoaVecAction::AsMutSlice { .. } => OpEffects::READS_MEM,
+            SoaVecAction::IntoBoxedSlice { .. } => OpEffects::READS_MEM.union(OpEffects::ALLOCATES),
+            SoaVecAction::WithCapacity { .. } | SoaVecAction::FromElemZeroed { .. } => {
+                OpEffects::ALLOCATES
+                    .union(OpEffects::MAY_UNWIND)
+                    .union(OpEffects::MAY_ABORT)
+                    .union(OpEffects::REQUIRED_WHEN_UNUSED)
+            }
+            SoaVecAction::FromArray { .. } => OpEffects::READS_MEM
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::MAY_UNWIND)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            SoaVecAction::TryReserve { .. }
+            | SoaVecAction::TryReserveExact { .. }
+            | SoaVecAction::ShrinkTo { .. }
+            | SoaVecAction::TryShrinkTo { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            SoaVecAction::Reserve { .. }
+            | SoaVecAction::ReserveExact { .. }
+            | SoaVecAction::GrowOne { .. }
+            | SoaVecAction::Push { .. }
+            | SoaVecAction::PushMut { .. }
+            | SoaVecAction::Resize { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::ALLOCATES)
+                .union(OpEffects::MAY_UNWIND)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            SoaVecAction::SwapRemove { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::MAY_UNWIND)
+                .union(OpEffects::MAY_ABORT)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            SoaVecAction::Pop { .. }
+            | SoaVecAction::Clear { .. }
+            | SoaVecAction::Truncate { .. }
+            | SoaVecAction::SliceReverse { .. }
+            | SoaVecAction::SliceRevSwap { .. }
+            | SoaVecAction::TypedSwapNonoverlapping { .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            SoaVecAction::PtrCopy {
+                volatile: false, ..
+            } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+            SoaVecAction::PtrCopy { volatile: true, .. } => OpEffects::READS_MEM
+                .union(OpEffects::WRITES_MEM)
+                .union(OpEffects::HOST_VISIBLE)
+                .union(OpEffects::REQUIRED_WHEN_UNUSED),
+        }
+    }
+}
+
 impl OpKind {
     /// Conservative, context-free observable effects of this operation kind.
     #[inline]
@@ -699,6 +772,7 @@ impl OpKind {
             Self::NativeMap(op) => op.effects(),
             Self::NativeRc(op) => op.effects(),
             Self::NativeVec(op) => op.effects(),
+            Self::SoaVec(op) => op.effects(),
         }
     }
 }

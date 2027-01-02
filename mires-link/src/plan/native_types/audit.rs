@@ -1770,7 +1770,8 @@ fn collect_dead_inline_intrinsic_fallbacks<'a>(
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
-                | OpKind::NativeVec(_) => {}
+                | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_) => {}
             }
             if let Some(res) = op.result {
                 if let Some(ty) = func.values.get(res).map(|v| interns.types.peeled(v.ty)) {
@@ -1964,7 +1965,8 @@ fn extract_direct_func_reach<'a>(
                 | OpKind::Assert { .. }
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_) => {}
+                | OpKind::NativeMap(_)
+                | OpKind::SoaVec(_) => {}
             }
         }
     }
@@ -3945,6 +3947,7 @@ impl FnPtrFuncAuditor<'_> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => {}
         }
     }
@@ -5756,6 +5759,7 @@ fn is_local_owned_borrow_of_val(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -6418,6 +6422,23 @@ fn refine_maps_with_get_identity_closed_world<F: std::borrow::Borrow<Func>>(
                                 break 'scan;
                             }
                         }
+                        OpKind::SoaVec(soa) => {
+                            let mut hit =
+                                res_ty.is_some_and(|rt| ty_mentions_ref_to(types, rt, vp));
+                            soa.action.for_each_use(|a| {
+                                if func
+                                    .values
+                                    .get(a)
+                                    .is_some_and(|d| ty_mentions_ref_to(types, d.ty, vp))
+                                {
+                                    hit = true;
+                                }
+                            });
+                            if hit {
+                                fn_observes = true;
+                                break 'scan;
+                            }
+                        }
                         OpKind::Const(_)
                         | OpKind::Copy(_)
                         | OpKind::Move(_)
@@ -6626,6 +6647,7 @@ impl<'a> FuncUses<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => classify_op(v, op),
                 };
                 match step {
@@ -7134,6 +7156,7 @@ fn tier2_values_next_reuse_safe(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }
@@ -7229,6 +7252,7 @@ fn tier2_values_next_reuse_safe(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -7332,6 +7356,7 @@ fn tier2_values_next_reuse_safe(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -7507,6 +7532,7 @@ fn tier2_values_next_reuse_safe(
                                     | OpKind::NativeMap(_)
                                     | OpKind::NativeRc(_)
                                     | OpKind::NativeVec(_)
+                                    | OpKind::SoaVec(_)
                                     | OpKind::VtableEq { .. } => {}
                                 }
                             }
@@ -7542,6 +7568,7 @@ fn tier2_values_next_reuse_safe(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -8624,6 +8651,7 @@ fn get_result_is_identity_free_from(
                                 | OpKind::NativeMap(_)
                                 | OpKind::NativeRc(_)
                                 | OpKind::NativeVec(_)
+                                | OpKind::SoaVec(_)
                                 | OpKind::VtableEq { .. } => {}
                             }
                         }
@@ -9475,6 +9503,7 @@ fn get_mut_result_is_local_only_from(
             }
             OpKind::NativeRc(rc) => !rc.is_read_only(),
             OpKind::NativeVec(nv) => nv.effects().may_mutate_memory(),
+            OpKind::SoaVec(soa) => soa.effects().may_mutate_memory(),
             // Pure read/compute/view ops cannot mutate or rehash the map.
             OpKind::Const(_)
             | OpKind::Copy(_)
@@ -9690,6 +9719,7 @@ fn callee_mut_ret_paths_are_barrier_free(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => true,
         }
     };
@@ -10768,6 +10798,7 @@ fn eval_pure_ptr_op(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => Err(()),
     }
 }
@@ -11236,6 +11267,7 @@ impl<'a> AuditReachContext<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -11700,6 +11732,7 @@ fn is_null_or_dangling_sentinel_int_uses(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => UseStep::Escape,
         },
         |_, scrut_ty, cases| is_sentinel_switch_cases(types, scrut_ty, cases),
@@ -11908,6 +11941,7 @@ fn is_sentinel_ptr_uses(cx: SentinelPtrCx<'_, '_>, root_val: ValueId) -> bool {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => UseStep::Escape,
         })
 }
@@ -12052,6 +12086,7 @@ fn raw_view_only_feeds_same_pointee_cast(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => UseStep::Escape,
     })
 }
@@ -12149,6 +12184,7 @@ fn raw_ptr_only_feeds_safe_typed_swap(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => UseStep::Escape,
     })
 }
@@ -12377,6 +12413,7 @@ fn is_typed_dealloc_raw_ptr_uses(cx: DeallocPtrCx<'_, '_>, root_val: ValueId) ->
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => UseStep::Escape,
         })
 }
@@ -12816,6 +12853,7 @@ fn raw_ptr_only_feeds_safe_reborrow_or_drop(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => UseStep::Escape,
         }
     })
@@ -13319,6 +13357,7 @@ fn raw_ptr_only_feeds_safe_typed_value_ops(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => UseStep::Escape,
     })
 }
@@ -13923,6 +13962,7 @@ fn ref_to_ptr_only_feeds_ptr_identity_ops(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => UseStep::Escape,
     })
 }
@@ -14259,6 +14299,7 @@ pub(super) fn raw_ptr_only_feeds_ptr_identity_ops(
         | OpKind::SpillWrite { .. }
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => UseStep::Escape,
     })
 }
@@ -14756,6 +14797,24 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     );
                 }
             }
+            OpKind::SoaVec(soa) => {
+                if matches!(soa.action, mires_jir_ssa::repr::SoaVecAction::Resize { .. }) {
+                    if let Some(ty) = res_ty {
+                        self.memo.collect_copied_iter_types(
+                            self.types,
+                            ty,
+                            self.shared.active_iter_types,
+                            &mut self.audit.copied_iter_types,
+                        );
+                    }
+                    self.memo.collect_copied_iter_types(
+                        self.types,
+                        soa.meta.elem_ty,
+                        self.shared.active_iter_types,
+                        &mut self.audit.copied_iter_types,
+                    );
+                }
+            }
             // Pure moves, single-store cells (multi-store cells already checked above),
             // primitive/metadata unary ops, panic assertions, and vtable identity checks
             // never inspect or mutate baseline collection/iterator layouts.
@@ -15059,6 +15118,7 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return false,
                 }
             }
@@ -15306,6 +15366,7 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -15876,6 +15937,7 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => UseStep::Escape,
             })
     }
@@ -17239,6 +17301,7 @@ impl<'a, 'b> NativeTypeAuditor<'a, 'b> {
             OpKind::NativeMap(_) => "NativeMap",
             OpKind::NativeRc(_) => "NativeRc",
             OpKind::NativeVec(_) => "NativeVec",
+            OpKind::SoaVec(_) => "SoaVec",
             OpKind::VtableEq { .. } => "VtableEq",
         };
         log_disqualify(
@@ -17324,6 +17387,7 @@ fn cell_is_mutually_exclusive_init_only(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -18565,6 +18629,7 @@ fn prove_pure_custom_hasher<F: std::borrow::Borrow<Func>>(
                     }
                     OpKind::NativeRc(_) => return false,
                     OpKind::NativeVec(_) => return false,
+                    OpKind::SoaVec(_) => return false,
                     OpKind::Const(_)
                     | OpKind::Copy(_)
                     | OpKind::Move(_)
@@ -18685,6 +18750,15 @@ fn func_may_write_global_or_panic_inline(func: &Func) -> bool {
                         });
                         any_global
                     }
+                    OpKind::SoaVec(soa) => {
+                        let mut any_global = false;
+                        soa.action.for_each_use(|u| {
+                            if from_global[u.0 as usize] {
+                                any_global = true;
+                            }
+                        });
+                        any_global
+                    }
                     OpKind::Const(_)
                     | OpKind::Aggregate { .. }
                     | OpKind::Repeat { .. }
@@ -18743,6 +18817,9 @@ fn func_may_write_global_or_panic_inline(func: &Func) -> bool {
                 OpKind::NativeVec(nv) if nv.effects().is_effect_barrier() => {
                     return true;
                 }
+                OpKind::SoaVec(soa) if soa.effects().is_effect_barrier() => {
+                    return true;
+                }
                 OpKind::Const(_)
                 | OpKind::Copy(_)
                 | OpKind::Move(_)
@@ -18773,6 +18850,7 @@ fn func_may_write_global_or_panic_inline(func: &Func) -> bool {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -18923,6 +19001,7 @@ fn verify_pure_hasher_func_inner<F: std::borrow::Borrow<Func>>(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 };
                 if is_local {
@@ -18967,7 +19046,8 @@ fn verify_pure_hasher_func_inner<F: std::borrow::Borrow<Func>>(
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeRc(_)
-                | OpKind::NativeVec(_) => return false,
+                | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_) => return false,
                 OpKind::StoreThrough { ptr, .. }
                 | OpKind::SetField { base: ptr, .. }
                 | OpKind::SetDiscriminant { base: ptr, .. } => {
@@ -19305,7 +19385,8 @@ fn func_is_pure_acyclic_newtype_body(func: &Func) -> bool {
                 | OpKind::SetDiscriminant { .. }
                 | OpKind::CellStore { .. }
                 | OpKind::NativeRc(_)
-                | OpKind::NativeVec(_) => return false,
+                | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_) => return false,
                 OpKind::Drop { glue, .. } if *glue != DropGlue::None => return false,
                 OpKind::Call {
                     callee:
@@ -19456,6 +19537,7 @@ fn propagate_newtype_step(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => None,
     }
 }
@@ -19629,6 +19711,7 @@ fn verify_forwarding_eq(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {
                         propagate_newtype_step(op, &sym, inner_field_idx, is_transparent)
                     }
@@ -19828,6 +19911,7 @@ fn verify_forwarding_hash(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {
                         propagate_newtype_step(op, &sym, inner_field_idx, is_transparent)
                     }
@@ -19883,6 +19967,7 @@ fn verify_forwarding_hash(
                 }
                 OpKind::NativeRc(_) => return false,
                 OpKind::NativeVec(_) => return false,
+                OpKind::SoaVec(_) => return false,
                 OpKind::Const(_)
                 | OpKind::Copy(_)
                 | OpKind::Move(_)
@@ -20018,6 +20103,7 @@ fn verify_forwarding_borrow(
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => false,
                     };
                     if produces_str {
@@ -20074,6 +20160,7 @@ fn verify_forwarding_borrow(
                 }
                 OpKind::NativeRc(_) => return false,
                 OpKind::NativeVec(_) => return false,
+                OpKind::SoaVec(_) => return false,
                 OpKind::Const(_)
                 | OpKind::Copy(_)
                 | OpKind::Move(_)
@@ -21351,6 +21438,24 @@ pub(super) fn pointee_slots_are_immutable<F: std::borrow::Borrow<Func>>(
                         let mut mut_mentions = false;
                         let is_mutating_vec = nv.effects().may_mutate_memory();
                         nv.action.for_each_use(|a| {
+                            let a_ty = func.values[a].ty;
+                            if ty_contains_pointee_inline(types, a_ty, pointee_ty) {
+                                val_has_move.insert(a);
+                            }
+                            if is_mutating_vec
+                                && ty_mentions_pointee_anywhere(types, a_ty, pointee_ty)
+                            {
+                                mut_mentions = true;
+                            }
+                        });
+                        if mut_mentions {
+                            return false;
+                        }
+                    }
+                    OpKind::SoaVec(soa) => {
+                        let mut mut_mentions = false;
+                        let is_mutating_vec = soa.effects().may_mutate_memory();
+                        soa.action.for_each_use(|a| {
                             let a_ty = func.values[a].ty;
                             if ty_contains_pointee_inline(types, a_ty, pointee_ty) {
                                 val_has_move.insert(a);

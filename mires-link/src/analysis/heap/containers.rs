@@ -3334,6 +3334,21 @@ pub(super) fn collect_unowned_vec_consumers(
                         }
                     }
                 }
+                OpKind::SoaVec(soa) => {
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                            | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    ) {
+                        if let Some(vec_ty) = soa.meta.vec_ty {
+                            if let Some(elem) = global_vec_elem_ty(table, vec_ty) {
+                                if native_vec_ta_kind(table, interns, elem).is_some() {
+                                    out_types.insert(table.peeled(vec_ty));
+                                }
+                            }
+                        }
+                    }
+                }
                 OpKind::Call {
                     semantic:
                         CallSemantic::Standard(

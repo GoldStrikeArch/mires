@@ -1191,6 +1191,14 @@ impl<'a> JsCx<'a> {
                 {
                     return true;
                 }
+                OpKind::SoaVec(soa)
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::Capacity { .. }
+                    ) =>
+                {
+                    return true;
+                }
                 OpKind::Field {
                     base,
                     variant: Some(_),

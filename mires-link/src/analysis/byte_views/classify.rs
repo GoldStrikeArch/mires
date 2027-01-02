@@ -267,6 +267,7 @@ pub(super) fn analyze_func_with_raw_alloc(
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => {}
             }
         }
@@ -572,6 +573,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -660,6 +662,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -730,6 +733,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return None,
             }
         }
@@ -820,6 +824,7 @@ pub(super) fn trace_to_whole_local_scalar_cell_in(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return None,
         }
     }
@@ -958,6 +963,7 @@ pub(super) fn classify_local_scalar_byte_copy_in(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return None,
                 },
                 UseSite::EdgeArg(_)
@@ -1095,6 +1101,7 @@ fn verify_local_scalar_byte_copy_cast(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => return None,
                 },
                 UseSite::EdgeArg(_)

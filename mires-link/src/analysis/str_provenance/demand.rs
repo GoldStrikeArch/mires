@@ -540,6 +540,7 @@ fn is_dynamic_str_subslice_op(
         | OpKind::NativeMap(_)
         | OpKind::NativeRc(_)
         | OpKind::NativeVec(_)
+        | OpKind::SoaVec(_)
         | OpKind::VtableEq { .. } => false,
     }
 }
@@ -717,6 +718,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -760,6 +762,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => continue,
                     };
                     if ptr_is_offset.get(src.0 as usize).copied().unwrap_or(false) {
@@ -901,6 +904,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -951,6 +955,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -1146,6 +1151,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => {}
                     }
 
@@ -1358,6 +1364,19 @@ impl<'a> ByteLoopAnalyzer<'a> {
                 if self.val_ty_carries_str(res) {
                     let mut produced = LoopStrSubslice::None;
                     nv.action.for_each_use(|a| {
+                        if self.val_ty_carries_str(a) {
+                            produced = produced.max(val_state[a.0 as usize]);
+                        }
+                    });
+                    produced
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
+            OpKind::SoaVec(soa) => {
+                if self.val_ty_carries_str(res) {
+                    let mut produced = LoopStrSubslice::None;
+                    soa.action.for_each_use(|a| {
                         if self.val_ty_carries_str(a) {
                             produced = produced.max(val_state[a.0 as usize]);
                         }
@@ -1596,6 +1615,7 @@ impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => false,
         }
     }
@@ -2108,6 +2128,7 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => {}
                 }
             }
@@ -2500,6 +2521,25 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
                 return ControlFlow::Break(DemandHit {
                     reason: format!(
                         "bb{}#op{}: StrRaw passed to NativeVec op",
+                        self.b_num, self.o_idx
+                    ),
+                    may_observe_string: true,
+                    monotone: true,
+                    sink_callee: None,
+                });
+            }
+        }
+        if let OpKind::SoaVec(soa) = &op.kind {
+            let mut has_raw = false;
+            soa.action.for_each_use(|a| {
+                if self.val_taint[a.0 as usize].is_str_raw_or_multi() {
+                    has_raw = true;
+                }
+            });
+            if has_raw {
+                return ControlFlow::Break(DemandHit {
+                    reason: format!(
+                        "bb{}#op{}: StrRaw passed to SoaVec op",
                         self.b_num, self.o_idx
                     ),
                     may_observe_string: true,

@@ -1384,18 +1384,73 @@ impl<'a> JsCx<'a> {
         let Some(name) = self.interns.str(name_id) else {
             return Ok(None);
         };
-        match name {
+        let layout = match name {
             "slice_get_unchecked" => {
-                let [slice_v, idx_v] = args else {
+                let [slice_v, _] = args else {
                     return Ok(None);
                 };
                 let slice_ty = self.ty_of(*slice_v)?;
                 let Some(pointee) = value::pointee_of(self.table, slice_ty) else {
                     return Ok(None);
                 };
-                if self.soa_slice_layout(pointee).is_none() {
+                let Some(layout) = self.soa_slice_layout(pointee) else {
+                    return Ok(None);
+                };
+                layout
+            }
+            "typed_swap_nonoverlapping" => {
+                let [a_v, _] = args else {
+                    return Ok(None);
+                };
+                let a_ty = self.ty_of(*a_v)?;
+                let Some(pointee) = value::pointee_of(self.table, a_ty) else {
+                    return Ok(None);
+                };
+                let Some(layout) = self.soa_layout(pointee) else {
+                    return Ok(None);
+                };
+                layout
+            }
+            "copy"
+            | "copy_nonoverlapping"
+            | "volatile_copy_memory"
+            | "volatile_copy_nonoverlapping_memory" => {
+                let volatile = matches!(
+                    name,
+                    "volatile_copy_memory" | "volatile_copy_nonoverlapping_memory"
+                );
+                let src_idx = usize::from(volatile);
+                if args.len() < 3 {
                     return Ok(None);
                 }
+                let src_ty = self.ty_of(args[src_idx])?;
+                let Some(pointee) = value::pointee_of(self.table, src_ty) else {
+                    return Ok(None);
+                };
+                let Some(layout) = self.soa_layout(pointee) else {
+                    return Ok(None);
+                };
+                layout
+            }
+            _ => return Ok(None),
+        };
+        self.lower_soa_intrinsic_with_layout(op, layout, name, args)
+    }
+
+    /// Lowers a committed SoA intrinsic directly from a pre-resolved [`SoaLayout`] with zero
+    /// `SoaPlan`/`VecRepr` re-queries.
+    pub(super) fn lower_soa_intrinsic_with_layout(
+        &mut self,
+        op: &Op,
+        layout: &SoaLayout,
+        name: &str,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        match name {
+            "slice_get_unchecked" => {
+                let [slice_v, idx_v] = args else {
+                    return Ok(None);
+                };
                 let slice_expr = self.expr_of(*slice_v)?;
                 let idx_expr = self.expr_of(*idx_v)?;
                 let super::ptr::SlotParts { buf, off } =
@@ -1409,13 +1464,6 @@ impl<'a> JsCx<'a> {
             }
             "typed_swap_nonoverlapping" => {
                 let [a_v, b_v] = args else {
-                    return Ok(None);
-                };
-                let a_ty = self.ty_of(*a_v)?;
-                let Some(pointee) = value::pointee_of(self.table, a_ty) else {
-                    return Ok(None);
-                };
-                let Some(layout) = self.soa_layout(pointee) else {
                     return Ok(None);
                 };
                 let mut stmts = Vec::new();
@@ -1455,17 +1503,9 @@ impl<'a> JsCx<'a> {
                     name,
                     "volatile_copy_memory" | "volatile_copy_nonoverlapping_memory"
                 );
-                let (src_idx, _dst_idx) = if volatile { (1, 0) } else { (0, 1) };
                 if args.len() < 3 {
                     return Ok(None);
                 }
-                let src_ty = self.ty_of(args[src_idx])?;
-                let Some(pointee) = value::pointee_of(self.table, src_ty) else {
-                    return Ok(None);
-                };
-                let Some(layout) = self.soa_layout(pointee) else {
-                    return Ok(None);
-                };
                 let _ = op;
                 let count_is_one = self.def_of(args[2]).is_some_and(|def| {
                     matches!(def.kind, OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
@@ -1497,7 +1537,7 @@ impl<'a> JsCx<'a> {
             return Ok(None);
         }
         let table = self.table;
-        if is_reverse {
+        let layout = if is_reverse {
             let [slice_v] = args else {
                 return Ok(None);
             };
@@ -1510,6 +1550,50 @@ impl<'a> JsCx<'a> {
                 return Ok(None);
             };
             let Some(layout) = self.soa_slice_layout(*pointee) else {
+                return Ok(None);
+            };
+            layout
+        } else {
+            let [a_v, b_v, _] = args else {
+                return Ok(None);
+            };
+            let (
+                Some(TypeKind::RawPointer {
+                    pointee: elem_a,
+                    mutable: true,
+                }),
+                Some(TypeKind::RawPointer {
+                    pointee: elem_b,
+                    mutable: true,
+                }),
+            ) = (
+                value::kind(table, table.peeled(self.ty_of(*a_v)?)),
+                value::kind(table, table.peeled(self.ty_of(*b_v)?)),
+            )
+            else {
+                return Ok(None);
+            };
+            if table.peeled(*elem_a) != table.peeled(*elem_b) {
+                return Ok(None);
+            }
+            let Some(layout) = self.soa_layout(*elem_a) else {
+                return Ok(None);
+            };
+            layout
+        };
+        self.lower_soa_slice_reverse_with_layout(layout, is_reverse, args)
+    }
+
+    /// Lowers committed `core::slice::reverse` / `revswap` directly from a pre-resolved
+    /// [`SoaLayout`] with zero `SoaPlan`/`VecRepr` re-queries.
+    pub(super) fn lower_soa_slice_reverse_with_layout(
+        &mut self,
+        layout: &SoaLayout,
+        is_reverse: bool,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        if is_reverse {
+            let [slice_v] = args else {
                 return Ok(None);
             };
             let slice_expr = self.expr_of(*slice_v)?;
@@ -1587,28 +1671,6 @@ impl<'a> JsCx<'a> {
         let [a_v, b_v, n_v] = args else {
             return Ok(None);
         };
-        let (
-            Some(TypeKind::RawPointer {
-                pointee: elem_a,
-                mutable: true,
-            }),
-            Some(TypeKind::RawPointer {
-                pointee: elem_b,
-                mutable: true,
-            }),
-        ) = (
-            value::kind(table, table.peeled(self.ty_of(*a_v)?)),
-            value::kind(table, table.peeled(self.ty_of(*b_v)?)),
-        )
-        else {
-            return Ok(None);
-        };
-        if table.peeled(*elem_a) != table.peeled(*elem_b) {
-            return Ok(None);
-        }
-        let Some(layout) = self.soa_layout(*elem_a) else {
-            return Ok(None);
-        };
         let mut setup = Vec::new();
         let a_expr = self.expr_of(*a_v)?;
         let super::ptr::SlotParts { buf: ab, off: ao } =
@@ -1674,7 +1736,7 @@ impl<'a> JsCx<'a> {
     /// Lowers `Vec::resize(&mut self, new_len, value)` on an SoA `Vec<T, Global>` directly to
     /// reserve + per-column fills (and packed-push / GC-clearing truncation for `JsRef` columns).
     pub(super) fn lower_soa_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
-        let [v_v, new_len_v, val_v] = args else {
+        let [v_v, _, _] = args else {
             return Ok(None);
         };
         let arg_ty = self.ty_of(*v_v)?;
@@ -1682,6 +1744,19 @@ impl<'a> JsCx<'a> {
             return Ok(None);
         };
         let Some(layout) = self.soa_vec_layout(vec_ty) else {
+            return Ok(None);
+        };
+        self.lower_soa_vec_resize_with_layout(layout, args)
+    }
+
+    /// Lowers committed `Vec::resize` directly from a pre-resolved [`SoaLayout`] with zero
+    /// `SoaPlan`/`VecRepr` re-queries.
+    pub(super) fn lower_soa_vec_resize_with_layout(
+        &mut self,
+        layout: &SoaLayout,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [v_v, new_len_v, val_v] = args else {
             return Ok(None);
         };
         if !layout.supports_soa_vec_resize(self.table) {
@@ -1876,7 +1951,21 @@ impl<'a> JsCx<'a> {
         let Some(layout) = self.soa_vec_layout(vec_ty) else {
             return Ok(None);
         };
+        self.lower_soa_vec_method_with_layout(op, layout, operation, args)
+    }
 
+    /// Lowers committed SoA `Vec::{clear, truncate, swap_remove}` directly from a pre-resolved
+    /// [`SoaLayout`] with zero `SoaPlan`/`VecRepr` re-queries.
+    pub(super) fn lower_soa_vec_method_with_layout(
+        &mut self,
+        op: &Op,
+        layout: &SoaLayout,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let Some(&v_v) = args.first() else {
+            return Ok(None);
+        };
         match operation {
             StandardOperation::VecClear => {
                 if args.len() != 1 {
@@ -2093,7 +2182,7 @@ impl<'a> JsCx<'a> {
                 }
                 Ok(Some(Lowered::Value(setup, elem)))
             }
-            _ => unreachable!("filtered above"),
+            _ => Ok(None),
         }
     }
 
@@ -2113,6 +2202,18 @@ impl<'a> JsCx<'a> {
         let Some(layout) = self.soa_vec_layout(vec_ty) else {
             return Ok(None);
         };
+        self.lower_soa_vec_call_with_layout(op, layout, operation, args)
+    }
+
+    /// Lowers committed universal SoA `Vec<T, Global>` hooks directly from a pre-resolved
+    /// [`SoaLayout`] with zero `SoaPlan`/`VecRepr` re-queries.
+    pub(super) fn lower_soa_vec_call_with_layout(
+        &mut self,
+        op: &Op,
+        layout: &SoaLayout,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         match operation {
             StandardOperation::NativeVecNew
             | StandardOperation::NativeVecWithCapacity

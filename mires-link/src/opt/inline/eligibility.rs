@@ -1106,6 +1106,10 @@ fn is_non_leaf_call(op: &Op) -> bool {
         OpKind::NativeVec(nv) => {
             !is_inline_lowered_std_op(nv.action.std_op()) || nv.effects().calls_unknown()
         }
+        OpKind::SoaVec(soa) => match soa.action.std_op() {
+            Some(std_op) => !is_inline_lowered_std_op(std_op) || soa.effects().calls_unknown(),
+            None => false,
+        },
         _ => false,
     }
 }
@@ -2378,6 +2382,14 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
                         non_cold_calls <= 1
                     }
                 }
+                OpKind::SoaVec(soa) => {
+                    if !soa.may_unwind() || cold_diverging {
+                        true
+                    } else {
+                        non_cold_calls += 1;
+                        non_cold_calls <= 1
+                    }
+                }
                 OpKind::Drop {
                     glue: crate::jir::semantic::DropGlue::None,
                     ..
@@ -3524,6 +3536,12 @@ fn src_traces_to_entry_param(
                         return false;
                     }
                 }
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                        work.push(slice);
+                    }
+                    _ => return false,
+                },
                 _ => return false,
             }
         } else if let Some(incoming) = param_incoming.get(&cur) {

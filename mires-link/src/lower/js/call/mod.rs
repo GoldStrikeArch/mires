@@ -162,6 +162,7 @@ impl JsCx<'_> {
             OpKind::NativeMap(_) => self.lower_native_map_op(op),
             OpKind::NativeRc(rc) => self.lower_native_rc_op(op, rc),
             OpKind::NativeVec(nv) => self.lower_native_vec_op(op, nv),
+            OpKind::SoaVec(soa) => self.lower_soa_vec_op(op, soa),
             _ => Err(decline(OpClass::Call, "not a call")),
         }
     }

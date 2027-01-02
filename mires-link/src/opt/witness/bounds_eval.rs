@@ -1421,6 +1421,11 @@ fn compute_vec_has_dominating_push(eval: EvalCx<'_>, len_val: ValueId) -> bool {
                     | mires_jir_ssa::repr::NativeVecAction::PushMut { vec, .. } => Some(vec),
                     _ => None,
                 },
+                OpKind::SoaVec(soa) => match soa.action {
+                    mires_jir_ssa::repr::SoaVecAction::Push { vec, .. }
+                    | mires_jir_ssa::repr::SoaVecAction::PushMut { vec, .. } => Some(vec),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(a0) = pushed_vec {
@@ -1887,14 +1892,29 @@ fn compute_slice_len_bounds_at(
                 let (lo, hi) = sub_trim(vb, trim);
                 return (lo.min(meta_hi), hi.min(meta_hi));
             }
-            Some(OpKind::NativeVec(nv))
-                if matches!(
-                    nv.action,
-                    mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
-                        | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
-                ) =>
-            {
-                if let Some(vec_arg) = nv.action.vec_recv() {
+            Some(OpKind::NativeVec(_) | OpKind::SoaVec(_)) => {
+                let vec_arg = match cx.def_kind(cur) {
+                    Some(OpKind::NativeVec(nv))
+                        if matches!(
+                            nv.action,
+                            mires_jir_ssa::repr::NativeVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { .. }
+                        ) =>
+                    {
+                        nv.action.vec_recv()
+                    }
+                    Some(OpKind::SoaVec(soa))
+                        if matches!(
+                            soa.action,
+                            mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                                | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                        ) =>
+                    {
+                        soa.action.vec_recv()
+                    }
+                    _ => None,
+                };
+                if let Some(vec_arg) = vec_arg {
                     let vec_ty = cx
                         .table
                         .pointee(cx.func.values[vec_arg].ty)
@@ -2163,6 +2183,11 @@ fn witness_vec_as_slice_bounds(
                     OpKind::NativeVec(nv) => match nv.action {
                         mires_jir_ssa::repr::NativeVecAction::Push { vec, .. }
                         | mires_jir_ssa::repr::NativeVecAction::PushMut { vec, .. } => Some(vec),
+                        _ => None,
+                    },
+                    OpKind::SoaVec(soa) => match soa.action {
+                        mires_jir_ssa::repr::SoaVecAction::Push { vec, .. }
+                        | mires_jir_ssa::repr::SoaVecAction::PushMut { vec, .. } => Some(vec),
                         _ => None,
                     },
                     _ => None,

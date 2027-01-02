@@ -2188,6 +2188,9 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                 OpKind::NativeVec(op) => {
                     op.for_each_type(&mut push);
                 }
+                OpKind::SoaVec(op) => {
+                    op.for_each_type(&mut push);
+                }
                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                     return Err(InlineDecline::CarrierBoundary);
                 }
@@ -3011,7 +3014,8 @@ fn func_needs_delta_remap(body: &Func, m: &DeltaIdMapper<'_>) -> Res<bool> {
                 | OpKind::StoreThrough { .. }
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
-                | OpKind::NativeVec(_) => false,
+                | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_) => false,
             };
             if needs {
                 return Ok(true);
@@ -4237,6 +4241,9 @@ fn remap_throwing<M: IdRemapper>(m: &mut M, throwing: ThrowingOpMut<'_>) -> Res<
         ThrowingOpMut::NativeVec(op) => {
             op.for_each_type(|ty| m.need_type(ty));
         }
+        ThrowingOpMut::SoaVec(op) => {
+            op.for_each_type(|ty| m.need_type(ty));
+        }
     }
     Ok(())
 }
@@ -4289,6 +4296,9 @@ fn remap_func<M: IdRemapper>(m: &mut M, body: &mut Func) -> Res<()> {
                                 op.for_each_type(|ty| m.need_type(ty));
                             }
                             OpKind::NativeVec(op) => {
+                                op.for_each_type(|ty| m.need_type(ty));
+                            }
+                            OpKind::SoaVec(op) => {
                                 op.for_each_type(|ty| m.need_type(ty));
                             }
                             OpKind::SpillRead(_) | OpKind::SpillWrite { .. }

@@ -9,7 +9,7 @@ use mires_object::jir::semantic::{
     DropGlue, HostPayload, ItemId, TypeId, UnaryOp,
 };
 
-use super::{CellId, NativeMapOp, NativeRcOp, NativeVecOp, SpillSlot, ValueId};
+use super::{CellId, NativeMapOp, NativeRcOp, NativeVecOp, SoaVecOp, SpillSlot, ValueId};
 
 /// The call target of a JIR-R [`OpKind::Call`] (or [`ThrowingOpKind::Call`]).
 ///
@@ -162,6 +162,7 @@ pub enum CallLikeThrowingOpKind {
         args: Vec<ValueId>,
     },
     NativeVec(Box<NativeVecOp>),
+    SoaVec(Box<SoaVecOp>),
 }
 
 impl CallLikeThrowingOpKind {
@@ -183,6 +184,7 @@ impl CallLikeThrowingOpKind {
                 args.iter().copied().for_each(f);
             }
             Self::NativeVec(op) => op.action.for_each_use(f),
+            Self::SoaVec(op) => op.action.for_each_use(f),
         }
     }
 
@@ -201,6 +203,7 @@ impl CallLikeThrowingOpKind {
                 }
             }
             Self::NativeVec(op) => op.action.visit_values_mut(f),
+            Self::SoaVec(op) => op.action.visit_values_mut(f),
         }
     }
 }
@@ -235,6 +238,7 @@ impl From<CallLikeThrowingOpKind> for ThrowingOpKind {
             },
             CallLikeThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
             CallLikeThrowingOpKind::NativeVec(op) => Self::NativeVec(op),
+            CallLikeThrowingOpKind::SoaVec(op) => Self::SoaVec(op),
         }
     }
 }
@@ -269,6 +273,7 @@ impl From<CallLikeThrowingOpKind> for OpKind {
             },
             CallLikeThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
             CallLikeThrowingOpKind::NativeVec(op) => Self::NativeVec(op),
+            CallLikeThrowingOpKind::SoaVec(op) => Self::SoaVec(op),
         }
     }
 }
@@ -305,6 +310,7 @@ impl TryFrom<ThrowingOpKind> for CallLikeThrowingOpKind {
             }),
             ThrowingOpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
             ThrowingOpKind::NativeVec(op) => Ok(Self::NativeVec(op)),
+            ThrowingOpKind::SoaVec(op) => Ok(Self::SoaVec(op)),
             other @ (ThrowingOpKind::Drop { .. } | ThrowingOpKind::Assert { .. }) => Err(other),
         }
     }
@@ -342,6 +348,7 @@ impl TryFrom<OpKind> for CallLikeThrowingOpKind {
             }),
             OpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
             OpKind::NativeVec(op) if op.may_unwind() => Ok(Self::NativeVec(op)),
+            OpKind::SoaVec(op) if op.may_unwind() => Ok(Self::SoaVec(op)),
             other => Err(other),
         }
     }
@@ -382,6 +389,7 @@ pub enum ThrowingOpKind {
         track_caller: CallerLocation,
     },
     NativeVec(Box<NativeVecOp>),
+    SoaVec(Box<SoaVecOp>),
 }
 
 impl ThrowingOpKind {
@@ -393,6 +401,7 @@ impl ThrowingOpKind {
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => None,
             Self::Drop { .. } | Self::Assert { .. } => Some(false),
             Self::NativeVec(op) => Some(op.action.produces_value()),
+            Self::SoaVec(op) => Some(op.action.produces_value()),
         }
     }
 
@@ -428,6 +437,7 @@ impl ThrowingOpKind {
                 msg.for_each_use(f);
             }
             Self::NativeVec(op) => op.action.for_each_use(f),
+            Self::SoaVec(op) => op.action.for_each_use(f),
         }
     }
 
@@ -460,6 +470,7 @@ impl ThrowingOpKind {
                 msg.visit_values_mut(f);
             }
             Self::NativeVec(op) => op.action.visit_values_mut(f),
+            Self::SoaVec(op) => op.action.visit_values_mut(f),
         }
     }
 
@@ -517,6 +528,7 @@ impl From<ThrowingOpKind> for OpKind {
                 track_caller,
             },
             ThrowingOpKind::NativeVec(op) => Self::NativeVec(op),
+            ThrowingOpKind::SoaVec(op) => Self::SoaVec(op),
         }
     }
 }
@@ -565,6 +577,7 @@ impl TryFrom<OpKind> for ThrowingOpKind {
                 track_caller,
             }),
             OpKind::NativeVec(op) if op.may_unwind() => Ok(Self::NativeVec(op)),
+            OpKind::SoaVec(op) if op.may_unwind() => Ok(Self::SoaVec(op)),
             other => Err(other),
         }
     }
@@ -602,6 +615,7 @@ pub enum ThrowingOpRef<'a> {
         track_caller: &'a CallerLocation,
     },
     NativeVec(&'a NativeVecOp),
+    SoaVec(&'a SoaVecOp),
 }
 
 /// Mutable borrowed view of a [`ThrowingOpKind`]'s fields.
@@ -636,6 +650,7 @@ pub enum ThrowingOpMut<'a> {
         track_caller: &'a mut CallerLocation,
     },
     NativeVec(&'a mut NativeVecOp),
+    SoaVec(&'a mut SoaVecOp),
 }
 
 /// An unwind-protected operation embedded inside [`super::RTerm::Invoke`].
@@ -851,6 +866,9 @@ impl InvokeOp {
             OpKind::Drop { .. } | OpKind::Assert { .. } => op.result.is_none(),
             OpKind::NativeVec(nv) => {
                 nv.may_unwind() && (op.result.is_some() == nv.action.produces_value())
+            }
+            OpKind::SoaVec(soa) => {
+                soa.may_unwind() && (op.result.is_some() == soa.action.produces_value())
             }
             _ => false,
         };
@@ -1219,6 +1237,14 @@ pub enum OpKind {
     /// [`CallLikeThrowingOpKind::NativeVec`] / [`ThrowingOpKind::NativeVec`] inside
     /// [`super::RTerm::Invoke`].
     NativeVec(Box<NativeVecOp>),
+    /// First-class typed SSA operation on a committed Structure-of-Arrays (SoA) `Vec<T, Global>`,
+    /// SoA slice, or SoA element pointer.
+    ///
+    /// Requires [`super::Carrier::SoaVec`] in the function's [`super::CarrierPolicy`] (handles
+    /// themselves remain `Carrier::Baseline`). Unwinding operations also inhabit
+    /// [`CallLikeThrowingOpKind::SoaVec`] / [`ThrowingOpKind::SoaVec`] inside
+    /// [`super::RTerm::Invoke`].
+    SoaVec(Box<SoaVecOp>),
 }
 
 impl OpKind {
@@ -1229,6 +1255,7 @@ impl OpKind {
         match self {
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => true,
             Self::NativeVec(op) => op.may_unwind(),
+            Self::SoaVec(op) => op.may_unwind(),
             _ => false,
         }
     }
@@ -1244,6 +1271,7 @@ impl OpKind {
             | Self::Drop { .. }
             | Self::Assert { .. } => true,
             Self::NativeVec(op) => op.may_unwind(),
+            Self::SoaVec(op) => op.may_unwind(),
             _ => false,
         }
     }
@@ -1290,6 +1318,7 @@ impl OpKind {
                 track_caller,
             }),
             Self::NativeVec(op) if op.may_unwind() => Some(ThrowingOpRef::NativeVec(op)),
+            Self::SoaVec(op) if op.may_unwind() => Some(ThrowingOpRef::SoaVec(op)),
             _ => None,
         }
     }
@@ -1336,6 +1365,7 @@ impl OpKind {
                 track_caller,
             }),
             Self::NativeVec(op) if op.may_unwind() => Some(ThrowingOpMut::NativeVec(op)),
+            Self::SoaVec(op) if op.may_unwind() => Some(ThrowingOpMut::SoaVec(op)),
             _ => None,
         }
     }
@@ -1384,6 +1414,7 @@ impl OpKind {
             Self::NativeMap(op) => return op.action.produces_value(),
             Self::NativeRc(op) => return op.action.produces_value(),
             Self::NativeVec(op) => op.action.produces_value(),
+            Self::SoaVec(op) => op.action.produces_value(),
         })
     }
 
@@ -1463,6 +1494,7 @@ impl OpKind {
             Self::NativeMap(op) => op.action.for_each_use(f),
             Self::NativeRc(op) => op.action.for_each_use(f),
             Self::NativeVec(op) => op.action.for_each_use(f),
+            Self::SoaVec(op) => op.action.for_each_use(f),
         }
     }
 
@@ -1533,6 +1565,7 @@ impl OpKind {
             Self::NativeMap(op) => op.action.visit_values_mut(f),
             Self::NativeRc(op) => op.action.visit_values_mut(f),
             Self::NativeVec(op) => op.action.visit_values_mut(f),
+            Self::SoaVec(op) => op.action.visit_values_mut(f),
         }
     }
 

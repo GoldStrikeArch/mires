@@ -132,6 +132,7 @@ impl<'a> JsCx<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
         ) && !self.is_byte_view_intrinsic(op)
         {
             return self.emit_call_like_op_stmts_into(op, out);
@@ -319,6 +320,7 @@ impl<'a> JsCx<'a> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
             );
         if zst {
             // The operands are values, so reading them has no effect to preserve.
@@ -667,6 +669,13 @@ impl<'a> JsCx<'a> {
                 _ => Err(decline(
                     OpClass::Statement,
                     "inline NativeVec op unexpectedly required prelude statements",
+                )),
+            },
+            OpKind::SoaVec(soa) => match self.lower_soa_vec_op(op, soa)? {
+                Lowered::Value(prelude, value) if prelude.is_empty() => Ok(value),
+                _ => Err(decline(
+                    OpClass::Statement,
+                    "inline SoaVec op unexpectedly required prelude statements",
                 )),
             },
             // A spill register: a module-scope `let` the flat direct-call ABI writes on the way

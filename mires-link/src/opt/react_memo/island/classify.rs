@@ -1995,6 +1995,39 @@ impl<'a> ForeignUseAuditor<'a> {
                     }
                 }
             }
+            OpKind::SoaVec(soa) => {
+                use mires_jir_ssa::repr::SoaVecAction as A;
+                match soa.action {
+                    A::Push { vec, elem } | A::PushMut { vec, elem } => {
+                        if elem == v {
+                            if let Some(cell) =
+                                trace_mut_vec_cell(self.func, self.interns, &self.du.defs, vec)
+                            {
+                                self.enqueue_cell(cell);
+                                return;
+                            }
+                            if self.entry_p0
+                                == Some(peel_value(self.func, self.interns, &self.du.defs, vec))
+                            {
+                                self.result.set(ForeignAuditResult::WRITES_FOREIGN_TO_ARG0);
+                                return;
+                            }
+                        } else if vec == v {
+                            return;
+                        }
+                        self.result.set(ForeignAuditResult::HAS_UNSAFE_FOREIGN);
+                    }
+                    A::Reserve { vec, .. }
+                    | A::ReserveExact { vec, .. }
+                    | A::ShrinkTo { vec, .. }
+                    | A::GrowOne { vec }
+                    | A::Capacity { vec }
+                        if vec == v => {}
+                    _ => {
+                        self.result.set(ForeignAuditResult::HAS_UNSAFE_FOREIGN);
+                    }
+                }
+            }
             _ => {
                 self.result.set(ForeignAuditResult::HAS_UNSAFE_FOREIGN);
             }

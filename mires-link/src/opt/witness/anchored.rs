@@ -470,6 +470,68 @@ fn is_witness_vec_non_dropping_len_mut_native_vec(
     )
 }
 
+/// Strictly memory-read-only `SoaVecAction` variants (never mutate memory or invoke callbacks).
+pub(super) fn is_witness_read_only_soa_vec(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    matches!(
+        action,
+        A::Capacity { .. } | A::AsSlice { .. } | A::AsPtr { .. } | A::SliceGetUnchecked { .. }
+    )
+}
+
+/// Non-allocating `SoaVecAction` variants that cannot alter any `Vec` length and invoke no
+/// user callbacks, even when a custom `#[global_allocator]` is installed.
+fn is_witness_vec_len_preserving_non_alloc_soa_vec(
+    action: &mires_jir_ssa::repr::SoaVecAction,
+) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    matches!(
+        action,
+        A::Capacity { .. }
+            | A::AsSlice { .. }
+            | A::AsMutSlice { .. }
+            | A::AsPtr { .. }
+            | A::AsMutPtr { .. }
+            | A::SliceGetUnchecked { .. }
+    )
+}
+
+/// Capacity-changing `SoaVecAction` variants that preserve `Vec` length only under the default
+/// global allocator.
+fn is_witness_vec_len_preserving_alloc_soa_vec(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    matches!(
+        action,
+        A::Reserve { .. }
+            | A::ReserveExact { .. }
+            | A::TryReserve { .. }
+            | A::TryReserveExact { .. }
+            | A::ShrinkTo { .. }
+            | A::TryShrinkTo { .. }
+            | A::GrowOne { .. }
+    )
+}
+
+fn is_witness_vec_push_soa_vec(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    matches!(
+        action,
+        mires_jir_ssa::repr::SoaVecAction::Push { .. }
+            | mires_jir_ssa::repr::SoaVecAction::PushMut { .. }
+    )
+}
+
+fn is_witness_vec_non_dropping_len_mut_soa_vec(action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+    use mires_jir_ssa::repr::SoaVecAction as A;
+    matches!(
+        action,
+        A::Pop { .. }
+            | A::Clear { .. }
+            | A::Truncate { .. }
+            | A::SwapRemove { .. }
+            | A::Resize { .. }
+    )
+}
+
 fn is_witness_vec_push_call(semantic: &CallSemantic) -> bool {
     matches!(
         semantic,
@@ -1061,6 +1123,19 @@ impl<'a> WitnessCheckCx<'a> {
                             }
                         });
                     }
+                    OpKind::SoaVec(soa) => {
+                        soa.action.for_each_use(|a| {
+                            if let Some(&cid) = borrows.get(&a) {
+                                if !self.is_vec_len_preserving_soa_vec(&soa.action)
+                                    && !is_immut_ref(self.func.values[a].ty)
+                                    && !(allow_monotone_push
+                                        && is_witness_vec_push_soa_vec(&soa.action))
+                                {
+                                    disqualified.insert(cid);
+                                }
+                            }
+                        });
+                    }
                     _ => {
                         op.kind.for_each_use(|u| {
                             if let Some(&cid) = borrows.get(&u) {
@@ -1299,6 +1374,22 @@ impl<'a> WitnessCheckCx<'a> {
                             return false;
                         }
                     }
+                    OpKind::SoaVec(soa) => {
+                        let mut bad = false;
+                        soa.action.for_each_use(|a| {
+                            if borrows.contains(&a)
+                                && !self.is_vec_len_preserving_soa_vec(&soa.action)
+                                && !is_immut_ref(self.func.values[a].ty)
+                                && !(allow_monotone_push
+                                    && is_witness_vec_push_soa_vec(&soa.action))
+                            {
+                                bad = true;
+                            }
+                        });
+                        if bad {
+                            return false;
+                        }
+                    }
                     _ => {
                         let mut escaped = false;
                         op.kind.for_each_use(|u| {
@@ -1342,6 +1433,11 @@ impl<'a> WitnessCheckCx<'a> {
         is_witness_vec_len_preserving_non_alloc_native_vec(action)
             || (!self.has_custom_allocator()
                 && is_witness_vec_len_preserving_alloc_native_vec(action))
+    }
+
+    fn is_vec_len_preserving_soa_vec(&self, action: &mires_jir_ssa::repr::SoaVecAction) -> bool {
+        is_witness_vec_len_preserving_non_alloc_soa_vec(action)
+            || (!self.has_custom_allocator() && is_witness_vec_len_preserving_alloc_soa_vec(action))
     }
 
     pub(super) fn is_read_only_callee(&self, link_name: StrId) -> bool {
@@ -1681,6 +1777,10 @@ impl<'a> WitnessCheckCx<'a> {
                 .is_some_and(is_witness_pure_intrinsic),
             OpKind::NativeRc(rc) => native_rc_preserves_reads(rc),
             OpKind::NativeVec(nv) => is_witness_read_only_std_op(nv.action.std_op()),
+            OpKind::SoaVec(soa) => {
+                is_witness_read_only_soa_vec(&soa.action)
+                    || (!self.has_custom_allocator() && !soa.effects().may_mutate_memory())
+            }
             _ => false,
         }
     }
@@ -1950,6 +2050,37 @@ impl<'a> WitnessCheckCx<'a> {
                 }
                 op_is_fe_resize_free() || is_program_monotone_vec
             }
+            OpKind::SoaVec(soa) => {
+                if target_len_immutable_local
+                    || self.is_vec_len_preserving_soa_vec(&soa.action)
+                    || (!self.has_custom_allocator() && !soa.effects().may_mutate_memory())
+                {
+                    return true;
+                }
+                if is_witness_vec_push_soa_vec(&soa.action) {
+                    if check.allow_monotone_push {
+                        return true;
+                    }
+                    if let (Some(tr), Some(a0)) = (check.target_root, soa.action.vec_recv()) {
+                        if let Some(arg_root) = vec_container_root_of_ref(self, a0) {
+                            return vec_roots_provably_disjoint(self, &arg_root, tr);
+                        }
+                    }
+                    return false;
+                }
+                if is_witness_vec_non_dropping_len_mut_soa_vec(&soa.action) {
+                    if is_program_monotone_vec {
+                        return true;
+                    }
+                    if let (Some(tr), Some(a0)) = (check.target_root, soa.action.vec_recv()) {
+                        if let Some(arg_root) = vec_container_root_of_ref(self, a0) {
+                            return vec_roots_provably_disjoint(self, &arg_root, tr);
+                        }
+                    }
+                    return false;
+                }
+                op_is_fe_resize_free() || is_program_monotone_vec
+            }
             _ => false,
         }
     }
@@ -2091,6 +2222,25 @@ impl<'a> WitnessCheckCx<'a> {
                                     Some(TypeKind::Reference { .. })
                                 )
                         });
+                }
+                Some(OpKind::SoaVec(soa))
+                    if matches!(
+                        soa.action,
+                        mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                    ) =>
+                {
+                    let mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } =
+                        soa.action
+                    else {
+                        return false;
+                    };
+                    return self.func.values.get(slice).is_some_and(|d| {
+                        !self.table.crosses_transparent_union(d.ty)
+                            && matches!(
+                                self.table.get(self.table.peeled(d.ty)).map(|td| &td.kind),
+                                Some(TypeKind::Reference { .. })
+                            )
+                    });
                 }
                 Some(OpKind::BorrowView { root, path, .. }) => {
                     let mut root_is_concrete_ref = false;

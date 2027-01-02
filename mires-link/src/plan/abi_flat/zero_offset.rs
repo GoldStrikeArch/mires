@@ -1819,7 +1819,8 @@ fn may_originate_from_const_array(body: &OffZeroBody<'_>, mut v: ValueId) -> boo
             | OpKind::Call { .. }
             | OpKind::SliceView { .. }
             | OpKind::NativeRc(_)
-            | OpKind::NativeVec(_) => return false,
+            | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_) => return false,
             _ => return true,
         }
     }
@@ -2346,6 +2347,15 @@ fn value_is_zero_offset_slice(
             },
             _ => false,
         },
+        OpKind::SoaVec(soa)
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::AsSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+            ) =>
+        {
+            true
+        }
         OpKind::Field {
             base,
             variant: None,
@@ -2388,6 +2398,15 @@ fn value_is_zero_offset_ptr(
                 ),
             ..
         } => receiver_is_native_global_vec(body, args),
+        OpKind::SoaVec(soa)
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::AsPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+            ) =>
+        {
+            true
+        }
         OpKind::Cast {
             kind,
             v: src,

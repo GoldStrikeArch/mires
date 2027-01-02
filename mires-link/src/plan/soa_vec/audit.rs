@@ -347,6 +347,7 @@ impl SoaFuncAuditor<'_> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
                 | OpKind::VtableEq { .. } => return false,
             }
         }
@@ -585,6 +586,21 @@ impl SoaFuncAuditor<'_> {
                     }
                 }
             }
+            OpKind::SoaVec(soa) => {
+                // `discover`/`audit` run before `lower_soa_vec`; fail closed if an `OpKind::SoaVec`
+                // op ever appears by visiting its metadata types, operands, and result.
+                soa.for_each_type(|ty| self.collect_any_mentions(ty, to_disqualify));
+                soa.action.for_each_use(|v| {
+                    if let Some(d) = self.func.values.get(v) {
+                        self.collect_any_mentions(d.ty, to_disqualify);
+                    }
+                });
+                if let Some(res) = op.result {
+                    if let Some(d) = self.func.values.get(res) {
+                        self.collect_any_mentions(d.ty, to_disqualify);
+                    }
+                }
+            }
             OpKind::Drop {
                 glue: DropGlue::None | DropGlue::Direct(_),
                 ..
@@ -686,6 +702,7 @@ impl SoaFuncAuditor<'_> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             });
@@ -759,6 +776,7 @@ impl SoaFuncAuditor<'_> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             });
@@ -833,6 +851,7 @@ impl SoaFuncAuditor<'_> {
                     | OpKind::NativeMap(_)
                     | OpKind::NativeRc(_)
                     | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                     | OpKind::VtableEq { .. } => false,
                 }
             });

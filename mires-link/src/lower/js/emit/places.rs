@@ -372,6 +372,7 @@ impl<'a> JsCx<'a> {
                 | OpKind::NativeMap(_)
                 | OpKind::NativeRc(_)
                 | OpKind::NativeVec(_)
+                | OpKind::SoaVec(_)
         ) && !self.is_byte_view_intrinsic(op);
         if is_slice {
             if is_call_like {
@@ -563,7 +564,8 @@ impl<'a> JsCx<'a> {
             | OpKind::Host { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
-            | OpKind::NativeVec(_) => false,
+            | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_) => false,
             OpKind::Copy(src)
             | OpKind::Move(src)
             | OpKind::Cast { v: src, .. }
@@ -3873,6 +3875,15 @@ fn op_cannot_write_memory(kind: &OpKind) -> bool {
             ) && !nv.effects().writes_mem()
                 && !nv.effects().is_effect_barrier()
         }
+        OpKind::SoaVec(soa) => {
+            !matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { .. }
+                    | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+            ) && !soa.effects().writes_mem()
+                && !soa.effects().is_effect_barrier()
+        }
     }
 }
 
@@ -4622,7 +4633,8 @@ impl<'a> JsCx<'a> {
             | OpKind::Host { .. }
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
-            | OpKind::NativeVec(_) => true,
+            | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_) => true,
             OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
             OpKind::StoreThrough { ptr, .. } => {
                 !self

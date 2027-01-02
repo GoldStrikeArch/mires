@@ -361,6 +361,37 @@ impl<'a> BoxFuncScanner<'a> {
                     args,
                 );
             }
+            OpKind::SoaVec(soa) => {
+                let mut buf = [ValueId(0); 3];
+                let args = soa.action.args_buf(&mut buf);
+                if let Some(std_op) = soa.action.std_op() {
+                    self.scan_call(
+                        op.result,
+                        &RCallee::Nop,
+                        &CallSemantic::Standard(std_op),
+                        args,
+                    );
+                } else {
+                    if soa.effects().may_mutate_memory() {
+                        for &arg in args {
+                            if let Some(arg_ty) = self.env.func.ty(arg) {
+                                self.record_deref_slot_mutated_inline(arg_ty);
+                            }
+                        }
+                    }
+                    for &arg in args {
+                        if let Some(dt) = self.env.func.ty(arg) {
+                            if let Some(pt) = value::pointee_of(self.env.table, dt) {
+                                mark_weakmap_adt(
+                                    self.env.table,
+                                    pt,
+                                    &mut self.acc.needs_weakmap_box,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             // Pure value, cell alloc/load, aggregate, deref, unary, drop, assert, spill,
             // native-map, and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`,
             // raw pointer address/identity observation, or in-place slot overwrites.
@@ -718,6 +749,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -809,6 +841,7 @@ impl<'a> BoxFuncScanner<'a> {
                             | OpKind::NativeMap(_)
                             | OpKind::NativeRc(_)
                             | OpKind::NativeVec(_)
+                            | OpKind::SoaVec(_)
                             | OpKind::VtableEq { .. } => return None,
                         },
                     }
@@ -1049,6 +1082,7 @@ impl<'a> BoxFuncScanner<'a> {
                                         | OpKind::NativeMap(_)
                                         | OpKind::NativeRc(_)
                                         | OpKind::NativeVec(_)
+                                        | OpKind::SoaVec(_)
                                         | OpKind::VtableEq { .. } => {}
                                     }
                                 }
@@ -1140,6 +1174,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => return IdentityFromRefKind::None,
                     },
                 }
@@ -1288,6 +1323,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -1484,6 +1520,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -2317,6 +2354,7 @@ impl<'a> BoxFuncScanner<'a> {
                         | OpKind::NativeMap(_)
                         | OpKind::NativeRc(_)
                         | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
                         | OpKind::VtableEq { .. } => return false,
                     },
                 }
@@ -3263,6 +3301,7 @@ fn has_concrete_formatter_fn(
                             | OpKind::NativeMap(_)
                             | OpKind::NativeRc(_)
                             | OpKind::NativeVec(_)
+                            | OpKind::SoaVec(_)
                             | OpKind::VtableEq { .. } => {}
                         }
                     }
@@ -3325,6 +3364,7 @@ fn has_concrete_formatter_fn(
             | OpKind::NativeMap(_)
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
+            | OpKind::SoaVec(_)
             | OpKind::VtableEq { .. } => return false,
         }
     }

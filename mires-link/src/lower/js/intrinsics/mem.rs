@@ -2293,14 +2293,15 @@ impl Intrinsic<'_, '_> {
                     semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
                     ..
                 } => true,
-                OpKind::NativeVec(nv)
-                    if matches!(
-                        nv.action,
-                        mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
-                    ) =>
-                {
-                    true
-                }
+                OpKind::NativeVec(nv) => matches!(
+                    nv.action,
+                    mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
+                ),
+                OpKind::SoaVec(soa) => matches!(
+                    soa.action,
+                    mires_jir_ssa::repr::SoaVecAction::AsMutPtr { .. }
+                        | mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                ),
                 _ => false,
             }
         };

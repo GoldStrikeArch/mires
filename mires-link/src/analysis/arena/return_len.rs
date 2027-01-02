@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
     CellId, Dominators, Func, NativeRcAction, NativeVecAction, OpKind, Proj, RBlockId, RCallee,
-    RTerm, Root, SwitchCase, ValueId,
+    RTerm, Root, SoaVecAction, SwitchCase, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
@@ -165,7 +165,10 @@ impl<'a> ReturnVecLenCx<'a> {
             for op in func.blocks[bid].all_ops() {
                 let Some(res) = op.result else { continue };
                 match &op.kind {
-                    OpKind::Call { .. } | OpKind::CellLoad(_)
+                    OpKind::Call { .. }
+                    | OpKind::CellLoad(_)
+                    | OpKind::NativeVec(_)
+                    | OpKind::SoaVec(_)
                         if is_global_vec_ty(types, func.values[res].ty) =>
                     {
                         val_root.insert(res, res);
@@ -221,6 +224,18 @@ impl<'a> ReturnVecLenCx<'a> {
                                 }
                             }
                         }
+                    }
+                    OpKind::SoaVec(soa) => {
+                        let len_preserving = soa.action.std_op().is_some_and(|op| {
+                            is_len_preserving_vec_call(&CallSemantic::Standard(op))
+                        });
+                        soa.action.for_each_use(|a| {
+                            if let Some(&root) = val_root.get(&a) {
+                                if !len_preserving && !is_immut_ref_ty(types, func.values[a].ty) {
+                                    mutated.insert(root);
+                                }
+                            }
+                        });
                     }
                     _ => {
                         op.kind.for_each_use(|u| {
@@ -353,6 +368,23 @@ impl<'a> ReturnVecLenCx<'a> {
                 let sp = peel_copy_move_local(self.func, self.defs.as_slice(), args[0]);
                 self.param_idx[sp].map(ReturnVecLen::ParamSliceLen)
             }
+            OpKind::SoaVec(soa) => match soa.action {
+                SoaVecAction::FromElemZeroed { len } => self.expr_len(len),
+                SoaVecAction::New | SoaVecAction::WithCapacity { .. } => {
+                    Some(ReturnVecLen::Const(0))
+                }
+                SoaVecAction::FromArray { array } => match self
+                    .types
+                    .get(self.types.peeled(self.func.values[array].ty))
+                    .map(|d| &d.kind)
+                {
+                    Some(TypeKind::Array { length, .. }) => {
+                        Some(ReturnVecLen::Const(u128::from(*length)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1433,6 +1465,12 @@ pub(crate) fn adt_slice_field_of_slice<'a>(
                 }
                 _ => return None,
             },
+            OpKind::SoaVec(soa) => match soa.action {
+                SoaVecAction::AsSlice { vec } | SoaVecAction::AsMutSlice { vec } => {
+                    v = vec;
+                }
+                _ => return None,
+            },
             _ => return None,
         }
     }
@@ -1733,6 +1771,25 @@ fn compute_preserves_param_slice_len(program: &LiveProgram<'_>) -> BTreeMap<Item
                                 }
                                 NativeVecAction::FromElemZeroed { len }
                                 | NativeVecAction::FromElem { len, .. } => {
+                                    let lp = peel_copy_move_local(func, defs.as_slice(), len);
+                                    let (lb, li) = defs[lp]?;
+                                    match &func.blocks[lb].op(li)?.kind {
+                                        OpKind::Unary {
+                                            op: UnaryOp::PtrMetadata,
+                                            v: s,
+                                            ..
+                                        } => cur = *s,
+                                        _ => return None,
+                                    }
+                                }
+                                _ => return None,
+                            },
+                            OpKind::SoaVec(soa) => match soa.action {
+                                SoaVecAction::IntoBoxedSlice { vec: s }
+                                | SoaVecAction::AsSlice { vec: s } => {
+                                    cur = s;
+                                }
+                                SoaVecAction::FromElemZeroed { len } => {
                                     let lp = peel_copy_move_local(func, defs.as_slice(), len);
                                     let (lb, li) = defs[lp]?;
                                     match &func.blocks[lb].op(li)?.kind {
@@ -2178,6 +2235,10 @@ impl<'a> NonEmptyFuncCx<'a> {
                         | NativeVecAction::AsMutSlice { .. }
                         | NativeVecAction::Len { .. }
                         | NativeVecAction::IsEmpty { .. }
+                ),
+                OpKind::SoaVec(soa) => matches!(
+                    soa.action,
+                    SoaVecAction::AsSlice { .. } | SoaVecAction::AsMutSlice { .. }
                 ),
                 _ => false,
             }
@@ -2887,6 +2948,24 @@ impl<'a> NonEmptyFuncCx<'a> {
                 }
                 _ => false,
             },
+            Some(OpKind::SoaVec(soa)) => match soa.action {
+                SoaVecAction::IntoBoxedSlice { vec: s } | SoaVecAction::AsSlice { vec: s } => {
+                    self.is_proven_nonempty_slice(at_block, at_op, s, env, depth + 1)
+                }
+                SoaVecAction::FromElemZeroed { len } => {
+                    self.is_proven_nonzero_uint(at_block, at_op, len, env, depth + 1)
+                }
+                SoaVecAction::FromArray { array } => matches!(
+                    self.types
+                        .get(self.types.peeled(self.func.values[array].ty))
+                        .map(|d| &d.kind),
+                    Some(TypeKind::Array { length, .. }) if *length > 0
+                ),
+                SoaVecAction::New | SoaVecAction::WithCapacity { .. } => {
+                    self.ssa_vec_is_proven_nonempty(p, at_block, at_op, env, depth + 1)
+                }
+                _ => false,
+            },
             Some(OpKind::Call {
                 callee,
                 semantic,
@@ -3106,6 +3185,20 @@ impl<'a> NonEmptyFuncCx<'a> {
                         args,
                         ..
                     } if args.first().is_some_and(|a| mut_borrows.contains(a)) => {}
+                    OpKind::SoaVec(soa) => match soa.action {
+                        SoaVecAction::Push { vec, elem }
+                            if mut_borrows.contains(&vec) && !mut_borrows.contains(&elem) =>
+                        {
+                            if strictly_before {
+                                saw_dominating_nonempty = true;
+                            }
+                        }
+                        SoaVecAction::Reserve { vec, .. }
+                        | SoaVecAction::ReserveExact { vec, .. }
+                        | SoaVecAction::AsSlice { vec }
+                            if mut_borrows.contains(&vec) => {}
+                        _ => return None,
+                    },
                     OpKind::Drop {
                         glue: DropGlue::None,
                         ..
@@ -3758,6 +3851,19 @@ pub(super) fn analyze_nonempty_adt_slice_fields(
                                             | NativeVecAction::Push { .. }
                                             | NativeVecAction::Reserve { .. }
                                             | NativeVecAction::ReserveExact { .. }
+                                    )
+                            }
+                            OpKind::SoaVec(soa) => {
+                                let mut buf = [ValueId(0); 3];
+                                let args = soa.action.args_buf(&mut buf);
+                                args.first() == Some(&u)
+                                    && !args[1..].contains(&u)
+                                    && matches!(
+                                        soa.action,
+                                        SoaVecAction::AsSlice { .. }
+                                            | SoaVecAction::Push { .. }
+                                            | SoaVecAction::Reserve { .. }
+                                            | SoaVecAction::ReserveExact { .. }
                                     )
                             }
                             _ => false,
