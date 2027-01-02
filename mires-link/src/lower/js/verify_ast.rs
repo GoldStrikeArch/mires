@@ -171,6 +171,27 @@ pub struct VerifyConfig<'a> {
     pub known_globals: BTreeSet<&'a str>,
 }
 
+/// Proof token attesting that every hoisted property temporary (`$hp_*`, `$hb_*`, `$ho_*`,
+/// `$hl_*`, `$hi_*`) in a function declaration passed full pre-cleanup freshness verification
+/// directly on the post-`post_opt` AST (before `fn_opt::run_post_speed_cleanup_if_changed` folds
+/// fresh `{ $b, $o, $l }` / `__rt.box` / `__rt.sfp` wrappers into pre-loop snapshot assignments
+/// and before `outline_switch` extracts switch arms).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HoistedFreshnessProof(());
+
+/// Controls whether hoisted property temporaries (`$hp_*`, `$hb_*`, `$ho_*`, `$hl_*`, `$hi_*`)
+/// are checked for staleness across mutating calls and aliased writes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HoistedPropFreshness {
+    /// Full verification: prove every hoisted property stays fresh across every effect barrier.
+    #[default]
+    Full,
+    /// Post-cleanup verification after [`verify_hoisted_freshness_if_present`] already proved
+    /// property freshness on the pre-cleanup AST. Still enforces `HoistedUseBeforeInit`,
+    /// `MissingCounterWriteback`, and all lexical/control-flow/scratch/spill invariants.
+    VerifiedPreCleanup(HoistedFreshnessProof),
+}
+
 /// Optional pre-coalesce loop-hoisting invariant configuration.
 ///
 /// Kept separate from [`VerifyConfig`] so post-coalesce and post-minification verification sites
@@ -183,6 +204,8 @@ pub struct HoistedVerifyConfig<'a> {
     pub immutable_slices: Option<&'a HashSet<String>>,
     /// Proven read-only compiled callees that cannot mutate heap properties.
     pub readonly_callees: Option<&'a BTreeSet<JsName>>,
+    /// Whether property staleness checking is still required on this pass.
+    pub prop_freshness: HoistedPropFreshness,
 }
 
 /// Verifies a lowered top-level declaration (`Stmt::FunctionDecl`, `Stmt::Const`, etc.).
@@ -199,6 +222,37 @@ pub fn verify_decl_with_hoisted(
     hoisted: &HoistedVerifyConfig<'_>,
 ) -> Result<(), Vec<AstVerifyError>> {
     verify_decl_inner(decl, cfg, Some(hoisted))
+}
+
+/// When `decl` references any hoisted property temporary (`$hp_*`, `$hb_*`, `$ho_*`, `$hl_*`,
+/// `$hi_*`), runs full hoisted verification and mints [`HoistedFreshnessProof`] on success.
+///
+/// Returns `Ok(None)` without running the dataflow fixpoint when `decl` contains no hoisted
+/// property temporaries, leaving the caller to run [`HoistedPropFreshness::Full`] on the final
+/// declaration.
+pub fn verify_hoisted_freshness_if_present(
+    decl: &Stmt,
+    cfg: &VerifyConfig<'_>,
+    immutable_slices: Option<&HashSet<String>>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) -> Result<Option<HoistedFreshnessProof>, Vec<AstVerifyError>> {
+    let presence = scan_decl_scratch_presence(decl, cfg, true);
+    if !presence.flags.has(PresenceFlags::HOISTED_PROP) {
+        return Ok(None);
+    }
+    let hoisted = HoistedVerifyConfig {
+        immutable_slices,
+        readonly_callees,
+        prop_freshness: HoistedPropFreshness::Full,
+    };
+    let mut verifier = AstVerifier::new(cfg, Some(&hoisted), presence);
+    let mut state = FlowScratch::default();
+    verifier.check_stmt(decl, &mut state);
+    if verifier.errors.is_empty() {
+        Ok(Some(HoistedFreshnessProof(())))
+    } else {
+        Err(verifier.errors)
+    }
 }
 
 fn verify_decl_inner(
@@ -225,6 +279,7 @@ impl PresenceFlags {
     const I64_SCRATCH: u8 = 1 << 1;
     const SENTINEL_IDENT: u8 = 1 << 2;
     const HOISTED_TEMP: u8 = 1 << 3;
+    const HOISTED_PROP: u8 = 1 << 4;
 
     #[inline]
     fn set(&mut self, bit: u8) {
@@ -264,8 +319,13 @@ fn scan_decl_scratch_presence(
                 if !self.spills_exact && is_default_spill_name(name) {
                     self.out.flags.set(PresenceFlags::SPILL_REF);
                 }
-                if self.check_hoisted && hoisted_temp_kind(name).is_some() {
-                    self.out.flags.set(PresenceFlags::HOISTED_TEMP);
+                if self.check_hoisted {
+                    if let Some(kind) = hoisted_temp_kind(name) {
+                        self.out.flags.set(PresenceFlags::HOISTED_TEMP);
+                        if kind == HoistedTempKind::Prop {
+                            self.out.flags.set(PresenceFlags::HOISTED_PROP);
+                        }
+                    }
                 }
             }
             if !self.cfg_spills.is_empty() && self.cfg_spills.contains(name) {
@@ -1335,6 +1395,7 @@ struct ScratchTrack<'a> {
     spills: Option<SpillMatcher>,
     track_i64: bool,
     track_hoisted: bool,
+    prop_freshness: HoistedPropFreshness,
     sentinel_err: Option<&'a str>,
     immutable_slices: Option<&'a HashSet<String>>,
     readonly_callees: Option<&'a BTreeSet<JsName>>,
@@ -1384,9 +1445,9 @@ impl<'a> AstVerifier<'a> {
         } else {
             None
         };
-        let (immutable_slices, readonly_callees) = match hoisted {
-            Some(h) if track_hoisted => (h.immutable_slices, h.readonly_callees),
-            _ => (None, None),
+        let (immutable_slices, readonly_callees, prop_freshness) = match hoisted {
+            Some(h) if track_hoisted => (h.immutable_slices, h.readonly_callees, h.prop_freshness),
+            _ => (None, None, HoistedPropFreshness::Full),
         };
         Self {
             known_globals: cfg.known_globals.clone(),
@@ -1394,6 +1455,7 @@ impl<'a> AstVerifier<'a> {
                 spills,
                 track_i64,
                 track_hoisted,
+                prop_freshness,
                 sentinel_err,
                 immutable_slices,
                 readonly_callees,
@@ -2050,7 +2112,9 @@ impl<'a> AstVerifier<'a> {
                         name: name.to_owned(),
                     });
                 }
-                if kind == HoistedTempKind::Prop {
+                if kind == HoistedTempKind::Prop
+                    && matches!(self.scratch.prop_freshness, HoistedPropFreshness::Full)
+                {
                     if let Some(HoistedPropState::Stale(reason)) = live.hoisted.props.get(name) {
                         self.record_error(AstVerifyError::StaleHoistedProp {
                             name: name.to_owned(),
@@ -6328,6 +6392,7 @@ mod tests {
         let hoisted = HoistedVerifyConfig {
             immutable_slices,
             readonly_callees,
+            prop_freshness: HoistedPropFreshness::Full,
         };
         verify_decl_with_hoisted(stmt, &cfg, &hoisted)
     }
@@ -7556,6 +7621,123 @@ mod tests {
             .expect_err("shadowed Set parameter must not prove native Set.prototype.has");
         assert!(shadow_errs.iter().any(
             |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hp_0")
+        ));
+    }
+
+    #[test]
+    fn pre_cleanup_freshness_proof_allows_slot_folded_fresh_slice_snapshots() {
+        // Matches `matrix_diff::patch::apply` / `diff::changes` under `MIRES_DISABLE_PASSES=sroa`:
+        // `loop_opt` validly hoists `$hb_0 = s.$b; $hl_0 = s.$l` from a fresh slice literal
+        // `s = { $b: lines.buf, $o: 0, $l: lines.len }`, and `fn_opt::slot_fold` then folds `s`
+        // away into `$hb_0 = lines.buf; $hl_0 = lines.len;`.
+        let pre_cleanup = jsast::function(
+            "folded_slice_snapshot",
+            vec!["lines".to_owned(), "other".to_owned()],
+            vec![
+                jsast::lets(vec![
+                    ("s".to_owned(), None),
+                    ("$hb_0".to_owned(), None),
+                    ("$hl_0".to_owned(), None),
+                    ("i".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("s"),
+                    jsast::object_of(vec![
+                        ("$b", jsast::member(jsast::id("lines"), "buf")),
+                        ("$o", jsast::num(0.0)),
+                        ("$l", jsast::member(jsast::id("lines"), "len")),
+                    ]),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$hb_0"),
+                    jsast::member(jsast::id("s"), "$b"),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("$hl_0"),
+                    jsast::member(jsast::id("s"), "$l"),
+                ),
+                jsast::assign_stmt(AssignTarget::ident("i"), jsast::num(0.0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("$hl_0")),
+                    vec![
+                        jsast::expr_stmt(jsast::call(
+                            jsast::member(jsast::id("__rt"), "nv_grow_one_arr"),
+                            vec![jsast::id("other"), jsast::num(4.0), jsast::num(100.0)],
+                        )),
+                        jsast::expr_stmt(jsast::call(
+                            jsast::id("mutating_call"),
+                            vec![jsast::index(jsast::id("$hb_0"), jsast::id("i"))],
+                        )),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("i"),
+                            jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                jsast::ret(jsast::id("$hl_0")),
+            ],
+        );
+
+        let cfg = VerifyConfig::default();
+        let proof = verify_hoisted_freshness_if_present(&pre_cleanup, &cfg, None, None)
+            .expect("fresh-slice hoist before slot_fold must verify cleanly")
+            .expect("declaration with $hb_0/$hl_0 must mint a freshness proof");
+
+        // Run the actual `fn_opt::run_post_speed_cleanup_if_changed` pass that folds `s` away.
+        let mut post_cleanup = pre_cleanup;
+        if let Stmt::FunctionDecl { params, body, .. } = &mut post_cleanup {
+            super::super::fn_opt::run_post_speed_cleanup_if_changed(params, body, true);
+        }
+        let printed = jsast::stmt_to_string(&post_cleanup);
+        assert!(
+            printed.contains("$hb_0 = lines.buf;") && printed.contains("$hl_0 = lines.len;"),
+            "expected slot_fold to fold fresh slice literal into $hb_0/$hl_0: {printed}"
+        );
+
+        // Without the pre-cleanup proof, `Full` rejects the folded AST because fresh-slice
+        // provenance was erased; with `VerifiedPreCleanup(proof)`, it passes cleanly.
+        let full_hoisted = HoistedVerifyConfig::default();
+        let raw_errs = verify_decl_with_hoisted(&post_cleanup, &cfg, &full_hoisted)
+            .expect_err("Full mode without pre-cleanup proof rejects folded lines.buf/lines.len");
+        assert!(raw_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hb_0")
+        ));
+        let post_hoisted = HoistedVerifyConfig {
+            immutable_slices: None,
+            readonly_callees: None,
+            prop_freshness: HoistedPropFreshness::VerifiedPreCleanup(proof),
+        };
+        verify_decl_with_hoisted(&post_cleanup, &cfg, &post_hoisted)
+            .expect("post-cleanup verification with pre-cleanup proof must pass");
+
+        // Negative 1: an unsound direct `$hb_0 = lines.buf` hoist before cleanup fails to mint.
+        let bad_errs = verify_hoisted_freshness_if_present(&post_cleanup, &cfg, None, None)
+            .expect_err("unsound direct lines.buf hoist must not mint a freshness proof");
+        assert!(bad_errs.iter().any(
+            |e| matches!(e, AstVerifyError::StaleHoistedProp { name, .. } if name == "$hb_0")
+        ));
+
+        // Negative 2: `VerifiedPreCleanup(proof)` MUST still reject post-cleanup
+        // `HoistedUseBeforeInit` and `MissingCounterWriteback` bugs.
+        let uninit_after_cleanup = jsast::function(
+            "uninit_after_cleanup",
+            vec!["c".to_owned()],
+            vec![
+                jsast::lets(vec![("$hb_0".to_owned(), None)]),
+                jsast::if_(
+                    jsast::id("c"),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("$hb_0"),
+                        jsast::num(1.0),
+                    )],
+                ),
+                jsast::ret(jsast::id("$hb_0")),
+            ],
+        );
+        let uninit_errs = verify_decl_with_hoisted(&uninit_after_cleanup, &cfg, &post_hoisted)
+            .expect_err("VerifiedPreCleanup must still enforce HoistedUseBeforeInit");
+        assert!(uninit_errs.iter().any(
+            |e| matches!(e, AstVerifyError::HoistedUseBeforeInit { name } if name == "$hb_0")
         ));
     }
 }

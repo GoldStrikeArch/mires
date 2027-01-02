@@ -1681,6 +1681,34 @@ pub(super) struct FinishOutputs<'a> {
 /// The `LoweredItem` around a finished declaration: refs by `visit_free_idents`, the names table
 /// led by the item's own debug path, the root location. `bigints` names the declaration's BigInt
 /// constants when it is a function lowered for phase C on the ES2018 target.
+fn build_verify_cfg<'a>(
+    consts: &'a std::collections::BTreeMap<JsName, Expr>,
+    spills: &'a [JsName],
+    spills_exact: bool,
+    sentinel_err: Option<&'a JsName>,
+    allow_probe_caller_loc: bool,
+) -> super::verify_ast::VerifyConfig<'a> {
+    let mut known_globals: BTreeSet<&'a str> = consts.keys().map(JsName::as_str).collect();
+    for spill in spills {
+        known_globals.insert(spill.as_str());
+    }
+    if let Some(sentinel) = sentinel_err {
+        known_globals.insert(sentinel.as_str());
+    }
+    // Synthetic unit-test probes sometimes construct a manual `Plan` without appending `$loc`
+    // to `plan.params` when testing `caller_location` forwarding; final lowering and
+    // `driver::prepare_apply` still strictly require `$loc` to be declared as a parameter.
+    if allow_probe_caller_loc {
+        known_globals.insert(super::CALLER_LOCATION_PARAM);
+    }
+    super::verify_ast::VerifyConfig {
+        spills,
+        spills_exact,
+        sentinel_err: sentinel_err.map(JsName::as_str),
+        known_globals,
+    }
+}
+
 pub(super) fn finish(
     input: &LowerInput<'_>,
     phase: LoweringPhase<'_>,
@@ -1738,6 +1766,15 @@ pub(super) fn finish(
     } else {
         decl
     };
+    let mut pre_cleanup_freshness: Option<super::verify_ast::HoistedFreshnessProof> = None;
+    let spills = phase.spills();
+    let spills_exact = phase.abi().is_some();
+    let sentinel_err = phase.abi().and_then(ActiveAbi::sentinel_err_name);
+    let allow_probe_caller_loc = !phase.is_final()
+        && input
+            .body
+            .fn_signature()
+            .is_some_and(|sig| sig.abi.caller_location);
     if passes.ast_dce() {
         if run_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
@@ -1789,12 +1826,44 @@ pub(super) fn finish(
                 }
             }
         }
-        if phase.is_final() && run_fn_opt {
+        let will_run_post_speed_cleanup = phase.is_final() && run_fn_opt && post_opt_changed;
+        let will_outline_switch =
+            run_post_opt && phase.is_final() && input.opts.is_optimized() && !is_size_profile;
+        if crate::opt::witness::enabled() && (will_run_post_speed_cleanup || will_outline_switch) {
+            // Verify hoisted-property freshness on the post-`post_opt` AST before
+            // `fn_opt::run_post_speed_cleanup_if_changed` folds fresh `{ $b, $o, $l }` /
+            // `__rt.box` / `__rt.sfp` wrappers directly into `$hb_*`/`$hl_*` snapshot assignments
+            // (erasing their fresh-object provenance) and before `outline_switch` extracts arms.
+            let pre_cfg = build_verify_cfg(
+                &hoisted_consts,
+                spills,
+                spills_exact,
+                sentinel_err,
+                allow_probe_caller_loc,
+            );
+            pre_cleanup_freshness = super::verify_ast::verify_hoisted_freshness_if_present(
+                &decl,
+                &pre_cfg,
+                Some(&slice_facts.descriptors),
+                readonly_callees.map(std::sync::Arc::as_ref),
+            )
+            .map_err(|errors| {
+                decline(
+                    OpClass::Other,
+                    format!(
+                        "JS-AST invariant verification failed for `{}`: {}",
+                        input.name.as_str(),
+                        super::verify_ast::format_errors(&errors),
+                    ),
+                )
+            })?;
+        }
+        if will_run_post_speed_cleanup {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
             }
         }
-        if run_post_opt && phase.is_final() && input.opts.is_optimized() && !is_size_profile {
+        if will_outline_switch {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms_with_spills(
                     &mut decl,
@@ -1807,35 +1876,20 @@ pub(super) fn finish(
     }
     let mut verified_in_finish = false;
     if crate::opt::witness::enabled() {
-        let mut known_globals: BTreeSet<&str> = hoisted_consts.keys().map(JsName::as_str).collect();
-        let spills = phase.spills();
-        for spill in spills {
-            known_globals.insert(spill.as_str());
-        }
-        let sentinel_err = phase.abi().and_then(ActiveAbi::sentinel_err_name);
-        if let Some(sentinel) = sentinel_err {
-            known_globals.insert(sentinel.as_str());
-        }
-        // Synthetic unit-test probes sometimes construct a manual `Plan` without appending `$loc`
-        // to `plan.params` when testing `caller_location` forwarding; final lowering and
-        // `driver::prepare_apply` still strictly require `$loc` to be declared as a parameter.
-        if !phase.is_final()
-            && input
-                .body
-                .fn_signature()
-                .is_some_and(|sig| sig.abi.caller_location)
-        {
-            known_globals.insert(super::CALLER_LOCATION_PARAM);
-        }
-        let cfg = super::verify_ast::VerifyConfig {
+        let cfg = build_verify_cfg(
+            &hoisted_consts,
             spills,
-            spills_exact: phase.abi().is_some(),
-            sentinel_err: sentinel_err.map(JsName::as_str),
-            known_globals,
-        };
+            spills_exact,
+            sentinel_err,
+            allow_probe_caller_loc,
+        );
         let hoisted_cfg = super::verify_ast::HoistedVerifyConfig {
             immutable_slices: Some(&slice_facts.descriptors),
             readonly_callees: readonly_callees.map(std::sync::Arc::as_ref),
+            prop_freshness: match pre_cleanup_freshness {
+                Some(proof) => super::verify_ast::HoistedPropFreshness::VerifiedPreCleanup(proof),
+                None => super::verify_ast::HoistedPropFreshness::Full,
+            },
         };
         if let Err(errors) = super::verify_ast::verify_decl_with_hoisted(&decl, &cfg, &hoisted_cfg)
         {
