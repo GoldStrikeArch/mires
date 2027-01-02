@@ -1452,7 +1452,8 @@ impl<'a> JsCx<'a> {
                 pointer,
                 access: SlotAccess::IndirectAggregate(slot_ty),
             } => {
-                if !super::is_w2_pod_aggregate(table, *slot_ty)
+                if table.is_zst(field_ty)
+                    || !super::is_w2_pod_aggregate(table, *slot_ty)
                     || !self
                         .ptr_summary_of_val_or_expr(None, pointer)
                         .world

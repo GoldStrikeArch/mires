@@ -664,11 +664,21 @@ mod tests {
         let script = format!(
             "{shim}\n{js}\nconst r0 = nv_e2e(0);\nconst r5 = nv_e2e(5);\nif (r0 !== 2 || r5 !== 10) throw new Error('unexpected: ' + r0 + ', ' + r5);\n"
         );
-        let output = Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .expect("run node");
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new("node")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn node");
+        child
+            .stdin
+            .take()
+            .expect("node stdin")
+            .write_all(script.as_bytes())
+            .expect("write script to node stdin");
+        let output = child.wait_with_output().expect("wait for node");
         assert!(
             output.status.success(),
             "Node execution failed:\nstdout: {}\nstderr: {}\nJS:\n{js}",

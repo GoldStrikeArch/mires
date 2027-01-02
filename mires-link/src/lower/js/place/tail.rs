@@ -1043,17 +1043,21 @@ impl<'a> JsCx<'a> {
             }
         }
         let is_str_tail = matches!(tail_kind, Some(TypeKind::Str));
-        if !is_str_tail && !matches!(tail_kind, Some(TypeKind::Slice(_))) {
-            return Ok((
-                JsPlace::Value(self.zombie(format!(
-                    "a struct with a `{}` tail is not supported by mires; only a slice, \
-                     `str`, or `dyn` tail is supported",
-                    self.type_display(tail_ty),
-                ))),
-                DerefCarry::None,
-                PlaceMeta::Plain,
-            ));
-        }
+        let tail_elem_size = match tail_kind {
+            Some(TypeKind::Str) => 1u64,
+            Some(TypeKind::Slice(elem)) => value::size_of(self.table, *elem).unwrap_or(0),
+            _ => {
+                return Ok((
+                    JsPlace::Value(self.zombie(format!(
+                        "a struct with a `{}` tail is not supported by mires; only a slice, \
+                         `str`, or `dyn` tail is supported",
+                        self.type_display(tail_ty),
+                    ))),
+                    DerefCarry::None,
+                    PlaceMeta::Plain,
+                ));
+            }
+        };
         let tail_meta = if is_str_tail {
             PlaceMeta::Str(StrPlace::Fat {
                 mutable: true,
@@ -1082,7 +1086,7 @@ impl<'a> JsCx<'a> {
                 record,
                 key,
                 key_str,
-                (field_offset, owner_stride),
+                (field_offset, owner_stride, tail_elem_size),
                 tail,
                 raw_tail,
             );
@@ -1090,7 +1094,10 @@ impl<'a> JsCx<'a> {
         }
         if let Some(raw_ptr) = raw_tail {
             let mut args = vec![raw_ptr, key_str];
-            if field_offset > 0 {
+            if tail_elem_size > 0 {
+                args.push(bo_num);
+                args.push(jsast::num(tail_elem_size as f64));
+            } else if field_offset > 0 {
                 args.push(bo_num);
             }
             return Ok((
@@ -1100,7 +1107,10 @@ impl<'a> JsCx<'a> {
             ));
         }
         let mut args = vec![record, key_str, tail];
-        if field_offset > 0 {
+        if tail_elem_size > 0 {
+            args.push(bo_num);
+            args.push(jsast::num(tail_elem_size as f64));
+        } else if field_offset > 0 {
             args.push(bo_num);
         }
         Ok((
@@ -1115,11 +1125,11 @@ impl<'a> JsCx<'a> {
         record: Expr,
         key: FieldKey,
         key_str: Expr,
-        owner_layout: (u64, u64),
+        owner_layout: (u64, u64, u64),
         tail: Expr,
         raw_tail: Option<Expr>,
     ) -> Expr {
-        let (field_offset, owner_stride) = owner_layout;
+        let (field_offset, owner_stride, elem_size) = owner_layout;
         let bo_num = jsast::num(field_offset as f64);
         let track_tail_field = self.heap().any_boxed();
         let r_id = jsast::id("$r");
@@ -1207,9 +1217,21 @@ impl<'a> JsCx<'a> {
                 jsast::binary(BinOp::StrictNe, t_id.clone(), jsast::undefined()),
             );
             if track_tail_field {
-                let mut track_args = vec![r_id.clone(), key_str.clone(), bo_num.clone()];
+                let tail_bytes = match elem_size {
+                    0 => jsast::num(0.0),
+                    1 => len_expr.clone(),
+                    es => jsast::binary(BinOp::Mul, len_expr.clone(), jsast::num(es as f64)),
+                };
+                let parent_size = if field_offset == 0 {
+                    tail_bytes
+                } else if elem_size == 0 {
+                    bo_num.clone()
+                } else {
+                    jsast::binary(BinOp::Add, bo_num.clone(), tail_bytes)
+                };
+                let mut track_args =
+                    vec![r_id.clone(), key_str.clone(), bo_num.clone(), parent_size];
                 if let Some(ps) = parent_slot.clone() {
-                    track_args.push(jsast::undefined());
                     track_args.push(ps);
                 }
                 out.push(jsast::if_(

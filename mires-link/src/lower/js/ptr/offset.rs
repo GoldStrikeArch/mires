@@ -2937,12 +2937,11 @@ impl<'a> JsCx<'a> {
         false
     }
 
-    /// True when whole-program heap analysis reports escaping prefix/field-slot pointers, OR when
-    /// any indirect type is boxed (`any_boxed`, which also covers conservative `DEFAULT_HEAP_PLAN`
-    /// in unoptimized `dev` builds and `_track_field` + `__rt.box` field slots).
+    /// True when whole-program heap analysis (or a conservative `dev`/thin-summary plan) reports
+    /// escaping prefix/field-slot raw pointers.
     #[inline]
     fn program_may_have_escaping_field_slot_ptrs(&self) -> bool {
-        self.heap().has_escaping_field_slot_ptrs() || self.heap().any_boxed()
+        self.heap().has_escaping_field_slot_ptrs()
     }
 
     /// Pushes all `CellStore` sources of `cell` onto `work`, returning `false` (fail-closed) if
@@ -5562,10 +5561,13 @@ assert.equal(moved.$b[moved.$o], 22);
             "Deref result must fail closed when has_escaping_field_slot_ptrs == true"
         );
 
-        // Mode 3: Conservative `HeapPlan::default()` (used by unoptimized `dev` builds) has
-        // `any_boxed() == true` and MUST fail closed on entry raw params, non-Aggregate Fields,
-        // Calls, and Derefs.
+        // Mode 3: Conservative `dev` plan (`HeapPlan::conservative_with_fat_str(false)`) sets
+        // `ESCAPING_FIELD_SLOT_PTRS` and MUST fail closed on entry raw params, non-Aggregate
+        // Fields, Calls, and Derefs.
+        let heap_dev = HeapPlan::conservative_with_fat_str(false);
+        assert!(heap_dev.has_escaping_field_slot_ptrs());
         let plans_dev = crate::lower::WholeProgramPlans {
+            heap: &heap_dev,
             byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
             ..crate::lower::WholeProgramPlans::default()
         };

@@ -597,6 +597,26 @@ fn witness_const_lut_masked_bounds(
     None
 }
 
+fn peel_signed_int(cx: &WitnessCheckCx<'_>, mut v: ValueId, from_bits: u32) -> ValueId {
+    for _ in 0..8 {
+        v = cx.peel(v);
+        match cx.def_kind(v) {
+            Some(OpKind::Cast {
+                kind: CastKind::IntToInt | CastKind::Transmute | CastKind::Subtype,
+                v: src,
+                from,
+                to,
+            }) if cx.table.int_info(*from) == Some((true, from_bits))
+                && cx.table.int_info(*to) == Some((true, from_bits)) =>
+            {
+                v = *src;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
 fn witness_signed_bounds_at(
     cx: &WitnessCheckCx<'_>,
     block: RBlockId,
@@ -687,6 +707,32 @@ fn compute_signed_bounds_at(
             }
             _ => None,
         },
+        Some(OpKind::Intrinsic { name, args, .. })
+            if args.len() == 2
+                && cx.table.int_info(cx.func.values[p].ty) == Some((true, from_bits)) =>
+        {
+            let same_args = cx.table.int_info(cx.func.values[args[0]].ty)
+                == Some((true, from_bits))
+                && cx.table.int_info(cx.func.values[args[1]].ty) == Some((true, from_bits));
+            match cx.interns.and_then(|i| i.str(*name)) {
+                Some("wrapping_add" | "unchecked_add") if same_args => {
+                    Some((BinaryOp::Add, args[0], args[1]))
+                }
+                Some("wrapping_sub" | "unchecked_sub") if same_args => {
+                    Some((BinaryOp::Sub, args[0], args[1]))
+                }
+                Some("unchecked_div" | "exact_div") if same_args => {
+                    Some((BinaryOp::Div, args[0], args[1]))
+                }
+                Some("unchecked_rem") if same_args => Some((BinaryOp::Rem, args[0], args[1])),
+                Some("unchecked_shr")
+                    if cx.table.int_info(cx.func.values[args[0]].ty) == Some((true, from_bits)) =>
+                {
+                    Some((BinaryOp::Shr, args[0], args[1]))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     };
 
@@ -847,59 +893,62 @@ fn refine_signed_bounds_from_dominators(
         if cx.table.int_info(ty) != Some((true, from_bits)) {
             return;
         }
+        let p_base = peel_signed_int(cx, p, from_bits);
+        let l_is_p = same_ssa_value(cx, peel_signed_int(cx, l, from_bits), p_base, 0);
+        let r_is_p = same_ssa_value(cx, peel_signed_int(cx, r, from_bits), p_base, 0);
         match (expected, bop) {
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if same_ssa_value(cx, l, p, 0) => {
+            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if l_is_p => {
                 if let Some((ol, _)) = other_signed(at_blk, r) {
                     *lo = (*lo).max(ol);
                 }
             }
-            (true, BinaryOp::Gt) | (false, BinaryOp::Le) if same_ssa_value(cx, l, p, 0) => {
+            (true, BinaryOp::Gt) | (false, BinaryOp::Le) if l_is_p => {
                 if let Some((ol, _)) = other_signed(at_blk, r) {
                     if let Some(b) = ol.checked_add(1) {
                         *lo = (*lo).max(b);
                     }
                 }
             }
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if same_ssa_value(cx, r, p, 0) => {
+            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if r_is_p => {
                 if let Some((ol, _)) = other_signed(at_blk, l) {
                     *lo = (*lo).max(ol);
                 }
             }
-            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if same_ssa_value(cx, r, p, 0) => {
+            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if r_is_p => {
                 if let Some((ol, _)) = other_signed(at_blk, l) {
                     if let Some(b) = ol.checked_add(1) {
                         *lo = (*lo).max(b);
                     }
                 }
             }
-            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if same_ssa_value(cx, l, p, 0) => {
+            (true, BinaryOp::Lt) | (false, BinaryOp::Ge) if l_is_p => {
                 if let Some((_, oh)) = other_signed(at_blk, r) {
                     if let Some(b) = oh.checked_sub(1) {
                         *hi = (*hi).min(b);
                     }
                 }
             }
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if same_ssa_value(cx, l, p, 0) => {
+            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if l_is_p => {
                 if let Some((_, oh)) = other_signed(at_blk, r) {
                     *hi = (*hi).min(oh);
                 }
             }
-            (true, BinaryOp::Gt) | (false, BinaryOp::Le) if same_ssa_value(cx, r, p, 0) => {
+            (true, BinaryOp::Gt) | (false, BinaryOp::Le) if r_is_p => {
                 if let Some((_, oh)) = other_signed(at_blk, l) {
                     if let Some(b) = oh.checked_sub(1) {
                         *hi = (*hi).min(b);
                     }
                 }
             }
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if same_ssa_value(cx, r, p, 0) => {
+            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if r_is_p => {
                 if let Some((_, oh)) = other_signed(at_blk, l) {
                     *hi = (*hi).min(oh);
                 }
             }
             (true, BinaryOp::Eq) | (false, BinaryOp::Ne) => {
-                let ob = if same_ssa_value(cx, l, p, 0) {
+                let ob = if l_is_p {
                     other_signed(at_blk, r)
-                } else if same_ssa_value(cx, r, p, 0) {
+                } else if r_is_p {
                     other_signed(at_blk, l)
                 } else {
                     None
@@ -1102,10 +1151,10 @@ fn witness_signed_param_bounds(
         (plo, phi)
     };
     for (pr, edge_target, arg) in flat_backedges {
-        if same_ssa_value(cx, arg, p, 0) {
+        let ap = peel_signed_int(cx, arg, from_bits);
+        if same_ssa_value(cx, ap, p, 0) {
             continue;
         }
-        let ap = cx.peel(arg);
         // Case 1: upward signed step `p + k` (`k >= 1`) with dominating upper bound `p <= guard_hi`
         // preventing signed overflow (`guard_hi + k <= max_signed`).
         let add_pair = match cx.def_kind(ap) {
@@ -1128,12 +1177,26 @@ fn witness_signed_param_bounds(
                 }) if cx.table.int_info(*ty) == Some((true, from_bits)) => Some((*l, *r)),
                 _ => None,
             },
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 2
+                    && cx.table.int_info(cx.func.values[ap].ty) == Some((true, from_bits))
+                    && cx.table.int_info(cx.func.values[args[0]].ty) == Some((true, from_bits))
+                    && cx.table.int_info(cx.func.values[args[1]].ty) == Some((true, from_bits))
+                    && cx
+                        .interns
+                        .and_then(|i| i.str(*name))
+                        .is_some_and(|n| matches!(n, "wrapping_add" | "unchecked_add")) =>
+            {
+                Some((args[0], args[1]))
+            }
             _ => None,
         };
         if let Some((l, r)) = add_pair {
-            let step_val = if same_ssa_value(cx, l, p, 0) {
+            let lp = peel_signed_int(cx, l, from_bits);
+            let rp = peel_signed_int(cx, r, from_bits);
+            let step_val = if same_ssa_value(cx, lp, p, 0) {
                 Some(r)
-            } else if same_ssa_value(cx, r, p, 0) {
+            } else if same_ssa_value(cx, rp, p, 0) {
                 Some(l)
             } else {
                 None
@@ -1176,10 +1239,22 @@ fn witness_signed_param_bounds(
                 }) if cx.table.int_info(*ty) == Some((true, from_bits)) => Some((*l, *r)),
                 _ => None,
             },
+            Some(OpKind::Intrinsic { name, args, .. })
+                if args.len() == 2
+                    && cx.table.int_info(cx.func.values[ap].ty) == Some((true, from_bits))
+                    && cx.table.int_info(cx.func.values[args[0]].ty) == Some((true, from_bits))
+                    && cx.table.int_info(cx.func.values[args[1]].ty) == Some((true, from_bits))
+                    && cx
+                        .interns
+                        .and_then(|i| i.str(*name))
+                        .is_some_and(|n| matches!(n, "wrapping_sub" | "unchecked_sub")) =>
+            {
+                Some((args[0], args[1]))
+            }
             _ => None,
         };
         if let Some((l, r)) = sub_pair {
-            if same_ssa_value(cx, l, p, 0) {
+            if same_ssa_value(cx, peel_signed_int(cx, l, from_bits), p, 0) {
                 let step_bounds = const_signed(r)
                     .map(|k| (k, k))
                     .or_else(|| witness_signed_bounds_at(cx, pr, r, from_bits, depth + 1, Some(p)))

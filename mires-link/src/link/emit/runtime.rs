@@ -325,7 +325,16 @@ fn is_primitive_or_zst(table: &TypeTable, ty: TypeId) -> bool {
     if table.is_zst(ty) {
         return true;
     }
+    if is_opaque_host_handle(table, ty) {
+        return false;
+    }
     let peeled = table.peeled(ty);
+    if table
+        .get(peeled)
+        .is_some_and(|d| d.boundary() == mires_object::jir::types::PinnedBoundary::Host)
+    {
+        return false;
+    }
     matches!(
         table.get(peeled).map(|d| &d.kind),
         Some(
@@ -450,6 +459,9 @@ enum HostTyPosition {
 }
 
 fn is_box_sym_safe_scalar(table: &TypeTable, ty: TypeId) -> bool {
+    if is_opaque_host_handle(table, ty) {
+        return false;
+    }
     is_primitive_or_zst(table, ty) || table.is_primitive_enum(table.peeled(ty))
 }
 

@@ -4331,6 +4331,90 @@ fn devirtualize_const_indirect_calls(
     // with zero cloning and zero `unsafe`.
     {
         let ro_func: &Func = func;
+        // Track aggregates whose fields may be mutated in place (`SetField`, mutable `BorrowView`,
+        // `RawView`, or indirect value passed to an effectful op), propagated across `Move`/
+        // `Subtype`/block-parameter aliases so `agg_field_fn` and `const_val_ref` never forward
+        // stale pre-mutation field values.
+        let mut mutated_agg: IndexVec<ValueId, bool> =
+            IndexVec::from_elem(false, ro_func.values.len());
+        for block in &ro_func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::SetField { base, .. } => {
+                        mutated_agg[*base] = true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } => {
+                        mutated_agg[*v] = true;
+                    }
+                    OpKind::Call { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::NativeRc(_)
+                    | OpKind::NativeVec(_)
+                    | OpKind::StoreThrough { .. } => {
+                        op.kind.for_each_use(|u| {
+                            if types.is_indirect(ro_func.values[u].ty) {
+                                mutated_agg[u] = true;
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (bi, block) in ro_func.blocks.iter_enumerated() {
+                if bi != RBlockId(0) {
+                    for (pos, &param) in block.params.iter().enumerate() {
+                        if let Some(in_args) = incoming_param_args.get(&(bi, pos)) {
+                            for &arg in in_args {
+                                if mutated_agg[arg] && !mutated_agg[param] {
+                                    mutated_agg[param] = true;
+                                    changed = true;
+                                } else if mutated_agg[param] && !mutated_agg[arg] {
+                                    mutated_agg[arg] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                for op in &block.plain_ops {
+                    if let (
+                        Some(res),
+                        OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        },
+                    ) = (op.result, &op.kind)
+                    {
+                        if mutated_agg[*src] && !mutated_agg[res] {
+                            mutated_agg[res] = true;
+                            changed = true;
+                        } else if mutated_agg[res] && !mutated_agg[*src] {
+                            mutated_agg[*src] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         let mut const_val_ref: IndexVec<ValueId, Option<&ConstTree>> =
             IndexVec::from_elem(None, ro_func.values.len());
         let mut const_ref_ref: IndexVec<ValueId, Option<&ConstTree>> =
@@ -4463,14 +4547,17 @@ fn devirtualize_const_indirect_calls(
                             }
                         }
                         OpKind::Aggregate { fields, .. } => {
-                            for (idx, &f) in fields.iter().enumerate() {
-                                if let Some(target) = fn_const[f] {
-                                    if agg_field_fn.insert((res, idx as u32), target).is_none() {
-                                        progress = true;
+                            if !mutated_agg[res] {
+                                for (idx, &f) in fields.iter().enumerate() {
+                                    if let Some(target) = fn_const[f] {
+                                        if agg_field_fn.insert((res, idx as u32), target).is_none()
+                                        {
+                                            progress = true;
+                                        }
                                     }
                                 }
                             }
-                            if fn_const[res].is_none() {
+                            if !mutated_agg[res] && fn_const[res].is_none() {
                                 if let Some(tf) = types.transparent_field(ro_func.values[res].ty) {
                                     if let Some(target) =
                                         fields.get(tf.field.as_usize()).and_then(|&f| fn_const[f])
@@ -4532,7 +4619,7 @@ fn devirtualize_const_indirect_calls(
                             base,
                             variant,
                             field,
-                        } => {
+                        } if !mutated_agg[*base] => {
                             if variant.is_none() && fn_const[res].is_none() {
                                 if let Some(&target) = agg_field_fn.get(&(*base, *field)) {
                                     fn_const[res] = Some(target);

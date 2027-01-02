@@ -2404,6 +2404,7 @@ fn is_taken_niche_move(
     let ty = func.values[res].ty;
     if table.is_indirect(ty)
         || !table.needs_clone(ty)
+        || !crate::opt::copy_elide::is_disjoint_field_aggregate_ty(table, ty)
         || func.values[res].carrier != Carrier::Baseline
         || func.values[*old].carrier != Carrier::Baseline
     {
@@ -2619,7 +2620,8 @@ fn elide_replace_take_copies(
                     }
                 }
 
-                if is_indirect {
+                if is_indirect || !crate::opt::copy_elide::is_disjoint_field_aggregate_ty(table, ty)
+                {
                     continue;
                 }
 

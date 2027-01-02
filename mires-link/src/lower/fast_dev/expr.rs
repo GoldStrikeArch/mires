@@ -2062,6 +2062,12 @@ fn emit_ptr_to_ptr(
     if table.is_zst(from) {
         let size = value::size_of(table, to)?;
         let thin = em.rt(ShimHelper::Thin);
+        if matches!(
+            value::kind(table, table.peeled(to)),
+            Some(TypeKind::Array { length: 1, .. })
+        ) {
+            return Some(format!("{thin}({v}, {size}, 2)"));
+        }
         let signed_byte = matches!(
             value::kind(table, to),
             Some(TypeKind::Integer {

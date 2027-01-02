@@ -3455,14 +3455,21 @@ impl<'a> Inliner<'a> {
                 current = self.chain_next(b);
             }
         }
-        // An edge copy runs after the terminator's scrutinee is evaluated.
-        if need_commute && matches!(use_.site, UseSite::EdgeCopy(_)) {
-            if let RTerm::Switch { scrut, .. } = &func.blocks[use_.block].term {
-                let scrut = *scrut;
-                let n_vals = func.values.len();
-                let ep = *epoch.get_or_insert_with(|| self.bound_memo.next_epoch(n_vals));
-                if !commutes(purity, self.value_bound(scrut, ep, 0)) {
-                    return false;
+        // An edge copy runs after the terminator's scrutinee is evaluated and only along the taken
+        // branch. Never sink an effectful producer into a conditional branch's edge copy (that
+        // would skip its side effects when another branch is taken).
+        if matches!(use_.site, UseSite::EdgeCopy(_)) {
+            if purity == Purity::Effect && !matches!(func.blocks[use_.block].term, RTerm::Goto(_)) {
+                return false;
+            }
+            if need_commute {
+                if let RTerm::Switch { scrut, .. } = &func.blocks[use_.block].term {
+                    let scrut = *scrut;
+                    let n_vals = func.values.len();
+                    let ep = *epoch.get_or_insert_with(|| self.bound_memo.next_epoch(n_vals));
+                    if !commutes(purity, self.value_bound(scrut, ep, 0)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -6641,5 +6648,106 @@ mod tests {
                 "align >= 4096 pointee must fail closed out of physical_slots"
             );
         }
+    }
+
+    #[test]
+    fn effectful_call_feeding_conditional_switch_edge_copy_is_not_sunk() {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee, SwitchCase};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+        let u32_ty = TypeId(7001);
+        let bool_ty = TypeId(7002);
+        let mut interns = Interns::default();
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        let callee_name = interns.intern_str("side_effect_fn");
+        let mk_id = |h| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let o = OriginId(0);
+        let mut fb = FuncBuilder::new(
+            mk_id(701),
+            Signature {
+                arguments: vec![bool_ty],
+                result: u32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let cond = fb.param(bool_ty, o);
+        let entry = FuncBuilder::ENTRY;
+        let join = fb.block();
+        let out_param = fb.block_param(join, u32_ty, o);
+        let call_res = fb.op(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(702),
+                    link_name: callee_name,
+                },
+                args: Vec::new(),
+                track_caller: mires_object::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            u32_ty,
+            o,
+        );
+        let zero = fb.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            o,
+        );
+        fb.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget {
+                        block: join,
+                        args: vec![zero],
+                    },
+                }],
+                default: BlockTarget {
+                    block: join,
+                    args: vec![call_res],
+                },
+            },
+        );
+        fb.terminate(join, RTerm::Return(Some(out_param)));
+        let func = fb.finish();
+        let plan = plan_raw(&func, None, &interns.types, &interns, &Opts::default());
+        assert!(
+            !plan.inline.contains(&call_res),
+            "Purity::Effect call feeding only one arm of RTerm::Switch MUST NOT sink into EdgeCopy"
+        );
     }
 }

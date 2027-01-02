@@ -330,6 +330,16 @@ impl<'a> BoxFuncScanner<'a> {
                         | NativeRcAction::WeakIntoRaw { .. }
                         | NativeRcAction::WeakFromRaw { .. }
                 ) {
+                    if matches!(
+                        rc.action,
+                        NativeRcAction::AsPtr { .. }
+                            | NativeRcAction::IntoRaw { .. }
+                            | NativeRcAction::WeakAsPtr { .. }
+                            | NativeRcAction::WeakIntoRaw { .. }
+                    ) {
+                        // `NativeRc::as_ptr`/`into_raw` on direct/scalar payloads emits `{ $b, $o: "$v" }`.
+                        self.acc.has_prefix_or_field_raw_ptrs = true;
+                    }
                     let peeled_pt = table.peeled(rc.meta.pointee_ty);
                     if self.is_dyn_ty(peeled_pt) {
                         self.acc.has_identity_only_raw_ptrs = true;
@@ -1631,6 +1641,86 @@ impl<'a> BoxFuncScanner<'a> {
             })
     }
 
+    fn cast_may_produce_prefix_or_field_slot(
+        &self,
+        from_pt: TypeId,
+        from_is_ref: bool,
+        to_pt: TypeId,
+        to_is_ref: bool,
+    ) -> bool {
+        let table = self.env.table;
+        let from_peeled = table.peeled(from_pt);
+        let to_peeled = table.peeled(to_pt);
+        if from_peeled == to_peeled || table.is_zst(to_peeled) || self.is_dyn_ty(to_peeled) {
+            return false;
+        }
+        if is_raw_slice_or_arr_elem_decay(table, from_pt, from_is_ref, to_pt, to_is_ref) {
+            return false;
+        }
+        let is_byte_int = |ty: TypeId| {
+            matches!(
+                value::kind(table, table.peeled(ty)),
+                Some(TypeKind::Integer {
+                    width: mires_object::jir::types::IntWidth::W8,
+                    ..
+                })
+            )
+        };
+        let benign_seq_or_str_cast = matches!(
+            (
+                value::kind(table, from_peeled),
+                value::kind(table, to_peeled),
+            ),
+            (Some(TypeKind::Array { element, .. }), Some(TypeKind::Slice(el2)))
+                if table.peeled(*element) == table.peeled(*el2)
+        ) || matches!(
+            value::kind(table, from_peeled),
+            Some(TypeKind::Slice(elem)) if table.peeled(*elem) == to_peeled
+        ) || matches!(
+            value::kind(table, from_peeled),
+            Some(TypeKind::Array { element, length })
+                if *length > 0 && table.peeled(*element) == to_peeled
+        ) || matches!(
+            (
+                value::kind(table, from_peeled),
+                value::kind(table, to_peeled),
+            ),
+            (Some(TypeKind::Str), Some(TypeKind::Slice(el))) if is_byte_int(*el)
+        ) || matches!(
+            value::kind(table, from_peeled),
+            Some(TypeKind::Str) if is_byte_int(to_peeled)
+        ) || matches!(
+            (
+                value::kind(table, from_peeled),
+                value::kind(table, to_peeled),
+            ),
+            (Some(TypeKind::Slice(el)), Some(TypeKind::Str)) if is_byte_int(*el)
+        );
+        if benign_seq_or_str_cast {
+            return false;
+        }
+        let from_is_zero_size = table.get(from_peeled).and_then(|d| d.layout.size()) == Some(0);
+        let to_is_nonzero_size = table
+            .get(to_peeled)
+            .and_then(|d| d.layout.size())
+            .is_some_and(|s| s > 0);
+        let from_unsized = !table.get(from_peeled).is_some_and(|d| d.layout.is_sized());
+        let from_is_union = table.crosses_transparent_union(from_pt)
+            || matches!(
+                table.get(from_peeled).map(|d| &d.kind),
+                Some(TypeKind::Adt {
+                    kind: mires_object::jir::types::AdtKind::Union { .. },
+                    ..
+                })
+            );
+        table.is_indirect(from_peeled)
+            || table.unsized_tail(from_peeled).is_some()
+            || self.is_dyn_ty(from_peeled)
+            || from_unsized
+            || (from_is_zero_size && to_is_nonzero_size)
+            || from_is_union
+    }
+
     fn scan_pointer_coercion_cast(&mut self, op: &Op, v: ValueId, from: TypeId, to: TypeId) {
         let table = self.env.table;
         let to_dyn_principal = dyn_principal_of_target(table, to);
@@ -1802,6 +1892,16 @@ impl<'a> BoxFuncScanner<'a> {
                 {
                     mark_weakmap_adt(table, from_pt, &mut self.acc.needs_weakmap_box);
                     mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
+                }
+                if !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref)
+                    && self.cast_may_produce_prefix_or_field_slot(
+                        from_pt,
+                        from_is_ref,
+                        tp,
+                        to_is_ref,
+                    )
+                {
+                    self.acc.has_prefix_or_field_raw_ptrs = true;
                 }
             }
         }
@@ -2007,6 +2107,20 @@ impl<'a> BoxFuncScanner<'a> {
             mark_weakmap_adt(table, from_pt, &mut self.acc.needs_weakmap_box);
             if let Some(tp) = to_pt {
                 mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
+            }
+        }
+        if matches!(kind, CastKind::PtrToPtr | CastKind::Transmute) {
+            if let Some(tp) = to_pt {
+                if !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref)
+                    && self.cast_may_produce_prefix_or_field_slot(
+                        from_pt,
+                        from_is_ref,
+                        tp,
+                        to_is_ref,
+                    )
+                {
+                    self.acc.has_prefix_or_field_raw_ptrs = true;
+                }
             }
         }
         if from_is_ref && !to_is_ref && is_zst_or_zst_slice(table, from_pt) {
@@ -2399,6 +2513,10 @@ impl<'a> BoxFuncScanner<'a> {
         false
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "raw-view escape audit over all consumer OpKind variants including NativeVec"
+    )]
     fn scan_raw_view(
         &mut self,
         block: &RBlock,
@@ -2483,6 +2601,18 @@ impl<'a> BoxFuncScanner<'a> {
         }
         if self.check_raw_view_root_dyn(op, root, path) {
             return;
+        }
+        if matches!(raw_view_use_kind, RawFieldPtrUseKind::Escapes)
+            && raw_view_projects_non_transparent_field(func, table, root, path)
+            && !op.result.is_some_and(|r| {
+                func.ty(r)
+                    .and_then(|t| value::pointee_of(table, t))
+                    .is_some_and(|pt| table.is_zst(pt))
+                    || (self.zst_erasure.direct_ref_casts.contains_key(&r)
+                        && self.val_only_flows_to_fmt_placeholder(r))
+            })
+        {
+            self.acc.has_prefix_or_field_raw_ptrs = true;
         }
         if !self.env.is_drop_glue {
             if !matches!(
@@ -2814,6 +2944,26 @@ impl<'a> BoxFuncScanner<'a> {
                 }
             }
         }
+        if id.is_transmute() {
+            if let (Some(from_ty), Some(to_ty)) = (
+                args.first().and_then(|&a| func.ty(a)),
+                op.result.and_then(|r| func.ty(r)),
+            ) {
+                if let (Some(fp), Some(tp)) = (
+                    value::pointee_of(table, from_ty),
+                    value::pointee_of(table, to_ty),
+                ) {
+                    if self.cast_may_produce_prefix_or_field_slot(
+                        fp,
+                        !value::is_raw(table, from_ty),
+                        tp,
+                        !value::is_raw(table, to_ty),
+                    ) {
+                        self.acc.has_prefix_or_field_raw_ptrs = true;
+                    }
+                }
+            }
+        }
         if id.is_transmute() || id == IntrinsicId::PtrGuaranteedCmp || id.is_ptr_offset_from() {
             for &arg in args {
                 if let Some(dt) = func.ty(arg) {
@@ -3014,6 +3164,9 @@ impl<'a> BoxFuncScanner<'a> {
                 }
             }
             RCallee::Runtime { member, .. } => {
+                if self.env.interns.str(*member) == Some("prefix") {
+                    self.acc.has_prefix_or_field_raw_ptrs = true;
+                }
                 if matches!(
                     self.env.interns.str(*member),
                     Some(
@@ -3044,6 +3197,15 @@ impl<'a> BoxFuncScanner<'a> {
             | StandardOperation::NativeWeakFromRaw),
         ) = semantic
         {
+            if matches!(
+                op,
+                StandardOperation::NativeRcAsPtr
+                    | StandardOperation::NativeRcIntoRaw
+                    | StandardOperation::NativeWeakAsPtr
+                    | StandardOperation::NativeWeakIntoRaw
+            ) {
+                self.acc.has_prefix_or_field_raw_ptrs = true;
+            }
             let rc_or_weak_ty = if matches!(
                 op,
                 StandardOperation::NativeRcFromRaw | StandardOperation::NativeWeakFromRaw
@@ -3369,6 +3531,76 @@ fn has_concrete_formatter_fn(
         }
     }
     false
+}
+
+/// Returns `true` when `RawView` on `(root, path)` projects a non-transparent `Proj::Field`
+/// (not subsequently overwritten by a `Proj::Deref`, `Proj::Index`, `Proj::ConstantIndex`, or
+/// `Proj::Subslice`), which lowers to a string-keyed field slot `{ $b, $o: "field", ... }`.
+fn raw_view_projects_non_transparent_field(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+) -> bool {
+    let mut ty = match root {
+        Root::Cell(c) => match func.cells.get(*c) {
+            Some(cell) => cell.ty,
+            None => return true,
+        },
+        Root::Value(v) => match func.ty(*v) {
+            Some(t) => t,
+            None => return true,
+        },
+    };
+    let mut variant: Option<u32> = None;
+    let mut has_non_transparent_field = false;
+    for proj in path {
+        match *proj {
+            Proj::Downcast { variant: v } => {
+                variant = Some(v);
+            }
+            Proj::Deref => {
+                has_non_transparent_field = false;
+                let Some(pointee) = value::pointee_of(table, ty) else {
+                    return true;
+                };
+                ty = pointee;
+                variant = None;
+            }
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let Some(desc) = table.field(
+                    ty,
+                    variant.map(mires_object::jir::types::VariantIdx),
+                    mires_object::jir::types::FieldIdx(field),
+                ) else {
+                    return true;
+                };
+                if !matches!(desc.key, mires_object::jir::types::FieldKey::Transparent) {
+                    has_non_transparent_field = true;
+                }
+                ty = field_ty;
+                variant = None;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                has_non_transparent_field = false;
+                let Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) =
+                    value::kind(table, table.peeled(ty))
+                else {
+                    return true;
+                };
+                ty = *element;
+                variant = None;
+            }
+            Proj::Subslice { .. } => {
+                has_non_transparent_field = false;
+                variant = None;
+            }
+        }
+    }
+    has_non_transparent_field
 }
 
 /// Raw slice/array-to-element decay (`*const [T] -> *const T`, `*const [T; N] -> *const T`)

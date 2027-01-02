@@ -1550,12 +1550,12 @@ impl<'a> ByteViewAnalyzer<'a> {
                     if self.agg_fields[ri].is_some() {
                         continue;
                     }
+                    // Transparent wrappers around byte slices/pointers are already excluded by
+                    // `classify_ty(self.table, *ty).is_none()`. Transparent single-field adapters
+                    // around non-ByteView containers (e.g. `Copied<SliceIter>`) must still be
+                    // tracked as aggregate containers so their inner `SliceIter` does not escape.
                     if classify_ty(self.table, *ty).is_none()
                         && !self.table.is_zst(*ty)
-                        && !self
-                            .table
-                            .get(*ty)
-                            .is_some_and(|d| d.js.transparent.is_some())
                         && fields.iter().any(|&f| {
                             is_byte_view_candidate(self.func, self.table, f)
                                 || self.ref_to_cell[f.0 as usize].is_some()

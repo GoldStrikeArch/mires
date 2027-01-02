@@ -520,6 +520,10 @@ pub(crate) struct BoxScanAcc {
     pub(super) ref_to_raw_slot_ptrs: BTreeSet<FieldSlotKey>,
     pub(super) needs_weakmap_box: BTreeSet<DefinitionId>,
     pub(super) raw_field_projected: BoxedSet,
+    /// True whenever any reachable prefix/reproject pointer cast (`$pr`), escaping non-transparent
+    /// field `RawView`, or `NativeRc` raw-pointer extraction can produce a `$pr` prefix pointer or
+    /// string-keyed field slot. Merged into `has_escaping_field_slot_ptrs`.
+    pub(super) has_prefix_or_field_raw_ptrs: bool,
     pub(super) adt_inline_embeds: AdtInlineEmbeds,
 }
 
@@ -564,6 +568,7 @@ impl BoxScanAcc {
             && self.ref_to_raw_slot_ptrs.is_empty()
             && self.needs_weakmap_box.is_empty()
             && self.raw_field_projected.is_empty()
+            && !self.has_prefix_or_field_raw_ptrs
             && self.adt_inline_embeds.is_empty()
     }
 
@@ -635,6 +640,7 @@ impl BoxScanAcc {
             .extend(other.needs_weakmap_box.iter().copied());
         self.raw_field_projected
             .merge_ref(&other.raw_field_projected);
+        self.has_prefix_or_field_raw_ptrs |= other.has_prefix_or_field_raw_ptrs;
         self.adt_inline_embeds.merge_ref(&other.adt_inline_embeds);
     }
 
@@ -685,6 +691,7 @@ impl BoxScanAcc {
         self.ref_to_raw_slot_ptrs.extend(other.ref_to_raw_slot_ptrs);
         self.needs_weakmap_box.extend(other.needs_weakmap_box);
         self.raw_field_projected.merge(other.raw_field_projected);
+        self.has_prefix_or_field_raw_ptrs |= other.has_prefix_or_field_raw_ptrs;
         self.adt_inline_embeds.merge(other.adt_inline_embeds);
     }
 
@@ -1045,9 +1052,14 @@ impl BoxScanAcc {
                 }
             }
         }
-        let has_escaping_field_slot_ptrs = !self.ref_to_raw_slot_ptrs.is_empty()
+        let has_escaping_field_slot_ptrs = self.has_prefix_or_field_raw_ptrs
+            || !self.ref_to_raw_slot_ptrs.is_empty()
             || !raw_field_projected_defs.is_empty()
-            || !self.raw_field_projected.boxed_non_adt_keys.is_empty();
+            || !self.raw_field_projected.boxed_non_adt_keys.is_empty()
+            || !self.raw_field_projected.boxed_array_elems.is_empty()
+            || self.raw_field_projected.all_adts_boxed
+            || self.raw_field_projected.all_non_adt_boxed
+            || self.raw_field_projected.all_arrays_boxed;
         FinalizedBoxes {
             boxed_defs,
             boxed_non_adt_keys,

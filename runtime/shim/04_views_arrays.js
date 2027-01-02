@@ -1580,9 +1580,15 @@ globalThis.__rt._bv_enable = (() => {
         if (bv !== undefined) {
           const s = bv.size;
           if (bv.key !== undefined && bv.pr === undefined) {
-            return _mk_fp(bv.buf, bv.key, p.$o, s, bv.bo, bv.ps, false);
+            return _mk_fp(bv.buf, bv.key, p.$o, s, bv.bo, bv.ps, !!bv.f);
           }
           const buf = bv.buf;
+          if (buf !== null && typeof buf === "object" && globalThis.__rt._field_view_of !== null) {
+            const fv = globalThis.__rt._field_view_of.get(buf);
+            if (fv !== undefined) {
+              return _mk_fp(fv.obj, fv.key, p.$o, s, fv.bo, fv.ps, fv.f);
+            }
+          }
           if (buf !== null && typeof buf === "object" && globalThis.__rt._boxes !== null) {
             const slot = globalThis.__rt._boxes.get(buf);
             if (slot !== undefined && slot.$f === 1) {
@@ -2031,6 +2037,18 @@ globalThis.__rt._bv_enable = (() => {
         }
         if (bv.buf.length === 0 || bv.buf[globalThis.__rt._freed] === true) globalThis.__rt._heap_block(bv.buf);
         if (bv.size !== size) {
+          if (globalThis.__rt._pod_elem_view_of !== null && bv.key === undefined && p.$pv === undefined) {
+            const pev = globalThis.__rt._pod_elem_view_of.get(bv.buf);
+            if (pev !== undefined && pev.count > 0 && bv.size * pev.count === size) {
+              if (pev.key !== undefined) {
+                if (p.$o === 0) {
+                  return { $b: pev.buf, $o: pev.key, $f: 1, $bo: pev.bo, $ps: pev.ps };
+                }
+              } else if (p.$o % size === 0) {
+                return { $b: pev.buf, $o: p.$o / size };
+              }
+            }
+          }
           if (globalThis.__rt._flatten_view_of !== null && bv.key === undefined && p.$pv === undefined) {
             let fb = bv.buf, fmul = 1;
             while (fb !== null && typeof fb === "object") {

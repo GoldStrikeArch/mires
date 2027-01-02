@@ -940,7 +940,7 @@ pub(crate) fn native_rc_drop_item_elem_tys(item: &LinkItem) -> Option<(TypeId, O
 }
 
 /// Builds a `TypeId -> JsName` lookup map for all `BodySemantic::DropGlue` items in `table`.
-pub(super) fn build_drop_glue_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, JsName> {
+pub(crate) fn build_drop_glue_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, JsName> {
     let mut map = BTreeMap::new();
     for (name, item) in table {
         if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {

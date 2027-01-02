@@ -4,7 +4,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mires_jir_ssa::repr::{Func, OpKind, RCallee};
+use mires_jir_ssa::repr::{Func, NativeRcAction, NativeRcPointeeShape, OpKind, RCallee};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, StaticRef, StaticStep, TypeId,
@@ -12,7 +12,7 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, FieldDescriptor, FieldKey, IteratorIdentity, PinnedBoundary,
-    RepresentationCandidate, TypeDescriptor, TypeKind,
+    RepresentationCandidate, TypeDescriptor, TypeKind, TypeTable,
 };
 use mires_object::object::ItemKind;
 
@@ -21,8 +21,8 @@ use crate::analysis::byte_views::{
     reachable_blocks,
 };
 use crate::analysis::heap::{
-    drop_targets_native_string, drop_targets_noop_native_vec_for_heap, is_unsafe_cell_descriptor,
-    HeapPlan,
+    build_drop_glue_map, drop_targets_native_string, drop_targets_noop_native_vec_for_heap,
+    is_unsafe_cell_descriptor, native_rc_drop_item_elem_tys, HeapPlan,
 };
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::type_escape::{
@@ -490,6 +490,40 @@ pub(crate) enum PostOFuncRefPolicy<'a> {
     },
 }
 
+fn enqueue_drop_glue_for_ty(
+    types: &TypeTable,
+    ty: TypeId,
+    drop_glue_by_ty: &BTreeMap<TypeId, JsName>,
+    enqueue: &mut impl FnMut(&str),
+) {
+    let peeled = types.peeled(ty);
+    for lookup_ty in [ty, peeled] {
+        if let Some(glue) = drop_glue_by_ty.get(&lookup_ty) {
+            enqueue(glue.as_str());
+        }
+    }
+}
+
+fn enqueue_skipped_rc_drop_item_glues(
+    item: Option<&LinkItem>,
+    drop_glue_by_ty: &BTreeMap<TypeId, JsName>,
+    enqueue: &mut impl FnMut(&str),
+) {
+    let Some(item) = item else {
+        return;
+    };
+    let Some((pointee, slice_elem)) = native_rc_drop_item_elem_tys(item) else {
+        return;
+    };
+    let Some(interns) = item.jir.interns() else {
+        return;
+    };
+    enqueue_drop_glue_for_ty(&interns.types, pointee, drop_glue_by_ty, enqueue);
+    if let Some(elem) = slice_elem {
+        enqueue_drop_glue_for_ty(&interns.types, elem, drop_glue_by_ty, enqueue);
+    }
+}
+
 /// Expands outgoing symbol references from a post-O JIR-R function body using reachable blocks,
 /// resolving unsize vtables via [`collect_unsize_vtables_with`] and falling back to `item.refs`
 /// whenever host ops or unresolved closure coercions appear.
@@ -499,6 +533,18 @@ pub(crate) fn expand_post_o_func_refs(
     interns: &Interns,
     vtables: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &JsName>,
     policy: PostOFuncRefPolicy<'_>,
+    enqueue: &mut impl FnMut(&str),
+) {
+    expand_post_o_func_refs_with_drop_glues(item, func, interns, vtables, policy, None, enqueue);
+}
+
+fn expand_post_o_func_refs_with_drop_glues(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    vtables: &BTreeMap<(TypeId, Option<mires_object::jir::semantic::TraitRefKey>), &JsName>,
+    policy: PostOFuncRefPolicy<'_>,
+    drop_glue_by_ty: Option<&BTreeMap<TypeId, JsName>>,
     enqueue: &mut impl FnMut(&str),
 ) {
     let mut fallback_to_item_refs = false;
@@ -518,7 +564,14 @@ pub(crate) fn expand_post_o_func_refs(
                         CallSemantic::Standard(std_op),
                     ) = (policy, semantic)
                     {
-                        if op_policy.skips_hook_in_reachability(*std_op) {
+                        // Do not drop per-type `NativeRc*`/`NativeVec*` hook edges here:
+                        // `collect_post_o_live_set` checks `heap.skips_hook(target)` per type and
+                        // redirects skipped `NativeRcDrop`/`NativeRcDecStrong` hooks to their
+                        // payload drop glues (matching `FilterReprPolicy`).
+                        if !std_op.is_native_rc_or_weak()
+                            && !crate::analysis::ptr_world::is_vec_op_for_heap(*std_op)
+                            && op_policy.skips_hook_in_reachability(*std_op)
+                        {
                             continue;
                         }
                     }
@@ -626,8 +679,28 @@ pub(crate) fn expand_post_o_func_refs(
                         enqueue(s);
                     }
                 }
-                OpKind::NativeRc(rc) if rc.effects().calls_unknown() => {
-                    fallback_to_item_refs = true;
+                OpKind::NativeRc(rc) => {
+                    if !rc.meta.drop_is_noop
+                        && matches!(
+                            rc.action,
+                            NativeRcAction::Drop { .. } | NativeRcAction::DecStrong { .. }
+                        )
+                    {
+                        if let Some(dg) = drop_glue_by_ty {
+                            enqueue_drop_glue_for_ty(
+                                &interns.types,
+                                rc.meta.pointee_ty,
+                                dg,
+                                enqueue,
+                            );
+                            if let NativeRcPointeeShape::Slice { elem_ty } = rc.meta.pointee {
+                                enqueue_drop_glue_for_ty(&interns.types, elem_ty, dg, enqueue);
+                            }
+                        }
+                    }
+                    if rc.effects().calls_unknown() {
+                        fallback_to_item_refs = true;
+                    }
                 }
                 OpKind::NativeVec(nv) if nv.effects().calls_unknown() => {
                     fallback_to_item_refs = true;
@@ -735,6 +808,8 @@ pub(crate) fn collect_post_o_live_set<F: Borrow<Func>, V>(
         return base_live.clone();
     }
 
+    let drop_glue_by_ty =
+        matches!(policy, PostOFuncRefPolicy::Soa { .. }).then(|| build_drop_glue_map(table));
     let vtables = build_vtable_ref_map(table);
     let mut visited: BTreeSet<JsName> = BTreeSet::new();
     let mut queue: VecDeque<JsName> = VecDeque::new();
@@ -746,10 +821,23 @@ pub(crate) fn collect_post_o_live_set<F: Borrow<Func>, V>(
 
     while let Some(name) = queue.pop_front() {
         let mut enqueue_str = |sym: &str| {
-            if let Some(live_name) = base_live.get(sym) {
-                if !skip_heap_hook(live_name) && visited.insert(live_name.clone()) {
-                    queue.push_back(live_name.clone());
+            let Some(live_name) = base_live.get(sym) else {
+                return;
+            };
+            if skip_heap_hook(live_name) {
+                if let Some(dg) = drop_glue_by_ty.as_ref() {
+                    enqueue_skipped_rc_drop_item_glues(table.get(live_name), dg, &mut |glue| {
+                        if let Some(glue_live) = base_live.get(glue) {
+                            if !skip_heap_hook(glue_live) && visited.insert(glue_live.clone()) {
+                                queue.push_back(glue_live.clone());
+                            }
+                        }
+                    });
                 }
+                return;
+            }
+            if visited.insert(live_name.clone()) {
+                queue.push_back(live_name.clone());
             }
         };
 
@@ -773,21 +861,29 @@ pub(crate) fn collect_post_o_live_set<F: Borrow<Func>, V>(
             continue;
         };
         if let PostOFuncRefPolicy::Soa { heap, op_policy } = policy {
-            if reach::item_standard_op(item)
-                .is_some_and(|op| op_policy.skips_hook_in_reachability(op))
-                || heap.skips_hook(Some(item))
-            {
+            let skip_self = reach::item_standard_op(item).is_some_and(|op| {
+                if op.is_native_rc_or_weak() || crate::analysis::ptr_world::is_vec_op_for_heap(op) {
+                    heap.skips_hook(Some(item))
+                } else {
+                    op_policy.skips_hook_in_reachability(op)
+                }
+            }) || heap.skips_hook(Some(item));
+            if skip_self {
+                if let Some(dg) = drop_glue_by_ty.as_ref() {
+                    enqueue_skipped_rc_drop_item_glues(Some(item), dg, &mut enqueue_str);
+                }
                 continue;
             }
         }
         if item.kind == ItemKind::Fn && !is_replaced_boundary_stub(item) {
             if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
-                expand_post_o_func_refs(
+                expand_post_o_func_refs_with_drop_glues(
                     item,
                     func.borrow(),
                     interns,
                     &vtables,
                     policy,
+                    drop_glue_by_ty.as_ref(),
                     &mut enqueue_str,
                 );
                 continue;

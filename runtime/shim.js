@@ -254,7 +254,7 @@ function _can_overwrite_child(oldChild, newChild) {
       const ev = globalThis.__rt._element_view_of.get(oldChild);
       if (ev !== undefined) return ev.n === newChild.length;
     }
-    return true;
+    return oldChild.length === newChild.length;
   }
   const hasOwn = Object.prototype.hasOwnProperty;
   if (
@@ -648,6 +648,18 @@ function _unproject_step_chain(p, keyOrKeys) {
       }
       return validSlot ? slot : globalThis.__rt.box(cur.$b);
     }
+    if (
+      globalThis.__rt._field_view_of !== null &&
+      cur.$o === 0 &&
+      cur.$b !== null && typeof cur.$b === "object"
+    ) {
+      const fv = globalThis.__rt._field_view_of.get(cur.$b);
+      if (fv !== undefined) {
+        cur = cur.$pr !== undefined
+          ? { $b: fv.obj, $o: fv.key, $pr: cur.$pr, $ps: cur.$ps }
+          : { $b: fv.obj, $o: fv.key, $f: fv.f ? 1 : undefined, $bo: fv.bo, $ps: fv.ps };
+      }
+    }
     if (cur.$o !== k) {
       return undefined;
     }
@@ -812,18 +824,14 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
       b &&
       typeof b === "object" &&
       typeof p.$o === "number" &&
-      p.$s === undefined &&
-      !p.$f &&
-      p.$bo === undefined &&
-      !p.$es &&
-      !p.$pr
+      !(p.$s || p.$w || p.$f || p.$es || p.$pr) &&
+      p.$bo === undefined
     ) {
       if (
         (_has_views && b[globalThis.__rt._view_sym]) ||
         (byte && _has_exotic_blocks)
-      ) {
+      )
         return _slice_from_parts_slow(p, len, byte);
-      }
       return { $b: b, $o: p.$o, $l: len };
     }
   }
@@ -891,39 +899,41 @@ function _slice_from_parts_slow(p, len, byte) {
   }
   if (p.$fp !== undefined) {
     let cur = p;
-    if (globalThis.__rt._boxes !== null) {
-      for (let depth = 0; depth < 16 && cur.$fp !== undefined; depth++) {
-        if (cur.$fp === null || typeof cur.$fp !== "object") {
-          break;
-        }
-        const fval = cur.$fp[cur.$fk];
-        const fslot =
-          fval !== null && fval !== undefined && typeof fval === "object"
-            ? globalThis.__rt._boxes.get(fval)
-            : undefined;
-        if (fslot === undefined || fslot.$f !== 1 || fslot.$bo === undefined || fslot.$bo !== -cur.$bo) {
-          break;
-        }
-        let parentSlot = globalThis.__rt._boxes.get(cur.$fp);
-        if (parentSlot === undefined) {
-          const b = [cur.$fp];
-          if (globalThis.__rt._boxed !== null) {
-            globalThis.__rt._boxed.add(b);
-            _has_boxed = true;
-          }
-          parentSlot = { $b: b, $o: 0 };
-        }
-        if (
-          parentSlot === cur ||
-          (parentSlot !== null && typeof parentSlot === "object" && parentSlot.$fp === cur.$fp)
-        ) {
-          break;
-        }
-        if (parentSlot === null || typeof parentSlot !== "object" || parentSlot.$fp === undefined) {
-          return globalThis.__rt.slice_from_parts(parentSlot, len, byte);
-        }
-        cur = parentSlot;
+    for (let depth = 0; depth < 16 && cur.$fp !== undefined; depth++) {
+      if (cur.$fp === null || typeof cur.$fp !== "object") {
+        break;
       }
+      const fval = cur.$fp[cur.$fk];
+      const fslot =
+        globalThis.__rt._boxes !== null && fval !== null && fval !== undefined && typeof fval === "object"
+          ? globalThis.__rt._boxes.get(fval)
+          : undefined;
+      const fm = _fp_meta !== null ? _fp_meta.get(cur) : undefined;
+      const matchBo =
+        (fslot !== undefined && fslot.$f === 1 && fslot.$bo !== undefined && fslot.$bo === -cur.$bo) ||
+        (fm !== undefined && fm.bo !== undefined && fm.bo === -cur.$bo);
+      if (!matchBo) {
+        break;
+      }
+      let parentSlot = globalThis.__rt._boxes !== null ? globalThis.__rt._boxes.get(cur.$fp) : undefined;
+      if (parentSlot === undefined) {
+        const b = [cur.$fp];
+        if (globalThis.__rt._boxed !== null) {
+          globalThis.__rt._boxed.add(b);
+          _has_boxed = true;
+        }
+        parentSlot = { $b: b, $o: 0 };
+      }
+      if (
+        parentSlot === cur ||
+        (parentSlot !== null && typeof parentSlot === "object" && parentSlot.$fp === cur.$fp)
+      ) {
+        break;
+      }
+      if (parentSlot === null || typeof parentSlot !== "object" || parentSlot.$fp === undefined) {
+        return globalThis.__rt.slice_from_parts(parentSlot, len, byte);
+      }
+      cur = parentSlot;
     }
     return { $b: cur.$b, $o: cur.$o, $l: len, $fp: cur.$fp, $fk: cur.$fk, $bo: cur.$bo, $s: cur.$s };
   }
@@ -998,11 +1008,18 @@ function _slice_from_parts_slow(p, len, byte) {
     ) {
       return { $b: p.$b.$tp, $o: 0, $l: len };
     }
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $l: len };
+    const out = { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $l: len };
+    if (p.$es !== undefined) out.$es = p.$es;
+    if (p.$pr !== undefined) {
+      out.$pr = p.$pr;
+      if (p.$ps !== undefined) out.$ps = p.$ps;
+    }
+    return out;
   }
-  if (p.$es !== undefined || p.$pr !== undefined) {
+  if (p.$es !== undefined || p.$pr !== undefined || p.$w !== undefined) {
     const out = { $b: p.$b, $o: p.$o, $l: len };
     if (p.$es !== undefined) out.$es = p.$es;
+    if (p.$w !== undefined) out.$w = p.$w;
     if (p.$pr !== undefined) {
       out.$pr = p.$pr;
       if (p.$ps !== undefined) out.$ps = p.$ps;
@@ -1020,6 +1037,7 @@ globalThis.__rt.sfp = (p, len) =>
     p.$b !== null &&
     typeof p.$o === "number" &&
     p.$s === undefined &&
+    p.$w === undefined &&
     p.$f === undefined &&
     p.$bo === undefined &&
     !p.$es &&
@@ -3577,7 +3595,9 @@ globalThis.__rt.offset = (p, count, size) => {
   }
   if (p.$s === undefined) {
     const moved = p.$es !== undefined
-      ? { $b: p.$b, $o: p.$o + count, $es: p.$es }
+      ? (size === p.$es
+          ? { $b: p.$b, $o: p.$o + count, $es: p.$es }
+          : { $b: p.$b, $o: Math.imul(p.$o, p.$es) + Math.imul(count, size), $s: p.$es })
       : { $b: p.$b, $o: p.$o + count };
     if (p.$pv !== undefined) {
       moved.$pv = p.$pv;
@@ -6869,9 +6889,15 @@ globalThis.__rt._bv_enable = (() => {
         if (bv !== undefined) {
           const s = bv.size;
           if (bv.key !== undefined && bv.pr === undefined) {
-            return _mk_fp(bv.buf, bv.key, p.$o, s, bv.bo, bv.ps, false);
+            return _mk_fp(bv.buf, bv.key, p.$o, s, bv.bo, bv.ps, !!bv.f);
           }
           const buf = bv.buf;
+          if (buf !== null && typeof buf === "object" && globalThis.__rt._field_view_of !== null) {
+            const fv = globalThis.__rt._field_view_of.get(buf);
+            if (fv !== undefined) {
+              return _mk_fp(fv.obj, fv.key, p.$o, s, fv.bo, fv.ps, fv.f);
+            }
+          }
           if (buf !== null && typeof buf === "object" && globalThis.__rt._boxes !== null) {
             const slot = globalThis.__rt._boxes.get(buf);
             if (slot !== undefined && slot.$f === 1) {
@@ -7320,6 +7346,18 @@ globalThis.__rt._bv_enable = (() => {
         }
         if (bv.buf.length === 0 || bv.buf[globalThis.__rt._freed] === true) globalThis.__rt._heap_block(bv.buf);
         if (bv.size !== size) {
+          if (globalThis.__rt._pod_elem_view_of !== null && bv.key === undefined && p.$pv === undefined) {
+            const pev = globalThis.__rt._pod_elem_view_of.get(bv.buf);
+            if (pev !== undefined && pev.count > 0 && bv.size * pev.count === size) {
+              if (pev.key !== undefined) {
+                if (p.$o === 0) {
+                  return { $b: pev.buf, $o: pev.key, $f: 1, $bo: pev.bo, $ps: pev.ps };
+                }
+              } else if (p.$o % size === 0) {
+                return { $b: pev.buf, $o: p.$o / size };
+              }
+            }
+          }
           if (globalThis.__rt._flatten_view_of !== null && bv.key === undefined && p.$pv === undefined) {
             let fb = bv.buf, fmul = 1;
             while (fb !== null && typeof fb === "object") {
@@ -10010,6 +10048,7 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number") return p;
   if (p === null || p === undefined) return 0;
+  if (p.$b === null || p.$b === undefined) return p;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);
@@ -10018,6 +10057,7 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
     const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
     if (ur !== undefined) {
+      if (ur.buf === undefined) return p;
       if (ur.isBv) {
         const slot = { $b: ur.buf, $o: ur.off + p.$o * size };
         return signed ? globalThis.__rt.byte_sign(slot, true) : slot;
@@ -10044,7 +10084,12 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
     }
   }
   if (typeof p.$o !== "number" || p.$f === 1) {
-    return { $b: globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed, p.$o), $o: 0 };
+    const view = globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed, p.$o);
+    if (p.$bo !== undefined || p.$f === 1 || p.$ps !== undefined) {
+      const st = globalThis.__rt._byte_view_of.get(view);
+      if (st !== undefined) _fv_update_info(st, p.$bo, p.$f === 1, p.$ps);
+    }
+    return { $b: view, $o: 0 };
   }
   if (p.$w !== undefined && p.$w > 0) {
     const rn = dag[dag.length - 1];
@@ -10392,7 +10437,10 @@ function _pod_unbyte_as_bytes(buf, size, dag, signed) {
   return view;
 }
 function _bind_pod_unbyte_pbv(block, dag) {
-  if (block === undefined || block.pbv !== undefined) return;
+  if (block === undefined) return;
+  const sig = globalThis.__rt._dag_sig(dag);
+  if (block.pbv !== undefined && block.pbvSig === sig) return;
+  block.pbvSig = sig;
   let uView;
   let iView;
   block.pbv = (signed) => {
@@ -16566,7 +16614,7 @@ globalThis.__rt.tail_raw = (p) => ({
 
 // A sized-to-unsized coercion leaves the tail in a record field. An allocated
 // unsized struct keeps it after the header. Both return the original storage.
-globalThis.__rt.tail_slice = (record, key, len, bo) => {
+globalThis.__rt.tail_slice = (record, key, len, bo, es) => {
   if (record === null || typeof record !== "object") {
     return globalThis.__rt.slice_from_parts(record, len);
   }
@@ -16606,17 +16654,19 @@ globalThis.__rt.tail_slice = (record, key, len, bo) => {
     return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 };
   }
   if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
+    const offBo = bo !== undefined ? bo : 0;
+    const ps = block !== undefined ? block.es : (es !== undefined ? offBo + len * es : undefined);
     globalThis.__rt._track_field(
       record,
       key,
-      bo !== undefined ? bo : 0,
-      block !== undefined ? block.es : undefined,
+      offBo,
+      ps,
       slot,
     );
   }
   return { $b: tail, $o: 0, $l: len };
 };
-globalThis.__rt.tail_slice_raw = (p, key, bo) => {
+globalThis.__rt.tail_slice_raw = (p, key, bo, es) => {
   const slot = p.$p;
   if (slot === null || typeof slot !== "object") {
     return globalThis.__rt.slice_from_parts(slot, p.$m);
@@ -16666,13 +16716,19 @@ globalThis.__rt.tail_slice_raw = (p, key, bo) => {
     }
     return globalThis.__rt.slice_from_parts(slot, 0);
   }
-  if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
+  if (
+    tail !== null &&
+    typeof tail === "object" &&
+    globalThis.__rt._boxes !== null &&
+    bo !== undefined
+  ) {
+    const ps = block !== undefined ? block.es : (es !== undefined ? bo + p.$m * es : undefined);
     globalThis.__rt._track_field(
       rec,
       key,
       bo,
-      block !== undefined ? block.es : undefined,
-      bo !== undefined ? slot : undefined,
+      ps,
+      slot,
     );
   }
   return { $b: tail, $o: 0, $l: p.$m };
@@ -16703,6 +16759,7 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl, align) => {
     svk2: undefined,
     svp: undefined,
     pbv: undefined,
+    pbvSig: undefined,
     zfill: false,
     align: align > 16 ? align : 16,
   };
@@ -18521,6 +18578,7 @@ globalThis.__rt.nstr_into_vec = (s) => {
       svk2: undefined,
       svp: undefined,
       pbv: undefined,
+      pbvSig: undefined,
       zfill: false,
       align: 16,
     });

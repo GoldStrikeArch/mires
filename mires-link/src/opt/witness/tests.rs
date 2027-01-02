@@ -6884,3 +6884,185 @@ fn signed_loop_param_downward_guarded_step_through_merge_trampoline() {
         "unguarded downward signed step (p >= 9 => p - 10 can be -1!) MUST fail closed"
     );
 }
+
+#[test]
+fn signed_isize_loop_param_across_same_width_i32_cast_certifies_bounds() {
+    use mires_object::jir::semantic::CastKind;
+    const ISIZE: TypeId = TypeId(496);
+    const I32: TypeId = TypeId(497);
+    const USIZE: TypeId = TypeId(498);
+    const BOOL: TypeId = TypeId(499);
+    let mut tbl = TypeTable::new();
+    tbl.insert(mk_int_desc(ISIZE, true, 32));
+    tbl.insert(mk_int_desc(I32, true, 32));
+    tbl.insert(mk_int_desc(USIZE, false, 32));
+    tbl.insert(mk_bool_desc(BOOL));
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 496,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: Vec::new(),
+            result: USIZE,
+            abi: AbiSignature::default(),
+        },
+    );
+    let b0 = FuncBuilder::ENTRY;
+    let b_loop = b.block();
+    let b_body = b.block();
+    let b_exit = b.block();
+    let zero = b.op(
+        b0,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        ISIZE,
+        OriginId(0),
+    );
+    b.terminate(
+        b0,
+        RTerm::Goto(BlockTarget {
+            block: b_loop,
+            args: vec![zero],
+        }),
+    );
+    let i_param = b.block_param(b_loop, ISIZE, OriginId(0));
+    let eight = b.op(
+        b_loop,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 8,
+            width: IntWidth::W32,
+        }),
+        ISIZE,
+        OriginId(0),
+    );
+    let cond = b.op(
+        b_loop,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: i_param,
+            r: eight,
+            ty: ISIZE,
+        },
+        BOOL,
+        OriginId(0),
+    );
+    b.terminate(
+        b_loop,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: b_exit,
+                    args: Vec::new(),
+                },
+            }],
+            default: BlockTarget {
+                block: b_body,
+                args: Vec::new(),
+            },
+        },
+    );
+    let i_as_i32 = b.op(
+        b_body,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: i_param,
+            from: ISIZE,
+            to: I32,
+        },
+        I32,
+        OriginId(0),
+    );
+    let one_i32 = b.op(
+        b_body,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        I32,
+        OriginId(0),
+    );
+    let next_i32 = b.op(
+        b_body,
+        OpKind::Binary {
+            op: BinaryOp::AddUnchecked,
+            l: i_as_i32,
+            r: one_i32,
+            ty: I32,
+        },
+        I32,
+        OriginId(0),
+    );
+    let next_isize = b.op(
+        b_body,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: next_i32,
+            from: I32,
+            to: ISIZE,
+        },
+        ISIZE,
+        OriginId(0),
+    );
+    let idx = b.op(
+        b_body,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: i_param,
+            from: ISIZE,
+            to: USIZE,
+        },
+        USIZE,
+        OriginId(0),
+    );
+    let len8 = b.op(
+        b_body,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 8,
+            width: IntWidth::W32,
+        }),
+        USIZE,
+        OriginId(0),
+    );
+    b.terminate(
+        b_body,
+        RTerm::Goto(BlockTarget {
+            block: b_loop,
+            args: vec![next_isize],
+        }),
+    );
+    let ret0 = b.op(
+        b_exit,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+        USIZE,
+        OriginId(0),
+    );
+    b.terminate(b_exit, RTerm::Return(Some(ret0)));
+    let f = b.finish();
+    f.verify(&tbl).expect("isize loop verifies");
+    let w = [AnchoredWitness::BoundsRemoved {
+        block: b_body,
+        index: idx,
+        length: len8,
+        fact: BoundsFact::Numeric(NumericBound {
+            index_hi: 7,
+            length_lo: 8,
+        }),
+    }];
+    assert!(
+        check_anchored(&w, &f, &tbl).is_ok(),
+        "for i in 0..8isize stepping via isize -> i32 -> isize must certify idx <= 7 < 8"
+    );
+}

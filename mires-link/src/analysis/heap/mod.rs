@@ -124,13 +124,13 @@ use isolation::{
     func_has_unsized_dyn_byte_access, scan_func_for_conversion_hooks_and_addr_taken,
     verify_tier_a_isolation, ConversionHookFlags, TierAIsolation,
 };
+pub(crate) use native_rc::{build_drop_glue_map, native_rc_drop_item_elem_tys};
 use native_rc::{
-    build_drop_glue_map, classify_native_rc_call_target, classify_native_rc_hook_item,
-    close_disqualified_rcs, close_intrusive_native_rc, close_native_rc_plan,
-    hook_target_is_native_rc, native_rc_drop_elem_tys, native_rc_drop_item_elem_tys,
-    native_rc_env_enabled, pointee_is_native_rc_eligible, record_addr_taken_rc_hooks,
-    scan_const_tree_for_native_rc, scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc,
-    NativeRcPlan,
+    classify_native_rc_call_target, classify_native_rc_hook_item, close_disqualified_rcs,
+    close_intrusive_native_rc, close_native_rc_plan, hook_target_is_native_rc,
+    native_rc_drop_elem_tys, native_rc_env_enabled, pointee_is_native_rc_eligible,
+    record_addr_taken_rc_hooks, scan_const_tree_for_native_rc,
+    scan_func_for_native_rc_disqualifiers, NativeRcAuditAcc, NativeRcPlan,
 };
 pub(crate) use unboxed_box::is_global_box_ty;
 use unboxed_box::{
@@ -1195,6 +1195,8 @@ impl HeapPlan {
     pub fn conservative_with_fat_str(fat_str: bool) -> Self {
         let mut plan = Self::default();
         plan.flags.set_to(HeapPlanFlags::FAT_STR, fat_str);
+        plan.flags
+            .set_to(HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS, true);
         plan
     }
 
@@ -1236,7 +1238,8 @@ impl HeapPlan {
         let flags = HeapPlanFlags::from_bits(HeapPlanFlags::STRING_CAPACITY_OBSERVED)
             .with(HeapPlanFlags::NATIVE_VEC, input.native_vec_enabled)
             .with(HeapPlanFlags::NATIVE_STRING, input.native_string_enabled)
-            .with(HeapPlanFlags::FAT_STR, input.fat_str);
+            .with(HeapPlanFlags::FAT_STR, input.fat_str)
+            .with(HeapPlanFlags::ESCAPING_FIELD_SLOT_PTRS, input.any_boxed);
         Self {
             typed_heap_mode: input.typed_heap_mode,
             flags,
@@ -2026,6 +2029,13 @@ impl HeapPlan {
         if !self.any_boxed() {
             return false;
         }
+        // Bare `NativeVec` values lower directly to raw JS `Array`s whose moves share the array
+        // handle without deep-cloning; they are already proven unboxed/address-unobserved by
+        // `bare_arr_vec_types` and must never enter `_boxes` (where `__rt.overwrite` on an
+        // enclosing struct such as `HashMap` would mutate the moved-out array in place).
+        if self.is_bare_arr_vec(table, ty) {
+            return false;
+        }
         let peeled = table.peeled(ty);
         match table.get(peeled).map(|d| &d.kind) {
             Some(TypeKind::Adt { def, .. }) => self.boxed_defs.contains(def),
@@ -2062,6 +2072,13 @@ impl HeapPlan {
                     TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Dynamic { .. }
                 )
             {
+                continue;
+            }
+            // Bare `NativeVec` fields (`Vec<T>` lowered to a bare JS `Array`) are proven unboxed
+            // per `TypeId` and moved by handle without deep cloning; skip before the unparameterized
+            // `boxed_defs` check so boxing an unrelated `Vec<U>` cannot register a bare `Vec<T>`
+            // in `_boxes` and cause `__rt.overwrite` to mutate moved-out storage in place.
+            if self.is_bare_arr_vec(table, cur) {
                 continue;
             }
             // Only indirect slot-pointee types can ever have a `_boxes` entry or require

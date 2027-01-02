@@ -56,6 +56,7 @@ Options:
   --max-size-regression-pct <N>        Max emitted JS size regression % vs baseline (default: 5)
   --out-dir <dir>                      Output directory for receipts (default: build/oracle)
   --cargo-mires <path>                 Explicit cargo-mires binary path
+  --mires-root <dir>                   Explicit mires toolchain root (default: inferred from --cargo-mires or repo root)
   -v, --verbose                        Stream build stderr/stdout
   -h, --help                           Show this help text
 `);
@@ -79,6 +80,7 @@ function parseArgs(argv) {
       'release',
       process.platform === 'win32' ? 'cargo-mires.exe' : 'cargo-mires',
     ),
+    miresRoot: null,
     verbose: false,
     help: false,
   };
@@ -137,6 +139,10 @@ function parseArgs(argv) {
       opts.cargoMires = path.resolve(next());
     } else if (arg.startsWith('--cargo-mires=')) {
       opts.cargoMires = path.resolve(arg.slice('--cargo-mires='.length));
+    } else if (arg === '--mires-root') {
+      opts.miresRoot = path.resolve(next());
+    } else if (arg.startsWith('--mires-root=')) {
+      opts.miresRoot = path.resolve(arg.slice('--mires-root='.length));
     } else if (arg === '-v' || arg === '--verbose') {
       opts.verbose = true;
     } else {
@@ -158,12 +164,18 @@ function parseArgs(argv) {
   if (!Number.isInteger(opts.warmup) || opts.warmup < 0) {
     throw new Error('--warmup must be a non-negative integer');
   }
+  if (!opts.miresRoot) {
+    const inferredRoot = path.resolve(path.dirname(opts.cargoMires), '..', '..');
+    opts.miresRoot = existsSync(path.join(inferredRoot, 'mires', 'Cargo.toml'))
+      ? inferredRoot
+      : REPO_ROOT;
+  }
   return opts;
 }
 
-function getGitSha() {
+function getGitSha(repoRoot = REPO_ROOT) {
   const res = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
-    cwd: REPO_ROOT,
+    cwd: repoRoot,
     encoding: 'utf8',
   });
   return res.status === 0 ? res.stdout.trim() : 'unknown';
@@ -234,11 +246,11 @@ function cleanLeafFingerprints(targetDir, crateName) {
   }
 }
 
-function stageWorkloadCrate(workload, workDir) {
+function stageWorkloadCrate(workload, workDir, miresRoot) {
   const crateDir = path.join(workDir, 'crates', workload);
   const srcDir = path.join(crateDir, 'src');
   mkdirSync(srcDir, { recursive: true });
-  copyFileSync(path.join(REPO_ROOT, 'rust-toolchain.toml'), path.join(crateDir, 'rust-toolchain.toml'));
+  copyFileSync(path.join(miresRoot, 'rust-toolchain.toml'), path.join(crateDir, 'rust-toolchain.toml'));
 
   if (workload === 'chess-perft') {
     const crateName = 'gate_chess_perft';
@@ -256,7 +268,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-mires = { path = ${JSON.stringify(path.join(REPO_ROOT, 'mires'))} }
+mires = { path = ${JSON.stringify(path.join(miresRoot, 'mires'))} }
 mires-oracle-chess-perft = { path = ${JSON.stringify(path.join(REPO_ROOT, 'oracle', 'chess-perft'))} }
 `,
     );
@@ -290,7 +302,10 @@ pub fn run_perft(depth: u32) -> f64 {
   const extraDeps = Object.entries(portJson.dependencies || {})
     .map(([depName, spec]) => {
       if (typeof spec === 'string' && spec.startsWith('workspace:')) {
-        return `${depName} = { path = ${JSON.stringify(path.resolve(REPO_ROOT, spec.slice(10)))} }`;
+        const rel = spec.slice(10);
+        const inMiresRoot = path.resolve(miresRoot, rel);
+        const depPath = existsSync(inMiresRoot) ? inMiresRoot : path.resolve(REPO_ROOT, rel);
+        return `${depName} = { path = ${JSON.stringify(depPath)} }`;
       }
       if (typeof spec === 'string' && spec.startsWith('{')) {
         return `${depName} = ${spec}`;
@@ -314,7 +329,7 @@ path = ${JSON.stringify(entryPath)}
 crate-type = ["cdylib"]
 
 [dependencies]
-mires = { path = ${JSON.stringify(path.join(REPO_ROOT, 'mires'))} }
+mires = { path = ${JSON.stringify(path.join(miresRoot, 'mires'))} }
 ${extraDeps}
 `,
   );
@@ -334,7 +349,7 @@ function buildWorkloadMeasured(spec, opts, tmpTargetDir, outDir) {
     '--manifest-path',
     spec.manifestPath,
     '--mires-root',
-    REPO_ROOT,
+    opts.miresRoot,
     '--profile',
     opts.profile,
     '--panic',
@@ -682,7 +697,7 @@ function main() {
 
     for (const workload of opts.only) {
       console.error(`  [${workload}] staging & cold-linking...`);
-      const spec = stageWorkloadCrate(workload, workDir);
+      const spec = stageWorkloadCrate(workload, workDir, opts.miresRoot);
       const outDir = path.join(workDir, 'out', workload);
       const compile = buildWorkloadMeasured(spec, opts, tmpTargetDir, outDir);
 
@@ -739,7 +754,7 @@ function main() {
     const receipt = {
       schema: 1,
       timestamp: new Date().toISOString(),
-      gitSha: getGitSha(),
+      gitSha: getGitSha(opts.miresRoot),
       nodeVersion: process.version,
       profile: opts.profile,
       warmup: opts.warmup,

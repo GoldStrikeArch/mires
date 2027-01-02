@@ -1424,7 +1424,7 @@ fn elide_same_block_slot_take_copies(
             if !ty_desc.layout.is_sized()
                 || ty_desc.layout.is_zst()
                 || ty_desc.boundary() != PinnedBoundary::None
-                || ty_desc.js.crosses_transparent_union
+                || !is_disjoint_field_aggregate_ty(table, ty)
             {
                 continue;
             }
@@ -10086,5 +10086,120 @@ mod tests {
                 "SOUNDNESS: !needs_drop value passed by ref to Call MUST fail closed and keep Copy"
             );
         }
+    }
+
+    #[test]
+    fn byte_layout_union_does_not_elide_same_block_take_copy() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        const UNION_TY: TypeId = TypeId(9901);
+        const PTR_UNION: TypeId = TypeId(9902);
+        const U32_TY: TypeId = TypeId(9903);
+        const O: OriginId = OriginId(0);
+        let nz4 = NonZeroU64::new(4).unwrap();
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: U32_TY,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(U32_TY),
+        });
+        table.insert(TypeDescriptor {
+            id: UNION_TY,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 9901,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: StrId(1),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(2)),
+                            ty: U32_TY,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(3)),
+                            ty: U32_TY,
+                            offset: 0,
+                        },
+                    ]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: UNION_TY,
+                byte_element: false,
+                shape: JsShape::Plain,
+                is_freeze: true,
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: PTR_UNION,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: true,
+                pointee: UNION_TY,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(PTR_UNION),
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 9910,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![PTR_UNION, UNION_TY],
+                result: UNION_TY,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = b.param(PTR_UNION, O);
+        let new_val = b.param(UNION_TY, O);
+        let e = FuncBuilder::ENTRY;
+        let old_val = b.op(e, OpKind::Deref(p), UNION_TY, O);
+        let old_cp = b.op(e, OpKind::Copy(old_val), UNION_TY, O);
+        b.effect(e, OpKind::StoreThrough { ptr: p, v: new_val }, O);
+        b.terminate(e, RTerm::Return(Some(old_cp)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre verify union");
+        let mut cfg = CfgCache::new();
+        let mut cache = FreshOwnedTypeCache::default();
+        let changed = run_elide_same_block(&mut func, &table, &mut cfg, &mut cache);
+        assert!(
+            !changed,
+            "ByteLayoutUnion must NOT elide Copy before StoreThrough overwriting the same slot"
+        );
+        assert!(
+            func.blocks[e]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(old_cp)
+                    && matches!(op.kind, OpKind::Copy(v) if v == old_val)),
+            "Copy of ByteLayoutUnion must remain intact"
+        );
     }
 }

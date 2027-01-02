@@ -254,7 +254,7 @@ function _can_overwrite_child(oldChild, newChild) {
       const ev = globalThis.__rt._element_view_of.get(oldChild);
       if (ev !== undefined) return ev.n === newChild.length;
     }
-    return true;
+    return oldChild.length === newChild.length;
   }
   const hasOwn = Object.prototype.hasOwnProperty;
   if (

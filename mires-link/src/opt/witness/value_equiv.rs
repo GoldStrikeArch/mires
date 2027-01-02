@@ -476,7 +476,7 @@ pub(super) fn peel_witness_slice_source(
 fn peel_witness_slice_source_at(
     cx: &WitnessCheckCx<'_>,
     slice: ValueId,
-    depth: u8,
+    depth: usize,
 ) -> Result<ValueId, ValueId> {
     let mut cur = cx.peel(slice);
     for _ in 0..8 {
@@ -639,7 +639,7 @@ fn peel_witness_slice_source_at(
                             };
                             match common_len {
                                 None => common_len = Some(len),
-                                Some(prev) if same_ssa_value(cx, prev, len, 0) => {}
+                                Some(prev) if same_ssa_value(cx, prev, len, depth + 1) => {}
                                 Some(_) => {
                                     all_same = false;
                                     break;
@@ -670,7 +670,7 @@ fn peel_witness_slice_source_at(
                                     continue;
                                 }
                                 if peel_witness_slice_source_at(cx, sa, depth + 1)
-                                    .is_ok_and(|len| same_ssa_value(cx, len, la, 0))
+                                    .is_ok_and(|len| same_ssa_value(cx, len, la, depth + 1))
                                 {
                                     any_seed = true;
                                 } else {
@@ -882,7 +882,14 @@ pub(super) fn is_empty_vec_ctor(cx: &WitnessCheckCx<'_>, v: ValueId) -> bool {
 
 /// Resolves pure fat-pointer slice metadata (`PtrMetadata(SliceView { len })`, etc.) without
 /// assuming any mutable `Vec` length remained unchanged across memory writes.
-fn resolve_pure_slice_len(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> ValueId {
+fn resolve_pure_slice_len(cx: &WitnessCheckCx<'_>, v: ValueId) -> ValueId {
+    resolve_pure_slice_len_at(cx, v, 0)
+}
+
+fn resolve_pure_slice_len_at(cx: &WitnessCheckCx<'_>, mut v: ValueId, depth: usize) -> ValueId {
+    if depth >= 6 {
+        return cx.peel(v);
+    }
     for _ in 0..6 {
         v = cx.peel(v);
         if let Some(OpKind::Unary {
@@ -891,7 +898,7 @@ fn resolve_pure_slice_len(cx: &WitnessCheckCx<'_>, mut v: ValueId) -> ValueId {
             ..
         }) = cx.def_kind(v)
         {
-            if let Ok(len) = peel_witness_slice_source(cx, *slice) {
+            if let Ok(len) = peel_witness_slice_source_at(cx, *slice, depth) {
                 v = len;
                 continue;
             }
@@ -1801,8 +1808,8 @@ pub(super) fn same_ssa_value(
             ..
         })
     ) {
-        let ra = resolve_pure_slice_len(cx, pa);
-        let rb = resolve_pure_slice_len(cx, pb);
+        let ra = resolve_pure_slice_len_at(cx, pa, depth + 1);
+        let rb = resolve_pure_slice_len_at(cx, pb, depth + 1);
         if (ra != pa || rb != pb) && same_ssa_value(cx, ra, rb, depth + 1) {
             return true;
         }

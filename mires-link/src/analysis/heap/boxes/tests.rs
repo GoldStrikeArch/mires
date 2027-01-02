@@ -1,6 +1,6 @@
 use super::field_refs::field_slot_key_of;
 use super::*;
-use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
+use mires_jir_ssa::repr::{BlockTarget, Func, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::{CallerLocation, OriginId};
@@ -7102,4 +7102,363 @@ fn slot_mutated_vec_records_adt_inline_embeds_without_tainting_unrelated_identit
         !fin.boxed_defs.contains(&schema_def),
         "unrelated slot_mutated Vec must NOT force identity-only SchemaDef into boxed_defs"
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies prefix casts, escaping scalar RawView (including drop glue), ZST->non-ZST casts, and precision negatives for has_prefix_or_field_raw_ptrs"
+)]
+fn prefix_cast_and_scalar_raw_view_set_has_escaping_field_slot_ptrs() {
+    let mut interns = Interns::new();
+    let o0 = OriginId(0);
+    let u32_ty = TypeId(1);
+    let unit_ty = TypeId(2);
+    let pair_ty = TypeId(3);
+    let ref_pair_ty = TypeId(4);
+    let ptr_pair_ty = TypeId(5);
+    let ptr_u32_ty = TypeId(6);
+    let ptr_mut_u32_ty = TypeId(7);
+    let ptr_unit_ty = TypeId(8);
+    let arr4_u32_ty = TypeId(9);
+    let slice_u32_ty = TypeId(10);
+    let ref_arr4_ty = TypeId(11);
+    let ref_slice_ty = TypeId(12);
+    let ptr_slice_ty = TypeId(13);
+
+    let pair_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 700,
+    };
+    let s_pair = interns.intern_str("Pair");
+    let s_a = interns.intern_str("a");
+    let s_b = interns.intern_str("b");
+
+    interns.types.insert(mk_desc(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        unit_ty,
+        TypeKind::Tuple(Vec::new()),
+        0,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_struct_desc(
+        pair_ty,
+        pair_def,
+        s_pair,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_a),
+                ty: u32_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_b),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ],
+        8,
+        true,
+        StructMeta::default(),
+    ));
+    interns.types.insert(mk_desc(
+        ref_pair_ty,
+        TypeKind::Reference {
+            pointee: pair_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_pair_ty,
+        TypeKind::RawPointer {
+            pointee: pair_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_u32_ty,
+        TypeKind::RawPointer {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_mut_u32_ty,
+        TypeKind::RawPointer {
+            pointee: u32_ty,
+            mutable: true,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_unit_ty,
+        TypeKind::RawPointer {
+            pointee: unit_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        arr4_u32_ty,
+        TypeKind::Array {
+            element: u32_ty,
+            length: 4,
+        },
+        16,
+        true,
+        None,
+    ));
+    interns.types.insert(TypeDescriptor {
+        id: slice_u32_ty,
+        name: None,
+        kind: TypeKind::Slice(u32_ty),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(slice_u32_ty),
+    });
+    interns.types.insert(mk_desc(
+        ref_arr4_ty,
+        TypeKind::Reference {
+            pointee: arr4_u32_ty,
+            mutable: false,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        ref_slice_ty,
+        TypeKind::Reference {
+            pointee: slice_u32_ty,
+            mutable: false,
+        },
+        8,
+        false,
+        Some(PointerForm::FatSlice),
+    ));
+    interns.types.insert(mk_desc(
+        ptr_slice_ty,
+        TypeKind::RawPointer {
+            pointee: slice_u32_ty,
+            mutable: false,
+        },
+        8,
+        false,
+        Some(PointerForm::FatSlice),
+    ));
+
+    let finalize_ctx = || BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::None,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    };
+
+    let scan_and_finalize = |func: &Func, is_drop_glue: bool| {
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(func, &interns.types, &interns, is_drop_glue, &mut acc);
+        let flag = acc.has_prefix_or_field_raw_ptrs;
+        let empty = acc.is_empty();
+        let fin = acc.finalize(finalize_ctx());
+        (flag, empty, fin.has_escaping_field_slot_ptrs)
+    };
+
+    let mk_cast_fn = |hash: u64, kind: CastKind, from: TypeId, to: TypeId| {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![from],
+                result: to,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = fb.param(from, o0);
+        let c = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind,
+                v: p,
+                from,
+                to,
+            },
+            to,
+            o0,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        fb.finish()
+    };
+
+    // 1. Raw-to-raw `$pr` prefix cast (`*const Pair -> *const u32`) sets
+    //    `has_prefix_or_field_raw_ptrs` and `has_escaping_field_slot_ptrs` even though `Pair`
+    //    never went through a ref-to-raw cast.
+    let fn_prefix_cast = mk_cast_fn(1, CastKind::PtrToPtr, ptr_pair_ty, ptr_u32_ty);
+    let (flag, empty, escaping) = scan_and_finalize(&fn_prefix_cast, false);
+    assert!(
+        flag,
+        "*const Pair -> *const u32 must set has_prefix_or_field_raw_ptrs"
+    );
+    assert!(
+        !empty,
+        "has_prefix_or_field_raw_ptrs must make BoxScanAcc non-empty"
+    );
+    assert!(
+        escaping,
+        "*const Pair -> *const u32 must set has_escaping_field_slot_ptrs"
+    );
+
+    // 2. ZST -> non-ZST cast (`*const () -> *const u32`) sets `has_prefix_or_field_raw_ptrs`.
+    let fn_zst_cast = mk_cast_fn(2, CastKind::PtrToPtr, ptr_unit_ty, ptr_u32_ty);
+    let (flag, _, escaping) = scan_and_finalize(&fn_zst_cast, false);
+    assert!(
+        flag && escaping,
+        "*const () -> *const u32 must set has_escaping_field_slot_ptrs"
+    );
+
+    // 3. Escaping scalar `RawView` (`addr_of!(s.a)`) sets `has_prefix_or_field_raw_ptrs` and
+    //    `has_escaping_field_slot_ptrs`, including inside drop glue (`is_drop_glue = true`).
+    let fn_escaping_raw_field = {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 3,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_pair_ty],
+                result: ptr_u32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = fb.param(ref_pair_ty, o0);
+        let rv = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ptr_u32_ty,
+            o0,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(rv)));
+        fb.finish()
+    };
+    for is_drop_glue in [false, true] {
+        let (flag, _, escaping) = scan_and_finalize(&fn_escaping_raw_field, is_drop_glue);
+        assert!(
+            flag && escaping,
+            "escaping scalar RawView (is_drop_glue={is_drop_glue}) must set has_escaping_field_slot_ptrs"
+        );
+    }
+
+    // 4. Precision negatives: same-block in-place `RawView` read, array-to-slice coercion, raw
+    //    slice-to-element decay, and same-pointee mutability cast must NOT set
+    //    `has_prefix_or_field_raw_ptrs`.
+    let fn_in_place_raw_field = {
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 4,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ref_pair_ty],
+                result: u32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = fb.param(ref_pair_ty, o0);
+        let rv = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ptr_u32_ty,
+            o0,
+        );
+        let v = fb.op(FuncBuilder::ENTRY, OpKind::Deref(rv), u32_ty, o0);
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        fb.finish()
+    };
+    let (flag, _, escaping) = scan_and_finalize(&fn_in_place_raw_field, false);
+    assert!(
+        !flag && !escaping,
+        "same-block in-place scalar RawView read must not set has_escaping_field_slot_ptrs"
+    );
+
+    for (label, f) in [
+        (
+            "array-to-slice coercion",
+            mk_cast_fn(5, CastKind::PointerCoercion, ref_arr4_ty, ref_slice_ty),
+        ),
+        (
+            "raw slice-to-elem decay",
+            mk_cast_fn(6, CastKind::PtrToPtr, ptr_slice_ty, ptr_u32_ty),
+        ),
+        (
+            "same-pointee const-to-mut cast",
+            mk_cast_fn(7, CastKind::PtrToPtr, ptr_u32_ty, ptr_mut_u32_ty),
+        ),
+    ] {
+        let (flag, _, escaping) = scan_and_finalize(&f, false);
+        assert!(
+            !flag && !escaping,
+            "{label} must not spuriously set has_escaping_field_slot_ptrs"
+        );
+    }
 }

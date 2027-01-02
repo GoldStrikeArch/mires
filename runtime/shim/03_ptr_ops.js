@@ -1226,7 +1226,9 @@ globalThis.__rt.offset = (p, count, size) => {
   }
   if (p.$s === undefined) {
     const moved = p.$es !== undefined
-      ? { $b: p.$b, $o: p.$o + count, $es: p.$es }
+      ? (size === p.$es
+          ? { $b: p.$b, $o: p.$o + count, $es: p.$es }
+          : { $b: p.$b, $o: Math.imul(p.$o, p.$es) + Math.imul(count, size), $s: p.$es })
       : { $b: p.$b, $o: p.$o + count };
     if (p.$pv !== undefined) {
       moved.$pv = p.$pv;

@@ -1149,4 +1149,51 @@ test('runtime regressions: unref heap TypedArray, cb_disposable reentrant dispos
   assert.equal(back.$b[back.$o], 101)
   assert.equal(back.$b[back.$o + 1], 202)
   rt.dealloc(flat, 16, 4)
+
+  // n1/n2 (taffy): offset on $es pointer with size !== p.$es preserves low-bit tag flags
+  const taggedArr = [{ v: 1 }, { v: 2 }]
+  const erased = rt.erase({ $b: taggedArr, $o: 0 }, 8)
+  const tagged = rt.offset(erased, 1, 1)
+  const untagged = rt.offset(tagged, -1, 1)
+  assert.equal(rt.addr(tagged, 1) - rt.addr(erased, 1), 1, 'byte offset on $es pointer must advance by 1 byte')
+  assert.equal(rt.addr(untagged, 1), rt.addr(erased, 1), 'round-tripping tagged $es offset must restore exact address')
+
+  // a4/k1/k5: overwrite refuses in-place array mutation when lengths differ
+  const oldArr = [10, 20, 30]
+  const newArr = [99]
+  const holder = { a: oldArr }
+  rt._track_field(holder, 'a', 0)
+  rt.overwrite(holder, { a: newArr })
+  assert.equal(holder.a, newArr, 'different-length arrays must be replaced, not overwritten in place')
+  assert.deepEqual(oldArr, [10, 20, 30], 'moved-out array must stay untouched')
+
+  // k2: slice_from_parts preserves $w on windowed array pointers
+  const winBuf = new Uint8Array([1, 2, 3, 4, 5, 6])
+  const winPtr = { $b: winBuf, $o: 0, $w: 3 }
+  const winSlice = rt.slice_from_parts(winPtr, 2)
+  assert.equal(winSlice.$w, 3, 'slice_from_parts must preserve $w on windowed pointers')
+
+  // k4: _bind_pod_unbyte_pbv rebinds block.pbv when a reused heap block changes POD layout
+  const blkPtr = rt.alloc(4, 2)
+  const dagA = [0, ['s', [], [0, 'a', 0, 1], [1, 'b', 0, 1]]]
+  const dagB = [0, ['s', [], [0, 'x', 0, 1], [1, 'y', 0, 1]]]
+  const viewA = rt.pod_unbyte_view(blkPtr, 2, dagA)
+  viewA.$b[0] = { a: 0x11, b: 0x22 }
+  // Force block.pbv to bind to dagA, then reuse the same block with dagB
+  const bytesA = rt.pod_byte_view(viewA, 2, dagA, false)
+  assert.equal(bytesA.$b[bytesA.$o], 0x11)
+  const viewB = rt.pod_unbyte_view(blkPtr, 2, dagB)
+  viewB.$b[0] = { x: 0x33, y: 0x44 }
+  const bytesB = rt.pod_byte_view(viewB, 2, dagB, false)
+  assert.equal(bytesB.$b[bytesB.$o], 0x33, 'reused block must rebind block.pbv to the new POD DAG')
+  assert.equal(bytesB.$b[bytesB.$o + 1], 0x44)
+  rt.dealloc(blkPtr, 4, 2)
+
+  // d1/d2/d3: tail_slice_raw with explicit bo=0 and es tracks dynamic ps without _addr_resolve recursion
+  const onlyTail = { items: [{ a: 1, b: 2 }, { a: 3, b: 4 }] }
+  const rawOnly = { $p: { $b: [onlyTail], $o: 0 }, $m: 2 }
+  const tailSl = rt.tail_slice_raw(rawOnly, 'items', 0, 8)
+  const a0 = rt.addr({ $b: tailSl.$b, $o: 0 }, 8)
+  const a1 = rt.addr({ $b: tailSl.$b, $o: 1 }, 8)
+  assert.equal(a1 - a0, 8, 'tail_slice_raw with bo=0 must resolve distinct element addresses without recursion')
 })

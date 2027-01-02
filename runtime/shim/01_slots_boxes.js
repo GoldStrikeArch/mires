@@ -350,6 +350,18 @@ function _unproject_step_chain(p, keyOrKeys) {
       }
       return validSlot ? slot : globalThis.__rt.box(cur.$b);
     }
+    if (
+      globalThis.__rt._field_view_of !== null &&
+      cur.$o === 0 &&
+      cur.$b !== null && typeof cur.$b === "object"
+    ) {
+      const fv = globalThis.__rt._field_view_of.get(cur.$b);
+      if (fv !== undefined) {
+        cur = cur.$pr !== undefined
+          ? { $b: fv.obj, $o: fv.key, $pr: cur.$pr, $ps: cur.$ps }
+          : { $b: fv.obj, $o: fv.key, $f: fv.f ? 1 : undefined, $bo: fv.bo, $ps: fv.ps };
+      }
+    }
     if (cur.$o !== k) {
       return undefined;
     }
@@ -514,18 +526,14 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
       b &&
       typeof b === "object" &&
       typeof p.$o === "number" &&
-      p.$s === undefined &&
-      !p.$f &&
-      p.$bo === undefined &&
-      !p.$es &&
-      !p.$pr
+      !(p.$s || p.$w || p.$f || p.$es || p.$pr) &&
+      p.$bo === undefined
     ) {
       if (
         (_has_views && b[globalThis.__rt._view_sym]) ||
         (byte && _has_exotic_blocks)
-      ) {
+      )
         return _slice_from_parts_slow(p, len, byte);
-      }
       return { $b: b, $o: p.$o, $l: len };
     }
   }
@@ -593,39 +601,41 @@ function _slice_from_parts_slow(p, len, byte) {
   }
   if (p.$fp !== undefined) {
     let cur = p;
-    if (globalThis.__rt._boxes !== null) {
-      for (let depth = 0; depth < 16 && cur.$fp !== undefined; depth++) {
-        if (cur.$fp === null || typeof cur.$fp !== "object") {
-          break;
-        }
-        const fval = cur.$fp[cur.$fk];
-        const fslot =
-          fval !== null && fval !== undefined && typeof fval === "object"
-            ? globalThis.__rt._boxes.get(fval)
-            : undefined;
-        if (fslot === undefined || fslot.$f !== 1 || fslot.$bo === undefined || fslot.$bo !== -cur.$bo) {
-          break;
-        }
-        let parentSlot = globalThis.__rt._boxes.get(cur.$fp);
-        if (parentSlot === undefined) {
-          const b = [cur.$fp];
-          if (globalThis.__rt._boxed !== null) {
-            globalThis.__rt._boxed.add(b);
-            _has_boxed = true;
-          }
-          parentSlot = { $b: b, $o: 0 };
-        }
-        if (
-          parentSlot === cur ||
-          (parentSlot !== null && typeof parentSlot === "object" && parentSlot.$fp === cur.$fp)
-        ) {
-          break;
-        }
-        if (parentSlot === null || typeof parentSlot !== "object" || parentSlot.$fp === undefined) {
-          return globalThis.__rt.slice_from_parts(parentSlot, len, byte);
-        }
-        cur = parentSlot;
+    for (let depth = 0; depth < 16 && cur.$fp !== undefined; depth++) {
+      if (cur.$fp === null || typeof cur.$fp !== "object") {
+        break;
       }
+      const fval = cur.$fp[cur.$fk];
+      const fslot =
+        globalThis.__rt._boxes !== null && fval !== null && fval !== undefined && typeof fval === "object"
+          ? globalThis.__rt._boxes.get(fval)
+          : undefined;
+      const fm = _fp_meta !== null ? _fp_meta.get(cur) : undefined;
+      const matchBo =
+        (fslot !== undefined && fslot.$f === 1 && fslot.$bo !== undefined && fslot.$bo === -cur.$bo) ||
+        (fm !== undefined && fm.bo !== undefined && fm.bo === -cur.$bo);
+      if (!matchBo) {
+        break;
+      }
+      let parentSlot = globalThis.__rt._boxes !== null ? globalThis.__rt._boxes.get(cur.$fp) : undefined;
+      if (parentSlot === undefined) {
+        const b = [cur.$fp];
+        if (globalThis.__rt._boxed !== null) {
+          globalThis.__rt._boxed.add(b);
+          _has_boxed = true;
+        }
+        parentSlot = { $b: b, $o: 0 };
+      }
+      if (
+        parentSlot === cur ||
+        (parentSlot !== null && typeof parentSlot === "object" && parentSlot.$fp === cur.$fp)
+      ) {
+        break;
+      }
+      if (parentSlot === null || typeof parentSlot !== "object" || parentSlot.$fp === undefined) {
+        return globalThis.__rt.slice_from_parts(parentSlot, len, byte);
+      }
+      cur = parentSlot;
     }
     return { $b: cur.$b, $o: cur.$o, $l: len, $fp: cur.$fp, $fk: cur.$fk, $bo: cur.$bo, $s: cur.$s };
   }
@@ -700,11 +710,18 @@ function _slice_from_parts_slow(p, len, byte) {
     ) {
       return { $b: p.$b.$tp, $o: 0, $l: len };
     }
-    return { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $l: len };
+    const out = { $b: globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps), $o: 0, $l: len };
+    if (p.$es !== undefined) out.$es = p.$es;
+    if (p.$pr !== undefined) {
+      out.$pr = p.$pr;
+      if (p.$ps !== undefined) out.$ps = p.$ps;
+    }
+    return out;
   }
-  if (p.$es !== undefined || p.$pr !== undefined) {
+  if (p.$es !== undefined || p.$pr !== undefined || p.$w !== undefined) {
     const out = { $b: p.$b, $o: p.$o, $l: len };
     if (p.$es !== undefined) out.$es = p.$es;
+    if (p.$w !== undefined) out.$w = p.$w;
     if (p.$pr !== undefined) {
       out.$pr = p.$pr;
       if (p.$ps !== undefined) out.$ps = p.$ps;
@@ -722,6 +739,7 @@ globalThis.__rt.sfp = (p, len) =>
     p.$b !== null &&
     typeof p.$o === "number" &&
     p.$s === undefined &&
+    p.$w === undefined &&
     p.$f === undefined &&
     p.$bo === undefined &&
     !p.$es &&

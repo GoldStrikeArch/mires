@@ -77,6 +77,7 @@ type WireBoxScanAccPart3 = (
     WireBoxedSet,
     Vec<(u32, Vec<u32>)>,
     Vec<u32>,
+    bool,
 );
 type WireBoxScanAcc = (
     WireBoxScanAccPart1,
@@ -676,6 +677,7 @@ fn encode_box_acc(acc: &CompactBoxScanAcc, pools: &mut WirePoolsBuilder) -> Wire
             .iter()
             .map(|&d| pools.intern_def(d))
             .collect(),
+        acc.has_prefix_or_field_raw_ptrs,
     );
     (part1, part2, part3)
 }
@@ -718,6 +720,7 @@ fn decode_box_acc(
             slot_mutated_raw,
             embeds_known_raw,
             embeds_opaque_raw,
+            has_prefix_or_field_raw_ptrs,
         ),
     ) = raw;
     Some(CompactBoxScanAcc {
@@ -776,6 +779,7 @@ fn decode_box_acc(
         })?,
         needs_weakmap_box: try_map_vec(weakmap_raw, |d| resolver.def(d))?,
         raw_field_projected: decode_boxed_set(raw_field_proj_raw, resolver)?,
+        has_prefix_or_field_raw_ptrs,
         adt_inline_embeds_known: try_map_vec(embeds_known_raw, |(d, s)| {
             Some((resolver.def(d)?, try_map_vec(s, |e| resolver.def(e))?))
         })?,

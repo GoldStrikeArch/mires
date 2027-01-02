@@ -908,7 +908,7 @@ globalThis.__rt.tail_raw = (p) => ({
 
 // A sized-to-unsized coercion leaves the tail in a record field. An allocated
 // unsized struct keeps it after the header. Both return the original storage.
-globalThis.__rt.tail_slice = (record, key, len, bo) => {
+globalThis.__rt.tail_slice = (record, key, len, bo, es) => {
   if (record === null || typeof record !== "object") {
     return globalThis.__rt.slice_from_parts(record, len);
   }
@@ -948,17 +948,19 @@ globalThis.__rt.tail_slice = (record, key, len, bo) => {
     return { $b: globalThis.__rt._field_view(record, key, bo, true), $o: 0, $l: 0 };
   }
   if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
+    const offBo = bo !== undefined ? bo : 0;
+    const ps = block !== undefined ? block.es : (es !== undefined ? offBo + len * es : undefined);
     globalThis.__rt._track_field(
       record,
       key,
-      bo !== undefined ? bo : 0,
-      block !== undefined ? block.es : undefined,
+      offBo,
+      ps,
       slot,
     );
   }
   return { $b: tail, $o: 0, $l: len };
 };
-globalThis.__rt.tail_slice_raw = (p, key, bo) => {
+globalThis.__rt.tail_slice_raw = (p, key, bo, es) => {
   const slot = p.$p;
   if (slot === null || typeof slot !== "object") {
     return globalThis.__rt.slice_from_parts(slot, p.$m);
@@ -1008,13 +1010,19 @@ globalThis.__rt.tail_slice_raw = (p, key, bo) => {
     }
     return globalThis.__rt.slice_from_parts(slot, 0);
   }
-  if (tail !== null && typeof tail === "object" && globalThis.__rt._boxes !== null) {
+  if (
+    tail !== null &&
+    typeof tail === "object" &&
+    globalThis.__rt._boxes !== null &&
+    bo !== undefined
+  ) {
+    const ps = block !== undefined ? block.es : (es !== undefined ? bo + p.$m * es : undefined);
     globalThis.__rt._track_field(
       rec,
       key,
       bo,
-      block !== undefined ? block.es : undefined,
-      bo !== undefined ? slot : undefined,
+      ps,
+      slot,
     );
   }
   return { $b: tail, $o: 0, $l: p.$m };
@@ -1045,6 +1053,7 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl, align) => {
     svk2: undefined,
     svp: undefined,
     pbv: undefined,
+    pbvSig: undefined,
     zfill: false,
     align: align > 16 ? align : 16,
   };

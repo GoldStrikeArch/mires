@@ -525,6 +525,19 @@ fn plan_op_rewrite(ctx: &mut LowerPlanCtx<'_>, op: &Op) -> Option<(NativeVecOp, 
         {
             return None;
         }
+        // Preserve `#[track_caller]` / `#[panic_handler]` cold OOB assert routing (`vec_oob_asserts`)
+        // handled by `call/native_vec.rs::vec_oob_panic_stmt`: lowering to `OpKind::NativeVec`
+        // discards the original callee `ItemId` and `CallerLocation`.
+        if matches!(
+            *std_op,
+            StandardOperation::VecRemove
+                | StandardOperation::VecSwapRemove
+                | StandardOperation::VecInsert
+                | StandardOperation::VecSplitOff
+        ) && ctx.plans.vec_oob_asserts.contains_key(item)
+        {
+            return None;
+        }
     }
 
     let raw_vec_ty = resolve_vec_target_ty(ctx, op, *std_op, args)?;

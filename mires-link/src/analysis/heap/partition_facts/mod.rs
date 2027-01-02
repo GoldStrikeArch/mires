@@ -228,7 +228,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 27;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 28;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u64 = 1 << 0;
@@ -418,6 +418,7 @@ struct CompactBoxScanAcc {
     ref_to_raw_slot_ptrs: Vec<FieldSlotKey>,
     needs_weakmap_box: Vec<DefinitionId>,
     raw_field_projected: CompactBoxedSet,
+    has_prefix_or_field_raw_ptrs: bool,
     adt_inline_embeds_known: Vec<(DefinitionId, Vec<DefinitionId>)>,
     adt_inline_embeds_opaque: Vec<DefinitionId>,
 }
@@ -485,6 +486,7 @@ impl CompactBoxScanAcc {
             ref_to_raw_slot_ptrs: acc.ref_to_raw_slot_ptrs.iter().copied().collect(),
             needs_weakmap_box: acc.needs_weakmap_box.iter().copied().collect(),
             raw_field_projected: CompactBoxedSet::from_boxed_set(&acc.raw_field_projected),
+            has_prefix_or_field_raw_ptrs: acc.has_prefix_or_field_raw_ptrs,
             adt_inline_embeds_known: acc
                 .adt_inline_embeds
                 .known
@@ -543,6 +545,7 @@ impl CompactBoxScanAcc {
             ref_to_raw_slot_ptrs: self.ref_to_raw_slot_ptrs.iter().copied().collect(),
             needs_weakmap_box: self.needs_weakmap_box.iter().copied().collect(),
             raw_field_projected: self.raw_field_projected.to_boxed_set(),
+            has_prefix_or_field_raw_ptrs: self.has_prefix_or_field_raw_ptrs,
             adt_inline_embeds: super::boxes::AdtInlineEmbeds {
                 known: self
                     .adt_inline_embeds_known

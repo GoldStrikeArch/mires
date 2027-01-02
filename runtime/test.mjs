@@ -2230,13 +2230,196 @@ test("write_bytes handles non-zero byte patterns on [bool; N], byte TypedArrays,
   assert.ok(muSlot.$b[0] instanceof Uint8Array);
   assert.deepStrictEqual(Array.from(muSlot.$b[0]), [0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E]);
 
-  // Explicit byte-size `es === zero.length` on plain [u8; 4]
+  // Byte-pattern callback on plain [u8; 4] updates in place; untyped [0, 0, 0, 0] fails closed
+  // because [u8; 4] vs [i8; 4] signedness cannot be distinguished without a typed template/fn.
   const u8Plain = [0, 0, 0, 0];
-  rt.write_bytes(rt.box(u8Plain), 0x5A, 1, [0, 0, 0, 0], 4);
+  rt.write_bytes(rt.box(u8Plain), 0x5A, 1, (b) => [b, b, b, b], 4);
   assert.deepStrictEqual(u8Plain, [0x5A, 0x5A, 0x5A, 0x5A]);
+  assert.throws(() => rt.write_bytes(rt.box(u8Plain), 0x5A, 1, [0, 0, 0, 0], 4), /wider than a byte/);
 
   // [u32; 3] without byte-sized proof MUST fail closed (never silently fill 0x55 into u32 lanes)
   const u32Arr = [0, 0, 0];
   assert.throws(() => rt.write_bytes(rt.box(u32Arr), 0x55, 1, [0, 0, 0]), /wider than a byte/);
   assert.throws(() => rt.write_bytes(rt.box(u32Arr), 0x55, 1, [0, 0, 0], 12), /wider than a byte/);
 });
+
+test("C3: slice_from_parts preserves $es/$pr/byte-views and resolves nested $fp chains", () => {
+  const rt = makeRuntime();
+  void rt._bv_enable;
+
+  // 1. parentSlot with $es preserves $es on element slice and fails closed on byte=1 non-scalar slice.
+  const inner1 = { x: 42 };
+  const outer1 = { pad: 0, inner: inner1 };
+  const arr = [{ pad: 0, inner: { x: 1 } }, outer1];
+  rt._boxes.set(outer1, { $b: arr, $o: 1, $es: 16 });
+  rt._boxes.set(inner1, { $b: outer1, $o: "inner", $f: 1, $bo: 8 });
+  const fpEs = { $b: undefined, $fp: outer1, $fk: "inner", $bo: -8 };
+
+  const slEs = rt.slice_from_parts(fpEs, 1);
+  assert.strictEqual(slEs.$b, arr);
+  assert.strictEqual(slEs.$o, 1);
+  assert.strictEqual(slEs.$l, 1);
+  assert.strictEqual(slEs.$es, 16);
+  assert.strictEqual(slEs.$b[slEs.$o], outer1);
+  assert.throws(() => rt.slice_from_parts(fpEs, 16, 1), /cannot view 16-byte non-scalar/);
+
+  // 2. parentSlot with $pr/$ps preserves prefix metadata instead of dropping it.
+  const innerPr = { v: 7 };
+  const outerPr = { inner: innerPr };
+  const prArr = [outerPr];
+  const rootSlot = { $b: [prArr], $o: 0 };
+  rt._boxes.set(outerPr, { $b: prArr, $o: 0, $pr: rootSlot, $ps: 24 });
+  rt._boxes.set(innerPr, { $b: outerPr, $o: "inner", $f: 1, $bo: 8 });
+  const fpPr = { $b: undefined, $fp: outerPr, $fk: "inner", $bo: -8 };
+
+  const slPr = rt.slice_from_parts(fpPr, 1);
+  assert.strictEqual(slPr.$b, prArr);
+  assert.strictEqual(slPr.$o, 0);
+  assert.strictEqual(slPr.$l, 1);
+  assert.strictEqual(slPr.$pr, rootSlot);
+  assert.strictEqual(slPr.$ps, 24);
+
+  // 3. parentSlot backed by a tagged _byte_view runs _bv.slice when byte=-1 (sign conversion & bounds).
+  const u32Raw = new Uint32Array([0x01020304, 0xfefdfcfb]);
+  const u32Bv = rt._byte_view(u32Raw, 4, "u32", false);
+  const innerBv = { k: 9 };
+  const parentBv = Object.freeze({ inner: innerBv });
+  rt._boxes.set(parentBv, { $b: u32Bv, $o: 4 });
+  rt._boxes.set(innerBv, { $b: parentBv, $o: "inner", $f: 1, $bo: 8 });
+  const fpBv = { $b: undefined, $fp: parentBv, $fk: "inner", $bo: -8 };
+
+  const signedSl = rt.slice_from_parts(fpBv, 4, -1);
+  assert.strictEqual(signedSl.$o, 4);
+  assert.strictEqual(signedSl.$l, 4);
+  assert.strictEqual(signedSl.$b[signedSl.$o], -5); // 0xfb as i8
+  assert.throws(() => rt.slice_from_parts(fpBv, 16, -1), /exceeds 8-byte scalar storage/);
+
+  // 4. 2-level nested field-back chain (outer -> mid -> inner) both via normal $f=1 and nested $fp.
+  const nestedInner = { v: 123 };
+  const nestedMid = { pad: 0, inner: nestedInner };
+  const nestedOuter = { hdr: 0, mid: nestedMid };
+  const nestedArr = [nestedOuter];
+  rt._boxes.set(nestedOuter, { $b: nestedArr, $o: 0, $es: 32 });
+  rt._boxes.set(nestedMid, { $b: nestedOuter, $o: "mid", $f: 1, $bo: 8 });
+  rt._boxes.set(nestedInner, { $b: nestedMid, $o: "inner", $f: 1, $bo: 8 });
+
+  const slMid = rt.slice_from_parts({ $b: undefined, $fp: nestedMid, $fk: "inner", $bo: -8 }, 1);
+  assert.strictEqual(slMid.$l, 1);
+  assert.strictEqual(slMid.$b[slMid.$o], nestedMid);
+  const pBackOuter = rt._extract_field_back({ $b: slMid.$b, $o: -8 });
+  const slOuter = rt.slice_from_parts(pBackOuter, 1);
+  assert.strictEqual(slOuter.$b, nestedArr);
+  assert.strictEqual(slOuter.$o, 0);
+  assert.strictEqual(slOuter.$es, 32);
+
+  // Direct 2-level $fp chain where parentSlot itself has $fp !== undefined.
+  const sibA = { tag: 1 };
+  const deepOuter = { a: sibA };
+  const deepArr = [deepOuter];
+  const deepInner = { tag: 2 };
+  const deepMid = Object.freeze({ inner: deepInner });
+  rt._boxes.set(deepOuter, { $b: deepArr, $o: 0, $es: 40 });
+  rt._boxes.set(sibA, { $b: deepOuter, $o: "a", $f: 1, $bo: 16 });
+  rt._boxes.set(deepInner, { $b: deepMid, $o: "inner", $f: 1, $bo: 8 });
+  rt._boxes.set(deepMid, { $b: undefined, $fp: deepOuter, $fk: "a", $bo: -16 });
+
+  const slDeep = rt.slice_from_parts({ $b: undefined, $fp: deepMid, $fk: "inner", $bo: -8 }, 1);
+  assert.strictEqual(slDeep.$b, deepArr);
+  assert.strictEqual(slDeep.$o, 0);
+  assert.strictEqual(slDeep.$l, 1);
+  assert.strictEqual(slDeep.$es, 40);
+  assert.strictEqual(slDeep.$fp, undefined);
+
+  // Cycle guard: cyclic $fp entries terminate without overflowing the stack.
+  const cycF1 = { k: 1 };
+  const cycF2 = { k: 2 };
+  const cycA = Object.freeze({ f: cycF1 });
+  const cycB = Object.freeze({ f: cycF2 });
+  rt._boxes.set(cycF1, { $b: cycA, $o: "f", $f: 1, $bo: 8 });
+  rt._boxes.set(cycF2, { $b: cycB, $o: "f", $f: 1, $bo: 8 });
+  rt._boxes.set(cycA, { $b: undefined, $fp: cycB, $fk: "f", $bo: -8 });
+  rt._boxes.set(cycB, { $b: undefined, $fp: cycA, $fk: "f", $bo: -8 });
+  const slCyc = rt.slice_from_parts({ $b: undefined, $fp: cycA, $fk: "f", $bo: -8 }, 1);
+  assert.strictEqual(slCyc.$l, 1);
+});
+
+test("H3: World-2 recoverAddr handles TypedArray views, subarrays, DataView, scaled numeric $b, and chunk views", () => {
+  const rt = makeRuntime();
+  void rt._bv_enable;
+
+  const W2_BASE = 0x80000000;
+  const blkA = rt.w2_alloc(256, 16);
+  const blkB = rt.w2_alloc(256, 16);
+  const offA = blkA & 0x7fffffff;
+  const offB = blkB & 0x7fffffff;
+  const w2 = rt._w2;
+
+  // 1. Subarrays of u8 / i8 with element scale ($es) and byte scale ($s).
+  const u8Sub = w2.u8.subarray(16);
+  assert.strictEqual(w2.recover_addr({ $b: u8Sub, $o: 2 }), (W2_BASE + 18) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: u8Sub, $o: 2, $es: 4 }), (W2_BASE + 24) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: u8Sub, $o: 3, $s: 4 }), (W2_BASE + 19) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.i8.subarray(20), $o: 5 }), (W2_BASE + 25) >>> 0);
+
+  // 2. Wider TypedArray views & subarrays (u16, i16, u32, i32, f32, f64) and DataView over W2 ab.
+  assert.strictEqual(w2.recover_addr({ $b: w2.u16, $o: 5 }), (W2_BASE + 10) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.i16.subarray(4), $o: 3 }), (W2_BASE + 14) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.u32, $o: 2 }), (W2_BASE + 8) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.u32.subarray(4), $o: 2 }), (W2_BASE + 24) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.u32.subarray(4), $o: 3, $s: 4 }), (W2_BASE + 19) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.i32.subarray(8), $o: 1 }), (W2_BASE + 36) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.f32.subarray(8), $o: 1 }), (W2_BASE + 36) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.f64, $o: 3 }), (W2_BASE + 24) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: w2.f64.subarray(2), $o: 1 }), (W2_BASE + 24) >>> 0);
+  assert.strictEqual(
+    w2.recover_addr({ $b: new DataView(w2.u8.buffer, 32, 64), $o: 5 }),
+    (W2_BASE + 37) >>> 0,
+  );
+
+  // 3. Scaled numeric $b ($es and $s) and rejection of World-1 / wrapped non-W2 bases.
+  assert.strictEqual(w2.recover_addr({ $b: blkA, $o: 3, $es: 4 }), (blkA + 12) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: blkA, $o: 3, $s: 4 }), (blkA + 3) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: blkA, $o: 3, $s: 4, $es: 4 }), (blkA + 3) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: new Uint32Array(8), $o: 2 }), 0);
+  assert.strictEqual(w2.recover_addr({ $b: new Uint8Array(16).subarray(4), $o: 2 }), 0);
+  assert.strictEqual(w2.recover_addr({ $b: 0, $o: -1 }), 0);
+  assert.strictEqual(w2.recover_addr({ $b: 4096, $o: -8192 }), 0);
+
+  // 4. _chunk_view_of, _element_view_of, and _scalar_view_of over World-2 views & subarrays.
+  const chU32 = rt.chunk_slice({ $b: w2.u32, $o: (offA >>> 2) + 3 }, 4, 2, 4);
+  assert.strictEqual(w2.recover_addr({ $b: chU32.$b, $o: 1 }), (blkA + 20) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: chU32.$b, $o: 3, $s: 8 }), (blkA + 15) >>> 0);
+
+  const u32A = w2.u32.subarray(offA >>> 2, (offA >>> 2) + 16);
+  const chU32Sub = rt.chunk_slice({ $b: u32A, $o: 2 }, 4, 2, 4);
+  assert.strictEqual(w2.recover_addr({ $b: chU32Sub.$b, $o: 1 }), (blkA + 16) >>> 0);
+  assert.strictEqual(w2.recover_addr({ $b: chU32Sub.$b, $o: 1, $s: 8 }), (blkA + 9) >>> 0);
+  assert.strictEqual(w2.recover_addr(rt.box(chU32Sub.$b[1])), (blkA + 16) >>> 0);
+
+  const chU8Sub = rt.chunk_slice({ $b: w2.u8.subarray(offA), $o: 4 }, 4, 4, 1);
+  assert.strictEqual(w2.recover_addr({ $b: chU8Sub.$b, $o: 2 }), (blkA + 12) >>> 0);
+
+  const unalignedScalar = rt._scalar_view({ $b: w2.u8.subarray(offA), $o: 5 }, 4, "u32");
+  assert.strictEqual(w2.recover_addr(unalignedScalar), (blkA + 5) >>> 0);
+
+  // 5. End-to-end overlapping copy, chunk copy_nonoverlapping, offset_from, and dealloc via W2 subarrays.
+  for (let i = 0; i < 8; i++) u32A[i] = 100 + i;
+  // Overlapping shift right by 2 u32s: dst is bare W2 addr, src is u32 subarray slot!
+  rt.copy((blkA + 8) >>> 0, { $b: u32A, $o: 0 }, 6, undefined, true, 4);
+  assert.deepStrictEqual(
+    Array.from(u32A.subarray(0, 8)),
+    [100, 101, 100, 101, 102, 103, 104, 105],
+  );
+  // Copy 3 chunks (24 bytes) from chunk_view over u32 subarray to blkB.
+  rt.copy_nonoverlapping(blkB, { $b: chU32Sub.$b, $o: 0 }, 3, undefined, true, 8);
+  assert.deepStrictEqual(
+    Array.from(w2.u32.subarray(offB >>> 2, (offB >>> 2) + 6)),
+    [100, 101, 102, 103, 104, 105],
+  );
+  assert.strictEqual(rt.offset_from({ $b: u32A, $o: 3 }, blkA, 4), 3);
+
+  // Dealloc via TypedArray subarray views over World-2 ab.
+  rt.dealloc({ $b: w2.u32.subarray(offB >>> 2), $o: 0 }, 256, 16);
+  rt.dealloc({ $b: u32A, $o: 0 }, 256, 16);
+});
+

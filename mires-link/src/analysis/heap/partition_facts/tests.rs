@@ -441,6 +441,7 @@ fn wire_round_trip_and_fail_closed_corruption() {
         dyn_upcast_edges: BTreeSet::from([(TypeId(901), TypeId(902))]),
         any_opaque_dyn_unref: true,
         has_identity_only_raw_ptrs: true,
+        has_prefix_or_field_raw_ptrs: true,
         identity_map_key_ptrs: BoxedSet {
             boxed_defs: BTreeSet::from([def_c]),
             ..BoxedSet::default()
@@ -9204,5 +9205,59 @@ fn scan_partition_heap_facts_parallel_and_item_ram_cache_match_serial_bit_exact(
     assert_eq!(
         cached_warm, serial,
         "per-item RAM cache warm hits must reconstruct bit-identical PartitionHeapFacts"
+    );
+}
+
+#[test]
+fn box_scan_acc_has_prefix_or_field_raw_ptrs_survives_compact_wire_and_fast_merge() {
+    let acc = BoxScanAcc {
+        has_prefix_or_field_raw_ptrs: true,
+        ..BoxScanAcc::default()
+    };
+    assert!(!acc.is_empty());
+
+    let compact = CompactBoxScanAcc::from_box_acc(&acc);
+    assert!(compact.has_prefix_or_field_raw_ptrs);
+    let roundtrip = compact.to_box_acc();
+    assert!(roundtrip.has_prefix_or_field_raw_ptrs);
+
+    let facts = PartitionHeapFacts {
+        allocator_provider: AllocatorProvider::Default,
+        has_native_type_candidate: false,
+        str_pool: vec![JsName::from("prefix_cast_fn")],
+        items: vec![ItemHeapFact {
+            name: 0,
+            kind: ItemKind::Fn,
+            flags: FLAG_IS_ROOT | FLAG_HAS_FUNC_ENTRY | FLAG_IS_JIR_FUNC,
+            std_op: None,
+            item_refs: Vec::new(),
+            dead_intrinsic_fallbacks: Vec::new(),
+            bv_direct_refs: Vec::new(),
+            unsize_vtable_queries: Vec::new(),
+            jir_callees: Vec::new(),
+            packed_arr_candidates: Vec::new(),
+            packed_arr_disqualified: Vec::new(),
+            box_acc: Some(Box::new(compact)),
+            field_ref_params: Vec::new(),
+            addr_free_ref_params: Vec::new(),
+            pending_field_slot_borrows: Vec::new(),
+            raw_alloc: None,
+        }],
+        ..PartitionHeapFacts::default()
+    };
+    let wire = facts.to_wire_bytes();
+    let decoded = PartitionHeapFacts::from_wire_bytes(&wire).expect("valid v28 wire");
+    assert_eq!(decoded, facts);
+    let solved = solve_heap_and_byte_views_from_partition_facts(
+        &[&decoded],
+        &Opts::default(),
+        false,
+        false,
+        &BTreeMap::new(),
+        None,
+    );
+    assert!(
+        solved.analysis.plan.has_escaping_field_slot_ptrs(),
+        "ThinLTO solve must propagate has_prefix_or_field_raw_ptrs into HeapPlan::has_escaping_field_slot_ptrs"
     );
 }

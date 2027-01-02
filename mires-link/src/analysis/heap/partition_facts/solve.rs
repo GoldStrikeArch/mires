@@ -2019,6 +2019,10 @@ impl FastBoxedSet {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors BoxScanAcc's independent monotonic whole-program accumulator flags"
+)]
 #[derive(Default)]
 struct FastBoxScanAcc {
     boxed: FastBoxedSet,
@@ -2048,6 +2052,7 @@ struct FastBoxScanAcc {
     ref_to_raw_slot_ptrs: LookupSet<HashFieldSlotKey>,
     needs_weakmap_box: LookupSet<DefinitionId>,
     raw_field_projected: FastBoxedSet,
+    has_prefix_or_field_raw_ptrs: bool,
     adt_inline_embeds_known: LookupMap<DefinitionId, LookupSet<DefinitionId>>,
     adt_inline_embeds_opaque: LookupSet<DefinitionId>,
 }
@@ -2152,6 +2157,7 @@ impl FastBoxScanAcc {
             .extend(other.needs_weakmap_box.iter().copied());
         self.raw_field_projected
             .merge_compact(&other.raw_field_projected);
+        self.has_prefix_or_field_raw_ptrs |= other.has_prefix_or_field_raw_ptrs;
         for (def, embedded) in &other.adt_inline_embeds_known {
             self.adt_inline_embeds_known
                 .entry(*def)
@@ -2257,6 +2263,7 @@ impl FastBoxScanAcc {
             .extend_from_set(other.needs_weakmap_box);
         self.raw_field_projected
             .merge_fast(other.raw_field_projected);
+        self.has_prefix_or_field_raw_ptrs |= other.has_prefix_or_field_raw_ptrs;
         if self.adt_inline_embeds_known.len() < other.adt_inline_embeds_known.len() {
             std::mem::swap(
                 &mut self.adt_inline_embeds_known,
@@ -2396,6 +2403,7 @@ impl FastBoxScanAcc {
                 .into_iter()
                 .collect(),
             raw_field_projected: self.raw_field_projected.into_boxed_set(),
+            has_prefix_or_field_raw_ptrs: self.has_prefix_or_field_raw_ptrs,
             adt_inline_embeds: super::super::boxes::AdtInlineEmbeds {
                 known: self
                     .adt_inline_embeds_known

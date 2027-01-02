@@ -7,7 +7,8 @@ use mires_jsast::evaluation::OperandEvaluation;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::CastKind;
 use mires_object::jir::types::{
-    AdtKind, FieldKey, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable,
+    AdtKind, BoundaryKind, FieldKey, FloatWidth, IntWidth, PinnedBoundary, TypeId, TypeKind,
+    TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -1770,6 +1771,23 @@ pub(in super::super) fn typed_array_ctor(
     table: &TypeTable,
     element_ty: TypeId,
 ) -> Option<(&'static str, bool)> {
+    // Reject opaque host handles (e.g. `JsValue`, `JsObject`, `JsString`) and transparent wrappers
+    // around them: their layout peels to a `u32` handle index in Rust metadata, but at runtime
+    // they hold arbitrary JS values that cannot be stored in a numeric TypedArray.
+    let mut cur = element_ty;
+    for _ in 0..16 {
+        let desc = table.get(cur)?;
+        if desc.boundary() != PinnedBoundary::None || desc.boundary_kind() != BoundaryKind::None {
+            return None;
+        }
+        let Some(inner) = desc.js.transparent else {
+            break;
+        };
+        if inner.ty == cur {
+            break;
+        }
+        cur = inner.ty;
+    }
     let peeled = table.peeled(element_ty);
     if value::size_of(table, element_ty)? != value::size_of(table, peeled)? {
         return None;

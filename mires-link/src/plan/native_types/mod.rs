@@ -3446,7 +3446,9 @@ fn resolve_collection_key_drop_glue(
     {
         return Ok(None);
     }
-    if kind != NativeCollectionKind::StdHashMap || !cx.heap.native_rc_enabled() || cx.heap.fat_str()
+    if kind != NativeCollectionKind::StdHashMap
+        || !cx.heap.is_native_rc_ty(types, k_ty)
+        || cx.heap.fat_str()
     {
         return Err(
             "legality.unsupported-rc-str-key Rc<str> key requires StdHashMap + native_rc + non-fat &str"

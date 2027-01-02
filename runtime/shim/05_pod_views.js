@@ -2111,6 +2111,7 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   globalThis.__rt._bv_enable;
   if (typeof p === "number") return p;
   if (p === null || p === undefined) return 0;
+  if (p.$b === null || p.$b === undefined) return p;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (_has_dangling && p.$b !== null && typeof p.$b === "object" && p.$b.length === 0 && p.$pr === undefined) {
     const da = globalThis.__rt._dangling_of.get(p.$b);
@@ -2119,6 +2120,7 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
   if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
     const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
     if (ur !== undefined) {
+      if (ur.buf === undefined) return p;
       if (ur.isBv) {
         const slot = { $b: ur.buf, $o: ur.off + p.$o * size };
         return signed ? globalThis.__rt.byte_sign(slot, true) : slot;
@@ -2145,7 +2147,12 @@ globalThis.__rt.pod_byte_view = (p, size, dag, signed) => {
     }
   }
   if (typeof p.$o !== "number" || p.$f === 1) {
-    return { $b: globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed, p.$o), $o: 0 };
+    const view = globalThis.__rt._pod_byte_view(p.$b, size, dag, !!signed, p.$o);
+    if (p.$bo !== undefined || p.$f === 1 || p.$ps !== undefined) {
+      const st = globalThis.__rt._byte_view_of.get(view);
+      if (st !== undefined) _fv_update_info(st, p.$bo, p.$f === 1, p.$ps);
+    }
+    return { $b: view, $o: 0 };
   }
   if (p.$w !== undefined && p.$w > 0) {
     const rn = dag[dag.length - 1];
@@ -2493,7 +2500,10 @@ function _pod_unbyte_as_bytes(buf, size, dag, signed) {
   return view;
 }
 function _bind_pod_unbyte_pbv(block, dag) {
-  if (block === undefined || block.pbv !== undefined) return;
+  if (block === undefined) return;
+  const sig = globalThis.__rt._dag_sig(dag);
+  if (block.pbv !== undefined && block.pbvSig === sig) return;
+  block.pbvSig = sig;
   let uView;
   let iView;
   block.pbv = (signed) => {
