@@ -173,8 +173,14 @@ fn encode_soa_col_expr(scalar: SoaScalar, val: Expr) -> Expr {
 }
 
 /// Recursively materializes a canonical JS object or tuple literal for `agg` from bound
-/// SoA column buffer `b` and index `o`.
-fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom) -> Expr {
+/// SoA column buffer `b` and index `o`, reusing preheader-hoisted SoA column temps when active.
+fn build_soa_agg_expr(
+    loop_hoist: &super::emit::loop_preheader::LoopHoistState,
+    layout: &SoaLayout,
+    agg: &SoaAggregate,
+    b: &Atom,
+    o: &Atom,
+) -> Expr {
     match agg.kind {
         SoaAggregateKind::Tuple { total_fields } => {
             let mut items = vec![jsast::undefined(); total_fields];
@@ -183,12 +189,12 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom
                     &SoaChildKind::Leaf { col_idx } => {
                         let f = &layout.fields[col_idx];
                         let raw = jsast::index(
-                            jsast::member(b.to_expr(), f.col_name.clone()),
+                            loop_hoist.soa_col_expr(b.to_expr(), &f.col_name),
                             o.to_expr(),
                         );
                         decode_soa_col_expr(f, raw)
                     }
-                    SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
+                    SoaChildKind::Nested(sub) => build_soa_agg_expr(loop_hoist, layout, sub, b, o),
                 };
                 if let Some(slot) = items.get_mut(child.field_idx as usize) {
                     *slot = val;
@@ -205,12 +211,14 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom
                         &SoaChildKind::Leaf { col_idx } => {
                             let f = &layout.fields[col_idx];
                             let raw = jsast::index(
-                                jsast::member(b.to_expr(), f.col_name.clone()),
+                                loop_hoist.soa_col_expr(b.to_expr(), &f.col_name),
                                 o.to_expr(),
                             );
                             decode_soa_col_expr(f, raw)
                         }
-                        SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
+                        SoaChildKind::Nested(sub) => {
+                            build_soa_agg_expr(loop_hoist, layout, sub, b, o)
+                        }
                     };
                     let key = match &child.key {
                         SoaFieldKey::StructProp(prop) => prop.clone(),
@@ -357,6 +365,24 @@ fn col_prop(col_name: &str) -> jsast::PropName {
 }
 
 impl<'a> JsCx<'a> {
+    /// Resolves `buf.<col_name>` to a preheader-hoisted SoA column temp when active, else
+    /// emits `buf.<col_name>`.
+    #[inline]
+    pub(super) fn soa_col_expr(&self, buf: Expr, col_name: &str) -> Expr {
+        self.state.loop_hoist.soa_col_expr(buf, col_name)
+    }
+
+    /// Replaces `v.buf` with a preheader-hoisted `SoaCols` temp when active, avoiding redundant
+    /// per-iteration `v.buf` property reads inside loops.
+    #[inline]
+    pub(super) fn resolve_hoisted_soa_buf(&self, buf: Expr) -> Expr {
+        if let Some(hoisted) = self.state.loop_hoist.lookup_soa_vec_buf(&buf) {
+            jsast::id(hoisted.to_owned())
+        } else {
+            buf
+        }
+    }
+
     /// Returns the SoA layout if `ty` (after peeling) is an SoA element type.
     pub fn soa_layout(&self, ty: TypeId) -> Option<&'a SoaLayout> {
         self.plans.soa?.get(self.table, ty)
@@ -1031,10 +1057,11 @@ impl<'a> JsCx<'a> {
         buf: Expr,
         off: Expr,
     ) -> Expr {
+        let buf = self.resolve_hoisted_soa_buf(buf);
         let mut seq = Vec::new();
         let b = self.bind_atom_seq(&mut seq, buf);
         let o = self.bind_atom_seq(&mut seq, off);
-        let elem = build_soa_agg_expr(layout, agg, &b, &o);
+        let elem = build_soa_agg_expr(&self.state.loop_hoist, layout, agg, &b, &o);
         sequenced_vec(seq, elem)
     }
 
@@ -1270,6 +1297,7 @@ impl<'a> JsCx<'a> {
             }
             return Ok(stmts);
         }
+        let buf = self.resolve_hoisted_soa_buf(buf);
         let mut stmts = Vec::new();
         let b = self.bind_temp_if_needed(buf, &mut stmts);
         let o = self.bind_atom(&mut stmts, off);
@@ -1281,8 +1309,9 @@ impl<'a> JsCx<'a> {
             leaves.sort_by_key(|(col_idx, _)| *col_idx);
             for (col_idx, rhs) in leaves {
                 let col_name = layout.fields[col_idx].col_name.clone();
+                let col_expr = self.soa_col_expr(b.clone(), &col_name);
                 inner.push(jsast::assign_stmt(
-                    jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.to_expr()),
+                    jsast::AssignTarget::index(col_expr, o.to_expr()),
                     rhs,
                 ));
             }
@@ -1297,8 +1326,9 @@ impl<'a> JsCx<'a> {
         leaves.sort_by_key(|(col_idx, _)| *col_idx);
         for (col_idx, rhs) in leaves {
             let col_name = layout.fields[col_idx].col_name.clone();
+            let col_expr = self.soa_col_expr(b.clone(), &col_name);
             stmts.push(jsast::assign_stmt(
-                jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.to_expr()),
+                jsast::AssignTarget::index(col_expr, o.to_expr()),
                 rhs,
             ));
         }
@@ -1353,12 +1383,11 @@ impl<'a> JsCx<'a> {
             // Copy each column directly (each column is an independent primitive TypedArray, so
             // column-by-column reads/writes are safe even when `dst === src`!).
             for f in &layout.fields {
+                let d_col = self.soa_col_expr(db.clone(), &f.col_name);
+                let s_col = self.soa_col_expr(sb.clone(), &f.col_name);
                 stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::index(
-                        jsast::member(db.clone(), f.col_name.clone()),
-                        doff.clone(),
-                    ),
-                    jsast::index(jsast::member(sb.clone(), f.col_name.clone()), soff.clone()),
+                    jsast::AssignTarget::index(d_col, doff.clone()),
+                    jsast::index(s_col, soff.clone()),
                 ));
             }
             return stmts;
@@ -1451,10 +1480,14 @@ impl<'a> JsCx<'a> {
                 let [slice_v, idx_v] = args else {
                     return Ok(None);
                 };
-                let slice_expr = self.expr_of(*slice_v)?;
-                let idx_expr = self.expr_of(*idx_v)?;
                 let super::ptr::SlotParts { buf, off } =
-                    self.soa_unpack_slot_expr_for_place(slice_expr);
+                    if let Some((hb, ho)) = self.state.loop_hoist.slice_buf_off(*slice_v) {
+                        super::ptr::SlotParts::new(hb, ho)
+                    } else {
+                        let slice_expr = self.expr_of(*slice_v)?;
+                        self.soa_unpack_slot_expr_for_place(slice_expr)
+                    };
+                let idx_expr = self.expr_of(*idx_v)?;
                 let total_off = if is_zero_num(&off) {
                     idx_expr
                 } else {
@@ -1476,8 +1509,8 @@ impl<'a> JsCx<'a> {
                 let tmp_name = self.alloc_temp();
                 let tmp = jsast::id(tmp_name.clone());
                 for f in &layout.fields {
-                    let a_col = jsast::member(ab.clone(), f.col_name.clone());
-                    let b_col = jsast::member(bb.clone(), f.col_name.clone());
+                    let a_col = self.soa_col_expr(ab.clone(), &f.col_name);
+                    let b_col = self.soa_col_expr(bb.clone(), &f.col_name);
                     let a_elem = jsast::index(a_col.clone(), ao.clone());
                     let b_elem = jsast::index(b_col.clone(), bo.clone());
                     stmts.push(jsast::assign_stmt(
@@ -2812,7 +2845,7 @@ impl<'a> JsCx<'a> {
                     )));
                 }
                 Ok(Some(Lowered::value(ptr::slot(
-                    jsast::member(v_expr, "buf"),
+                    self.resolve_hoisted_soa_buf(jsast::member(v_expr, "buf")),
                     jsast::num(0),
                 ))))
             }
@@ -2831,7 +2864,7 @@ impl<'a> JsCx<'a> {
                     setup.push(chk);
                 }
                 let slice = ptr::fat_slice(
-                    jsast::member(v.clone(), "buf"),
+                    self.resolve_hoisted_soa_buf(jsast::member(v.clone(), "buf")),
                     jsast::num(0),
                     jsast::member(v, "len"),
                 );
@@ -3219,7 +3252,7 @@ impl<'a> JsCx<'a> {
     /// Attempts to scalarize a non-inline `BorrowView` / `RawView` landing on an SoA element
     /// (`JsPlace::SoaElem`) or an SoA `bool` field (`JsPlace::SoaBool`) so local borrows like
     /// `let np = &nodes[p];` emit zero `{ buf, off }` slot allocations and keep `nodes$buf`
-    /// loop-invariant for `loop_opt` column hoisting.
+    /// loop-invariant for Phase-C `loop_preheader` column hoisting.
     pub(super) fn try_scalarize_soa_view(
         &mut self,
         op: &Op,
@@ -3346,16 +3379,21 @@ impl<'a> JsCx<'a> {
     }
 
     /// Pins one `(buf | off)` component of a scalarized SoA reference so it is safe to reread
-    /// at every use site without allocating a slot object or breaking `loop_opt` hoisting.
+    /// at every use site without allocating a slot object or breaking Phase-C `loop_preheader`
+    /// column hoisting.
     fn pin_soa_component(
         &mut self,
         expr: Expr,
         all_same_block: bool,
         stmts: &mut Vec<Stmt>,
     ) -> Expr {
+        let expr = self.resolve_hoisted_soa_buf(expr);
         match &expr {
             Expr::Num(_) | Expr::Bool(_) => return expr,
             Expr::Ident(name) => {
+                if self.state.loop_hoist.is_hoisted_soa_buf_ident(name) {
+                    return expr;
+                }
                 // An identifier written by an `EdgeCopy` (e.g. a loop-header PHI incremented on a
                 // backedge) MUST be snapshotted even when all direct uses live in the same block:
                 // `fuse::read_set` stops at the non-inline `BorrowView` and can emit `i = i + 1`

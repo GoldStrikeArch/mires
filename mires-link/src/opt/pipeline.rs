@@ -12,7 +12,7 @@ use crate::jir::repr::{CarrierPolicy, Func, FuncMut, FuncStage, VerifiedFunc};
 use crate::jir::TypeTable;
 use crate::opts::Opts;
 
-use super::pass_config::{JirPass, PassConfig};
+use super::pass_config::{JirPass, PassConfig, PassGroup};
 use super::witness::{self, WitnessBatch, WitnessedPass};
 use super::{dce, partial_escape::PeaStats, range};
 
@@ -177,6 +177,7 @@ enum PipelineStep {
     SinkPure,
     SliceIter,
     SliceForward,
+    LoopScalarPromote,
     Licm,
     Gvn,
     BceHoist,
@@ -198,13 +199,20 @@ impl PipelineStep {
             Self::Dce => JirPass::Dce,
             Self::SliceIter => JirPass::SliceIter,
             Self::SliceForward => JirPass::SliceForward,
-            Self::Licm => JirPass::Licm,
+            Self::LoopScalarPromote | Self::Licm => JirPass::Licm,
             Self::Gvn => JirPass::Gvn,
             Self::BceHoist => JirPass::BceHoist,
             Self::Range => JirPass::Range,
             Self::LoopUnroll => JirPass::LoopUnroll,
             Self::MemoSlots => JirPass::MemoSlots,
             Self::DynamicWitness => JirPass::DynamicWitness,
+        }
+    }
+
+    const fn step_name(self) -> &'static str {
+        match self {
+            Self::LoopScalarPromote => "loop_scalar_promote",
+            other => other.jir_pass().step_name(),
         }
     }
 
@@ -222,6 +230,7 @@ impl PipelineStep {
             | Self::SinkPure
             | Self::SliceIter
             | Self::SliceForward
+            | Self::LoopScalarPromote
             | Self::Licm
             | Self::Gvn
             | Self::BceHoist
@@ -247,6 +256,7 @@ impl PipelineStep {
             | Self::SinkPure
             | Self::SliceIter
             | Self::SliceForward
+            | Self::LoopScalarPromote
             | Self::Licm
             | Self::Gvn
             | Self::BceHoist
@@ -316,7 +326,7 @@ impl<S: FuncStage> PipelineTarget for VerifiedTarget<S> {
         let (next, out, dirty) = self
             .0
             .try_pass_tracked_with_interns(cx.interns, mutate)
-            .map_err(|err| verify_decline(step.jir_pass(), err))?;
+            .map_err(|err| verify_decline(step.step_name(), err))?;
         state.record_step(step, dirty);
         Ok((Self(next), out, dirty))
     }
@@ -354,7 +364,7 @@ impl PipelineTarget for RawTarget<'_> {
     ) -> Result<(Self, T, bool), Decline> {
         let (out, dirty) = FuncMut::track(self.func, mutate);
         if dirty && cx.mode.verifies_steps() {
-            verified_with_interns(self.func, cx.interns, self.policy, step.jir_pass())?;
+            verified_with_interns(self.func, cx.interns, self.policy, step.step_name())?;
         }
         state.record_step(step, dirty);
         Ok((self, out, dirty))
@@ -408,6 +418,69 @@ fn run_dce_step<T: PipelineTarget>(
         },
     )?;
     Ok((next, changed))
+}
+
+/// Runs witnessed BCE hoisting and `VtableEq` loop unswitching, followed by targeted GVN/DCE/LICM
+/// when a versioned loop exposes a newly call-free fast clone.
+fn run_bce_hoist_step<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    passes: PassConfig,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    state: &mut PipelineState,
+) -> Result<T, Decline> {
+    let (next, versioned, _) = run_witnessed_step(
+        target,
+        cx,
+        PipelineStep::BceHoist,
+        state,
+        stats,
+        |func, witnesses| {
+            crate::profile::time("opt.bce_hoist", || {
+                super::bce_hoist::run_tracked(func, cx.table, &mut witnesses.anchored)
+            })
+        },
+    )?;
+    target = next;
+    if versioned {
+        stats.ast_dce_changed = true;
+        if passes.ssa_gvn() && cx.bisect_enabled("gvn") {
+            let emit_dw = cx.mode.dynamic_witness();
+            let (next, gvn_changed, _) = run_witnessed_step(
+                target,
+                cx,
+                PipelineStep::Gvn,
+                state,
+                stats,
+                |func, witnesses| {
+                    crate::profile::time("opt.gvn", || {
+                        super::gvn::run_tracked_with_field_effects(
+                            func,
+                            cx.table,
+                            Some(cx.interns),
+                            cx.effects,
+                            cx.field_effects,
+                            &mut witnesses.closed,
+                            emit_dw,
+                        )
+                    })
+                },
+            )?;
+            target = next;
+            if gvn_changed {
+                if cx.bisect_enabled("dce") {
+                    let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
+                    target = next;
+                }
+                if cx.bisect_enabled("licm") {
+                    let (next, _) = run_licm_and_gvn(target, cx, dce_options, stats, state)?;
+                    target = next;
+                }
+            }
+        }
+    }
+    Ok(target)
 }
 
 /// Runs typed loop-invariant code motion followed by dominator-tree GVN and cleanup DCE.
@@ -744,7 +817,7 @@ pub fn optimize_for_inline_probe(
     let policy = target.policy;
     let (_, any_changed) = run(target, &cx, stats)?;
     if any_changed {
-        verified_with_interns(func, interns, policy, JirPass::InlineProbe)?;
+        verified_with_interns(func, interns, policy, JirPass::InlineProbe.step_name())?;
     }
     Ok(())
 }
@@ -942,6 +1015,14 @@ fn run<T: PipelineTarget>(
 
     if cx.mode.runs_gvn_and_range()
         && passes.ssa_gvn()
+        && passes.group_enabled(PassGroup::LoopOpt)
+        && cx.bisect_enabled("loop_scalar_promote")
+    {
+        target = run_loop_scalar_promote(target, cx, runs_dce, &dce_options, stats, &mut state)?;
+    }
+
+    if cx.mode.runs_gvn_and_range()
+        && passes.ssa_gvn()
         && (cx.bisect_enabled("licm") || cx.bisect_enabled("gvn"))
     {
         let (next, _) = run_licm_and_gvn(target, cx, &dce_options, stats, &mut state)?;
@@ -951,22 +1032,7 @@ fn run<T: PipelineTarget>(
     if cx.mode.runs_gvn_and_range() && passes.ssa_bce_hoist() && cx.bisect_enabled("bce_hoist") {
         // Verify `LoopVersioned` structural isomorphism immediately before `range` specializes
         // the fast clone by deleting bounds checks.
-        let (next, versioned, _) = run_witnessed_step(
-            target,
-            cx,
-            PipelineStep::BceHoist,
-            &mut state,
-            stats,
-            |func, witnesses| {
-                crate::profile::time("opt.bce_hoist", || {
-                    super::bce_hoist::run_tracked(func, table, &mut witnesses.anchored)
-                })
-            },
-        )?;
-        target = next;
-        if versioned {
-            stats.ast_dce_changed = true;
-        }
+        target = run_bce_hoist_step(target, cx, passes, &dce_options, stats, &mut state)?;
     }
 
     if cx.mode.runs_gvn_and_range() && passes.ssa_range() && cx.bisect_enabled("range") {
@@ -1079,6 +1145,39 @@ fn run<T: PipelineTarget>(
         }
     }
     Ok((target, state.any_changed))
+}
+
+/// Promotes loop-invariant scalar struct/tuple fields to SSA block parameters before LICM/GVN
+/// and sweeps any dead field `BorrowView`s via follow-up DCE when promotion succeeded.
+fn run_loop_scalar_promote<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    runs_dce: bool,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    state: &mut PipelineState,
+) -> Result<T, Decline> {
+    let (next, promoted, _) =
+        target.run_step(cx, PipelineStep::LoopScalarPromote, state, |func| {
+            crate::profile::time("opt.loop_scalar_promote", || {
+                super::loop_scalar_promote::run_tracked_with_all_facts(
+                    func,
+                    cx.table,
+                    Some(cx.interns),
+                    cx.effects,
+                    cx.field_effects,
+                )
+            })
+        })?;
+    target = next;
+    if promoted {
+        stats.ast_dce_changed = true;
+        if runs_dce {
+            let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
+            target = next;
+        }
+    }
+    Ok(target)
 }
 
 /// Runs lightweight post-`range` slice-view forwarding on cell-free functions where branch folding
@@ -1317,10 +1416,10 @@ fn checked(
     Ok(())
 }
 
-fn verify_decline(pass: JirPass, err: mires_object::jir::VerifyError) -> Decline {
+fn verify_decline(step_name: &'static str, err: mires_object::jir::VerifyError) -> Decline {
     Decline::Lower(LowerDecline::Other {
         op: OpClass::Region,
-        detail: format!("opt/{}: {err}", pass.step_name()),
+        detail: format!("opt/{step_name}: {err}"),
     })
 }
 
@@ -1333,11 +1432,11 @@ fn verified_with_interns(
     func: &Func,
     interns: &crate::jir::interns::Interns,
     policy: CarrierPolicy,
-    pass: JirPass,
+    step_name: &'static str,
 ) -> Result<(), Decline> {
     crate::profile::time("opt.verify", || {
         func.verify_carriers_with_interns(interns, policy)
-            .map_err(|err| verify_decline(pass, err))
+            .map_err(|err| verify_decline(step_name, err))
     })
 }
 
@@ -1374,6 +1473,7 @@ mod tests {
             PipelineStep::LoopUnroll,
             PipelineStep::MemoSlots,
             PipelineStep::Range,
+            PipelineStep::LoopScalarPromote,
             PipelineStep::Licm,
             PipelineStep::Gvn,
             PipelineStep::SliceIter,
@@ -1393,6 +1493,10 @@ mod tests {
         }
 
         // Verify distinct diagnostic labels for `LoopUnroll`, `MemoSlots`, and `DynamicWitness`.
+        assert_eq!(
+            PipelineStep::LoopScalarPromote.step_name(),
+            "loop_scalar_promote"
+        );
         assert_eq!(PipelineStep::LoopUnroll.jir_pass(), JirPass::LoopUnroll);
         assert_eq!(PipelineStep::MemoSlots.jir_pass(), JirPass::MemoSlots);
         assert_eq!(

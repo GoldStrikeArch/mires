@@ -13,9 +13,12 @@ mod switch_lut;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
 use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, Visit};
+#[cfg(test)]
 use mires_object::item::JsName;
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -224,20 +227,18 @@ pub(super) fn run_speed_post_opts_with_mode(
     decl: &mut Stmt,
     mode: PostOptMode,
     immutable_slices: &HashSet<String>,
-    readonly_callees: Option<&BTreeSet<JsName>>,
+    _readonly_callees: Option<&BTreeSet<JsName>>,
 ) -> bool {
     let facts = loop_opt::ImmutableSliceFacts {
         descriptors: immutable_slices.clone(),
-        ..loop_opt::ImmutableSliceFacts::default()
     };
-    run_speed_post_opts_with_slice_facts(decl, mode, &facts, readonly_callees)
+    run_speed_post_opts_with_slice_facts(decl, mode, &facts)
 }
 
 pub(super) fn run_speed_post_opts_with_slice_facts(
     decl: &mut Stmt,
     mode: PostOptMode,
     slice_facts: &loop_opt::ImmutableSliceFacts,
-    readonly_callees: Option<&BTreeSet<JsName>>,
 ) -> bool {
     let Stmt::FunctionDecl {
         name, params, body, ..
@@ -281,7 +282,8 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         });
     }
 
-    // 2. Hoist loop-invariant property loads across cold diverging calls (LICM).
+    // 2. Run Step B6 JS-AST loop passes (counted-loop normalization, invariant guard unswitching,
+    //    contiguous TypedArray copy-loop lowering, and IV multiplication strength reduction).
     let mut hoisted = false;
     if speed_first
         && features.has(PostOptFeatures::LOOP)
@@ -290,13 +292,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         && crate::opt::bisect::enabled("loop_opt", name.as_str())
     {
         hoisted = crate::profile::time("post_opt.hoist_props", || {
-            loop_opt::hoist_loop_invariant_props_with_facts(
-                body,
-                &mut local_names,
-                &mut extra_decls,
-                slice_facts,
-                readonly_callees,
-            )
+            loop_opt::optimize_loops(body, &mut local_names, &mut extra_decls)
         });
         changed |= hoisted;
     }

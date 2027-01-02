@@ -155,6 +155,9 @@ impl JsCx<'_> {
                 if let Some(lowered) = self.lower_soa_intrinsic(op, *name, types, args)? {
                     return Ok(lowered);
                 }
+                if let Some(lowered) = self.try_lower_hoisted_slice_intrinsic(op, *name, args)? {
+                    return Ok(lowered);
+                }
                 intrinsics::lower(self, op, *name, types, *fallback, args, *track_caller)
             }
             OpKind::Host { .. } => host::lower_host(self, op).map(Lowered::value),
@@ -272,11 +275,17 @@ impl JsCx<'_> {
                 self.emit_runtime_call(op, *member, effective_args, arguments)
             }
             RCallee::Indirect { function, .. } => {
-                let mut callee_expr = self.expr_of(*function)?;
-                if self.has_int_to_ptr() && !self.is_known_callable_fn_ptr(*function, &callee_expr)
+                let callee_expr = if let Some(hoisted) =
+                    self.state.loop_hoist.resolved_fn_addrs.get(function)
                 {
-                    callee_expr = shim_call(ShimHelper::ResolveFnAddr, vec![callee_expr]);
-                }
+                    jsast::id(hoisted.clone())
+                } else {
+                    let mut expr = self.expr_of(*function)?;
+                    if self.has_int_to_ptr() && !self.is_known_callable_fn_ptr(*function, &expr) {
+                        expr = shim_call(ShimHelper::ResolveFnAddr, vec![expr]);
+                    }
+                    expr
+                };
                 Ok(Lowered::value(jsast::call(callee_expr, arguments)))
             }
             RCallee::Virtual { slot, receiver } => {
@@ -294,7 +303,84 @@ impl JsCx<'_> {
         }
     }
 
-    fn is_known_callable_fn_ptr(&self, mut function: ValueId, expr: &Expr) -> bool {
+    /// Uses preheader-hoisted fat-slice lanes or zero-offset views for `ptr_metadata` and
+    /// `slice_get_unchecked` intrinsics inside optimized loops.
+    fn try_lower_hoisted_slice_intrinsic(
+        &mut self,
+        op: &Op,
+        name_id: StrId,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        if self.state.loop_hoist.slice_lanes.is_empty()
+            && self.state.loop_hoist.zero_off_slices.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(name) = self.interns.str(name_id) else {
+            return Ok(None);
+        };
+        match name {
+            "ptr_metadata" => {
+                let [slice_v] = args else {
+                    return Ok(None);
+                };
+                let Some(len) = self.state.loop_hoist.slice_len(*slice_v).cloned() else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::value(len)))
+            }
+            "slice_get_unchecked" => {
+                let [slice_v, idx_v] = args else {
+                    return Ok(None);
+                };
+                let Some(res) = op.result else {
+                    return Ok(None);
+                };
+                if self.byte_view(*slice_v).is_some() {
+                    return Ok(None);
+                }
+                let slice_ty = self.ty_of(*slice_v)?;
+                let Some(pointee) = value::pointee_of(self.table, slice_ty) else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    value::kind(self.table, self.table.peeled(pointee)),
+                    Some(mires_object::jir::types::TypeKind::Slice(_))
+                ) || self.is_utf16_str_slice_ty(pointee)
+                    || self.soa_slice_layout(pointee).is_some()
+                {
+                    return Ok(None);
+                }
+                let ret_ty = self.ty_of(res)?;
+                if let Some(hz) = self.state.loop_hoist.zero_off_slices.get(slice_v).cloned() {
+                    if value::is_slot(self.table, ret_ty) && self.is_deref_only_value(res) {
+                        let idx = self.expr_of(*idx_v)?;
+                        return Ok(Some(Lowered::value(ptr::slot(jsast::id(hz), idx))));
+                    }
+                }
+                let Some((hb, ho)) = self.state.loop_hoist.slice_buf_off(*slice_v) else {
+                    return Ok(None);
+                };
+                let idx = self.expr_of(*idx_v)?;
+                let total_off = if super::ast_util::is_zero_num(&ho) {
+                    idx
+                } else {
+                    super::place::offset(ho, idx)
+                };
+                let element = ptr::slot(hb, total_off);
+                Ok(Some(Lowered::value(
+                    if value::is_slot(self.table, ret_ty) {
+                        element
+                    } else {
+                        ptr::slot_element(element)
+                    },
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn is_known_callable_fn_ptr(&self, mut function: ValueId, expr: &Expr) -> bool {
         if matches!(expr, Expr::Arrow { .. }) {
             return true;
         }

@@ -403,6 +403,7 @@ pub fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
 
 /// Whether `expr` mentions any identifier in `set` outside nested `Expr::Arrow` bodies
 /// (conservatively `true` for `Expr::Raw`).
+#[cfg(test)]
 pub fn expr_mentions_any_local_ident(expr: &Expr, set: &HashSet<String>) -> bool {
     struct Finder<'a>(&'a HashSet<String>);
     impl TryVisit for Finder<'_> {
@@ -957,6 +958,7 @@ impl WriteScanMode {
         ignore_diverging_branches: false,
         closures: ClosureWritePolicy::IncludeFree,
     };
+    #[cfg(test)]
     pub const NON_DIVERGING: Self = Self {
         ignore_diverging_branches: true,
         closures: ClosureWritePolicy::IncludeFree,
@@ -1279,6 +1281,7 @@ pub fn visit_local_writes_stmts(
 
 /// Collects every identifier written (assigned, compound-assigned, declared, or catch-bound)
 /// inside `expr`, including free outer writes inside nested closures.
+#[cfg(test)]
 pub fn collect_written_idents_expr(expr: &Expr, out: &mut HashSet<String>) -> WriteScanResult {
     visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
         if ctx.scope.targets_outer() {
@@ -1294,6 +1297,7 @@ pub fn collect_written_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) -
 }
 
 /// Collects every identifier written inside `stmts`, parameterized by [`WriteScanMode`].
+#[cfg(test)]
 pub fn collect_written_idents_stmts_with(
     stmts: &[Stmt],
     out: &mut HashSet<String>,

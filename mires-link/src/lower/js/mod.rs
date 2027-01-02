@@ -1047,6 +1047,14 @@ pub(super) struct EmitState {
     pub(super) single_preds: Option<IndexVec<RBlockId, Option<RBlockId>>>,
     /// Lazily-built non-escaping cell summary for known-`Option::None` drop elision.
     pub(super) known_none_option_cells: Option<KnownNoneOptionCells>,
+    /// JIR-R blocks whose statements have already been emitted in structured traversal order.
+    pub(super) emitted_blocks: BTreeSet<RBlockId>,
+    /// Lazily-computed CFG dominator tree used by Phase-C loop-preheader hoisting.
+    pub(super) dominators: Option<mires_jir_ssa::repr::Dominators>,
+    /// Lazily-built map from block-parameter [`ValueId`]s to their defining [`RBlockId`].
+    pub(super) block_param_defs: Option<BTreeMap<ValueId, RBlockId>>,
+    /// Scoped active loop-preheader hoisted bindings for the currently emitting `Region::Loop` stack.
+    pub(in crate::lower::js) loop_hoist: emit::loop_preheader::LoopHoistState,
 }
 
 impl EmitState {
@@ -1211,7 +1219,7 @@ impl EmitState {
     }
 
     /// Lazily builds and returns the per-function O(N) pointer use & cast-seed index.
-    fn ptr_use_index(
+    pub(in crate::lower::js) fn ptr_use_index(
         &mut self,
         func: &Func,
         table: &TypeTable,

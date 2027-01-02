@@ -1,16 +1,14 @@
-//! Loop-invariant code motion (LICM) and loop-body cleanup on lowered JS ASTs.
+//! Post-lowering JS-AST loop passes (Step B6): canonical counted-loop normalization,
+//! invariant guard unswitching, contiguous `TypedArray` copy-loop lowering, and
+//! induction-variable multiplication strength reduction.
 //!
-//! [`hoist_loop_invariant_props`] hoists loop-invariant object-field reads, slice/vector
-//! descriptor properties (`.buf`/`.off`/`.len`/`$b`/`$o`/`$l`), and window-slot pointer
-//! unpackings across cold diverging panic calls, simplifies proven-plain byte-slice wrappers,
-//! and sinks single-arm loop-local computations into their consuming branch.
+//! Loop-invariant property, slice-descriptor, scalar-counter, window, and dyn-PIC hoisting now
+//! live in typed SSA (`opt/loop_scalar_promote.rs`, `opt/licm.rs`, `opt/bce_hoist.rs`,
+//! `opt/partial_escape/slice_sink.rs`) and Phase C preheader emission (`emit/loop_preheader.rs`).
 
 mod hoist;
 mod util;
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 pub(super) use hoist::hoist_loop_invariant_props;
-pub(super) use hoist::{hoist_loop_invariant_props_with_facts, ImmutableSliceFacts};
+pub(super) use hoist::{optimize_loops, ImmutableSliceFacts};

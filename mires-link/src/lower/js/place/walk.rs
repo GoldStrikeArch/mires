@@ -420,7 +420,7 @@ impl<'a> JsCx<'a> {
                     ..
                 } => self.step_constant_index(pos, *idx_offset, *from_end, carried, &mut state)?,
                 Proj::Subslice { from, to, from_end } => {
-                    self.step_subslice(*from, *to, *from_end, &mut state)?;
+                    self.step_subslice(pos, *from, *to, *from_end, &mut state)?;
                 }
                 Proj::Downcast { variant: index } => {
                     Self::step_downcast(*index, carried, prev_meta, &mut state);
@@ -1967,14 +1967,14 @@ impl<'a> JsCx<'a> {
                     let col = &layout.fields[col_idx];
                     col_is_smi_u32 = col.scalar == crate::plan::soa_vec::SoaScalar::SmiU32;
                     if col.scalar.is_bool() {
+                        let buf = self.resolve_hoisted_soa_buf(buf);
                         state.current = JsPlace::SoaBool {
                             buf,
                             col: col.col_name.clone(),
                             off,
                         };
                     } else {
-                        state.current =
-                            JsPlace::elem(jsast::member(buf, col.col_name.clone()), off);
+                        state.current = JsPlace::elem(self.soa_col_expr(buf, &col.col_name), off);
                     }
                 }
                 crate::plan::soa_vec::SoaChildKind::Nested(_) => {
@@ -2339,18 +2339,33 @@ impl<'a> JsCx<'a> {
             JsPlace::Array {
                 pointer, length, ..
             } => {
-                let unwindowed = self
-                    .lower_unwindow_cx(
-                        super::super::ptr::WindowSlotExpr::from_expr(pointer),
-                        length,
+                let hoisted = if let Expr::Ident(name) = &pointer {
+                    self.unique_ssa_ident_value(name).and_then(|v| {
+                        self.state
+                            .loop_hoist
+                            .unwindowed_ptrs
+                            .get(&(v, length))
+                            .cloned()
+                    })
+                } else {
+                    None
+                };
+                if let Some(binding) = hoisted {
+                    (binding.buf, binding.off, None)
+                } else {
+                    let unwindowed = self
+                        .lower_unwindow_cx(
+                            super::super::ptr::WindowSlotExpr::from_expr(pointer),
+                            length,
+                        )
+                        .into_expr();
+                    let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
+                    (
+                        super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+                        ptr::slot_off(slot),
+                        None,
                     )
-                    .into_expr();
-                let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
-                (
-                    super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
-                    ptr::slot_off(slot),
-                    None,
-                )
+                }
             }
             JsPlace::Slot { pointer, .. } => {
                 let unwindowed = self

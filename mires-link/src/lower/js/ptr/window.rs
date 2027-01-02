@@ -7,7 +7,9 @@ use mires_jsast::ptr::{self, BUF, LEN, OFF};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, UnaryOp,
 };
-use mires_object::jir::types::{AdtKind, FieldIdx, IteratorIdentity, TypeId, TypeKind};
+use mires_object::jir::types::{
+    AdtKind, FieldIdx, FieldKey, IteratorIdentity, NominalAbi, TypeId, TypeKind,
+};
 
 use crate::analysis::heap::chunk_shape::{
     is_chunk_elem_deref_index_path, is_pure_value_ty, is_same_chunk_slice, same_scalar_ptr_family,
@@ -137,7 +139,7 @@ impl<'a> JsCx<'a> {
     /// over flat scalar elements — either created by `cast_pointer_to_array` (`*const E` / `*const [E]`
     /// -> `*const [E; N]`) or forwarded/offset from an outer windowed chunk slice of identical
     /// stride `target_arr`.
-    pub(super) fn is_proven_windowed_chunk_ptr(
+    pub(in super::super) fn is_proven_windowed_chunk_ptr(
         &mut self,
         mut v: ValueId,
         arr_ty: TypeId,
@@ -429,6 +431,216 @@ impl<'a> JsCx<'a> {
             })
             .collect();
         (!matched.is_empty()).then_some(matched)
+    }
+
+    /// True iff SSA value `v` has at least one use and every use in the function is a direct
+    /// read-only `OpKind::Deref(v)` (or no-op `DropGlue::None`), never escaping to a borrow,
+    /// store, cast, pointer comparison, call, return, or CFG edge argument.
+    pub(in super::super) fn is_deref_only_value(&mut self, v: ValueId) -> bool {
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        let mut saw_deref = false;
+        for site in idx.uses_of(env.func, v) {
+            match site {
+                PtrUseSite::Op(op) => match &op.kind {
+                    OpKind::Deref(p) if *p == v => saw_deref = true,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    _ => return false,
+                },
+                PtrUseSite::EdgeArg(_) | PtrUseSite::Escape => return false,
+            }
+        }
+        saw_deref
+    }
+
+    /// Conservative, fail-closed check: returns `true` iff `PointerForm::Slot` SSA value `v`
+    /// (pointing to `[E; N]`, `arr_ty`) is statically guaranteed to be a plain non-window slot
+    /// `{ $b, $o }` (or owned field slot `{ $b, $o, $f: 1 }`) whose `$w` is `undefined` and whose
+    /// `$b[$o]` is directly the `[E; N]` JS array — never a window slot, scaled/byte-view slot,
+    /// bare array, `PodFlat`/`SoA`/`FlatFields`/`FlatI64` array, or World-2 linear pointer.
+    pub(in super::super) fn is_provably_non_window_array_ptr(
+        &mut self,
+        mut v: ValueId,
+        arr_ty: TypeId,
+    ) -> bool {
+        if !self.opts.is_optimized() || self.plans.byte_views.raw_byte_derefs() {
+            return false;
+        }
+        let table = self.table;
+        let target_arr = table.peeled(arr_ty);
+        if table.crosses_transparent_union(arr_ty)
+            || self.flat_array_shape(target_arr).is_none()
+            || self.pod_flat_layout(target_arr).is_some()
+            || self.soa_array_layout(target_arr).is_some()
+            || self.flat_i64_array_info(target_arr).is_some()
+            || self
+                .flat_fields_plan()
+                .is_some_and(|p| p.standalone_array(table, target_arr).is_some())
+        {
+            return false;
+        }
+        let mut visited = Vec::new();
+        for _ in 0..8 {
+            if visited.contains(&v) {
+                return false;
+            }
+            visited.push(v);
+            if self.byte_view(v).is_some()
+                || self.is_direct_ref_copy_cast(v)
+                || self.is_direct_swap_bare_arg(v)
+            {
+                return false;
+            }
+            let v_ty = self.func.values[v].ty;
+            if !value::is_slot(table, v_ty) || table.crosses_transparent_union(v_ty) {
+                return false;
+            }
+            let summary = self.ptr_summary_of_val(Some(v));
+            if summary.world.is_world2_linear()
+                || summary.world.needs_w2_guard()
+                || summary.byte_view.raw_byte_derefs()
+            {
+                return false;
+            }
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PointerCoercion | CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    let (Some(fp), Some(tp)) = (
+                        value::pointee_of(table, *from),
+                        value::pointee_of(table, *to),
+                    ) else {
+                        return false;
+                    };
+                    if !value::is_slot(table, *from)
+                        || table.crosses_transparent_union(fp)
+                        || table.crosses_transparent_union(tp)
+                        || table.peeled(fp) != target_arr
+                        || table.peeled(tp) != target_arr
+                    {
+                        return false;
+                    }
+                    v = *src;
+                }
+                OpKind::RawView { root, path, .. } | OpKind::BorrowView { root, path, .. } => {
+                    if let (Root::Value(src), [Proj::Deref]) = (root, path.as_slice()) {
+                        v = *src;
+                        continue;
+                    }
+                    if let (Root::Cell(cell), []) = (root, path.as_slice()) {
+                        let cdef = &self.func.cells[*cell];
+                        return cdef.boxed
+                            && !table.crosses_transparent_union(cdef.ty)
+                            && table.peeled(cdef.ty) == target_arr;
+                    }
+                    return self.is_plain_struct_array_field_view(root, path, target_arr);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_plain_struct_array_field_view(
+        &self,
+        root: &Root,
+        path: &[Proj],
+        target_arr: TypeId,
+    ) -> bool {
+        let table = self.table;
+        let (mut cur_ty, rest) = match root {
+            Root::Cell(cell) => {
+                let cdef = &self.func.cells[*cell];
+                if table.crosses_transparent_union(cdef.ty) {
+                    return false;
+                }
+                (cdef.ty, path)
+            }
+            Root::Value(rv) => {
+                if self.byte_view(*rv).is_some() || self.state.has_soa_elem_or_sub(*rv) {
+                    return false;
+                }
+                let rv_ty = self.func.values[*rv].ty;
+                if table.crosses_transparent_union(rv_ty) {
+                    return false;
+                }
+                if let Some((Proj::Deref, tail)) = path.split_first() {
+                    let Some(TypeKind::Reference { pointee, .. }) =
+                        value::kind(table, table.peeled(rv_ty))
+                    else {
+                        return false;
+                    };
+                    if value::is_slot(table, rv_ty) || table.crosses_transparent_union(*pointee) {
+                        return false;
+                    }
+                    (*pointee, tail)
+                } else {
+                    if !table.is_indirect(rv_ty) {
+                        return false;
+                    }
+                    (rv_ty, path)
+                }
+            }
+        };
+        if rest.is_empty() {
+            return false;
+        }
+        let mut last_was_non_transparent_field = false;
+        for proj in rest {
+            let Proj::Field { field, ty: f_ty } = proj else {
+                return false;
+            };
+            let peeled_parent = table.peeled(cur_ty);
+            if table.crosses_transparent_union(cur_ty)
+                || table.crosses_transparent_union(*f_ty)
+                || self.pod_flat_layout(peeled_parent).is_some()
+                || self.byte_layout_union_size(peeled_parent).is_some()
+                || self.soa_layout(peeled_parent).is_some()
+                || self
+                    .flat_fields_plan()
+                    .is_some_and(|p| p.get(table, peeled_parent).is_some())
+            {
+                return false;
+            }
+            let is_non_transparent_product = match value::kind(table, peeled_parent) {
+                Some(TypeKind::Adt {
+                    abi,
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }) => !matches!(abi, NominalAbi::Transparent),
+                Some(TypeKind::Tuple(_)) => true,
+                _ => false,
+            };
+            let Some(fdesc) = table.field(peeled_parent, None, FieldIdx(*field)) else {
+                return false;
+            };
+            match fdesc.key {
+                FieldKey::Name(id) => {
+                    if self.interns.str(id) == Some(jsast::PROTO_KEY) {
+                        return false;
+                    }
+                    last_was_non_transparent_field = is_non_transparent_product;
+                }
+                FieldKey::Index(_) => {
+                    last_was_non_transparent_field = is_non_transparent_product;
+                }
+                FieldKey::Transparent => {
+                    last_was_non_transparent_field = false;
+                }
+            }
+            cur_ty = *f_ty;
+        }
+        last_was_non_transparent_field && table.peeled(cur_ty) == target_arr
     }
 
     /// Infers the unique `OpKind::Aggregate` raw-pointer result `ValueId` matching `(ty, data_val, meta_val)`

@@ -1507,31 +1507,6 @@ fn build_function_decl(
     let decl = jsast::function(input.name.as_str(), params, out);
     let mut slice_facts = super::loop_opt::ImmutableSliceFacts::default();
     if phase.is_final() {
-        let is_readonly_scalar_slice = |ty: mires_object::jir::semantic::TypeId| -> bool {
-            let Some(mires_object::jir::types::TypeKind::Reference {
-                mutable: false,
-                pointee,
-            }) = input.table.get(input.table.peeled(ty)).map(|d| &d.kind)
-            else {
-                return false;
-            };
-            let Some(mires_object::jir::types::TypeKind::Slice(elem)) = input
-                .table
-                .get(input.table.peeled(*pointee))
-                .map(|d| &d.kind)
-            else {
-                return false;
-            };
-            matches!(
-                input.table.get(input.table.peeled(*elem)).map(|d| &d.kind),
-                Some(
-                    mires_object::jir::types::TypeKind::Integer { .. }
-                        | mires_object::jir::types::TypeKind::Float(_)
-                        | mires_object::jir::types::TypeKind::Bool
-                        | mires_object::jir::types::TypeKind::Char
-                )
-            )
-        };
         for &param in func.params() {
             let Ok(ty) = cx.ty_of(param) else { continue };
             if input.table.pointer_form(ty) != Some(mires_object::jir::types::PointerForm::FatSlice)
@@ -1554,18 +1529,8 @@ fn build_function_decl(
             if is_boxed_param {
                 continue;
             }
-            let ro_scalar = is_readonly_scalar_slice(ty);
             if formal_param_names.contains(name) {
                 slice_facts.descriptors.insert(name.to_owned());
-                if ro_scalar {
-                    slice_facts.readonly_descriptors.insert(name.to_owned());
-                }
-            } else if ro_scalar {
-                let buf = format!("{name}$buf");
-                let off = format!("{name}$off");
-                if formal_param_names.contains(&buf) && formal_param_names.contains(&off) {
-                    slice_facts.readonly_flat_pairs.push((buf, off));
-                }
             }
         }
     }
@@ -1758,9 +1723,6 @@ pub(super) fn finish(
         }
     };
     let bigints = phase.bigints();
-    let readonly_callees = matches!(decl, Stmt::FunctionDecl { .. })
-        .then_some(input.plans.readonly_callees)
-        .flatten();
     // A baseline item passes through the shared finished-JavaScript SROA and DCE pipeline in
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
@@ -1793,7 +1755,6 @@ pub(super) fn finish(
     } else {
         decl
     };
-    let mut pre_cleanup_freshness: Option<super::verify_ast::HoistedFreshnessProof> = None;
     let spills = phase.spills();
     let spills_exact = phase.abi().is_some();
     let sentinel_err = phase.abi().and_then(ActiveAbi::sentinel_err_name);
@@ -1821,7 +1782,6 @@ pub(super) fn finish(
                 &mut decl,
                 post_opt_mode,
                 slice_facts,
-                readonly_callees.map(std::sync::Arc::as_ref),
             );
         }
         if post_opt_changed && run_sroa_ast && passes.multi_round_post_opt() {
@@ -1848,7 +1808,6 @@ pub(super) fn finish(
                         &mut decl,
                         post_opt_mode,
                         slice_facts,
-                        readonly_callees.map(std::sync::Arc::as_ref),
                     );
                 }
             }
@@ -1856,35 +1815,6 @@ pub(super) fn finish(
         let will_run_post_speed_cleanup = phase.is_final() && run_fn_opt && post_opt_changed;
         let will_outline_switch =
             run_post_opt && phase.is_final() && input.opts.is_optimized() && !is_size_profile;
-        if crate::opt::witness::enabled() && (will_run_post_speed_cleanup || will_outline_switch) {
-            // Verify hoisted-property freshness on the post-`post_opt` AST before
-            // `fn_opt::run_post_speed_cleanup_if_changed` folds fresh `{ $b, $o, $l }` /
-            // `__rt.box` / `__rt.sfp` wrappers directly into `$hb_*`/`$hl_*` snapshot assignments
-            // (erasing their fresh-object provenance) and before `outline_switch` extracts arms.
-            let pre_cfg = build_verify_cfg(
-                &hoisted_consts,
-                spills,
-                spills_exact,
-                sentinel_err,
-                allow_probe_caller_loc,
-            );
-            pre_cleanup_freshness = super::verify_ast::verify_hoisted_freshness_if_present(
-                &decl,
-                &pre_cfg,
-                Some(&slice_facts.descriptors),
-                readonly_callees.map(std::sync::Arc::as_ref),
-            )
-            .map_err(|errors| {
-                decline(
-                    OpClass::Other,
-                    format!(
-                        "JS-AST invariant verification failed for `{}`: {}",
-                        input.name.as_str(),
-                        super::verify_ast::format_errors(&errors),
-                    ),
-                )
-            })?;
-        }
         if will_run_post_speed_cleanup {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
@@ -1910,16 +1840,7 @@ pub(super) fn finish(
             sentinel_err,
             allow_probe_caller_loc,
         );
-        let hoisted_cfg = super::verify_ast::HoistedVerifyConfig {
-            immutable_slices: Some(&slice_facts.descriptors),
-            readonly_callees: readonly_callees.map(std::sync::Arc::as_ref),
-            prop_freshness: match pre_cleanup_freshness {
-                Some(proof) => super::verify_ast::HoistedPropFreshness::VerifiedPreCleanup(proof),
-                None => super::verify_ast::HoistedPropFreshness::Full,
-            },
-        };
-        if let Err(errors) = super::verify_ast::verify_decl_with_hoisted(&decl, &cfg, &hoisted_cfg)
-        {
+        if let Err(errors) = super::verify_ast::verify_decl_with_hoisted(&decl, &cfg) {
             return Err(decline(
                 OpClass::Other,
                 format!(

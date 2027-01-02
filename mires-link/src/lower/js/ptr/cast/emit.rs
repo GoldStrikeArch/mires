@@ -1570,6 +1570,14 @@ impl<'a> JsCx<'a> {
         raw: Expr,
         seed_vals: Option<&[ValueId]>,
     ) -> Expr {
+        if !self.state.loop_hoist.array_refs.is_empty() {
+            if let Expr::Ident(name) = &raw {
+                let key = (name.clone(), self.table.peeled(pointee), length);
+                if let Some(hoisted) = self.state.loop_hoist.array_refs.get(&key) {
+                    return jsast::id(hoisted.clone());
+                }
+            }
+        }
         let elem_size = size_of(self.table, element).filter(|&s| s > 0);
         let fallback_args = |p: Expr| -> Expr {
             let mut args = vec![p, jsast::num(length as f64)];

@@ -7,6 +7,7 @@
 //! and pure arithmetic/cast ops land in loop preheaders where GVN deduplicates them and range
 //! analysis eliminates redundant bounds checks.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
@@ -23,7 +24,9 @@ use crate::jir::repr::{
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
-use crate::jir::types::{AdtKind, EnumRepr, PointerForm, SpecializedEnumRepr, TypeKind, TypeTable};
+use crate::jir::types::{
+    AdtKind, EnumRepr, FieldIdx, PointerForm, SpecializedEnumRepr, TypeKind, TypeTable, VariantIdx,
+};
 use crate::lower::semantic_ops;
 use mires_runtime::rt_helper::EffectMask;
 
@@ -36,19 +39,27 @@ use super::gvn::{
     ProjKey, StdReadOp, FLAG_EXCLUDED, FLAG_MOVED, FLAG_MUTATED, FLAG_NON_PROJ_USE, FLAG_WRITTEN,
 };
 
-#[derive(Clone, Copy, Debug)]
-enum Preheader {
+#[derive(Clone, Debug)]
+enum PreheaderPlan {
     /// Sole outside predecessor ends in `RTerm::Goto(header)`; append directly to its `plain_ops`.
     Existing(RBlockId),
     /// Sole outside predecessor ends in `RTerm::Switch` with exactly one arm targeting `header`;
     /// lazily split that edge into a dedicated preheader block if any op is hoisted.
     SplitSwitchEdge { pred: RBlockId, arm: SwitchArm },
+    /// Multiple reachable outside predecessors (or multiple arms of one `Switch` predecessor)
+    /// entering `header`, none terminating in `RTerm::Invoke`; lazily materialize a merged
+    /// preheader block forwarding `header`'s `BlockParam`s 1-to-1 when at least one op hoists.
+    MergePredecessors {
+        idom: RBlockId,
+        preds: Vec<RBlockId>,
+    },
 }
 
-impl Preheader {
-    const fn dom_anchor(self) -> RBlockId {
-        match self {
+impl PreheaderPlan {
+    const fn dom_anchor(&self) -> RBlockId {
+        match *self {
             Self::Existing(pred) | Self::SplitSwitchEdge { pred, .. } => pred,
+            Self::MergePredecessors { idom, .. } => idom,
         }
     }
 }
@@ -61,6 +72,12 @@ enum SwitchArm {
 
 type ResolvedPlace = (PlaceRoot, Vec<ProjKey>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreshLocalVecRoot {
+    Cell(CellId),
+    Value(ValueId),
+}
+
 enum StoreWrite {
     /// Direct memory store through a resolved safe place.
     Place(ResolvedPlace),
@@ -72,13 +89,26 @@ enum StoreWrite {
         elem_place: ResolvedPlace,
         vec_place: Option<ResolvedPlace>,
     },
-    /// Default-allocator `Vec::push` / `NativeVecPush` on a specific `Vec<T, Global>` peeled
-    /// `TypeId` (plus its resolved receiver place, if known): only mutates that `Vec<T>`'s header
-    /// and fresh tail slot, never mutating fields of disjoint non-`Vec<T>` structs or provably
-    /// disjoint sibling `Vec<T>` fields.
+    /// Field-specific (or whole-element when `field` is `None`) store through a
+    /// `SoaVec::SliceGetUnchecked` element pointer (`&mut T` or `*mut T`) with zero trailing
+    /// `Deref` after the element deref. Writing column `f_write` never mutates sibling columns
+    /// `f_read != f_write` of any SoA element of `elem_ty`, any `SoaVec`/`Vec` header, or any
+    /// non-`Deref` local cell / ancestor struct field of `vec_place`.
+    SoaElemField {
+        elem_ty: TypeId,
+        elem_val: ValueId,
+        field: Option<u32>,
+        vec_place: Option<ResolvedPlace>,
+    },
+    /// Default-allocator `Vec::push` / `NativeVecPush` / `SoaVec::Push` on a specific
+    /// `Vec<T, Global>` peeled `TypeId` (plus its resolved receiver place and whether it is a
+    /// provably fresh non-escaping local `Vec`): only mutates that `Vec<T>`'s header and fresh
+    /// tail slot, never mutating fields of disjoint non-`Vec<T>` structs, provably disjoint
+    /// sibling `Vec<T>` fields, or any non-aliasing place when `fresh_local` is `Some`.
     VecPushOnly {
         vec_ty: TypeId,
         vec_place: Option<ResolvedPlace>,
+        fresh_local: Option<FreshLocalVecRoot>,
     },
     /// Untracked or raw-pointer store: conservatively blocks all memory-dependent hoisting.
     Unknown,
@@ -280,6 +310,113 @@ pub(crate) fn run_with_field_effects(
     changed
 }
 
+struct LicmPreheaderTables<'a> {
+    defs: &'a mut DefsTable,
+    def_block: &'a mut IndexVec<ValueId, Option<RBlockId>>,
+    val_flags: &'a mut IndexVec<ValueId, u8>,
+    use_counts: &'a mut IndexVec<ValueId, u32>,
+    moved_vals: &'a mut IndexVec<ValueId, bool>,
+}
+
+/// Installs `hoisted_ops` into the existing, lazily split, or lazily merged preheader for
+/// `header`, updating `cfg`, enclosing outer loop block sets, and value metadata tables.
+fn install_hoisted_ops_into_preheader(
+    func: &mut FuncMut<'_>,
+    preheader: PreheaderPlan,
+    header: RBlockId,
+    hoisted_ops: Vec<Op>,
+    outer_loops: &mut [(RBlockId, BTreeSet<RBlockId>)],
+    cfg: &mut Cfg,
+    tables: LicmPreheaderTables<'_>,
+) -> RBlockId {
+    match preheader {
+        PreheaderPlan::Existing(pred) => {
+            func.plain_ops_mut(pred).extend(hoisted_ops);
+            pred
+        }
+        PreheaderPlan::SplitSwitchEdge { pred, arm } => {
+            let new_bb = RBlockId(func.blocks.len() as u32);
+            let orig_target = match func.term_mut(pred) {
+                RTerm::Switch { cases, default, .. } => {
+                    let slot = match arm {
+                        SwitchArm::Case(ci) => &mut cases[ci].target,
+                        SwitchArm::Default => default,
+                    };
+                    std::mem::replace(slot, BlockTarget::bare(new_bb))
+                }
+                _ => unreachable!("invariant: SplitSwitchEdge predecessor terminates in Switch"),
+            };
+            let pushed = func.blocks_mut().push(RBlock {
+                params: Vec::new(),
+                plain_ops: hoisted_ops,
+                term: RTerm::Goto(orig_target),
+            });
+            debug_assert_eq!(pushed, new_bb);
+            // Any enclosing outer loop that contains both `pred` and `header` also contains the
+            // newly split preheader block.
+            for (_, outer_blocks) in outer_loops {
+                if outer_blocks.contains(&pred) && outer_blocks.contains(&header) {
+                    outer_blocks.insert(new_bb);
+                }
+            }
+            *cfg = Cfg::of(func);
+            new_bb
+        }
+        PreheaderPlan::MergePredecessors { preds, .. } => {
+            let new_bb = RBlockId(func.blocks.len() as u32);
+            let header_params = func.blocks[header].params.clone();
+            let mut pre_params = Vec::with_capacity(header_params.len());
+            for hp in header_params {
+                let def = func.values[hp];
+                let q = func.values_mut().push(def);
+                pre_params.push(q);
+                tables.defs.push(None);
+                tables.def_block.push(Some(new_bb));
+                tables.val_flags.push(FLAG_NON_PROJ_USE);
+                tables.use_counts.push(1);
+                tables.moved_vals.push(false);
+            }
+            for &pred in &preds {
+                match func.term_mut(pred) {
+                    RTerm::Goto(target) => {
+                        if target.block == header {
+                            target.block = new_bb;
+                        }
+                    }
+                    RTerm::Switch { cases, default, .. } => {
+                        for case in cases.iter_mut() {
+                            if case.target.block == header {
+                                case.target.block = new_bb;
+                            }
+                        }
+                        if default.block == header {
+                            default.block = new_bb;
+                        }
+                    }
+                    _ => unreachable!(
+                        "invariant: MergePredecessors predecessor terminates in Goto or Switch"
+                    ),
+                }
+            }
+            let fwd_args = pre_params.clone();
+            let pushed = func.blocks_mut().push(RBlock {
+                params: pre_params,
+                plain_ops: hoisted_ops,
+                term: RTerm::Goto(BlockTarget::new(header, fwd_args)),
+            });
+            debug_assert_eq!(pushed, new_bb);
+            for (_, outer_blocks) in outer_loops {
+                if outer_blocks.contains(&header) && preds.iter().all(|p| outer_blocks.contains(p))
+                {
+                    outer_blocks.insert(new_bb);
+                }
+            }
+            *cfg = Cfg::of(func);
+            new_bb
+        }
+    }
+}
+
 /// Dirty-tracking [`FuncMut`] entry point for LICM with optional whole-program [`FieldEffects`]
 /// and explicit dynamic shadow witness control.
 pub(crate) fn run_tracked_with_field_effects(
@@ -308,24 +445,11 @@ pub(crate) fn run_tracked_with_field_effects(
         .collect();
     loops.sort_by_key(|(header, blocks)| (blocks.len(), header.0));
 
-    let (mut defs, val_flags) = scan_defs_and_flags(func);
-    let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
-        IndexVec::from_elem(None, func.values.len());
-    for (bb, block) in func.blocks.iter_enumerated() {
-        for &param in &block.params {
-            if bb != RBlockId(0) {
-                def_block[param] = Some(bb);
-            }
-        }
-        for op in block.all_ops() {
-            if let Some(res) = op.result {
-                def_block[res] = Some(bb);
-            }
-        }
-    }
+    let (mut defs, mut val_flags) = scan_defs_and_flags(func);
+    let mut def_block = compute_def_blocks(func);
 
-    let use_counts = count_value_uses(func);
-    let moved_vals = collect_moved_values(func);
+    let mut use_counts = count_value_uses(func);
+    let mut moved_vals = collect_moved_values(func);
     let func_has_drop = func_has_non_trivial_drop(func);
     let entry_params: BTreeSet<ValueId> = func.params().iter().copied().collect();
 
@@ -362,6 +486,7 @@ pub(crate) fn run_tracked_with_field_effects(
         );
         let guaranteed_ops =
             compute_guaranteed_entry_ops(func, table, interns, effects, &cfg, header, &loop_blocks);
+        let use_index = OnceCell::new();
 
         let rpo_loop_blocks: Vec<RBlockId> = cfg
             .doms
@@ -395,7 +520,13 @@ pub(crate) fn run_tracked_with_field_effects(
                 if shadow_protected.values.contains(&res) {
                     continue;
                 }
-                if (val_flags[res] & FLAG_MUTATED) != 0 {
+                if (val_flags[res] & FLAG_WRITTEN) != 0 {
+                    continue;
+                }
+                let allow_imm_borrow_indirect = (val_flags[res] & FLAG_MUTATED) != 0
+                    && matches!(op.kind, OpKind::Field { .. } | OpKind::Deref(_))
+                    && table.is_indirect(func.values[res].ty);
+                if (val_flags[res] & FLAG_MUTATED) != 0 && !allow_imm_borrow_indirect {
                     continue;
                 }
                 if moved_vals[res] && !is_move_to_copy_safe(table, func.values[res]) {
@@ -422,6 +553,7 @@ pub(crate) fn run_tracked_with_field_effects(
                     loop_fx: &loop_fx,
                     dom_anchor,
                     hoisted_sites: &hoisted_sites,
+                    use_index: &use_index,
                 };
                 if !operands_invariant_or_single_helper(&hoist_ctx, op, &mut pending_consts) {
                     continue;
@@ -480,74 +612,28 @@ pub(crate) fn run_tracked_with_field_effects(
             });
         }
 
-        // Install hoisted ops into the existing or lazily split preheader.
-        let target_pre = match preheader {
-            Preheader::Existing(pred) => {
-                func.plain_ops_mut(pred).extend(hoisted_ops);
-                touched_blocks.insert(pred);
-                pred
-            }
-            Preheader::SplitSwitchEdge { pred, arm } => {
-                let new_bb = RBlockId(func.blocks.len() as u32);
-                let orig_target = match func.term_mut(pred) {
-                    RTerm::Switch { cases, default, .. } => {
-                        let slot = match arm {
-                            SwitchArm::Case(ci) => &mut cases[ci].target,
-                            SwitchArm::Default => default,
-                        };
-                        std::mem::replace(slot, BlockTarget::bare(new_bb))
-                    }
-                    _ => {
-                        unreachable!("invariant: SplitSwitchEdge predecessor terminates in Switch")
-                    }
-                };
-                let pushed = func.blocks_mut().push(RBlock {
-                    params: Vec::new(),
-                    plain_ops: hoisted_ops,
-                    term: RTerm::Goto(orig_target),
-                });
-                debug_assert_eq!(pushed, new_bb);
-                touched_blocks.insert(new_bb);
-                // Any enclosing outer loop that contains both `pred` and `header` also contains
-                // the newly split preheader block.
-                for (_, outer_blocks) in &mut loops[loop_idx + 1..] {
-                    if outer_blocks.contains(&pred) && outer_blocks.contains(&header) {
-                        outer_blocks.insert(new_bb);
-                    }
-                }
-                cfg = Cfg::of(func);
-                new_bb
-            }
-        };
-
-        // Refresh `defs` and `def_block` for all touched blocks so outer loops see exact positions.
-        for &bb in &touched_blocks {
-            for (oi, op) in func.blocks[bb].all_ops().enumerate() {
-                if let Some(res) = op.result {
-                    defs[res] = Some((bb, oi as u32));
-                    def_block[res] = Some(bb);
-                }
-            }
-        }
-        // `target_pre` may hold ops that were tentatively tagged with `dom_anchor` when split.
-        for (oi, op) in func.blocks[target_pre].plain_ops.iter().enumerate() {
-            if let Some(res) = op.result {
-                defs[res] = Some((target_pre, oi as u32));
-                def_block[res] = Some(target_pre);
-            }
-        }
+        // Install hoisted ops into the existing, lazily split, or lazily merged preheader.
+        let target_pre = install_hoisted_ops_into_preheader(
+            func,
+            preheader,
+            header,
+            hoisted_ops,
+            &mut loops[loop_idx + 1..],
+            &mut cfg,
+            LicmPreheaderTables {
+                defs: &mut defs,
+                def_block: &mut def_block,
+                val_flags: &mut val_flags,
+                use_counts: &mut use_counts,
+                moved_vals: &mut moved_vals,
+            },
+        );
+        touched_blocks.insert(target_pre);
+        refresh_touched_defs(func, &touched_blocks, target_pre, &mut defs, &mut def_block);
     }
 
     if !hoisted_moved_vals.is_empty() {
-        for block in func.blocks_mut() {
-            for op in &mut block.plain_ops {
-                if let OpKind::Move(src) = op.kind {
-                    if hoisted_moved_vals.contains(&src) {
-                        op.kind = OpKind::Copy(src);
-                    }
-                }
-            }
-        }
+        rewrite_hoisted_moves(func, &hoisted_moved_vals);
     }
 
     if !all_shadows.is_empty()
@@ -557,6 +643,151 @@ pub(crate) fn run_tracked_with_field_effects(
     }
 
     changed
+}
+
+fn compute_def_blocks(func: &Func) -> IndexVec<ValueId, Option<RBlockId>> {
+    let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for &param in &block.params {
+            if bb != RBlockId(0) {
+                def_block[param] = Some(bb);
+            }
+        }
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                def_block[res] = Some(bb);
+            }
+        }
+    }
+    def_block
+}
+
+fn refresh_touched_defs(
+    func: &Func,
+    touched_blocks: &BTreeSet<RBlockId>,
+    target_pre: RBlockId,
+    defs: &mut DefsTable,
+    def_block: &mut IndexVec<ValueId, Option<RBlockId>>,
+) {
+    // Refresh `defs` and `def_block` for all touched blocks so outer loops see exact positions.
+    for &bb in touched_blocks {
+        for (oi, op) in func.blocks[bb].all_ops().enumerate() {
+            if let Some(res) = op.result {
+                defs[res] = Some((bb, oi as u32));
+                def_block[res] = Some(bb);
+            }
+        }
+    }
+    // `target_pre` may hold ops that were tentatively tagged with `dom_anchor` when split.
+    for (oi, op) in func.blocks[target_pre].plain_ops.iter().enumerate() {
+        if let Some(res) = op.result {
+            defs[res] = Some((target_pre, oi as u32));
+            def_block[res] = Some(target_pre);
+        }
+    }
+}
+
+fn rewrite_hoisted_moves(func: &mut FuncMut<'_>, hoisted_moved_vals: &BTreeSet<ValueId>) {
+    for block in func.blocks_mut() {
+        for op in &mut block.plain_ops {
+            if let OpKind::Move(src) = op.kind {
+                if hoisted_moved_vals.contains(&src) {
+                    op.kind = OpKind::Copy(src);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndirectUseLoc {
+    PlainOp { bb: RBlockId, idx: u32 },
+    InvokeOp { bb: RBlockId },
+    Terminator,
+}
+
+struct IndirectUseIndex {
+    uses: IndexVec<ValueId, Vec<IndirectUseLoc>>,
+}
+
+impl IndirectUseIndex {
+    fn build(func: &Func) -> Self {
+        let mut uses: IndexVec<ValueId, Vec<IndirectUseLoc>> =
+            IndexVec::from_elem(Vec::new(), func.values.len());
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for (idx, op) in block.plain_ops.iter().enumerate() {
+                let loc = IndirectUseLoc::PlainOp {
+                    bb,
+                    idx: idx as u32,
+                };
+                op.kind.for_each_use(|u| {
+                    let list = &mut uses[u];
+                    if list.last().copied() != Some(loc) {
+                        list.push(loc);
+                    }
+                });
+            }
+            if let Some(inv_op) = block.invoke_op() {
+                let loc = IndirectUseLoc::InvokeOp { bb };
+                inv_op.kind.for_each_use(|u| {
+                    let list = &mut uses[u];
+                    if list.last().copied() != Some(loc) {
+                        list.push(loc);
+                    }
+                });
+            }
+            let term_loc = IndirectUseLoc::Terminator;
+            match &block.term {
+                RTerm::Goto(t) => {
+                    for &u in &t.args {
+                        let list = &mut uses[u];
+                        if list.last().copied() != Some(term_loc) {
+                            list.push(term_loc);
+                        }
+                    }
+                }
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    let mut record = |u: ValueId| {
+                        let list = &mut uses[u];
+                        if list.last().copied() != Some(term_loc) {
+                            list.push(term_loc);
+                        }
+                    };
+                    record(*scrut);
+                    for c in cases {
+                        for &u in &c.target.args {
+                            record(u);
+                        }
+                    }
+                    for &u in &default.args {
+                        record(u);
+                    }
+                }
+                RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) => {
+                    let list = &mut uses[*u];
+                    if list.last().copied() != Some(term_loc) {
+                        list.push(term_loc);
+                    }
+                }
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+                RTerm::Invoke { normal, unwind, .. } => {
+                    for &u in normal.args.iter().chain(unwind.args.iter()) {
+                        let list = &mut uses[u];
+                        if list.last().copied() != Some(term_loc) {
+                            list.push(term_loc);
+                        }
+                    }
+                }
+            }
+        }
+        Self { uses }
+    }
 }
 
 struct LoopHoistCtx<'a> {
@@ -577,6 +808,7 @@ struct LoopHoistCtx<'a> {
     loop_fx: &'a LoopEffects,
     dom_anchor: RBlockId,
     hoisted_sites: &'a BTreeSet<(RBlockId, usize)>,
+    use_index: &'a OnceCell<IndirectUseIndex>,
 }
 
 const MAX_LICM_SHADOW_HELPERS: usize = 16;
@@ -601,7 +833,8 @@ fn cloneable_licm_helper_kind(ctx: &LoopHoistCtx<'_>, op: &Op, val: ValueId) -> 
         | OpKind::Unary {
             op: UnaryOp::PtrMetadata,
             ..
-        } => Some(op.kind.clone()),
+        }
+        | OpKind::VtableEq { .. } => Some(op.kind.clone()),
         OpKind::Move(src) if is_move_to_copy_safe(ctx.table, ctx.func.values[*src]) => {
             Some(OpKind::Copy(*src))
         }
@@ -914,43 +1147,76 @@ fn find_preheader(
     cfg: &Cfg,
     header: RBlockId,
     loop_blocks: &BTreeSet<RBlockId>,
-) -> Option<Preheader> {
+) -> Option<PreheaderPlan> {
     if header == RBlockId(0) {
         return None;
     }
-    let mut outside_pred: Option<RBlockId> = None;
-    for pred in cfg.reachable_preds(header) {
-        if loop_blocks.contains(&pred) {
-            continue;
-        }
-        if outside_pred.is_some() {
-            return None;
-        }
-        outside_pred = Some(pred);
+    let outside_preds: Vec<RBlockId> = cfg
+        .reachable_preds(header)
+        .filter(|pred| !loop_blocks.contains(pred))
+        .collect();
+    if outside_preds.is_empty() {
+        return None;
     }
-    let pred = outside_pred?;
-    match &func.blocks[pred].term {
-        RTerm::Goto(target) if target.block == header => Some(Preheader::Existing(pred)),
-        RTerm::Switch { cases, default, .. } => {
-            let mut found: Option<SwitchArm> = None;
-            for (ci, case) in cases.iter().enumerate() {
-                if case.target.block == header {
+    if let [pred] = outside_preds.as_slice() {
+        let pred = *pred;
+        return match &func.blocks[pred].term {
+            RTerm::Goto(target) if target.block == header => Some(PreheaderPlan::Existing(pred)),
+            RTerm::Switch { cases, default, .. } => {
+                let mut found: Option<SwitchArm> = None;
+                let mut multi_arm = false;
+                for (ci, case) in cases.iter().enumerate() {
+                    if case.target.block == header {
+                        if found.is_some() {
+                            multi_arm = true;
+                        } else {
+                            found = Some(SwitchArm::Case(ci));
+                        }
+                    }
+                }
+                if default.block == header {
                     if found.is_some() {
+                        multi_arm = true;
+                    } else {
+                        found = Some(SwitchArm::Default);
+                    }
+                }
+                if multi_arm {
+                    let idom = cfg.doms.idom[header]?;
+                    if loop_blocks.contains(&idom) || !cfg.doms.dominates(idom, header) {
                         return None;
                     }
-                    found = Some(SwitchArm::Case(ci));
+                    Some(PreheaderPlan::MergePredecessors {
+                        idom,
+                        preds: outside_preds,
+                    })
+                } else {
+                    found.map(|arm| PreheaderPlan::SplitSwitchEdge { pred, arm })
                 }
             }
-            if default.block == header {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(SwitchArm::Default);
-            }
-            found.map(|arm| Preheader::SplitSwitchEdge { pred, arm })
-        }
-        _ => None,
+            _ => None,
+        };
     }
+
+    // Multiple reachable outside predecessors: require an outside immediate dominator and reject
+    // any outside predecessor terminating in `RTerm::Invoke` (whose `normal` edge must remain
+    // private and whose `unwind` edge carries landing-pad exception state).
+    let idom = cfg.doms.idom[header]?;
+    if loop_blocks.contains(&idom) || !cfg.doms.dominates(idom, header) {
+        return None;
+    }
+    for &pred in &outside_preds {
+        match &func.blocks[pred].term {
+            RTerm::Goto(target) if target.block == header => {}
+            RTerm::Switch { cases, default, .. }
+                if cases.iter().any(|c| c.target.block == header) || default.block == header => {}
+            _ => return None,
+        }
+    }
+    Some(PreheaderPlan::MergePredecessors {
+        idom,
+        preds: outside_preds,
+    })
 }
 
 fn count_value_uses(func: &Func) -> IndexVec<ValueId, u32> {
@@ -1017,12 +1283,154 @@ fn peel_copy_or_move(func: &Func, defs: &DefsTable, mut v: ValueId) -> ValueId {
     v
 }
 
+/// Classifies a `StoreThrough` target derived from `SoaVec::SliceGetUnchecked` (`&mut T` or
+/// `*mut T`), returning `Some(StoreWrite::SoaElemField { .. })` when the write targets a
+/// specific non-union struct/tuple field (or the whole element) with zero trailing `Deref`s.
+fn classify_soa_elem_store(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    ptr: ValueId,
+) -> Option<StoreWrite> {
+    let ptr = peel_copy_or_move(func, defs, ptr);
+    let (mut cur_root, mut cur_path): (PlaceRoot, Vec<ProjKey>) = match def_kind(func, defs, ptr) {
+        Some(OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) => {
+            let r = match *root {
+                Root::Value(v) => PlaceRoot::Value(peel_copy_or_move(func, defs, v)),
+                Root::Cell(c) => PlaceRoot::Cell(c),
+            };
+            (r, path.iter().copied().map(proj_key).collect())
+        }
+        Some(OpKind::SoaVec(soa))
+            if matches!(
+                soa.action,
+                mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+            ) =>
+        {
+            (PlaceRoot::Value(ptr), vec![ProjKey::Deref])
+        }
+        _ => return None,
+    };
+
+    for _ in 0..16 {
+        let PlaceRoot::Value(inner) = cur_root else {
+            break;
+        };
+        if cur_path.first() != Some(&ProjKey::Deref) {
+            break;
+        }
+        let inner = peel_copy_or_move(func, defs, inner);
+        let Some(
+            OpKind::BorrowView {
+                root: ir, path: ip, ..
+            }
+            | OpKind::RawView {
+                root: ir, path: ip, ..
+            },
+        ) = def_kind(func, defs, inner)
+        else {
+            break;
+        };
+        let mut merged = Vec::with_capacity(ip.len() + cur_path.len() - 1);
+        merged.extend(ip.iter().copied().map(proj_key));
+        merged.extend_from_slice(&cur_path[1..]);
+        cur_root = match *ir {
+            Root::Value(v) => PlaceRoot::Value(peel_copy_or_move(func, defs, v)),
+            Root::Cell(c) => PlaceRoot::Cell(c),
+        };
+        cur_path = merged;
+    }
+
+    let PlaceRoot::Value(root_val) = cur_root else {
+        return None;
+    };
+    let elem_val = peel_copy_or_move(func, defs, root_val);
+    let Some(OpKind::SoaVec(soa)) = def_kind(func, defs, elem_val) else {
+        return None;
+    };
+    let mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } = soa.action else {
+        return None;
+    };
+    let elem_ty = soa.meta.elem_ty;
+    if table.crosses_transparent_union(elem_ty)
+        || !matches!(
+            peeled_desc(table, elem_ty).map(|d| &d.kind),
+            Some(
+                TypeKind::Tuple(_)
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }
+            )
+        )
+    {
+        return None;
+    }
+    if cur_path.first() != Some(&ProjKey::Deref) {
+        return None;
+    }
+    if !cur_path[1..]
+        .iter()
+        .all(|step| matches!(step, ProjKey::Field { .. }))
+    {
+        return None;
+    }
+    let field = match cur_path.get(1) {
+        Some(ProjKey::Field { field, .. }) => Some(*field),
+        None => None,
+        _ => return None,
+    };
+
+    let mut slice_v = peel_copy_or_move(func, defs, slice);
+    for _ in 0..4 {
+        if let Some(OpKind::BorrowView {
+            root: Root::Value(inner),
+            path: bp,
+            ..
+        }) = def_kind(func, defs, slice_v)
+        {
+            if bp.as_slice() == [Proj::Deref] {
+                slice_v = peel_copy_or_move(func, defs, *inner);
+                continue;
+            }
+        }
+        break;
+    }
+    let vec_ptr = match def_kind(func, defs, slice_v) {
+        Some(OpKind::SoaVec(s)) => match s.action {
+            mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec }
+            | mires_jir_ssa::repr::SoaVecAction::AsSlice { vec } => Some(vec),
+            _ => None,
+        },
+        Some(OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::VecAsMutSlice | StandardOperation::NativeVecAsMutSlice,
+                ),
+            args,
+            ..
+        }) => args.first().copied(),
+        _ => None,
+    };
+    let vec_place = vec_ptr.and_then(|vp| resolve_safe_deref_place(func, table, defs, vp));
+
+    Some(StoreWrite::SoaElemField {
+        elem_ty,
+        elem_val,
+        field,
+        vec_place,
+    })
+}
+
 fn classify_store_through_write(
     func: &Func,
     table: &TypeTable,
     defs: &DefsTable,
     ptr: ValueId,
 ) -> StoreWrite {
+    if let Some(soa_write) = classify_soa_elem_store(func, table, defs, ptr) {
+        return soa_write;
+    }
     let Some(elem_place) = resolve_safe_deref_place(func, table, defs, ptr) else {
         return StoreWrite::Unknown;
     };
@@ -1104,6 +1512,454 @@ fn classify_store_through_write(
     StoreWrite::Place(elem_place)
 }
 
+/// Whether `v` is defined directly by a freshly allocated `Vec` constructor (`NativeVec`,
+/// `SoaVec`, or default-allocator `StandardOperation` `Vec::new` / `with_capacity` / etc.).
+fn is_fresh_vec_ctor_val(func: &Func, defs: &DefsTable, v: ValueId) -> bool {
+    let vp = peel_copy_or_move(func, defs, v);
+    match def_kind(func, defs, vp) {
+        Some(OpKind::NativeVec(nv)) => {
+            use mires_jir_ssa::repr::NativeVecAction as A;
+            matches!(
+                nv.action,
+                A::New
+                    | A::WithCapacity { .. }
+                    | A::FromElemZeroed { .. }
+                    | A::FromArray { .. }
+                    | A::Clone { .. }
+                    | A::FromElem { .. }
+                    | A::SliceToVec { .. }
+            )
+        }
+        Some(OpKind::SoaVec(soa)) => {
+            use mires_jir_ssa::repr::SoaVecAction as A;
+            matches!(
+                soa.action,
+                A::New | A::WithCapacity { .. } | A::FromElemZeroed { .. } | A::FromArray { .. }
+            )
+        }
+        Some(OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            ..
+        }) => matches!(
+            std_op,
+            StandardOperation::VecNew
+                | StandardOperation::VecWithCapacity
+                | StandardOperation::NativeVecNew
+                | StandardOperation::NativeVecWithCapacity
+                | StandardOperation::NativeVecFromElemZeroed
+                | StandardOperation::NativeVecFromArray
+                | StandardOperation::VecClone
+                | StandardOperation::VecFromElem
+                | StandardOperation::SliceToVec
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `op` uses a tracked borrow of a fresh local `Vec` strictly for non-escaping `Vec`
+/// operations (never leaking a pointer/reference to the `Vec` or its elements into heap, calls,
+/// or unrelated variables).
+fn is_non_escaping_fresh_vec_borrow_op(op: &Op, borrows: &BTreeSet<ValueId>) -> bool {
+    match &op.kind {
+        OpKind::Copy(_) | OpKind::Move(_) | OpKind::Drop { .. } => true,
+        OpKind::BorrowView {
+            root: Root::Value(v),
+            path,
+            ..
+        } if borrows.contains(v) && matches!(path.as_slice(), [] | [Proj::Deref]) => true,
+        OpKind::NativeVec(nv) => {
+            use mires_jir_ssa::repr::NativeVecAction as A;
+            let allowed = matches!(
+                nv.action,
+                A::Len { .. }
+                    | A::IsEmpty { .. }
+                    | A::Capacity { .. }
+                    | A::Push { .. }
+                    | A::Pop { .. }
+                    | A::Reserve { .. }
+                    | A::ReserveExact { .. }
+                    | A::TryReserve { .. }
+                    | A::TryReserveExact { .. }
+                    | A::ShrinkTo { .. }
+                    | A::TryShrinkTo { .. }
+                    | A::ShrinkToFit { .. }
+                    | A::Clear { .. }
+                    | A::Truncate { .. }
+                    | A::GrowOne { .. }
+                    | A::Resize { .. }
+            );
+            let mut borrow_uses = 0usize;
+            op.kind.for_each_use(|u| {
+                if borrows.contains(&u) {
+                    borrow_uses += 1;
+                }
+            });
+            allowed
+                && borrow_uses == 1
+                && nv.action.vec_recv().is_some_and(|r| borrows.contains(&r))
+        }
+        OpKind::SoaVec(soa) => {
+            use mires_jir_ssa::repr::SoaVecAction as A;
+            let allowed = matches!(
+                soa.action,
+                A::Capacity { .. }
+                    | A::Push { .. }
+                    | A::Pop { .. }
+                    | A::Reserve { .. }
+                    | A::ReserveExact { .. }
+                    | A::TryReserve { .. }
+                    | A::TryReserveExact { .. }
+                    | A::ShrinkTo { .. }
+                    | A::TryShrinkTo { .. }
+                    | A::GrowOne { .. }
+                    | A::Clear { .. }
+                    | A::Truncate { .. }
+                    | A::Resize { .. }
+            );
+            let mut borrow_uses = 0usize;
+            op.kind.for_each_use(|u| {
+                if borrows.contains(&u) {
+                    borrow_uses += 1;
+                }
+            });
+            allowed
+                && borrow_uses == 1
+                && soa.action.vec_recv().is_some_and(|r| borrows.contains(&r))
+        }
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            args,
+            ..
+        } => {
+            let allowed = matches!(
+                std_op,
+                StandardOperation::VecPush
+                    | StandardOperation::NativeVecPush
+                    | StandardOperation::VecLen
+                    | StandardOperation::VecIsEmpty
+                    | StandardOperation::VecCapacity
+                    | StandardOperation::NativeVecCapacity
+                    | StandardOperation::VecReserve
+                    | StandardOperation::NativeVecReserve
+                    | StandardOperation::VecReserveExact
+                    | StandardOperation::NativeVecReserveExact
+                    | StandardOperation::VecPop
+                    | StandardOperation::NativeVecPop
+                    | StandardOperation::VecClear
+                    | StandardOperation::VecTruncate
+            );
+            allowed
+                && args.first().is_some_and(|a| borrows.contains(a))
+                && args.iter().skip(1).all(|a| !borrows.contains(a))
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether `borrows` (the set of whole-vec borrows of a fresh local `Vec`) never escape
+/// through any op or terminator in `func`.
+fn audit_fresh_vec_borrows(func: &Func, borrows: &mut BTreeSet<ValueId>) -> bool {
+    const MAX_TRACKED_BORROWS: usize = 32;
+    loop {
+        let before = borrows.len();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if borrows.contains(&res) {
+                    continue;
+                }
+                let derived = match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => borrows.contains(s),
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        path,
+                        ..
+                    } => borrows.contains(s) && matches!(path.as_slice(), [] | [Proj::Deref]),
+                    _ => false,
+                };
+                if derived {
+                    borrows.insert(res);
+                    if borrows.len() > MAX_TRACKED_BORROWS {
+                        return false;
+                    }
+                }
+            }
+        }
+        if borrows.len() == before {
+            break;
+        }
+    }
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let mut touches = false;
+            op.kind.for_each_use(|u| {
+                if borrows.contains(&u) {
+                    touches = true;
+                }
+            });
+            if touches && !is_non_escaping_fresh_vec_borrow_op(op, borrows) {
+                return false;
+            }
+        }
+        let mut term_escapes = false;
+        match &block.term {
+            RTerm::Goto(t) => {
+                if t.args.iter().any(|u| borrows.contains(u)) {
+                    term_escapes = true;
+                }
+            }
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                if borrows.contains(scrut)
+                    || cases
+                        .iter()
+                        .any(|c| c.target.args.iter().any(|u| borrows.contains(u)))
+                    || default.args.iter().any(|u| borrows.contains(u))
+                {
+                    term_escapes = true;
+                }
+            }
+            RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) => {
+                if borrows.contains(u) {
+                    term_escapes = true;
+                }
+            }
+            RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+            RTerm::Invoke { normal, unwind, .. } => {
+                if normal
+                    .args
+                    .iter()
+                    .chain(unwind.args.iter())
+                    .any(|u| borrows.contains(u))
+                {
+                    term_escapes = true;
+                }
+            }
+        }
+        if term_escapes {
+            return false;
+        }
+    }
+    true
+}
+
+/// Proves that `vec_place` refers to a freshly allocated, strictly non-escaping local `Vec` cell
+/// or SSA value whose address is never stored into heap/other cells, raw-addressed, or passed to
+/// arbitrary calls.
+fn detect_fresh_local_vec_root(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    vec_place: Option<&ResolvedPlace>,
+) -> Option<FreshLocalVecRoot> {
+    let (root, path) = vec_place?;
+    if !path.is_empty() {
+        return None;
+    }
+    match *root {
+        PlaceRoot::Cell(cell) => {
+            if !is_global_vec_ty(table, func.cells[cell].ty) {
+                return None;
+            }
+            let mut saw_alloc = false;
+            let mut saw_store = false;
+            let mut borrows: BTreeSet<ValueId> = BTreeSet::new();
+            let mut loaded_vals: BTreeSet<ValueId> = BTreeSet::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::CellAlloc(c) if *c == cell => saw_alloc = true,
+                        OpKind::CellStore { cell: c, v } if *c == cell => {
+                            if !is_fresh_vec_ctor_val(func, defs, *v) {
+                                return None;
+                            }
+                            saw_store = true;
+                        }
+                        OpKind::RawView {
+                            root: Root::Cell(c),
+                            ..
+                        } if *c == cell => return None,
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path: bp,
+                            ..
+                        } if *c == cell => {
+                            if !bp.is_empty() {
+                                return None;
+                            }
+                            if let Some(res) = op.result {
+                                borrows.insert(res);
+                            }
+                        }
+                        OpKind::CellLoad(c) if *c == cell => {
+                            if let Some(res) = op.result {
+                                loaded_vals.insert(res);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !saw_alloc || !saw_store || !audit_fresh_vec_borrows(func, &mut borrows) {
+                return None;
+            }
+            if !loaded_vals.is_empty() {
+                for block in &func.blocks {
+                    for op in block.all_ops() {
+                        let mut touches_load = false;
+                        op.kind.for_each_use(|u| {
+                            if loaded_vals.contains(&u) {
+                                touches_load = true;
+                            }
+                        });
+                        if touches_load && !matches!(op.kind, OpKind::Drop { .. }) {
+                            return None;
+                        }
+                    }
+                    if !matches!(block.term, RTerm::Return(_)) {
+                        let mut bad = false;
+                        block.term.for_each_use(|u| {
+                            if loaded_vals.contains(&u) {
+                                bad = true;
+                            }
+                        });
+                        if bad {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(FreshLocalVecRoot::Cell(cell))
+        }
+        PlaceRoot::Value(val) => {
+            if !is_global_vec_ty(table, func.values[val].ty)
+                || !is_fresh_vec_ctor_val(func, defs, val)
+            {
+                return None;
+            }
+            let mut aliases: BTreeSet<ValueId> = BTreeSet::from([val]);
+            loop {
+                let before = aliases.len();
+                for block in &func.blocks {
+                    for op in block.all_ops() {
+                        if let Some(res) = op.result {
+                            if !aliases.contains(&res)
+                                && matches!(op.kind, OpKind::Copy(s) | OpKind::Move(s) if aliases.contains(&s))
+                            {
+                                aliases.insert(res);
+                                if aliases.len() > 16 {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                if aliases.len() == before {
+                    break;
+                }
+            }
+            let mut borrows: BTreeSet<ValueId> = BTreeSet::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let mut touches = false;
+                    op.kind.for_each_use(|u| {
+                        if aliases.contains(&u) {
+                            touches = true;
+                        }
+                    });
+                    if !touches {
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) | OpKind::Drop { .. } => {}
+                        OpKind::BorrowView {
+                            root: Root::Value(v),
+                            path: bp,
+                            ..
+                        } if aliases.contains(v) && bp.is_empty() => {
+                            if let Some(res) = op.result {
+                                borrows.insert(res);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                if !matches!(block.term, RTerm::Return(_)) {
+                    let mut bad = false;
+                    block.term.for_each_use(|u| {
+                        if aliases.contains(&u) {
+                            bad = true;
+                        }
+                    });
+                    if bad {
+                        return None;
+                    }
+                }
+            }
+            audit_fresh_vec_borrows(func, &mut borrows).then_some(FreshLocalVecRoot::Value(val))
+        }
+    }
+}
+
+/// Returns `true` if `rr` may alias a proven fresh non-escaping local `Vec` root `fresh_local`.
+///
+/// Because `detect_fresh_local_vec_root` proved `fresh_local` never escapes into heap memory,
+/// raw pointers, other cells, or arbitrary calls, any place rooted at another cell, a function
+/// parameter, or a call/load independent of `fresh_local` is provably disjoint.
+fn place_may_alias_fresh_local(
+    func: &Func,
+    defs: &DefsTable,
+    rr: PlaceRoot,
+    fresh_local: FreshLocalVecRoot,
+) -> bool {
+    match (rr, fresh_local) {
+        (PlaceRoot::Cell(c), FreshLocalVecRoot::Cell(fc)) => c == fc,
+        (PlaceRoot::Cell(_), FreshLocalVecRoot::Value(_)) => false,
+        (PlaceRoot::Value(mut cur), fl) => {
+            for _ in 0..8 {
+                if fl == FreshLocalVecRoot::Value(cur) {
+                    return true;
+                }
+                match def_kind(func, defs, cur) {
+                    None
+                    | Some(OpKind::Const(_) | OpKind::Call { .. } | OpKind::Aggregate { .. }) => {
+                        return false;
+                    }
+                    Some(
+                        OpKind::Copy(s)
+                        | OpKind::Move(s)
+                        | OpKind::Field { base: s, .. }
+                        | OpKind::Deref(s)
+                        | OpKind::Cast { v: s, .. },
+                    ) => cur = *s,
+                    Some(OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. }) => {
+                        match *root {
+                            Root::Cell(c) => return fl == FreshLocalVecRoot::Cell(c),
+                            Root::Value(v) => cur = v,
+                        }
+                    }
+                    Some(OpKind::CellLoad(c)) => return fl == FreshLocalVecRoot::Cell(*c),
+                    Some(OpKind::NativeVec(nv)) => match nv.action.vec_recv() {
+                        Some(v) => cur = v,
+                        None => return false,
+                    },
+                    Some(OpKind::SoaVec(soa)) => match soa.action.vec_recv() {
+                        Some(v) => cur = v,
+                        None => return false,
+                    },
+                    Some(_) => return true,
+                }
+            }
+            true
+        }
+    }
+}
+
 fn analyze_loop_effects(
     func: &Func,
     table: &TypeTable,
@@ -1126,6 +1982,7 @@ fn analyze_loop_effects(
         },
     };
     let allow_isolated_vec_push = field_effects.is_some_and(|fe| !fe.has_custom_allocator);
+    let allow_native_carrier_vec_push = field_effects.is_none_or(|fe| !fe.has_custom_allocator);
     for &bb in loop_blocks {
         if let RTerm::Invoke { unwind, .. } = &func.blocks[bb].term {
             if loop_blocks.contains(&unwind.block) {
@@ -1213,7 +2070,7 @@ fn analyze_loop_effects(
                     }
                 }
                 OpKind::NativeVec(nv)
-                    if allow_isolated_vec_push
+                    if allow_native_carrier_vec_push
                         && matches!(
                             nv.action,
                             mires_jir_ssa::repr::NativeVecAction::Push { .. }
@@ -1225,13 +2082,18 @@ fn analyze_loop_effects(
                         if is_global_vec_ty(table, candidate) {
                             let vec_ty = table.peeled(candidate);
                             let vec_place = resolve_safe_deref_place(func, table, defs, vec);
+                            let fresh_local =
+                                detect_fresh_local_vec_root(func, table, defs, vec_place.as_ref());
                             if let Some((PlaceRoot::Cell(cell), ref path)) = vec_place {
                                 fx.record_cell_path_write(func, table, cell, path);
                             }
                             fx.has_any_store_through = true;
                             if !fx.has_opaque_write {
-                                fx.store_through_writes
-                                    .push(StoreWrite::VecPushOnly { vec_ty, vec_place });
+                                fx.store_through_writes.push(StoreWrite::VecPushOnly {
+                                    vec_ty,
+                                    vec_place,
+                                    fresh_local,
+                                });
                             }
                         } else {
                             fx.has_opaque_write = true;
@@ -1239,7 +2101,7 @@ fn analyze_loop_effects(
                     }
                 }
                 OpKind::SoaVec(soa)
-                    if allow_isolated_vec_push
+                    if allow_native_carrier_vec_push
                         && matches!(soa.action, mires_jir_ssa::repr::SoaVecAction::Push { .. }) =>
                 {
                     if let mires_jir_ssa::repr::SoaVecAction::Push { vec, .. } = soa.action {
@@ -1248,13 +2110,18 @@ fn analyze_loop_effects(
                         if is_global_vec_ty(table, candidate) {
                             let vec_ty = table.peeled(candidate);
                             let vec_place = resolve_safe_deref_place(func, table, defs, vec);
+                            let fresh_local =
+                                detect_fresh_local_vec_root(func, table, defs, vec_place.as_ref());
                             if let Some((PlaceRoot::Cell(cell), ref path)) = vec_place {
                                 fx.record_cell_path_write(func, table, cell, path);
                             }
                             fx.has_any_store_through = true;
                             if !fx.has_opaque_write {
-                                fx.store_through_writes
-                                    .push(StoreWrite::VecPushOnly { vec_ty, vec_place });
+                                fx.store_through_writes.push(StoreWrite::VecPushOnly {
+                                    vec_ty,
+                                    vec_place,
+                                    fresh_local,
+                                });
                             }
                         } else {
                             fx.has_opaque_write = true;
@@ -1276,13 +2143,18 @@ fn analyze_loop_effects(
                     });
                     if let Some(vec_ty) = pushed_vec {
                         let vec_place = resolve_safe_deref_place(func, table, defs, args[0]);
+                        let fresh_local =
+                            detect_fresh_local_vec_root(func, table, defs, vec_place.as_ref());
                         if let Some((PlaceRoot::Cell(cell), ref path)) = vec_place {
                             fx.record_cell_path_write(func, table, cell, path);
                         }
                         fx.has_any_store_through = true;
                         if !fx.has_opaque_write {
-                            fx.store_through_writes
-                                .push(StoreWrite::VecPushOnly { vec_ty, vec_place });
+                            fx.store_through_writes.push(StoreWrite::VecPushOnly {
+                                vec_ty,
+                                vec_place,
+                                fresh_local,
+                            });
                         }
                     } else {
                         fx.has_opaque_write = true;
@@ -1350,6 +2222,113 @@ fn compute_guaranteed_entry_ops(
     out
 }
 
+/// Returns `true` iff every step in `(root, path)` is a non-trapping projection (`Deref`,
+/// `Field`, optional `Downcast`, or `ConstantIndex { offset, from_end: false, .. }` applied to a
+/// fixed-size `TypeKind::Array { length, .. }` with `offset < length`). Slice `ConstantIndex`,
+/// `from_end: true`, `Index`, and `Subslice` always fail closed (`false`).
+fn borrow_path_is_statically_inbounds(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+    allow_downcast: bool,
+) -> bool {
+    let mut cur_ty = match root {
+        Root::Value(v) => func.values[v].ty,
+        Root::Cell(c) => func.cells[c].ty,
+    };
+    let mut pending_variant: Option<u32> = None;
+    for &step in path {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        match step {
+            Proj::Deref => {
+                if pending_variant.is_some() {
+                    return false;
+                }
+                match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                    Some(
+                        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                    ) => {
+                        cur_ty = *pointee;
+                    }
+                    _ => return false,
+                }
+            }
+            Proj::Field { ty, .. } => {
+                cur_ty = ty;
+                pending_variant = None;
+            }
+            Proj::Downcast { variant } => {
+                if !allow_downcast || pending_variant.is_some() {
+                    return false;
+                }
+                pending_variant = Some(variant);
+            }
+            Proj::ConstantIndex {
+                offset,
+                from_end: false,
+                ..
+            } => {
+                if pending_variant.is_some() {
+                    return false;
+                }
+                match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                    Some(TypeKind::Array { element, length }) if offset < *length => {
+                        cur_ty = *element;
+                    }
+                    _ => return false,
+                }
+            }
+            Proj::ConstantIndex { from_end: true, .. } | Proj::Index(_) | Proj::Subslice { .. } => {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Same statically in-bounds fixed-array check as [`borrow_path_is_statically_inbounds`], over
+/// canonical `(PlaceRoot, &[ProjKey])` paths without downcasts.
+fn place_path_is_statically_inbounds(
+    func: &Func,
+    table: &TypeTable,
+    rr: PlaceRoot,
+    rp: &[ProjKey],
+) -> bool {
+    let mut cur_ty = match rr {
+        PlaceRoot::Value(v) => func.values[v].ty,
+        PlaceRoot::Cell(c) => func.cells[c].ty,
+    };
+    for &step in rp {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        match step {
+            ProjKey::Deref => match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Reference { pointee, .. }) => cur_ty = *pointee,
+                _ => return false,
+            },
+            ProjKey::Field { ty, .. } => cur_ty = ty,
+            ProjKey::ConstIndex {
+                offset,
+                from_end: false,
+            } => match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Array { element, length }) if offset < *length => {
+                    cur_ty = *element;
+                }
+                _ => return false,
+            },
+            ProjKey::ConstIndex { from_end: true, .. }
+            | ProjKey::Index(_)
+            | ProjKey::Subslice { .. }
+            | ProjKey::Downcast { .. } => return false,
+        }
+    }
+    true
+}
+
 fn op_may_trap_or_diverge(
     op: &Op,
     func: &Func,
@@ -1363,12 +2342,19 @@ fn op_may_trap_or_diverge(
         // `Repeat` may OOM/RangeError on huge counts; `Deref`/`StoreThrough` may touch a
         // dangling/OOB pointer on an unexecuted path.
         OpKind::Repeat { .. } | OpKind::Deref(_) | OpKind::StoreThrough { .. } => true,
-        OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path.iter().any(|step| {
-            matches!(
-                step,
-                Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. }
-            )
-        }),
+        OpKind::VtableEq { fat, .. } => !matches!(
+            peeled_desc(table, func.values[*fat].ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { .. })
+        ),
+        OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+            let has_indexing = path.iter().any(|step| {
+                matches!(
+                    step,
+                    Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. }
+                )
+            });
+            has_indexing && !borrow_path_is_statically_inbounds(func, table, *root, path, true)
+        }
         OpKind::Unary { op: un, .. } => {
             !matches!(un, UnaryOp::Not | UnaryOp::Neg | UnaryOp::PtrMetadata)
         }
@@ -1526,16 +2512,15 @@ fn operands_invariant_or_single_helper(
                 if ptr_def.carrier != Carrier::Baseline
                     || table.is_zst(ptr_def.ty)
                     || path.is_empty()
-                    || !path
-                        .iter()
-                        .all(|step| matches!(step, Proj::Deref | Proj::Field { .. }))
+                    || !borrow_path_is_statically_inbounds(func, table, *root, path, false)
                 {
                     return false;
                 }
                 let root_invariant = match root {
                     Root::Value(r) => {
-                        def_block[*r].is_none_or(|rb| !loop_blocks.contains(&rb))
-                            && !loop_fx.mutated_values.contains(r)
+                        def_block[*r].is_none_or(|rb| {
+                            !loop_blocks.contains(&rb) && ctx.cfg.doms.dominates(rb, ctx.dom_anchor)
+                        }) && !loop_fx.mutated_values.contains(r)
                     }
                     Root::Cell(c) => {
                         let mut path_keys: Vec<ProjKey> =
@@ -1579,8 +2564,9 @@ fn operands_invariant_or_single_helper(
                 let OpKind::Deref(ptr) = d_op.kind else {
                     return false;
                 };
-                if def_block[ptr].is_some_and(|pb| loop_blocks.contains(&pb))
-                    || loop_fx.mutated_values.contains(&ptr)
+                if def_block[ptr].is_some_and(|pb| {
+                    loop_blocks.contains(&pb) || !ctx.cfg.doms.dominates(pb, ctx.dom_anchor)
+                }) || loop_fx.mutated_values.contains(&ptr)
                 {
                     return false;
                 }
@@ -1599,6 +2585,9 @@ fn operands_invariant_or_single_helper(
             return;
         };
         if !loop_blocks.contains(&bb) {
+            if !ctx.cfg.doms.dominates(bb, ctx.dom_anchor) {
+                ok = false;
+            }
             return;
         }
         // A single-use primitive `Const` inside `loop_blocks` can hoist right before its consumer
@@ -1782,6 +2771,25 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
                     ))
         }
 
+        OpKind::VtableEq { fat, .. } => {
+            is_cse_result_ty(table, res_def)
+                && !loop_fx.mutated_values.contains(fat)
+                && (is_guaranteed_exec
+                    || (matches!(
+                        peeled_desc(table, func.values[*fat].ty).map(|d| &d.kind),
+                        Some(TypeKind::Reference { .. })
+                    ) && value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        ctx.entry_params,
+                        dom_anchor,
+                        *fat,
+                        &[],
+                        0,
+                    )))
+        }
+
         OpKind::Field {
             base,
             variant,
@@ -1790,9 +2798,11 @@ fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exe
 
         OpKind::Discriminant(base) => can_hoist_discriminant(ctx, res, *base, is_guaranteed_exec),
 
-        OpKind::BorrowView { path, mutable, .. } => {
-            can_hoist_borrow_view(ctx, res, path, *mutable, is_guaranteed_exec)
-        }
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable,
+        } => can_hoist_borrow_view(ctx, res, *root, path, *mutable, is_guaranteed_exec),
 
         OpKind::Deref(ptr) => can_hoist_deref(ctx, res, *ptr, is_guaranteed_exec),
 
@@ -1856,17 +2866,384 @@ enum FieldDerefOrigin {
     ValueRoot(ValueId),
 }
 
-fn is_proj_only_indirect_val(
-    table: &TypeTable,
-    val_def: mires_jir_ssa::repr::ValueDef,
-    flags: u8,
-) -> bool {
-    val_def.carrier == Carrier::Baseline
-        && table.is_indirect(val_def.ty)
-        && !table.is_zst(val_def.ty)
-        && !table.crosses_transparent_union(val_def.ty)
-        && (flags & (FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN | FLAG_MOVED | FLAG_NON_PROJ_USE))
-            == 0
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndirectTrackKind {
+    /// Indirect object/container value (`Vec`, `HashMap`, struct).
+    Value,
+    /// Immutable borrow/slice/pointer view derived from the tracked indirect value.
+    ReadOnlyRef,
+}
+
+enum IndirectUseOutcome {
+    ReadOnlyLeaf,
+    Track(ValueId, IndirectTrackKind),
+    Reject,
+}
+
+fn borrow_path_uses_val(path: &[Proj], v: ValueId) -> bool {
+    path.iter()
+        .any(|step| matches!(step, Proj::Index(idx) if *idx == v))
+}
+
+fn is_non_capturing_scalar_ret(table: &TypeTable, func: &Func, result: Option<ValueId>) -> bool {
+    result.is_none_or(|r| {
+        let def = func.values[r];
+        table.is_zst(def.ty)
+            || (is_cse_result_ty(table, def)
+                && !matches!(
+                    peeled_desc(table, def.ty).map(|d| &d.kind),
+                    Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                ))
+    })
+}
+
+fn audit_readonly_indirect_call(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    cur: ValueId,
+    callee: &RCallee,
+    semantic: &CallSemantic,
+    args: &[ValueId],
+) -> IndirectUseOutcome {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        effects,
+        ..
+    } = *ctx;
+    match semantic {
+        CallSemantic::Standard(std_op) if args.len() == 1 && args[0] == cur => match std_op {
+            StandardOperation::VecLen
+            | StandardOperation::VecIsEmpty
+            | StandardOperation::VecCapacity
+            | StandardOperation::NativeVecCapacity
+            | StandardOperation::StringLen
+            | StandardOperation::NativeStrLen
+            | StandardOperation::StringCapacity
+            | StandardOperation::NativeStrCapacity
+            | StandardOperation::StrLen
+            | StandardOperation::StrIsAscii
+            | StandardOperation::BTreeMapLen
+            | StandardOperation::BTreeMapIsEmpty => IndirectUseOutcome::ReadOnlyLeaf,
+            StandardOperation::VecAsSlice
+            | StandardOperation::NativeVecAsSlice
+            | StandardOperation::NativeVecAsPtr
+            | StandardOperation::StringAsStr
+            | StandardOperation::NativeStrAsStr
+            | StandardOperation::RcDeref
+            | StandardOperation::NativeRcDeref => match op.result {
+                Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                None => IndirectUseOutcome::ReadOnlyLeaf,
+            },
+            _ => IndirectUseOutcome::Reject,
+        },
+        CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
+            RCallee::Nop => IndirectUseOutcome::ReadOnlyLeaf,
+            RCallee::Direct { link_name, .. }
+                if interns
+                    .zip(effects)
+                    .and_then(|(i, e)| e.callee(i, *link_name))
+                    .is_some_and(|s| s.purity <= Purity::Read)
+                    && is_non_capturing_scalar_ret(table, func, op.result) =>
+            {
+                IndirectUseOutcome::ReadOnlyLeaf
+            }
+            _ => IndirectUseOutcome::Reject,
+        },
+        CallSemantic::Host(_)
+            if interns.is_some_and(|i| {
+                classify_pure_js_string_op(func, table, i, semantic, args, op.result).is_some()
+            }) && is_non_capturing_scalar_ret(table, func, op.result) =>
+        {
+            IndirectUseOutcome::ReadOnlyLeaf
+        }
+        _ => IndirectUseOutcome::Reject,
+    }
+}
+
+/// Audits a single op using `cur` (tracked as `kind`) for read-only non-escaping indirect hoisting.
+fn audit_readonly_indirect_op(
+    ctx: &LoopHoistCtx<'_>,
+    op: &Op,
+    cur: ValueId,
+    kind: IndirectTrackKind,
+) -> IndirectUseOutcome {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        ..
+    } = *ctx;
+    match &op.kind {
+        OpKind::Field { base, .. } if *base == cur => {
+            let Some(res) = op.result else {
+                return IndirectUseOutcome::ReadOnlyLeaf;
+            };
+            let rdef = func.values[res];
+            if is_cse_result_ty(table, rdef) || table.is_zst(rdef.ty) {
+                IndirectUseOutcome::ReadOnlyLeaf
+            } else {
+                IndirectUseOutcome::Track(res, IndirectTrackKind::Value)
+            }
+        }
+        OpKind::Discriminant(base) if *base == cur => IndirectUseOutcome::ReadOnlyLeaf,
+        OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => IndirectUseOutcome::ReadOnlyLeaf,
+        OpKind::BorrowView {
+            root: Root::Value(r),
+            path,
+            mutable: false,
+        } if *r == cur && !borrow_path_uses_val(path, cur) => match op.result {
+            Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+            None => IndirectUseOutcome::ReadOnlyLeaf,
+        },
+        OpKind::Copy(src) if *src == cur => match op.result {
+            Some(res) => IndirectUseOutcome::Track(res, kind),
+            None => IndirectUseOutcome::ReadOnlyLeaf,
+        },
+        OpKind::Move(src) if *src == cur && kind == IndirectTrackKind::ReadOnlyRef => {
+            match op.result {
+                Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                None => IndirectUseOutcome::ReadOnlyLeaf,
+            }
+        }
+        OpKind::Deref(ptr) if *ptr == cur && kind == IndirectTrackKind::ReadOnlyRef => {
+            let Some(res) = op.result else {
+                return IndirectUseOutcome::ReadOnlyLeaf;
+            };
+            let rdef = func.values[res];
+            if is_cse_result_ty(table, rdef) || table.is_zst(rdef.ty) {
+                IndirectUseOutcome::ReadOnlyLeaf
+            } else {
+                IndirectUseOutcome::Track(res, IndirectTrackKind::Value)
+            }
+        }
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v,
+            ..
+        } if *v == cur && kind == IndirectTrackKind::ReadOnlyRef => {
+            IndirectUseOutcome::ReadOnlyLeaf
+        }
+        OpKind::VtableEq { fat, .. } if *fat == cur && kind == IndirectTrackKind::ReadOnlyRef => {
+            IndirectUseOutcome::ReadOnlyLeaf
+        }
+        OpKind::NativeVec(nv) => {
+            use mires_jir_ssa::repr::NativeVecAction as A;
+            match nv.action {
+                A::Len { vec } | A::IsEmpty { vec } | A::Capacity { vec } if vec == cur => {
+                    IndirectUseOutcome::ReadOnlyLeaf
+                }
+                A::AsPtr { vec } | A::AsSlice { vec } if vec == cur => match op.result {
+                    Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                    None => IndirectUseOutcome::ReadOnlyLeaf,
+                },
+                _ => IndirectUseOutcome::Reject,
+            }
+        }
+        OpKind::SoaVec(soa) => {
+            use mires_jir_ssa::repr::SoaVecAction as A;
+            match soa.action {
+                A::Capacity { vec } if vec == cur => IndirectUseOutcome::ReadOnlyLeaf,
+                A::AsPtr { vec } | A::AsSlice { vec } if vec == cur => match op.result {
+                    Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                    None => IndirectUseOutcome::ReadOnlyLeaf,
+                },
+                A::SliceGetUnchecked { slice, index } if slice == cur && index != cur => {
+                    match op.result {
+                        Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                        None => IndirectUseOutcome::ReadOnlyLeaf,
+                    }
+                }
+                _ => IndirectUseOutcome::Reject,
+            }
+        }
+        OpKind::NativeMap(nm) => {
+            use mires_jir_ssa::repr::NativeMapAction as A;
+            match &nm.action {
+                A::Len { map } | A::IsEmpty { map } if *map == cur => {
+                    IndirectUseOutcome::ReadOnlyLeaf
+                }
+                A::Has { .. } | A::SlotIsHit { .. } => IndirectUseOutcome::ReadOnlyLeaf,
+                A::Probe { .. } | A::Tier1Field { .. } => match op.result {
+                    Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                    None => IndirectUseOutcome::ReadOnlyLeaf,
+                },
+                A::SlotReadVal { map, slot } if *map == cur || *slot == cur => {
+                    let Some(res) = op.result else {
+                        return IndirectUseOutcome::ReadOnlyLeaf;
+                    };
+                    let rdef = func.values[res];
+                    if is_cse_result_ty(table, rdef) || table.is_zst(rdef.ty) {
+                        IndirectUseOutcome::ReadOnlyLeaf
+                    } else {
+                        IndirectUseOutcome::Track(res, IndirectTrackKind::Value)
+                    }
+                }
+                A::SlotReadRef {
+                    map,
+                    slot,
+                    mutable: false,
+                } if *map == cur || *slot == cur => match op.result {
+                    Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                    None => IndirectUseOutcome::ReadOnlyLeaf,
+                },
+                _ => IndirectUseOutcome::Reject,
+            }
+        }
+        OpKind::NativeRc(rc) => {
+            use mires_jir_ssa::repr::NativeRcAction as A;
+            match &rc.action {
+                A::Deref { recv } if *recv == cur => match op.result {
+                    Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                    None => IndirectUseOutcome::ReadOnlyLeaf,
+                },
+                A::StrongCount { recv } | A::WeakCount { recv } | A::IsUnique { recv }
+                    if *recv == cur =>
+                {
+                    IndirectUseOutcome::ReadOnlyLeaf
+                }
+                A::PtrEq { .. } | A::WeakPtrEq { .. } => IndirectUseOutcome::ReadOnlyLeaf,
+                _ => IndirectUseOutcome::Reject,
+            }
+        }
+        OpKind::Cast {
+            kind: cast_kind,
+            v,
+            from,
+            to,
+        } if *v == cur
+            && kind == IndirectTrackKind::ReadOnlyRef
+            && (matches!(cast_kind, CastKind::Subtype | CastKind::PointerCoercion)
+                || is_pure_str_to_bytes_cast(table, *cast_kind, *from, *to))
+            && matches!(
+                peeled_desc(table, *to).map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: false, .. })
+            ) =>
+        {
+            match op.result {
+                Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                None => IndirectUseOutcome::ReadOnlyLeaf,
+            }
+        }
+        OpKind::SliceView { ptr, len }
+            if *ptr == cur
+                && *len != cur
+                && kind == IndirectTrackKind::ReadOnlyRef
+                && op.result.is_some_and(|r| {
+                    matches!(
+                        peeled_desc(table, func.values[r].ty).map(|d| &d.kind),
+                        Some(TypeKind::Reference { mutable: false, .. })
+                    )
+                }) =>
+        {
+            match op.result {
+                Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                None => IndirectUseOutcome::ReadOnlyLeaf,
+            }
+        }
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l,
+            r,
+            ..
+        } if *l == cur && *r != cur && kind == IndirectTrackKind::ReadOnlyRef => match op.result {
+            Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+            None => IndirectUseOutcome::ReadOnlyLeaf,
+        },
+        OpKind::Intrinsic { .. }
+            if kind == IndirectTrackKind::ReadOnlyRef
+                && op.result.is_some_and(|r| {
+                    super::slice_forward::slice_view_parts(
+                        table,
+                        interns,
+                        &op.kind,
+                        func.values[r].ty,
+                    )
+                    .is_some()
+                        && matches!(
+                            peeled_desc(table, func.values[r].ty).map(|d| &d.kind),
+                            Some(TypeKind::Reference { mutable: false, .. })
+                        )
+                }) =>
+        {
+            match op.result {
+                Some(res) => IndirectUseOutcome::Track(res, IndirectTrackKind::ReadOnlyRef),
+                None => IndirectUseOutcome::ReadOnlyLeaf,
+            }
+        }
+        OpKind::Call {
+            callee,
+            semantic,
+            args,
+            ..
+        } => audit_readonly_indirect_call(ctx, op, cur, callee, semantic, args),
+        _ => IndirectUseOutcome::Reject,
+    }
+}
+
+/// Returns `true` iff `val` is a non-ZST, non-union indirect `Carrier::Baseline` value whose
+/// uses (and every transitive immutable borrow/projection/copy derived from it) are strictly
+/// read-only and non-escaping: zero `SetField`/`SetDiscriminant`/mutable borrow/`RawView`/
+/// non-trivial `Drop`/`Move`, and every non-projection consumer is a verified read-only container
+/// query, immutable `BorrowView`, or non-capturing `Purity::Read` call.
+fn is_readonly_indirect_val(ctx: &LoopHoistCtx<'_>, val: ValueId) -> bool {
+    let val_def = ctx.func.values[val];
+    let flags = ctx.val_flags[val];
+    if val_def.carrier != Carrier::Baseline
+        || !ctx.table.is_indirect(val_def.ty)
+        || ctx.table.is_zst(val_def.ty)
+        || ctx.table.crosses_transparent_union(val_def.ty)
+        || (flags & (FLAG_WRITTEN | FLAG_MOVED)) != 0
+    {
+        return false;
+    }
+    if (flags & (FLAG_EXCLUDED | FLAG_MUTATED | FLAG_NON_PROJ_USE)) == 0 {
+        return true;
+    }
+    const MAX_AUDIT_VALS: usize = 32;
+    let use_idx = ctx
+        .use_index
+        .get_or_init(|| IndirectUseIndex::build(ctx.func));
+    let mut visited: BTreeSet<ValueId> = BTreeSet::from([val]);
+    let mut work: Vec<(ValueId, IndirectTrackKind)> = vec![(val, IndirectTrackKind::Value)];
+    while let Some((cur, kind)) = work.pop() {
+        let cur_flags = ctx.val_flags[cur];
+        if (cur_flags & FLAG_WRITTEN) != 0 {
+            return false;
+        }
+        if kind == IndirectTrackKind::Value && (cur_flags & FLAG_MOVED) != 0 {
+            return false;
+        }
+        for &loc in &use_idx.uses[cur] {
+            let op = match loc {
+                IndirectUseLoc::PlainOp { bb, idx } => &ctx.func.blocks[bb].plain_ops[idx as usize],
+                IndirectUseLoc::InvokeOp { bb } => {
+                    let Some(inv) = ctx.func.blocks[bb].invoke_op() else {
+                        return false;
+                    };
+                    inv.as_op()
+                }
+                IndirectUseLoc::Terminator => return false,
+            };
+            match audit_readonly_indirect_op(ctx, op, cur, kind) {
+                IndirectUseOutcome::ReadOnlyLeaf => {}
+                IndirectUseOutcome::Track(next_v, next_kind) => {
+                    if visited.insert(next_v) {
+                        if visited.len() > MAX_AUDIT_VALS {
+                            return false;
+                        }
+                        work.push((next_v, next_kind));
+                    }
+                }
+                IndirectUseOutcome::Reject => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Peels up to 8 `OpKind::Field` hops from `base` to determine whether `base` aliases memory
@@ -1879,6 +3256,19 @@ fn resolve_field_deref_origin(
     defs: &DefsTable,
     base: ValueId,
 ) -> FieldDerefOrigin {
+    resolve_field_deref_origin_depth(func, table, defs, base, 0)
+}
+
+fn resolve_field_deref_origin_depth(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    base: ValueId,
+    depth: u8,
+) -> FieldDerefOrigin {
+    if depth >= 4 {
+        return FieldDerefOrigin::Opaque;
+    }
     let mut hops: Vec<(Option<u32>, u32, TypeId)> = Vec::new();
     let mut cur = base;
     for _ in 0..8 {
@@ -1901,7 +3291,9 @@ fn resolve_field_deref_origin(
                 cur = *next;
             }
             Some(OpKind::Deref(ptr)) => {
-                let Some((rr, mut rp)) = resolve_safe_deref_place(func, table, defs, *ptr) else {
+                let Some((rr, mut rp)) =
+                    resolve_safe_deref_place_depth(func, table, defs, *ptr, depth + 1)
+                else {
                     return FieldDerefOrigin::Opaque;
                 };
                 for (variant, field, ty) in hops.into_iter().rev() {
@@ -1954,9 +3346,7 @@ fn can_hoist_field(
     } = *ctx;
     let res_def = func.values[res];
     let is_scalar = is_cse_result_ty(table, res_def);
-    let is_indirect_proj = !is_scalar
-        && variant.is_none()
-        && is_proj_only_indirect_val(table, res_def, val_flags[res]);
+    let is_indirect_proj = !is_scalar && variant.is_none() && is_readonly_indirect_val(ctx, res);
     if (!is_scalar && !is_indirect_proj) || loop_fx.mutated_values.contains(&base) {
         return false;
     }
@@ -2021,7 +3411,9 @@ fn can_hoist_field(
                     ty: res_def.ty,
                 });
                 normalize_place_path(func, table, rr, &mut rp);
-                if !is_safe_ref_place(func, table, rr, &rp) {
+                if !is_safe_ref_place(func, table, rr, &rp)
+                    && !is_safe_soa_elem_place(func, table, defs, rr, &rp)
+                {
                     return false;
                 }
                 if !loop_fx.is_memory_clean()
@@ -2076,7 +3468,9 @@ fn can_hoist_field(
                     ty: res_def.ty,
                 });
                 normalize_place_path(func, table, rr, &mut rp);
-                if !is_safe_ref_place(func, table, rr, &rp) {
+                if !is_safe_ref_place(func, table, rr, &rp)
+                    && !is_safe_soa_elem_place(func, table, defs, rr, &rp)
+                {
                     return false;
                 }
                 if !loop_fx.is_memory_clean()
@@ -2107,18 +3501,37 @@ fn can_hoist_field(
             {
                 return false;
             }
+            let non_null_root = entry_params.contains(&root_v)
+                || matches!(def_kind(func, defs, root_v), Some(OpKind::Aggregate { .. }));
             if !loop_fx.is_memory_clean() && table.is_indirect(base_ty) {
                 let imm = variant.is_none()
                     && !is_indirect_proj
                     && field_effects.is_some_and(|fe| fe.is_value_immutable(table, base_ty, field));
-                if !imm {
+                let direct_readable = variant.is_none()
+                    && non_null_root
+                    && base == root_v
+                    && place_readable_across_loop(
+                        func,
+                        table,
+                        interns,
+                        defs,
+                        val_flags,
+                        field_effects,
+                        loop_fx,
+                        PlaceRoot::Value(root_v),
+                        &[ProjKey::Field {
+                            field,
+                            ty: res_def.ty,
+                        }],
+                        false,
+                        Some(res_def.ty),
+                    );
+                if !imm && !direct_readable {
                     return false;
                 }
             }
             if is_indirect_proj {
-                return loop_fx.is_memory_clean()
-                    || entry_params.contains(&root_v)
-                    || matches!(def_kind(func, defs, root_v), Some(OpKind::Aggregate { .. }));
+                return is_guaranteed_exec || non_null_root;
             }
         }
     }
@@ -2172,7 +3585,9 @@ fn can_hoist_discriminant(
         FieldDerefOrigin::SafeDeref(rr, mut rp) => {
             if base_in_loop || (!loop_fx.is_memory_clean() && table.is_indirect(base_ty)) {
                 normalize_place_path(func, table, rr, &mut rp);
-                if !is_safe_ref_place(func, table, rr, &rp) {
+                if !is_safe_ref_place(func, table, rr, &rp)
+                    && !is_safe_soa_elem_place(func, table, defs, rr, &rp)
+                {
                     return false;
                 }
                 if !loop_fx.is_memory_clean()
@@ -2216,7 +3631,9 @@ fn can_hoist_discriminant(
         FieldDerefOrigin::CellLoad(rr, mut rp) => {
             if !loop_fx.is_memory_clean() && table.is_indirect(base_ty) {
                 normalize_place_path(func, table, rr, &mut rp);
-                if !is_safe_ref_place(func, table, rr, &rp) {
+                if !is_safe_ref_place(func, table, rr, &rp)
+                    && !is_safe_soa_elem_place(func, table, defs, rr, &rp)
+                {
                     return false;
                 }
                 return place_readable_across_loop(
@@ -2272,10 +3689,10 @@ fn can_hoist_deref(
     let res_def = func.values[res];
     let place = resolve_safe_deref_place(func, table, defs, ptr);
     if !is_cse_result_ty(table, res_def) {
-        // Projection-only thin or slot indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding `Freeze`
-        // `Field`/`Discriminant` reads or chained indirect `Freeze` projections like
-        // `g.$b[g.$o].states` / `schema.states.buf` / `schema.states.len` across opaque calls).
-        if !is_proj_only_indirect_val(table, res_def, val_flags[res])
+        // Read-only non-escaping thin or slot indirect `Deref(ptr)` (e.g. `d = Deref(r)` feeding
+        // `Freeze` `Field`/`Discriminant` reads, chained indirect `Freeze` projections, or
+        // read-only container queries across clean/disjoint loops).
+        if !is_readonly_indirect_val(ctx, res)
             || !matches!(
                 table.pointer_form(func.values[ptr].ty),
                 Some(PointerForm::Thin | PointerForm::Slot)
@@ -2292,9 +3709,19 @@ fn can_hoist_deref(
         if loop_fx.mutated_values.contains(&rv) {
             return false;
         }
-        let has_freeze_target = loop_fx.is_memory_clean()
-            || is_freeze_shared_read_place(
-                func, table, interns, defs, val_flags, rr, &rp, res_def.ty,
+        let has_readable_target = loop_fx.is_memory_clean()
+            || place_readable_across_loop(
+                func,
+                table,
+                interns,
+                defs,
+                val_flags,
+                field_effects,
+                loop_fx,
+                rr,
+                &rp,
+                true,
+                Some(res_def.ty),
             )
             || loop_blocks.iter().any(|&bb| {
                 func.blocks[bb].plain_ops.iter().any(|op| {
@@ -2314,9 +3741,7 @@ fn can_hoist_deref(
                     }
                     let f_def = func.values[f_res];
                     let f_ty = f_def.ty;
-                    if !is_cse_result_ty(table, f_def)
-                        && !is_proj_only_indirect_val(table, f_def, val_flags[f_res])
-                    {
+                    if !is_cse_result_ty(table, f_def) && !is_readonly_indirect_val(ctx, f_res) {
                         return false;
                     }
                     let mut f_path = rp.clone();
@@ -2327,7 +3752,7 @@ fn can_hoist_deref(
                     )
                 })
             });
-        if !has_freeze_target {
+        if !has_readable_target {
             return false;
         }
         return is_guaranteed_exec
@@ -2406,6 +3831,7 @@ fn can_hoist_deref(
 fn can_hoist_borrow_view(
     ctx: &LoopHoistCtx<'_>,
     res: ValueId,
+    root: Root,
     path: &[Proj],
     mutable: bool,
     is_guaranteed_exec: bool,
@@ -2425,7 +3851,7 @@ fn can_hoist_borrow_view(
         ..
     } = *ctx;
     let res_def = func.values[res];
-    if path.is_empty() || res_def.carrier != Carrier::Baseline || table.is_zst(res_def.ty) {
+    if res_def.carrier != Carrier::Baseline || table.is_zst(res_def.ty) {
         return false;
     }
     let Some(pform) = table.pointer_form(res_def.ty) else {
@@ -2439,11 +3865,22 @@ fn can_hoist_borrow_view(
             PointerForm::Thin | PointerForm::FatSlice | PointerForm::Str
         )
     };
-    if !form_ok
-        || !path
-            .iter()
-            .all(|step| matches!(step, Proj::Deref | Proj::Field { .. }))
-    {
+    if !form_ok {
+        return false;
+    }
+    if path.is_empty() {
+        let Root::Value(rv) = root else {
+            return false;
+        };
+        if mutable
+            || pform != PointerForm::Thin
+            || !table.is_indirect(func.values[rv].ty)
+            || (val_flags[rv] & (FLAG_WRITTEN | FLAG_MOVED)) != 0
+            || loop_fx.mutated_values.contains(&rv)
+        {
+            return false;
+        }
+    } else if !borrow_path_is_statically_inbounds(func, table, root, path, false) {
         return false;
     }
     let Some((rr, rp)) = resolve_borrow_place(func, table, defs, res) else {
@@ -2460,7 +3897,8 @@ fn can_hoist_borrow_view(
             })
         })
         .flatten();
-    if !is_safe_ref_place(func, table, rr, &rp)
+    if (!is_safe_ref_place(func, table, rr, &rp)
+        && !is_safe_soa_elem_place(func, table, defs, rr, &rp))
         || (!place_readable_across_loop(
             func,
             table,
@@ -2477,7 +3915,7 @@ fn can_hoist_borrow_view(
     {
         return false;
     }
-    if is_guaranteed_exec {
+    if is_guaranteed_exec || path.is_empty() {
         return true;
     }
     if let PlaceRoot::Cell(cell) = rr {
@@ -2872,7 +4310,8 @@ fn cell_field_place_initialized_before(
     dom_anchor: RBlockId,
 ) -> bool {
     (rp.is_empty()
-        || (rp.iter().all(|step| matches!(step, ProjKey::Field { .. }))
+        || (!rp.contains(&ProjKey::Deref)
+            && place_path_is_statically_inbounds(func, table, PlaceRoot::Cell(cell), rp)
             && is_safe_ref_place(func, table, PlaceRoot::Cell(cell), rp)))
         && cell_initialized_before(func, cfg, cell, dom_anchor)
 }
@@ -3029,7 +4468,16 @@ fn place_readable_across_loop(
     for store_write in &loop_fx.store_through_writes {
         match store_write {
             StoreWrite::Unknown => return false,
-            StoreWrite::VecPushOnly { vec_ty, vec_place } => {
+            StoreWrite::VecPushOnly {
+                vec_ty,
+                vec_place,
+                fresh_local,
+            } => {
+                if let Some(fl) = *fresh_local {
+                    if !place_may_alias_fresh_local(func, defs, rr, fl) {
+                        continue;
+                    }
+                }
                 if place_disjoint_from_vec_push(func, table, rr, rp, *vec_ty) {
                     continue;
                 }
@@ -3046,6 +4494,55 @@ fn place_readable_across_loop(
                             .any(|step| matches!(step, ProjKey::Deref | ProjKey::Downcast { .. }))
                     {
                         continue;
+                    }
+                }
+                return false;
+            }
+            StoreWrite::SoaElemField {
+                elem_ty,
+                elem_val,
+                field: written_field,
+                vec_place,
+            } => {
+                if let (Some(f_write), PlaceRoot::Value(rv)) = (*written_field, rr) {
+                    let rv_p = peel_copy_or_move(func, defs, rv);
+                    let same_soa_elem = rv_p == *elem_val
+                        || matches!(
+                            def_kind(func, defs, rv_p),
+                            Some(OpKind::SoaVec(soa))
+                                if matches!(
+                                    soa.action,
+                                    mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+                                ) && soa.meta.elem_ty == *elem_ty
+                        );
+                    if same_soa_elem {
+                        if let [ProjKey::Deref, ProjKey::Field { field: f_read, .. }, rest @ ..] =
+                            rp
+                        {
+                            if *f_read != f_write && !rest.contains(&ProjKey::Deref) {
+                                continue;
+                            }
+                        }
+                        if allow_deeper_store && rv_p == *elem_val && rp == [ProjKey::Deref] {
+                            continue;
+                        }
+                    }
+                }
+                let is_header_only = rp
+                    .iter()
+                    .all(|step| matches!(step, ProjKey::Deref | ProjKey::Field { .. }));
+                if is_header_only {
+                    if matches!(rr, PlaceRoot::Cell(_)) && !rp.contains(&ProjKey::Deref) {
+                        continue;
+                    }
+                    if let Some((vr, vp)) = vec_place {
+                        if *vr == rr {
+                            let common =
+                                rp.iter().zip(vp.iter()).take_while(|(a, b)| a == b).count();
+                            if !rp[common..].contains(&ProjKey::Deref) {
+                                continue;
+                            }
+                        }
                     }
                 }
                 return false;
@@ -3202,6 +4699,23 @@ fn mut_param_field_unwritten_in_loop(
                                             && vp.len() >= target_prefix.len()
                                             && vp[..target_prefix.len()] == *target_prefix
                                     });
+                            if !ok {
+                                return false;
+                            }
+                        }
+                        StoreWrite::SoaElemField { vec_place, .. } if allow_vec_elem_writes => {
+                            let ok = vec_place.as_ref().is_some_and(|(vr, vp)| {
+                                *vr == rr
+                                    && (places_provably_disjoint(
+                                        func,
+                                        table,
+                                        rr,
+                                        target_prefix,
+                                        *vr,
+                                        vp,
+                                    ) || (vp.len() >= target_prefix.len()
+                                        && vp[..target_prefix.len()] == *target_prefix))
+                            });
                             if !ok {
                                 return false;
                             }
@@ -3476,6 +4990,53 @@ fn value_slot_is_non_null_ref(
             depth + 1,
         ),
         Some(OpKind::CellLoad(cell)) => cell_initialized_before(func, cfg, *cell, dom_anchor),
+        Some(OpKind::SoaVec(soa)) => match soa.action {
+            mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { slice, .. } => {
+                field_path.is_empty()
+                    && value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        entry_params,
+                        dom_anchor,
+                        slice,
+                        &[],
+                        depth + 1,
+                    )
+            }
+            mires_jir_ssa::repr::SoaVecAction::AsSlice { vec }
+            | mires_jir_ssa::repr::SoaVecAction::AsMutSlice { vec } => {
+                field_path.is_empty()
+                    && value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        entry_params,
+                        dom_anchor,
+                        vec,
+                        &[],
+                        depth + 1,
+                    )
+            }
+            _ => false,
+        },
+        Some(OpKind::NativeVec(nv)) => match nv.action {
+            mires_jir_ssa::repr::NativeVecAction::AsSlice { vec }
+            | mires_jir_ssa::repr::NativeVecAction::AsMutSlice { vec } => {
+                field_path.is_empty()
+                    && value_slot_is_non_null_ref(
+                        func,
+                        cfg,
+                        defs,
+                        entry_params,
+                        dom_anchor,
+                        vec,
+                        &[],
+                        depth + 1,
+                    )
+            }
+            _ => false,
+        },
         Some(OpKind::Call { .. }) => true,
         // Fail closed on `OpKind::Const(_)` (`ConstTree::Unit` / dummy `ConstTree::Aggregate`),
         // downcast variant fields, raw-pointer casts, and unknown ops.
@@ -3485,7 +5046,8 @@ fn value_slot_is_non_null_ref(
 
 /// Whether dereferencing `(rr, rp)` speculatively before a loop is guaranteed non-null and
 /// initialized (rooted at an entry parameter or a dominating safe Rust reference value not
-/// forged from raw pointers, with only non-union `Deref` and `Field` projections).
+/// forged from raw pointers, with only non-union `Deref`, `Field`, and statically in-bounds
+/// fixed-array `ConstIndex` projections).
 #[expect(
     clippy::too_many_arguments,
     reason = "internal LICM speculative-deref safety check"
@@ -3515,9 +5077,7 @@ fn is_guaranteed_deref_place(
     let safe_root =
         value_slot_is_non_null_ref(func, cfg, defs, entry_params, dom_anchor, root_val, &[], 0);
     safe_root
-        && rp
-            .iter()
-            .all(|step| matches!(step, ProjKey::Deref | ProjKey::Field { .. }))
+        && place_path_is_statically_inbounds(func, table, rr, rp)
         && is_safe_ref_place(func, table, rr, rp)
 }
 
@@ -3564,12 +5124,82 @@ fn proj_key(proj: Proj) -> ProjKey {
     }
 }
 
+/// Returns `true` iff `(root, path)` dereferences a `SoaVec::SliceGetUnchecked` element pointer
+/// (`&T`, `&mut T`, `*const T`, or `*mut T`) followed solely by non-union struct/tuple `Field`
+/// projections with zero trailing `Deref`s.
+fn is_safe_soa_elem_place(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    root: PlaceRoot,
+    path: &[ProjKey],
+) -> bool {
+    let PlaceRoot::Value(rv) = root else {
+        return false;
+    };
+    let rv_p = peel_copy_or_move(func, defs, rv);
+    let Some(OpKind::SoaVec(soa)) = def_kind(func, defs, rv_p) else {
+        return false;
+    };
+    if !matches!(
+        soa.action,
+        mires_jir_ssa::repr::SoaVecAction::SliceGetUnchecked { .. }
+    ) {
+        return false;
+    }
+    if path.first() != Some(&ProjKey::Deref) {
+        return false;
+    }
+    let mut cur_ty = soa.meta.elem_ty;
+    for &step in &path[1..] {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        let ProjKey::Field { field, ty } = step else {
+            return false;
+        };
+        if !matches!(
+            table.get(cur_ty).map(|d| &d.kind),
+            Some(
+                TypeKind::Tuple(_)
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }
+            )
+        ) {
+            return false;
+        }
+        let Some(fdesc) = table.field(cur_ty, Option::<VariantIdx>::None, FieldIdx(field)) else {
+            return false;
+        };
+        if fdesc.ty != ty {
+            return false;
+        }
+        cur_ty = ty;
+    }
+    !table.crosses_transparent_union(cur_ty)
+}
+
 fn resolve_borrow_place(
     func: &Func,
     table: &TypeTable,
     defs: &DefsTable,
     ptr: ValueId,
 ) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+    resolve_borrow_place_depth(func, table, defs, ptr, 0)
+}
+
+fn resolve_borrow_place_depth(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    ptr: ValueId,
+    depth: u8,
+) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+    if depth >= 4 {
+        return None;
+    }
     let ptr = peel_copy_or_move(func, defs, ptr);
     let OpKind::BorrowView { root, path, .. } = def_kind(func, defs, ptr)? else {
         return None;
@@ -3602,6 +5232,19 @@ fn resolve_borrow_place(
         };
         cur_path = merged;
     }
+    if let PlaceRoot::Value(v) = cur_root {
+        if table.is_indirect(func.values[v].ty) {
+            match resolve_field_deref_origin_depth(func, table, defs, v, depth + 1) {
+                FieldDerefOrigin::SafeDeref(rr, mut rp)
+                | FieldDerefOrigin::CellLoad(rr, mut rp) => {
+                    rp.extend(cur_path);
+                    cur_root = rr;
+                    cur_path = rp;
+                }
+                FieldDerefOrigin::Opaque | FieldDerefOrigin::ValueRoot(_) => {}
+            }
+        }
+    }
     normalize_place_path(func, table, cur_root, &mut cur_path);
     Some((cur_root, cur_path))
 }
@@ -3612,13 +5255,32 @@ fn resolve_safe_deref_place(
     defs: &DefsTable,
     ptr: ValueId,
 ) -> Option<(PlaceRoot, Vec<ProjKey>)> {
-    if let Some((root, path)) = resolve_borrow_place(func, table, defs, ptr) {
-        return is_safe_ref_place(func, table, root, &path).then_some((root, path));
-    }
-    if matches!(def_kind(func, defs, ptr), Some(OpKind::RawView { .. })) {
+    resolve_safe_deref_place_depth(func, table, defs, ptr, 0)
+}
+
+fn resolve_safe_deref_place_depth(
+    func: &Func,
+    table: &TypeTable,
+    defs: &DefsTable,
+    ptr: ValueId,
+    depth: u8,
+) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+    if depth >= 4 {
         return None;
     }
-    let ptr_ty = func.values[ptr].ty;
+    if let Some((root, path)) = resolve_borrow_place_depth(func, table, defs, ptr, depth) {
+        return (is_safe_ref_place(func, table, root, &path)
+            || is_safe_soa_elem_place(func, table, defs, root, &path))
+        .then_some((root, path));
+    }
+    let p = peel_copy_or_move(func, defs, ptr);
+    if matches!(def_kind(func, defs, p), Some(OpKind::RawView { .. })) {
+        return None;
+    }
+    if is_safe_soa_elem_place(func, table, defs, PlaceRoot::Value(p), &[ProjKey::Deref]) {
+        return Some((PlaceRoot::Value(p), vec![ProjKey::Deref]));
+    }
+    let ptr_ty = func.values[p].ty;
     if table.crosses_transparent_union(ptr_ty) {
         return None;
     }
@@ -3626,7 +5288,7 @@ fn resolve_safe_deref_place(
         peeled_desc(table, ptr_ty).map(|d| &d.kind),
         Some(TypeKind::Reference { pointee, .. }) if !table.crosses_transparent_union(*pointee)
     ) {
-        Some((PlaceRoot::Value(ptr), vec![ProjKey::Deref]))
+        Some((PlaceRoot::Value(p), vec![ProjKey::Deref]))
     } else {
         None
     }
@@ -9297,5 +10959,1301 @@ mod tests {
                 .any(|op| op.result == Some(inv_div)),
             "trapping Div after aborting callee must remain in header"
         );
+    }
+
+    fn insert_test_dyn_trait_types(
+        table: &mut TypeTable,
+        dyn_trait: TypeId,
+        ref_dyn_trait: TypeId,
+    ) {
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        table.insert(TypeDescriptor {
+            id: dyn_trait,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: 9,
+                        local_hash: dyn_trait.0 as u64,
+                    },
+                )),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::default(),
+            js: base_js(dyn_trait),
+        });
+        let mut ref_dyn_js = base_js(ref_dyn_trait);
+        ref_dyn_js.shape = JsShape::Pointer(PointerForm::FatDyn);
+        table.insert(TypeDescriptor {
+            id: ref_dyn_trait,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: dyn_trait,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: ref_dyn_js,
+        });
+    }
+
+    fn verify_vtable_eq_hoists_out_of_multi_pred_loop(table: &TypeTable, ref_dyn_trait: TypeId) {
+        // Positive: 2 outside predecessors (`entry_a`, `entry_b`) entering `header(i)` with
+        // distinct initial args; `OpKind::VtableEq` inside `body` hoists into a lazily
+        // materialized merged preheader forwarding `i` 1-to-1.
+        let mut b = builder(vec![ref_dyn_trait, BOOL, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let fat = b.param(ref_dyn_trait, ORIGIN);
+        let flag = b.param(BOOL, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+
+        let entry_a = b.block();
+        let entry_b = b.block();
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, entry_a)],
+                default: BlockTarget::bare(entry_b),
+            },
+        );
+        let init_a = b.op(
+            entry_a,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        b.terminate(entry_a, RTerm::Goto(BlockTarget::new(header, vec![init_a])));
+        let init_b = b.op(
+            entry_b,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        b.terminate(entry_b, RTerm::Goto(BlockTarget::new(header, vec![init_b])));
+
+        let i = b.block_param(header, U32, ORIGIN);
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let vt_eq = b.op(
+            body,
+            OpKind::VtableEq {
+                fat,
+                vtable: StrId(1),
+            },
+            BOOL,
+            ORIGIN,
+        );
+        let step = b.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: vt_eq,
+                from: BOOL,
+                to: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let inc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: step,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: inc,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        let blocks_before = func.blocks.len();
+        func.verify(table).expect("pre-LICM verifies");
+        assert!(
+            run(&mut func, table, None, None),
+            "VtableEq must hoist out of 2-predecessor loop via merged preheader"
+        );
+        func.verify(table).expect("post-LICM verifies");
+        assert_eq!(
+            func.blocks.len(),
+            blocks_before + 1,
+            "exactly one merged preheader block must be materialized"
+        );
+        let pre_bb = RBlockId(blocks_before as u32);
+        assert_eq!(
+            func.blocks[pre_bb].params.len(),
+            1,
+            "merged preheader must forward header's BlockParam"
+        );
+        assert!(
+            func.blocks[pre_bb]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vt_eq)),
+            "VtableEq must land in merged preheader"
+        );
+        assert!(
+            !func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(vt_eq)),
+            "VtableEq must be removed from loop body"
+        );
+        assert!(matches!(
+            &func.blocks[entry_a].term,
+            RTerm::Goto(t) if t.block == pre_bb && t.args.as_slice() == [init_a]
+        ));
+        assert!(matches!(
+            &func.blocks[entry_b].term,
+            RTerm::Goto(t) if t.block == pre_bb && t.args.as_slice() == [init_b]
+        ));
+    }
+
+    fn verify_vtable_eq_dummy_unit_fails_closed_lazily(table: &TypeTable, ref_dyn_trait: TypeId) {
+        // Negative (lazy materialization + dummy ConstTree::Unit fail-closed):
+        // A 2-predecessor loop whose conditional body runs `VtableEq` on a dummy
+        // `ConstTree::Unit` fat pointer must NOT hoist it and must NOT allocate a preheader.
+        let mut b = builder(vec![BOOL, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let flag = b.param(BOOL, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+        let dummy_fat = b.op(entry, OpKind::Const(ConstTree::Unit), ref_dyn_trait, ORIGIN);
+
+        let entry_a = b.block();
+        let entry_b = b.block();
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, entry_a)],
+                default: BlockTarget::bare(entry_b),
+            },
+        );
+        let z0 = b.op(
+            entry_a,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        b.terminate(entry_a, RTerm::Goto(BlockTarget::new(header, vec![z0])));
+        let z1 = b.op(
+            entry_b,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        b.terminate(entry_b, RTerm::Goto(BlockTarget::new(header, vec![z1])));
+
+        let i = b.block_param(header, U32, ORIGIN);
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let vt_eq = b.op(
+            body,
+            OpKind::VtableEq {
+                fat: dummy_fat,
+                vtable: StrId(1),
+            },
+            BOOL,
+            ORIGIN,
+        );
+        let c1 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let add_v = b.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: vt_eq,
+                from: BOOL,
+                to: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: add_v,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i2 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: next_i,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i2])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        let blocks_before = func.blocks.len();
+        func.verify(table).expect("pre-LICM dummy verifies");
+        assert!(
+            !run(&mut func, table, None, None),
+            "conditional VtableEq on dummy ConstTree::Unit must NOT hoist"
+        );
+        func.verify(table).expect("post-LICM dummy verifies");
+        assert_eq!(
+            func.blocks.len(),
+            blocks_before,
+            "merged preheader must stay unmaterialized when 0 ops hoist"
+        );
+    }
+
+    #[test]
+    fn licm_hoists_vtable_eq_and_multi_predecessor_preheader() {
+        let mut table = test_table();
+        const DYN_TRAIT: TypeId = TypeId(70);
+        const REF_DYN_TRAIT: TypeId = TypeId(71);
+        insert_test_dyn_trait_types(&mut table, DYN_TRAIT, REF_DYN_TRAIT);
+        verify_vtable_eq_hoists_out_of_multi_pred_loop(&table, REF_DYN_TRAIT);
+        verify_vtable_eq_dummy_unit_fails_closed_lazily(&table, REF_DYN_TRAIT);
+    }
+
+    fn insert_test_vec_u32_types(
+        table: &mut TypeTable,
+        vec_id: TypeId,
+        ref_id: TypeId,
+        mut_ref_id: Option<TypeId>,
+        is_freeze: bool,
+    ) {
+        use crate::jir::types::{HeapAllocator, StructCandidate};
+
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        let mut vec_js = base_js(vec_id);
+        vec_js.is_indirect = true;
+        vec_js.needs_clone = true;
+        vec_js.is_freeze = is_freeze;
+        table.insert(TypeDescriptor {
+            id: vec_id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: vec_id.0 as u64,
+                },
+                args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(vec_id.0 as u32),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: vec_js,
+        });
+        let mut rv_js = base_js(ref_id);
+        rv_js.shape = JsShape::Pointer(PointerForm::Thin);
+        rv_js.is_freeze = is_freeze;
+        table.insert(TypeDescriptor {
+            id: ref_id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: vec_id,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: rv_js,
+        });
+        if let Some(mref_id) = mut_ref_id {
+            let mut mjs = base_js(mref_id);
+            mjs.shape = JsShape::Pointer(PointerForm::Thin);
+            mjs.is_freeze = is_freeze;
+            table.insert(TypeDescriptor {
+                id: mref_id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: vec_id,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: mjs,
+            });
+        }
+    }
+
+    fn verify_readonly_indirect_container_field_hoist() {
+        use mires_jir_ssa::repr::{
+            CarrierPolicy, NativeVecAction, NativeVecMeta, NativeVecOp, NativeVecStorage,
+            TypedArrayKind,
+        };
+
+        let mut table = test_table();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        const VEC_U32: TypeId = TypeId(80);
+        const REF_VEC_U32: TypeId = TypeId(81);
+        const CONTAINER: TypeId = TypeId(82);
+        const REF_CONTAINER: TypeId = TypeId(83);
+
+        insert_test_vec_u32_types(&mut table, VEC_U32, REF_VEC_U32, None, true);
+        let mut cont_js = base_js(CONTAINER);
+        cont_js.is_indirect = true;
+        cont_js.needs_clone = true;
+        cont_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: CONTAINER,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 82,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(82),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(StrId(83)),
+                        ty: VEC_U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: cont_js,
+        });
+        let mut rc_js = base_js(REF_CONTAINER);
+        rc_js.shape = JsShape::Pointer(PointerForm::Thin);
+        rc_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: REF_CONTAINER,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: CONTAINER,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: rc_js,
+        });
+
+        let mut b = builder(vec![REF_CONTAINER, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let cont_ref = b.param(REF_CONTAINER, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        let acc = b.block_param(header, U32, ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        // `d = Deref(cont_ref); entries = Field(d, 0); entries_ref = &entries; len = NativeVec::Len(&entries)`
+        let d = b.op(body, OpKind::Deref(cont_ref), CONTAINER, ORIGIN);
+        let entries = b.op(
+            body,
+            OpKind::Field {
+                base: d,
+                variant: None,
+                field: 0,
+            },
+            VEC_U32,
+            ORIGIN,
+        );
+        let entries_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(entries),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_VEC_U32,
+            ORIGIN,
+        );
+        let nv_meta = NativeVecMeta {
+            vec_ty: VEC_U32,
+            elem_ty: U32,
+            storage: NativeVecStorage::TypedArray(TypedArrayKind::U32),
+            drop_is_noop: true,
+        };
+        let len = b.op(
+            body,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: nv_meta,
+                action: NativeVecAction::Len { vec: entries_ref },
+            })),
+            U32,
+            ORIGIN,
+        );
+        let slice = b.op(
+            body,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: nv_meta,
+                action: NativeVecAction::AsSlice { vec: entries_ref },
+            })),
+            REF_SLICE_U32,
+            ORIGIN,
+        );
+        let slen = b.op(
+            body,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE_U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let sum_len = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: len,
+                r: slen,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_acc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: sum_len,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let policy = CarrierPolicy::BASELINE.with(Carrier::NativeVec);
+        let mut func = b.finish();
+        func.verify_carriers(&table, policy)
+            .expect("pre-LICM container verifies");
+        assert!(
+            run(&mut func, &table, None, None),
+            "read-only indirect container field + NativeVec Len/AsSlice must hoist"
+        );
+        func.verify_carriers(&table, policy)
+            .expect("post-LICM container verifies");
+        for v in [d, entries, entries_ref, len, slice, slen] {
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(v)),
+                "expected {v:?} to hoist into entry preheader"
+            );
+        }
+    }
+
+    fn verify_in_bounds_array_const_index_vs_slice_fail_closed() {
+        let mut table = test_table();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        const ARR4_U32: TypeId = TypeId(84);
+        const REF_ARR4_U32: TypeId = TypeId(85);
+
+        let mut arr_js = base_js(ARR4_U32);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        arr_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: ARR4_U32,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: arr_js,
+        });
+        let mut rarr_js = base_js(REF_ARR4_U32);
+        rarr_js.shape = JsShape::Pointer(PointerForm::Thin);
+        rarr_js.is_freeze = true;
+        table.insert(TypeDescriptor {
+            id: REF_ARR4_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: ARR4_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: rarr_js,
+        });
+
+        let mut b = builder(vec![REF_ARR4_U32, REF_SLICE_U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let arr_ref = b.param(REF_ARR4_U32, ORIGIN);
+        let slice_ref = b.param(REF_SLICE_U32, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        let acc = b.block_param(header, U32, ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        // Statically in-bounds `[u32; 4]` ConstantIndex(2) inside conditional body -> MUST hoist.
+        let arr_elem_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(arr_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 2,
+                        min_length: 4,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let arr_val = b.op(body, OpKind::Deref(arr_elem_ref), U32, ORIGIN);
+
+        // Slice `&[u32]` ConstantIndex(2) inside conditional body -> MUST fail closed!
+        let slice_elem_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(slice_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 2,
+                        min_length: 3,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let slice_val = b.op(body, OpKind::Deref(slice_elem_ref), U32, ORIGIN);
+
+        let sum = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: arr_val,
+                r: slice_val,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_acc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: sum,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-LICM const_index verifies");
+        assert!(run(&mut func, &table, None, None));
+        func.verify(&table).expect("post-LICM const_index verifies");
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(arr_val)),
+            "[u32; 4] in-bounds ConstantIndex(2) must hoist"
+        );
+        assert!(
+            func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(slice_val)),
+            "&[u32] slice ConstantIndex(2) must stay in loop body (fail closed)"
+        );
+    }
+
+    fn verify_fresh_local_vec_push_does_not_block_unrelated_param_field() {
+        use mires_jir_ssa::repr::{
+            CarrierPolicy, NativeVecAction, NativeVecMeta, NativeVecOp, NativeVecStorage,
+            TypedArrayKind,
+        };
+
+        let mut table = test_table();
+        const VEC_U32: TypeId = TypeId(86);
+        const REF_VEC_U32: TypeId = TypeId(87);
+        const REF_MUT_VEC_U32: TypeId = TypeId(88);
+        insert_test_vec_u32_types(
+            &mut table,
+            VEC_U32,
+            REF_VEC_U32,
+            Some(REF_MUT_VEC_U32),
+            false,
+        );
+
+        // Loop pushes to a fresh local `Cell(Vec<u32>)` while reading both:
+        // (1) `param_vec.len()` (SAME `Vec<u32>` type as the fresh local!) -> MUST hoist!
+        // (2) `pair_ref.a` (unrelated `&mut Pair` param field, !Freeze) -> MUST hoist!
+        // (3) `local_vec.len()` (the pushed local Vec itself!) -> MUST NOT hoist!
+        let mut b = builder(vec![REF_VEC_U32, REF_PAIR, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let param_vec = b.param(REF_VEC_U32, ORIGIN);
+        let pair_ref = b.param(REF_PAIR, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+
+        let nv_meta = NativeVecMeta {
+            vec_ty: VEC_U32,
+            elem_ty: U32,
+            storage: NativeVecStorage::TypedArray(TypedArrayKind::U32),
+            drop_is_noop: true,
+        };
+        let local_cell = b.cell(VEC_U32, false, ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(local_cell), ORIGIN);
+        let fresh_vec = b.op(
+            entry,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: nv_meta,
+                action: NativeVecAction::New,
+            })),
+            VEC_U32,
+            ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::CellStore {
+                cell: local_cell,
+                v: fresh_vec,
+            },
+            ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        let acc = b.block_param(header, U32, ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let param_len = b.op(
+            body,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: nv_meta,
+                action: NativeVecAction::Len { vec: param_vec },
+            })),
+            U32,
+            ORIGIN,
+        );
+        let pair_a_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(pair_ref),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let pair_a = b.op(body, OpKind::Deref(pair_a_ref), U32, ORIGIN);
+        let local_mut_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Cell(local_cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            REF_MUT_VEC_U32,
+            ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: nv_meta,
+                action: NativeVecAction::Push {
+                    vec: local_mut_ref,
+                    elem: i,
+                },
+            })),
+            ORIGIN,
+        );
+        let local_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Cell(local_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_VEC_U32,
+            ORIGIN,
+        );
+        let local_len = b.op(
+            body,
+            OpKind::NativeVec(Box::new(NativeVecOp {
+                meta: nv_meta,
+                action: NativeVecAction::Len { vec: local_ref },
+            })),
+            U32,
+            ORIGIN,
+        );
+        let t0 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: param_len,
+                r: pair_a,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let t1 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: t0,
+                r: local_len,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_acc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: t1,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let policy = CarrierPolicy::BASELINE.with(Carrier::NativeVec);
+        let mut func = b.finish();
+        func.verify_carriers(&table, policy)
+            .expect("pre-LICM fresh push verifies");
+        assert!(run(&mut func, &table, None, None));
+        func.verify_carriers(&table, policy)
+            .expect("post-LICM fresh push verifies");
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(param_len)),
+            "unrelated &Vec<u32> param len must hoist across fresh local Vec<u32> push"
+        );
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(pair_a)),
+            "unrelated &mut Pair param field must hoist across fresh local Vec push"
+        );
+        assert!(
+            func.blocks[body]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(local_len)),
+            "pushed local Vec's own len must stay in loop body"
+        );
+    }
+
+    fn verify_soa_slice_get_unchecked_sibling_field_disjointness() {
+        use mires_jir_ssa::repr::{CarrierPolicy, SoaVecAction, SoaVecMeta, SoaVecOp};
+
+        let mut table = test_table();
+        let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
+        const SLICE_PAIR: TypeId = TypeId(89);
+        const REF_MUT_SLICE_PAIR: TypeId = TypeId(90);
+        const RAW_MUT_PAIR: TypeId = TypeId(91);
+
+        table.insert(TypeDescriptor {
+            id: SLICE_PAIR,
+            name: None,
+            kind: TypeKind::Slice(PAIR),
+            layout: LayoutFacts::default(),
+            js: base_js(SLICE_PAIR),
+        });
+        let mut rs_js = base_js(REF_MUT_SLICE_PAIR);
+        rs_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        table.insert(TypeDescriptor {
+            id: REF_MUT_SLICE_PAIR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_PAIR,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: rs_js,
+        });
+        let mut raw_js = base_js(RAW_MUT_PAIR);
+        raw_js.shape = JsShape::Pointer(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: RAW_MUT_PAIR,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: PAIR,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: raw_js,
+        });
+
+        let mut b = builder(vec![REF_MUT_SLICE_PAIR, U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let slice_mut = b.param(REF_MUT_SLICE_PAIR, ORIGIN);
+        let idx = b.param(U32, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+
+        let soa_meta = SoaVecMeta {
+            vec_ty: None,
+            elem_ty: PAIR,
+            has_js_ref_cols: false,
+        };
+        let elem_ptr = b.op(
+            entry,
+            OpKind::SoaVec(Box::new(SoaVecOp {
+                meta: soa_meta,
+                action: SoaVecAction::SliceGetUnchecked {
+                    slice: slice_mut,
+                    index: idx,
+                },
+            })),
+            RAW_MUT_PAIR,
+            ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        let acc = b.block_param(header, U32, ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+
+        // Header unconditionally reads sibling field 0 (`f0_val`), reads written field 1
+        // (`f1_val`), and writes field 1 (`StoreThrough(f1_mut, ...)`).
+        let f0_ref = b.op(
+            header,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ptr),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let f0_val = b.op(header, OpKind::Deref(f0_ref), U32, ORIGIN);
+        let f1_ref = b.op(
+            header,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ptr),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let f1_val = b.op(header, OpKind::Deref(f1_ref), U32, ORIGIN);
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        let f1_mut = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ptr),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: true,
+            },
+            REF_MUT_U32,
+            ORIGIN,
+        );
+        let new_f1 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: f0_val,
+                r: f1_val,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::StoreThrough {
+                ptr: f1_mut,
+                v: new_f1,
+            },
+            ORIGIN,
+        );
+        let next_acc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: new_f1,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let policy = CarrierPolicy::BASELINE.with(Carrier::SoaVec);
+        let mut func = b.finish();
+        func.verify_carriers(&table, policy)
+            .expect("pre-LICM SoA sibling verifies");
+        assert!(run(&mut func, &table, None, None));
+        func.verify_carriers(&table, policy)
+            .expect("post-LICM SoA sibling verifies");
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(f0_val)),
+            "disjoint SoA sibling field 0 read must hoist across field 1 StoreThrough"
+        );
+        assert!(
+            func.blocks[header]
+                .plain_ops
+                .iter()
+                .any(|op| op.result == Some(f1_val)),
+            "written SoA field 1 read must stay inside loop"
+        );
+    }
+
+    #[test]
+    fn licm_hoists_readonly_indirect_container_field_in_bounds_const_index_and_soa_sibling() {
+        verify_readonly_indirect_container_field_hoist();
+        verify_in_bounds_array_const_index_vs_slice_fail_closed();
+        verify_fresh_local_vec_push_does_not_block_unrelated_param_field();
+        verify_soa_slice_get_unchecked_sibling_field_disjointness();
     }
 }

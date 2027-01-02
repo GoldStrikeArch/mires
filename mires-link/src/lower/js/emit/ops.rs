@@ -499,6 +499,9 @@ impl<'a> JsCx<'a> {
                             return Ok(jsast::num(0));
                         }
                     }
+                    if let Some(len) = self.state.loop_hoist.slice_len(*v) {
+                        return Ok(len.clone());
+                    }
                 }
                 let is_32_num = table.int_repr(*ty) == IntRepr::Number
                     && table.int_info(*ty).is_some_and(|(_, bits)| bits == 32);

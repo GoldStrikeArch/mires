@@ -24,8 +24,8 @@ use crate::analysis::graph::natural_loops;
 use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId, RTerm,
-    Root, SwitchCase, ValueDef, ValueId,
+    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId,
+    RCallee, RTerm, Root, SwitchCase, ValueDef, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, StandardOperation, TypeId, UnaryOp,
@@ -41,6 +41,8 @@ const MAX_LOOP_BLOCKS: usize = 160;
 const MAX_LOOP_OPS: usize = 650;
 const MAX_MULTI_CHECK_LOOP_BLOCKS: usize = 220;
 const MAX_MULTI_CHECK_LOOP_OPS: usize = 900;
+const MAX_UNSWITCH_LOOP_BLOCKS: usize = 24;
+const MAX_UNSWITCH_LOOP_OPS: usize = 160;
 const MAX_PRECONDS_PER_LOOP: usize = 8;
 const MAX_VERSIONED_LOOPS_PER_FUNC: usize = 8;
 /// Headroom below `i32::MAX` for 32-bit trip-limit bounds so stepped backedges (`iv + step` with
@@ -136,6 +138,31 @@ pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<AnchoredWitne
     changed
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateKind {
+    BoundsChecks(usize),
+    VtableEqUnswitch,
+}
+
+enum VersionTrigger {
+    BoundsChecks {
+        preconds: Vec<Precond>,
+        guard_origin: OriginId,
+    },
+    VtableEqUnswitch {
+        scrut: ValueId,
+    },
+}
+
+struct ClonedLoopTrial {
+    trial: Func,
+    slow_to_fast_blk: BTreeMap<RBlockId, RBlockId>,
+    block_pairs: Vec<(RBlockId, RBlockId)>,
+    fast_entry: RBlockId,
+    fast_header: RBlockId,
+    slow_entry: RBlockId,
+}
+
 /// Dirty-tracking [`FuncMut`] entry point for witness-verified loop versioning (`bce-hoist`).
 pub(crate) fn run_tracked(
     func: &mut FuncMut<'_>,
@@ -148,19 +175,25 @@ pub(crate) fn run_tracked(
     let Some(bool_ty) = find_bool_ty(table) else {
         return false;
     };
-    let has_bounds_assert = func.blocks.iter().any(|b| {
-        b.all_ops().any(|op| {
-            matches!(
-                op.kind,
+    let mut has_bounds_assert = false;
+    let mut has_vtable_eq = false;
+    for b in &func.blocks {
+        for op in b.all_ops() {
+            match &op.kind {
                 OpKind::Assert {
                     expected: true,
                     msg: RAssertMessage::BoundsCheck { .. },
                     ..
-                }
-            )
-        })
-    });
-    if !has_bounds_assert {
+                } => has_bounds_assert = true,
+                OpKind::VtableEq { .. } => has_vtable_eq = true,
+                _ => {}
+            }
+        }
+        if has_bounds_assert && has_vtable_eq {
+            break;
+        }
+    }
+    if !has_bounds_assert && !has_vtable_eq {
         return false;
     }
 
@@ -169,9 +202,10 @@ pub(crate) fn run_tracked(
     if loop_info.loops.is_empty() {
         return false;
     }
+    let all_headers: BTreeSet<RBlockId> = loop_info.loops.iter().map(|(&h, _)| h).collect();
 
     let (init_defs, init_def_block) = index_defs(func);
-    let mut candidates: Vec<(usize, RBlockId, BTreeSet<RBlockId>)> = Vec::new();
+    let mut candidates: Vec<(CandidateKind, RBlockId, BTreeSet<RBlockId>)> = Vec::new();
     for (header, blocks_vec) in loop_info.loops {
         let loop_blocks: BTreeSet<RBlockId> = blocks_vec.into_iter().collect();
         if loop_blocks.len() > MAX_MULTI_CHECK_LOOP_BLOCKS {
@@ -214,26 +248,50 @@ pub(crate) fn run_tracked(
             defs: &init_defs,
             def_block: &init_def_block,
         };
-        let trip_guard = find_trip_guard(&loop_ctx, &init_args);
-        let (preconds, _, hoistable_checks) = synthesize_preconds(&loop_ctx, trip_guard);
-        if preconds.is_empty() || preconds.len() > MAX_PRECONDS_PER_LOOP || hoistable_checks == 0 {
-            continue;
+        if has_bounds_assert {
+            let trip_guard = find_trip_guard(&loop_ctx, &init_args);
+            let (preconds, _, hoistable_checks) = synthesize_preconds(&loop_ctx, trip_guard);
+            if !preconds.is_empty()
+                && preconds.len() <= MAX_PRECONDS_PER_LOOP
+                && hoistable_checks > 0
+            {
+                let (max_blocks, max_ops) = if hoistable_checks >= 2 {
+                    (MAX_MULTI_CHECK_LOOP_BLOCKS, MAX_MULTI_CHECK_LOOP_OPS)
+                } else {
+                    (MAX_LOOP_BLOCKS, MAX_LOOP_OPS)
+                };
+                if loop_blocks.len() <= max_blocks && total_ops <= max_ops {
+                    candidates.push((
+                        CandidateKind::BoundsChecks(hoistable_checks),
+                        header,
+                        loop_blocks,
+                    ));
+                    continue;
+                }
+            }
         }
-        let (max_blocks, max_ops) = if hoistable_checks >= 2 {
-            (MAX_MULTI_CHECK_LOOP_BLOCKS, MAX_MULTI_CHECK_LOOP_OPS)
-        } else {
-            (MAX_LOOP_BLOCKS, MAX_LOOP_OPS)
-        };
-        if loop_blocks.len() > max_blocks || total_ops > max_ops {
-            continue;
+        if has_vtable_eq
+            && loop_blocks.len() <= MAX_UNSWITCH_LOOP_BLOCKS
+            && total_ops <= MAX_UNSWITCH_LOOP_OPS
+            && !loop_blocks
+                .iter()
+                .any(|&b| b != header && all_headers.contains(&b))
+            && find_vtable_eq_unswitch_scrut(&loop_ctx, bool_ty).is_some()
+        {
+            candidates.push((CandidateKind::VtableEqUnswitch, header, loop_blocks));
         }
-        candidates.push((hoistable_checks, header, loop_blocks));
     }
 
     // Prioritize loops with the most hoistable bounds checks, then outermost (largest block count)
-    // first so hot multi-check loops are never starved by cold 1-check loops.
+    // first so hot multi-check loops are never starved by cold 1-check loops, followed by
+    // loop-invariant `VtableEq` unswitching candidates.
     candidates.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        let key = |k: CandidateKind| match k {
+            CandidateKind::BoundsChecks(n) => (1u8, n),
+            CandidateKind::VtableEqUnswitch => (0u8, 0),
+        };
+        key(b.0)
+            .cmp(&key(a.0))
             .then_with(|| b.2.len().cmp(&a.2.len()))
             .then_with(|| a.1.cmp(&b.1))
     });
@@ -241,7 +299,7 @@ pub(crate) fn run_tracked(
     let mut versioned_blocks: BTreeSet<RBlockId> = BTreeSet::new();
     let mut versioned_count = 0usize;
 
-    for (_hoistable_checks, header, loop_blocks) in candidates {
+    for (kind, header, loop_blocks) in candidates {
         if versioned_count >= MAX_VERSIONED_LOOPS_PER_FUNC {
             break;
         }
@@ -264,6 +322,7 @@ pub(crate) fn run_tracked(
             table,
             active_cfg,
             bool_ty,
+            kind,
             header,
             &loop_blocks,
             witnesses,
@@ -276,69 +335,124 @@ pub(crate) fn run_tracked(
     versioned_count > 0
 }
 
-fn version_one_loop(
-    func: &mut FuncMut<'_>,
-    table: &TypeTable,
-    cfg: &Cfg,
-    bool_ty: TypeId,
-    header: RBlockId,
-    loop_blocks: &BTreeSet<RBlockId>,
-    witnesses: &mut Vec<AnchoredWitness>,
-) -> bool {
-    // Require a single outside preheader edge (`Goto` or unique `Switch` arm).
-    let Some((preheader_edge, init_args)) =
-        find_single_preheader_edge(func, cfg, header, loop_blocks)
-    else {
-        return false;
-    };
-    let pred_block = preheader_edge.pred();
-    if !cfg.doms.dominates(pred_block, header) {
-        return false;
-    }
-
-    // Refuse loops with an `Invoke` whose private `normal` target exits the loop.
-    for &b in loop_blocks {
-        if let RTerm::Invoke { normal, .. } = &func.blocks[b].term {
-            if !loop_blocks.contains(&normal.block) {
-                return false;
+/// Checks whether a dominating `Switch` above `cx.pred_block` already establishes an exact truth
+/// value for `scrut_p`, preventing redundant re-unswitching of an already-guarded `VtableEq`.
+fn is_bool_already_decided_at(cx: &LoopContext<'_>, scrut_p: ValueId, bool_ty: TypeId) -> bool {
+    let mut cur = Some(cx.pred_block);
+    while let Some(b) = cur {
+        if b.0 != 0 {
+            if let [pred] = cx.cfg.preds[b].as_slice() {
+                if let RTerm::Switch {
+                    scrut,
+                    scrut_ty,
+                    cases,
+                    default,
+                } = &cx.func.blocks[*pred].term
+                {
+                    if *scrut_ty == bool_ty && peel_copy(cx.func, cx.defs, *scrut) == scrut_p {
+                        let mut entering: Vec<Option<u128>> = cases
+                            .iter()
+                            .filter(|c| c.target.block == b)
+                            .map(|c| Some(c.value))
+                            .collect();
+                        if default.block == b {
+                            entering.push(None);
+                        }
+                        let decided = match entering.as_slice() {
+                            [Some(0)] | [Some(1)] => true,
+                            [None] if !cases.is_empty() => {
+                                let has_0 = cases.iter().any(|c| c.value == 0);
+                                let has_1 = cases.iter().any(|c| c.value == 1);
+                                has_0 ^ has_1
+                            }
+                            _ => false,
+                        };
+                        if decided {
+                            return true;
+                        }
+                    }
+                }
             }
         }
+        cur = cx.cfg.doms.idom[b];
     }
+    false
+}
 
-    let (defs, def_block) = index_defs(func);
-
-    // Check LCSSA closure feasibility for any loop-defined value used outside `loop_blocks`.
-    let Some(lcssa_plan) = plan_lcssa_exits(func, cfg, loop_blocks, &def_block) else {
-        return false;
-    };
-
-    // Synthesize loop-invariant preconditions.
-    let loop_ctx = LoopContext {
+/// Finds a loop-invariant `OpKind::VtableEq` switch inside `cx.loop_blocks` whose hot (`true`)
+/// arm contains zero `RCallee::Virtual` / `RCallee::Indirect` calls while its fallback (`false`)
+/// arm contains at least one `RCallee::Virtual` or `RCallee::Indirect` call.
+fn find_vtable_eq_unswitch_scrut(cx: &LoopContext<'_>, bool_ty: TypeId) -> Option<ValueId> {
+    let LoopContext {
         func,
-        table,
         cfg,
-        header,
-        pred_block,
         loop_blocks,
-        defs: &defs,
-        def_block: &def_block,
-    };
-    let trip_guard = find_trip_guard(&loop_ctx, &init_args);
-    let (preconds, guard_origin, _) = synthesize_preconds(&loop_ctx, trip_guard);
-    if preconds.is_empty() || preconds.len() > MAX_PRECONDS_PER_LOOP {
-        return false;
+        defs,
+        ..
+    } = *cx;
+    for &bb in loop_blocks {
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &func.blocks[bb].term
+        else {
+            continue;
+        };
+        if *scrut_ty != bool_ty || cases.len() != 1 {
+            continue;
+        }
+        let (true_target, false_target) = match cases[0].value {
+            1 => (cases[0].target.block, default.block),
+            0 => (default.block, cases[0].target.block),
+            _ => continue,
+        };
+        if true_target == false_target {
+            continue;
+        }
+        let scrut_p = peel_copy(func, defs, *scrut);
+        if func.values[scrut_p].ty != bool_ty
+            || !matches!(def_kind(func, defs, scrut_p), Some(OpKind::VtableEq { .. }))
+            || !cx.is_invariant(scrut_p)
+            || is_bool_already_decided_at(cx, scrut_p, bool_ty)
+        {
+            continue;
+        }
+        let arm_has_virtual_or_indirect = |arm_entry: RBlockId| -> bool {
+            if !loop_blocks.contains(&arm_entry) || cfg.preds[arm_entry].as_slice() != [bb] {
+                return false;
+            }
+            loop_blocks.iter().any(|&b| {
+                cfg.doms.dominates(arm_entry, b)
+                    && func.blocks[b].all_ops().any(|op| {
+                        matches!(
+                            op.kind,
+                            OpKind::Call {
+                                callee: RCallee::Virtual { .. } | RCallee::Indirect { .. },
+                                ..
+                            }
+                        )
+                    })
+            })
+        };
+        if !arm_has_virtual_or_indirect(true_target) && arm_has_virtual_or_indirect(false_target) {
+            return Some(scrut_p);
+        }
     }
+    None
+}
 
-    // Clone `func` into a speculative `trial` so a versioned loop that fails to eliminate any
-    // additional bounds check in `fast_loop` (compared to `slow_loop`) can be rolled back cleanly
-    // without leaving LCSSA parameters, duplicate blocks, or dirtying `FuncMut`.
-    let mut trial = func.as_func().clone();
+fn clone_loop_into_trial(
+    func: &Func,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+    lcssa_plan: &BTreeMap<RBlockId, Vec<ValueId>>,
+    init_args: Vec<ValueId>,
+) -> ClonedLoopTrial {
+    let mut trial = func.clone();
+    apply_lcssa_plan(&mut trial, loop_blocks, lcssa_plan);
 
-    // Step 1: Apply LCSSA exit block params on external exit blocks before cloning so both the
-    // original slow loop and the cloned fast loop pass matching exit arguments.
-    apply_lcssa_plan(&mut trial, loop_blocks, &lcssa_plan);
-
-    // Step 2: Allocate cloned blocks and cloned SSA values for `fast_loop`.
     let ordered_loop_blocks: Vec<RBlockId> = loop_blocks.iter().copied().collect();
     let mut slow_to_fast_blk: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
     let mut block_pairs: Vec<(RBlockId, RBlockId)> = Vec::with_capacity(ordered_loop_blocks.len());
@@ -372,7 +486,6 @@ fn version_one_loop(
         }
     }
 
-    // Populate each cloned fast block with remapped params, ops, and terminators.
     let remap_val = |v: &mut ValueId| {
         if let Some(&mapped) = slow_to_fast_val.get(v) {
             *v = mapped;
@@ -407,18 +520,12 @@ fn version_one_loop(
     }
 
     let fast_header = slow_to_fast_blk[&header];
-
-    // Step 3: Allocate dedicated 1-predecessor `fast_entry` and `slow_entry` trampolines plus the
-    // short-circuiting pure guard chain. Giving `fast_entry` a sole predecessor (`guard_{k-1}`)
-    // lets `range/facts.rs` extract the final guard's `Site::Edge` fact and expose all `k` facts
-    // in `term_facts(fast_entry)` on the loop entry edge.
     let fast_entry = RBlockId(trial.blocks.len() as u32);
     trial.blocks.push(RBlock {
         params: Vec::new(),
         plain_ops: Vec::new(),
         term: RTerm::Goto(BlockTarget::new(fast_header, init_args.clone())),
     });
-
     let slow_entry = RBlockId(trial.blocks.len() as u32);
     trial.blocks.push(RBlock {
         params: Vec::new(),
@@ -426,6 +533,24 @@ fn version_one_loop(
         term: RTerm::Goto(BlockTarget::new(header, init_args)),
     });
 
+    ClonedLoopTrial {
+        trial,
+        slow_to_fast_blk,
+        block_pairs,
+        fast_entry,
+        fast_header,
+        slow_entry,
+    }
+}
+
+fn build_bce_guard_blocks(
+    trial: &mut Func,
+    preconds: &[Precond],
+    guard_origin: OriginId,
+    bool_ty: TypeId,
+    fast_entry: RBlockId,
+    slow_entry: RBlockId,
+) -> Vec<RBlockId> {
     let mut guard_blocks: Vec<RBlockId> = Vec::with_capacity(preconds.len());
     for _ in 0..preconds.len() {
         let gb = RBlockId(trial.blocks.len() as u32);
@@ -436,7 +561,6 @@ fn version_one_loop(
         });
         guard_blocks.push(gb);
     }
-
     for (i, pc) in preconds.iter().enumerate() {
         let gb = guard_blocks[i];
         let mut ops = Vec::with_capacity(3);
@@ -509,9 +633,10 @@ fn version_one_loop(
             },
         };
     }
+    guard_blocks
+}
 
-    // Step 4: Redirect the sole outside preheader edge to `guard_blocks[0]`.
-    let guard_entry = guard_blocks[0];
+fn redirect_preheader_edge(trial: &mut Func, preheader_edge: PreheaderEdge, guard_entry: RBlockId) {
     match preheader_edge {
         PreheaderEdge::Goto(pred) => {
             if let RTerm::Goto(target) = &mut trial.blocks[pred].term {
@@ -532,11 +657,135 @@ fn version_one_loop(
             }
         }
     }
+}
 
-    // Step 5: Verify that `range` actually eliminates strictly more bounds checks in `fast_loop`
-    // than in `slow_loop`; otherwise roll back the no-op clone so we never emit duplicate code for
-    // zero gain.
-    if !versioning_eliminates_bounds_checks(&trial, table, header, loop_blocks, &slow_to_fast_blk) {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal loop-versioning orchestrator threading CFG, type table, trigger kind, and witness sink"
+)]
+fn version_one_loop(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &Cfg,
+    bool_ty: TypeId,
+    kind: CandidateKind,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+    witnesses: &mut Vec<AnchoredWitness>,
+) -> bool {
+    // Require a single outside preheader edge (`Goto` or unique `Switch` arm).
+    let Some((preheader_edge, init_args)) =
+        find_single_preheader_edge(func, cfg, header, loop_blocks)
+    else {
+        return false;
+    };
+    let pred_block = preheader_edge.pred();
+    if !cfg.doms.dominates(pred_block, header) {
+        return false;
+    }
+
+    // Refuse loops with an `Invoke` whose private `normal` target exits the loop.
+    for &b in loop_blocks {
+        if let RTerm::Invoke { normal, .. } = &func.blocks[b].term {
+            if !loop_blocks.contains(&normal.block) {
+                return false;
+            }
+        }
+    }
+
+    let (defs, def_block) = index_defs(func);
+
+    // Check LCSSA closure feasibility for any loop-defined value used outside `loop_blocks`.
+    let Some(lcssa_plan) = plan_lcssa_exits(func, cfg, loop_blocks, &def_block) else {
+        return false;
+    };
+
+    let loop_ctx = LoopContext {
+        func,
+        table,
+        cfg,
+        header,
+        pred_block,
+        loop_blocks,
+        defs: &defs,
+        def_block: &def_block,
+    };
+    let trigger = match kind {
+        CandidateKind::BoundsChecks(_) => {
+            let trip_guard = find_trip_guard(&loop_ctx, &init_args);
+            let (preconds, guard_origin, _) = synthesize_preconds(&loop_ctx, trip_guard);
+            if preconds.is_empty() || preconds.len() > MAX_PRECONDS_PER_LOOP {
+                return false;
+            }
+            VersionTrigger::BoundsChecks {
+                preconds,
+                guard_origin,
+            }
+        }
+        CandidateKind::VtableEqUnswitch => {
+            let Some(scrut) = find_vtable_eq_unswitch_scrut(&loop_ctx, bool_ty) else {
+                return false;
+            };
+            VersionTrigger::VtableEqUnswitch { scrut }
+        }
+    };
+
+    // Clone `func` into a speculative `trial` with isomorphic `fast_loop` / `slow_loop` clones
+    // and dedicated 1-predecessor `fast_entry` / `slow_entry` trampolines so `LoopVersioned`
+    // structural isomorphism verifies cleanly before downstream specialization folds guards.
+    let ClonedLoopTrial {
+        mut trial,
+        slow_to_fast_blk,
+        block_pairs,
+        fast_entry,
+        fast_header,
+        slow_entry,
+    } = clone_loop_into_trial(func.as_func(), header, loop_blocks, &lcssa_plan, init_args);
+
+    let (guard_blocks, verify_bce) = match trigger {
+        VersionTrigger::BoundsChecks {
+            preconds,
+            guard_origin,
+        } => (
+            build_bce_guard_blocks(
+                &mut trial,
+                &preconds,
+                guard_origin,
+                bool_ty,
+                fast_entry,
+                slow_entry,
+            ),
+            true,
+        ),
+        VersionTrigger::VtableEqUnswitch { scrut } => {
+            let gb = RBlockId(trial.blocks.len() as u32);
+            trial.blocks.push(RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Switch {
+                    scrut,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(0, slow_entry)],
+                    default: BlockTarget::bare(fast_entry),
+                },
+            });
+            (vec![gb], false)
+        }
+    };
+
+    redirect_preheader_edge(&mut trial, preheader_edge, guard_blocks[0]);
+
+    // For BCE versioning, verify `range` actually eliminates strictly more bounds checks in
+    // `fast_loop` than in `slow_loop`; otherwise roll back the no-op clone.
+    if verify_bce
+        && !versioning_eliminates_bounds_checks(
+            &trial,
+            table,
+            header,
+            loop_blocks,
+            &slow_to_fast_blk,
+        )
+    {
         return false;
     }
 
@@ -5297,5 +5546,324 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_vtable_eq_unswitch_test_func() -> (TypeTable, Interns, Func) {
+        let mut table = make_table();
+        let mut interns = Interns::new();
+        let vt_sym = interns.intern_str("vt_hot");
+        let direct_sym = interns.intern_str("direct_hot");
+
+        const DYN_TRAIT: TypeId = TypeId(70);
+        const REF_DYN_TRAIT: TypeId = TypeId(71);
+        let sized = LayoutFacts::unknown(true);
+
+        table.insert(TypeDescriptor {
+            id: DYN_TRAIT,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(mires_object::jir::semantic::TraitRefKey::non_generic(
+                    DefinitionId {
+                        crate_id: 7,
+                        local_hash: 70,
+                    },
+                )),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::default(),
+            js: base_js(DYN_TRAIT),
+        });
+        let mut ref_dyn_js = base_js(REF_DYN_TRAIT);
+        ref_dyn_js.shape = JsShape::Pointer(PointerForm::FatDyn);
+        table.insert(TypeDescriptor {
+            id: REF_DYN_TRAIT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: DYN_TRAIT,
+                mutable: false,
+            },
+            layout: sized,
+            js: ref_dyn_js,
+        });
+        interns.types = table.clone();
+
+        // Loop with a pre-hoisted loop-invariant `OpKind::VtableEq` selecting between a
+        // devirtualized direct call (`case 1`) and a `RCallee::Virtual` fallback (`default`).
+        let mut b = make_builder(vec![REF_DYN_TRAIT, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let fat = b.param(REF_DYN_TRAIT, O);
+        let n = b.param(U32, O);
+        let vt_eq = b.op(
+            entry,
+            OpKind::VtableEq {
+                fat,
+                vtable: vt_sym,
+            },
+            BOOL,
+            O,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let hot_arm = b.block();
+        let fallback_arm = b.block();
+        let latch = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, O);
+        let acc = b.block_param(header, U32, O);
+        let val_param = b.block_param(latch, U32, O);
+
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: vt_eq,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, hot_arm)],
+                default: BlockTarget::bare(fallback_arm),
+            },
+        );
+
+        let res_hot = b.op(
+            hot_arm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 7,
+                            local_hash: 71,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: direct_sym,
+                },
+                args: vec![fat],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(hot_arm, RTerm::Goto(BlockTarget::new(latch, vec![res_hot])));
+
+        let res_virt = b.op(
+            fallback_arm,
+            OpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: DYN_TRAIT,
+                },
+                args: vec![fat],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            fallback_arm,
+            RTerm::Goto(BlockTarget::new(latch, vec![res_virt])),
+        );
+
+        let next_acc = b.op(
+            latch,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: val_param,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let next_i = b.op(
+            latch,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            latch,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        (table, interns, b.finish())
+    }
+
+    #[test]
+    fn bce_hoist_unswitches_loop_invariant_vtable_eq_with_valid_witness() {
+        use crate::opt::{dce, gvn};
+
+        let (table, interns, mut func) = build_vtable_eq_unswitch_test_func();
+        func.verify(&table).expect("pre-unswitch verifies");
+
+        // 1. Version the loop with `bce_hoist` and check the `LoopVersioned` witness.
+        let mut hoist_w = Vec::new();
+        assert!(
+            run(&mut func, &table, &mut hoist_w),
+            "loop-invariant VtableEq switch must trigger loop unswitching"
+        );
+        func.verify(&table).expect("post-unswitch verifies");
+        assert_eq!(hoist_w.len(), 1);
+        let hoist_batch = witness::WitnessBatch {
+            closed: Vec::new(),
+            anchored: hoist_w,
+        };
+        hoist_batch
+            .check_with_interns(&func, &table, Some(&interns), None)
+            .expect("LoopVersioned witness verifies under strict checking");
+
+        // Corrupted witness must be rejected.
+        let mut bad_batch = hoist_batch;
+        if let AnchoredWitness::LoopVersioned { fast_header, .. } = &mut bad_batch.anchored[0] {
+            *fast_header = RBlockId(u32::MAX);
+        }
+        assert!(bad_batch
+            .check_with_interns(&func, &table, Some(&interns), None)
+            .is_err());
+
+        // Re-running `bce_hoist` must NOT re-unswitch loops already dominated by `Switch(vt_eq)`.
+        let mut second_w = Vec::new();
+        assert!(
+            !run(&mut func, &table, &mut second_w),
+            "already-guarded fast/slow loops must not be re-versioned"
+        );
+
+        // 2. Dominated-guard folding (GVN) + DCE eliminates the `RCallee::Virtual` fallback in the
+        //    fast loop while keeping it in the slow loop, with all witnesses verified.
+        let mut gvn_w = Vec::new();
+        assert!(
+            gvn::run_with_interns_and_effects(&mut func, &table, Some(&interns), None, &mut gvn_w,),
+            "GVN must fold dominated inner Switch(VtableEq) arms"
+        );
+        let gvn_batch = witness::WitnessBatch {
+            closed: gvn_w,
+            anchored: Vec::new(),
+        };
+        gvn_batch
+            .check_with_interns(&func, &table, Some(&interns), None)
+            .expect("GVN BranchFold witnesses verify");
+
+        let mut dce_w = Vec::new();
+        assert!(
+            dce::run_with(&mut func, &table, &dce::Options::default(), &mut dce_w),
+            "DCE must sweep unreachable virtual fallback arm"
+        );
+        func.verify(&table).expect("post-GVN+DCE verifies");
+        let dce_batch = witness::WitnessBatch {
+            closed: dce_w,
+            anchored: Vec::new(),
+        };
+        dce_batch
+            .check_with_interns(&func, &table, Some(&interns), None)
+            .expect("DCE witnesses verify");
+
+        // Locate the surviving pre-loop `Switch(VtableEq)` guard and verify the fast path
+        // (`default` arm, `vt_eq == 1`) contains the direct call and ZERO virtual calls.
+        let mut vtable_switches = Vec::new();
+        let mut direct_calls = 0usize;
+        let mut virtual_calls = 0usize;
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for op in block.all_ops() {
+                if let OpKind::Call { callee, .. } = &op.kind {
+                    match callee {
+                        RCallee::Direct { .. } => direct_calls += 1,
+                        RCallee::Virtual { .. } => virtual_calls += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if let RTerm::Switch { scrut, default, .. } = &block.term {
+                let is_vt = func.blocks.iter().any(|blk| {
+                    blk.plain_ops.iter().any(|op| {
+                        op.result == Some(*scrut) && matches!(op.kind, OpKind::VtableEq { .. })
+                    })
+                });
+                if is_vt {
+                    vtable_switches.push((bb, default.block));
+                }
+            }
+        }
+        assert_eq!(
+            vtable_switches.len(),
+            1,
+            "only the single pre-loop VtableEq guard switch must remain"
+        );
+        assert_eq!(direct_calls, 1, "fast loop retains direct call");
+        assert_eq!(virtual_calls, 1, "slow loop retains virtual fallback call");
+
+        let fast_root = vtable_switches[0].1;
+        let mut visited: BTreeSet<RBlockId> = BTreeSet::from([fast_root]);
+        let mut work: Vec<RBlockId> = vec![fast_root];
+        let mut fast_direct = 0usize;
+        let mut fast_virtual = 0usize;
+        while let Some(cur) = work.pop() {
+            for op in func.blocks[cur].all_ops() {
+                if let OpKind::Call { callee, .. } = &op.kind {
+                    match callee {
+                        RCallee::Direct { .. } => fast_direct += 1,
+                        RCallee::Virtual { .. } => fast_virtual += 1,
+                        _ => {}
+                    }
+                }
+            }
+            func.blocks[cur].term.for_each_succ(|s| {
+                if visited.insert(s) {
+                    work.push(s);
+                }
+            });
+        }
+        assert_eq!(fast_direct, 1, "fast loop must execute direct call");
+        assert_eq!(
+            fast_virtual, 0,
+            "fast loop must have ZERO RCallee::Virtual calls"
+        );
     }
 }

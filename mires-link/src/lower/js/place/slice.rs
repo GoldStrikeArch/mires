@@ -8,12 +8,21 @@ use mires_jsast::ptr::{self, BUF, OFF};
 use mires_object::jir::types::{TypeId, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
 
+use super::super::ast_util::is_zero_num;
 use super::super::ptr::WindowSlotExpr;
 use super::super::value;
 use super::super::{decline, shim_call, JsCx, Res};
 use super::{
-    element_is_unit, flat_offset_const, flat_offset_expr, offset, DerefCarry, JsPlace, WalkState,
+    element_is_unit, flat_offset_const, flat_offset_expr, offset, DerefCarry, JsPlace, WalkPurpose,
+    WalkState,
 };
+
+fn slice_offset(base: Expr, index: Expr) -> Expr {
+    if is_zero_num(&base) {
+        return index;
+    }
+    offset(base, index)
+}
 
 /// Position of an index projection within a place walk.
 #[derive(Clone, Copy)]
@@ -86,8 +95,16 @@ impl<'a> JsCx<'a> {
                     ));
                 }
                 JsPlace::Array {
-                    pointer, length, ..
-                } => self.unwindow_element_place(pointer, length, index),
+                    pointer,
+                    element: arr_elem,
+                    length,
+                    ..
+                } => {
+                    let source_val = self.resolve_step_array_ptr_val(root, step, &pointer);
+                    self.unwindow_element_place(
+                        pointer, state.ty, arr_elem, length, index, source_val,
+                    )
+                }
                 JsPlace::ByteLayoutSub { buf, off, .. } => {
                     let elem_size = value::size_of(self.table, element).ok_or_else(|| {
                         decline(OpClass::Place, "ByteLayoutSub index of unsized element")
@@ -117,68 +134,82 @@ impl<'a> JsCx<'a> {
                     }
                 }
                 other => {
-                    let base = self.read_place(&other);
-                    if let DerefCarry::RawByteSlice { signed } = carried {
-                        let (setup, slot) = self.reread(base, &[BUF, OFF]);
-                        JsPlace::ByteAt {
-                            buf: super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
-                            off: offset(ptr::slot_off(slot), index),
-                            signed,
-                        }
-                    } else if self.soa_slice_layout(state.ty).is_some() {
-                        let super::super::ptr::SlotParts { buf, off: base_off } =
-                            self.soa_unpack_slot_expr_for_place(base);
-                        let total_off = if self.is_zero_slice_off(root, step, &base_off) {
-                            index
-                        } else {
-                            offset(base_off, index)
-                        };
-                        JsPlace::SoaElem {
-                            buf,
-                            off: total_off,
-                            elem_ty: element,
-                            sub_path: Vec::new(),
-                        }
-                    } else if self.soa_array_layout(state.ty).is_some() {
-                        JsPlace::SoaElem {
-                            buf: base,
-                            off: index,
-                            elem_ty: element,
-                            sub_path: Vec::new(),
-                        }
-                    } else if let Some(arr_layout) = state
-                        .flat_fields
-                        .and_then(|p| p.standalone_array(self.table, state.ty))
-                    {
-                        if !(crate::plan::flat_fields::MIN_FLAT_ARRAY_LEN
-                            ..=crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN)
-                            .contains(&arr_layout.len)
-                            || arr_layout.keys.len() != arr_layout.len
-                        {
-                            return Err(decline(
-                                OpClass::Place,
-                                "dynamic index of committed FlatFields standalone array outside supported length",
-                            ));
-                        }
-                        JsPlace::FlatArrayDynElem {
-                            base,
-                            keys: arr_layout.keys.clone(),
-                            idx: index,
-                            elem_ty: arr_layout.elem_ty,
-                        }
-                    } else if let Some(info) = self.flat_i64_array_info(state.ty) {
-                        JsPlace::FlatI64Elem {
-                            buf: base,
-                            index,
-                            signed: info.signed,
-                        }
-                    } else if self.is_utf16_str_slice_ty(state.ty) {
-                        JsPlace::Utf16CodeUnit {
-                            str_expr: base,
-                            idx_expr: index,
-                        }
+                    if let Some(hoisted) = self.try_hoisted_slice_elem(
+                        pos,
+                        &other,
+                        state,
+                        element,
+                        &carried,
+                        |_, _| index.clone(),
+                    ) {
+                        hoisted
                     } else {
-                        self.element_place(state.ty, base, index)
+                        let base = self.read_place(&other);
+                        if let DerefCarry::RawByteSlice { signed } = carried {
+                            let (setup, slot) = self.reread(base, &[BUF, OFF]);
+                            JsPlace::ByteAt {
+                                buf: super::super::ptr::sequenced(
+                                    setup,
+                                    ptr::slot_buf(slot.clone()),
+                                ),
+                                off: offset(ptr::slot_off(slot), index),
+                                signed,
+                            }
+                        } else if self.soa_slice_layout(state.ty).is_some() {
+                            let super::super::ptr::SlotParts { buf, off: base_off } =
+                                self.soa_unpack_slot_expr_for_place(base);
+                            let total_off = if self.is_zero_slice_off(root, step, &base_off) {
+                                index
+                            } else {
+                                offset(base_off, index)
+                            };
+                            JsPlace::SoaElem {
+                                buf,
+                                off: total_off,
+                                elem_ty: element,
+                                sub_path: Vec::new(),
+                            }
+                        } else if self.soa_array_layout(state.ty).is_some() {
+                            JsPlace::SoaElem {
+                                buf: base,
+                                off: index,
+                                elem_ty: element,
+                                sub_path: Vec::new(),
+                            }
+                        } else if let Some(arr_layout) = state
+                            .flat_fields
+                            .and_then(|p| p.standalone_array(self.table, state.ty))
+                        {
+                            if !(crate::plan::flat_fields::MIN_FLAT_ARRAY_LEN
+                                ..=crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN)
+                                .contains(&arr_layout.len)
+                                || arr_layout.keys.len() != arr_layout.len
+                            {
+                                return Err(decline(
+                                    OpClass::Place,
+                                    "dynamic index of committed FlatFields standalone array outside supported length",
+                                ));
+                            }
+                            JsPlace::FlatArrayDynElem {
+                                base,
+                                keys: arr_layout.keys.clone(),
+                                idx: index,
+                                elem_ty: arr_layout.elem_ty,
+                            }
+                        } else if let Some(info) = self.flat_i64_array_info(state.ty) {
+                            JsPlace::FlatI64Elem {
+                                buf: base,
+                                index,
+                                signed: info.signed,
+                            }
+                        } else if self.is_utf16_str_slice_ty(state.ty) {
+                            JsPlace::Utf16CodeUnit {
+                                str_expr: base,
+                                idx_expr: index,
+                            }
+                        } else {
+                            self.element_place(state.ty, base, index)
+                        }
                     }
                 }
             };
@@ -260,14 +291,25 @@ impl<'a> JsCx<'a> {
                     ));
                 }
                 JsPlace::Array {
-                    pointer, length, ..
+                    pointer,
+                    element: arr_elem,
+                    length,
+                    ..
                 } => {
                     let index = if from_end {
                         length.saturating_sub(idx_offset)
                     } else {
                         idx_offset
                     };
-                    self.unwindow_element_place(pointer, length, jsast::num(index as f64))
+                    let source_val = self.resolve_step_array_ptr_val(root, step, &pointer);
+                    self.unwindow_element_place(
+                        pointer,
+                        state.ty,
+                        arr_elem,
+                        length,
+                        jsast::num(index as f64),
+                        source_val,
+                    )
                 }
                 JsPlace::ByteLayoutSub { buf, off, ty } => {
                     let Some(TypeKind::Array { length, .. }) =
@@ -309,126 +351,9 @@ impl<'a> JsCx<'a> {
                     };
                     JsPlace::elem(buf, flat_offset_const(off, index))
                 }
-                other => {
-                    let base = self.read_place(&other);
-                    if let Some(arr_layout) = state
-                        .flat_fields
-                        .and_then(|p| p.standalone_array(self.table, state.ty))
-                    {
-                        let idx = if from_end {
-                            (arr_layout.len as u64).saturating_sub(idx_offset)
-                        } else {
-                            idx_offset
-                        };
-                        let Some(key) = arr_layout.keys.get(idx as usize) else {
-                            return Err(decline(
-                                OpClass::Place,
-                                "ConstantIndex out of bounds on FlatFields standalone array",
-                            ));
-                        };
-                        JsPlace::Field {
-                            base,
-                            name: key.clone(),
-                        }
-                    } else if let Some(info) = self.flat_i64_array_info(state.ty) {
-                        let idx = if from_end {
-                            (info.len as u64).saturating_sub(idx_offset)
-                        } else {
-                            idx_offset
-                        };
-                        JsPlace::FlatI64Elem {
-                            buf: base,
-                            index: jsast::num(idx as f64),
-                            signed: info.signed,
-                        }
-                    } else if let Some((_, length)) = self.soa_array_layout(state.ty) {
-                        let idx = if from_end {
-                            length.saturating_sub(idx_offset)
-                        } else {
-                            idx_offset
-                        };
-                        JsPlace::SoaElem {
-                            buf: base,
-                            off: jsast::num(idx as f64),
-                            elem_ty: element,
-                            sub_path: Vec::new(),
-                        }
-                    } else if self.soa_slice_layout(state.ty).is_some() {
-                        let (buf, base_off, index) = if from_end {
-                            let (setup, slot) = self.reread(base, &[BUF, OFF, ptr::LEN]);
-                            let buf =
-                                super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone()));
-                            let base_off = ptr::slot_off(slot.clone());
-                            let index = jsast::binary(
-                                BinOp::Sub,
-                                ptr::slot_len(slot),
-                                jsast::num(idx_offset as f64),
-                            );
-                            (buf, base_off, index)
-                        } else {
-                            let super::super::ptr::SlotParts { buf, off: base_off } =
-                                self.soa_unpack_slot_expr_for_place(base);
-                            (buf, base_off, jsast::num(idx_offset as f64))
-                        };
-                        let total_off = if self.is_zero_slice_off(root, step, &base_off) {
-                            index
-                        } else {
-                            offset(base_off, index)
-                        };
-                        JsPlace::SoaElem {
-                            buf,
-                            off: total_off,
-                            elem_ty: element,
-                            sub_path: Vec::new(),
-                        }
-                    } else if self.is_utf16_str_slice_ty(state.ty) {
-                        if from_end {
-                            let (setup, s) = self.reread(base, &[]);
-                            let idx = jsast::binary(
-                                BinOp::Sub,
-                                jsast::member(s.clone(), "length"),
-                                jsast::num(idx_offset as f64),
-                            );
-                            JsPlace::Utf16CodeUnit {
-                                str_expr: super::super::ptr::sequenced(setup, s),
-                                idx_expr: idx,
-                            }
-                        } else {
-                            JsPlace::Utf16CodeUnit {
-                                str_expr: base,
-                                idx_expr: jsast::num(idx_offset as f64),
-                            }
-                        }
-                    } else if from_end
-                        && matches!(value::kind(self.table, state.ty), Some(TypeKind::Slice(_)))
-                    {
-                        let (setup, slot) = self.reread(base, &[BUF, OFF, ptr::LEN]);
-                        let index = self.constant_index(state.ty, slot.clone(), idx_offset, true);
-                        let buf = super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone()));
-                        let off = offset(ptr::slot_off(slot), index);
-                        if let DerefCarry::RawByteSlice { signed } = carried {
-                            JsPlace::ByteAt { buf, off, signed }
-                        } else {
-                            JsPlace::elem(buf, off)
-                        }
-                    } else {
-                        let index =
-                            self.constant_index(state.ty, base.clone(), idx_offset, from_end);
-                        if let DerefCarry::RawByteSlice { signed } = carried {
-                            let (setup, slot) = self.reread(base, &[BUF, OFF]);
-                            JsPlace::ByteAt {
-                                buf: super::super::ptr::sequenced(
-                                    setup,
-                                    ptr::slot_buf(slot.clone()),
-                                ),
-                                off: offset(ptr::slot_off(slot), index),
-                                signed,
-                            }
-                        } else {
-                            self.element_place(state.ty, base, index)
-                        }
-                    }
-                }
+                other => self.step_constant_index_other(
+                    pos, other, idx_offset, from_end, carried, element, state,
+                )?,
             };
             if track_addr
                 && has_more
@@ -455,6 +380,7 @@ impl<'a> JsCx<'a> {
 
     pub(super) fn step_subslice(
         &mut self,
+        pos: StepPos<'_>,
         from: u64,
         to: u64,
         from_end: bool,
@@ -570,18 +496,20 @@ impl<'a> JsCx<'a> {
                     to
                 };
                 let sub_len = end.saturating_sub(from);
-                let width = if self.opts.is_optimized() { length } else { 0 };
-                let unwindowed = self
-                    .lower_unwindow_cx(WindowSlotExpr::from_expr(source), width)
-                    .into_expr();
-                let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
-                let window = ptr::window_slot(
-                    ptr::slot_buf(slot.clone()),
-                    offset(ptr::slot_off(slot), jsast::num(from as f64)),
-                    sub_len,
+                let source_val = self.resolve_step_array_ptr_val(pos.root, pos.step, &source);
+                let (setup, buf, base_off) = self.resolve_unwindowed_array_buf_off(
+                    source, state.ty, element, length, source_val,
+                );
+                let window = super::super::ptr::sequenced(
+                    setup,
+                    ptr::window_slot(
+                        buf,
+                        slice_offset(base_off, jsast::num(from as f64)),
+                        sub_len,
+                    ),
                 );
                 state.current = JsPlace::Array {
-                    pointer: super::super::ptr::sequenced(setup, window),
+                    pointer: window,
                     element,
                     length: sub_len,
                     pod_flat: None,
@@ -589,8 +517,29 @@ impl<'a> JsCx<'a> {
                 state.variant = None;
             }
             Err(other) => {
-                let base = self.read_place(&other);
-                let (value, subslice_ty) = self.subslice(state.ty, base, from, to, from_end)?;
+                let hoisted_slice = (pos.step == 1 && matches!(other, JsPlace::Deref(_)))
+                    .then(|| match pos.root {
+                        Root::Value(s) => self
+                            .state
+                            .loop_hoist
+                            .slice_buf_off(*s)
+                            .map(|(hb, ho)| (*s, hb, ho)),
+                        Root::Cell(_) => None,
+                    })
+                    .flatten();
+                let (value, subslice_ty) = if let Some((slice_v, hb, ho)) = hoisted_slice {
+                    let base = self.read_place(&other);
+                    let hl = self
+                        .state
+                        .loop_hoist
+                        .slice_len(slice_v)
+                        .cloned()
+                        .unwrap_or_else(|| ptr::slot_len(base));
+                    self.subslice(state.ty, ptr::fat_slice(hb, ho, hl), from, to, from_end)?
+                } else {
+                    let base = self.read_place(&other);
+                    self.subslice(state.ty, base, from, to, from_end)?
+                };
                 state.current = JsPlace::Deref(value);
                 state.ty = subslice_ty;
                 state.variant = None;
@@ -720,18 +669,290 @@ impl<'a> JsCx<'a> {
         Some(base)
     }
 
-    /// One element of a slot-pointed `[E; N]` (plain slot or window slot), normalized once
-    /// through `lower_unwindow_cx` into a hoisted temporary so `buf` and `off` come from the same
-    /// record without double evaluation.
-    fn unwindow_element_place(&mut self, pointer: Expr, length: u64, index: Expr) -> JsPlace {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "helper splitting step_constant_index's fallback branch to stay concise"
+    )]
+    fn step_constant_index_other(
+        &mut self,
+        pos: StepPos<'_>,
+        other: JsPlace,
+        idx_offset: u64,
+        from_end: bool,
+        carried: DerefCarry,
+        element: TypeId,
+        state: &WalkState<'_>,
+    ) -> Res<JsPlace> {
+        let StepPos { root, step, .. } = pos;
+        if let Some(hoisted) =
+            self.try_hoisted_slice_elem(pos, &other, state, element, &carried, |cx, slice_v| {
+                if from_end {
+                    let len_expr = match cx.state.loop_hoist.slice_len(slice_v).cloned() {
+                        Some(l) => l,
+                        None => {
+                            let base = cx.read_place(&other);
+                            ptr::slot_len(base)
+                        }
+                    };
+                    jsast::binary(BinOp::Sub, len_expr, jsast::num(idx_offset as f64))
+                } else {
+                    jsast::num(idx_offset as f64)
+                }
+            })
+        {
+            return Ok(hoisted);
+        }
+        let base = self.read_place(&other);
+        if let Some(arr_layout) = state
+            .flat_fields
+            .and_then(|p| p.standalone_array(self.table, state.ty))
+        {
+            let idx = if from_end {
+                (arr_layout.len as u64).saturating_sub(idx_offset)
+            } else {
+                idx_offset
+            };
+            let Some(key) = arr_layout.keys.get(idx as usize) else {
+                return Err(decline(
+                    OpClass::Place,
+                    "ConstantIndex out of bounds on FlatFields standalone array",
+                ));
+            };
+            return Ok(JsPlace::Field {
+                base,
+                name: key.clone(),
+            });
+        }
+        if let Some(info) = self.flat_i64_array_info(state.ty) {
+            let idx = if from_end {
+                (info.len as u64).saturating_sub(idx_offset)
+            } else {
+                idx_offset
+            };
+            return Ok(JsPlace::FlatI64Elem {
+                buf: base,
+                index: jsast::num(idx as f64),
+                signed: info.signed,
+            });
+        }
+        if let Some((_, length)) = self.soa_array_layout(state.ty) {
+            let idx = if from_end {
+                length.saturating_sub(idx_offset)
+            } else {
+                idx_offset
+            };
+            return Ok(JsPlace::SoaElem {
+                buf: base,
+                off: jsast::num(idx as f64),
+                elem_ty: element,
+                sub_path: Vec::new(),
+            });
+        }
+        if self.soa_slice_layout(state.ty).is_some() {
+            let (buf, base_off, index) = if from_end {
+                let (setup, slot) = self.reread(base, &[BUF, OFF, ptr::LEN]);
+                let buf = super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone()));
+                let base_off = ptr::slot_off(slot.clone());
+                let index = jsast::binary(
+                    BinOp::Sub,
+                    ptr::slot_len(slot),
+                    jsast::num(idx_offset as f64),
+                );
+                (buf, base_off, index)
+            } else {
+                let super::super::ptr::SlotParts { buf, off: base_off } =
+                    self.soa_unpack_slot_expr_for_place(base);
+                (buf, base_off, jsast::num(idx_offset as f64))
+            };
+            let total_off = if self.is_zero_slice_off(root, step, &base_off) {
+                index
+            } else {
+                offset(base_off, index)
+            };
+            return Ok(JsPlace::SoaElem {
+                buf,
+                off: total_off,
+                elem_ty: element,
+                sub_path: Vec::new(),
+            });
+        }
+        if self.is_utf16_str_slice_ty(state.ty) {
+            return Ok(if from_end {
+                let (setup, s) = self.reread(base, &[]);
+                let idx = jsast::binary(
+                    BinOp::Sub,
+                    jsast::member(s.clone(), "length"),
+                    jsast::num(idx_offset as f64),
+                );
+                JsPlace::Utf16CodeUnit {
+                    str_expr: super::super::ptr::sequenced(setup, s),
+                    idx_expr: idx,
+                }
+            } else {
+                JsPlace::Utf16CodeUnit {
+                    str_expr: base,
+                    idx_expr: jsast::num(idx_offset as f64),
+                }
+            });
+        }
+        if from_end && matches!(value::kind(self.table, state.ty), Some(TypeKind::Slice(_))) {
+            let (setup, slot) = self.reread(base, &[BUF, OFF, ptr::LEN]);
+            let index = self.constant_index(state.ty, slot.clone(), idx_offset, true);
+            let buf = super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone()));
+            let off = offset(ptr::slot_off(slot), index);
+            return Ok(if let DerefCarry::RawByteSlice { signed } = carried {
+                JsPlace::ByteAt { buf, off, signed }
+            } else {
+                JsPlace::elem(buf, off)
+            });
+        }
+        let index = self.constant_index(state.ty, base.clone(), idx_offset, from_end);
+        Ok(if let DerefCarry::RawByteSlice { signed } = carried {
+            let (setup, slot) = self.reread(base, &[BUF, OFF]);
+            JsPlace::ByteAt {
+                buf: super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
+                off: offset(ptr::slot_off(slot), index),
+                signed,
+            }
+        } else {
+            self.element_place(state.ty, base, index)
+        })
+    }
+
+    /// Reuses preheader-hoisted zero-offset slice views (T5, read-only value reads only) or
+    /// hoisted fat-slice scalar lanes (T4a) for `[Proj::Deref, Proj::Index | ConstantIndex]`.
+    fn try_hoisted_slice_elem(
+        &mut self,
+        pos: StepPos<'_>,
+        other: &JsPlace,
+        state: &WalkState<'_>,
+        element: TypeId,
+        carried: &DerefCarry,
+        build_idx: impl FnOnce(&mut Self, ValueId) -> Expr,
+    ) -> Option<JsPlace> {
+        if pos.step != 1 || !matches!(other, JsPlace::Deref(_)) {
+            return None;
+        }
+        let Root::Value(slice_v) = *pos.root else {
+            return None;
+        };
+        if !pos.has_more
+            && state.purpose == WalkPurpose::ReadValue
+            && matches!(carried, DerefCarry::None)
+        {
+            if let Some(hz) = self.state.loop_hoist.zero_off_slices.get(&slice_v).cloned() {
+                let idx_expr = build_idx(self, slice_v);
+                return Some(JsPlace::elem(jsast::id(hz), idx_expr));
+            }
+        }
+        let (hb, ho) = self.state.loop_hoist.slice_buf_off(slice_v)?;
+        let idx_expr = build_idx(self, slice_v);
+        Some(if let DerefCarry::RawByteSlice { signed } = *carried {
+            JsPlace::ByteAt {
+                buf: hb,
+                off: slice_offset(ho, idx_expr),
+                signed,
+            }
+        } else if self.soa_slice_layout(state.ty).is_some() {
+            let total_off = if self.is_zero_slice_off(pos.root, pos.step, &ho) {
+                idx_expr
+            } else {
+                slice_offset(ho, idx_expr)
+            };
+            JsPlace::SoaElem {
+                buf: hb,
+                off: total_off,
+                elem_ty: element,
+                sub_path: Vec::new(),
+            }
+        } else {
+            JsPlace::elem(hb, slice_offset(ho, idx_expr))
+        })
+    }
+
+    fn resolve_step_array_ptr_val(
+        &self,
+        root: &Root,
+        step: usize,
+        pointer: &Expr,
+    ) -> Option<ValueId> {
+        if step == 1 {
+            if let Root::Value(v) = root {
+                return Some(*v);
+            }
+        }
+        if let Expr::Ident(name) = pointer {
+            return self.unique_ssa_ident_value(name);
+        }
+        None
+    }
+
+    /// Resolves `(setup, buf, off)` for a slot-pointed `[E; N]` via preheader unwindow cache (T8b),
+    /// proven window/non-window fast paths (T8a), or fallback `lower_unwindow_cx`.
+    fn resolve_unwindowed_array_buf_off(
+        &mut self,
+        pointer: Expr,
+        arr_ty: TypeId,
+        element: TypeId,
+        length: u64,
+        source_val: Option<ValueId>,
+    ) -> (Option<Expr>, Expr, Expr) {
+        if let Some(v) = source_val {
+            if let Some(binding) = self
+                .state
+                .loop_hoist
+                .unwindowed_ptrs
+                .get(&(v, length))
+                .cloned()
+            {
+                return (None, binding.buf, binding.off);
+            }
+            if self.opts.is_optimized()
+                && !self.plans.byte_views.raw_byte_derefs()
+                && self.byte_view(v).is_none()
+                && !self.table.crosses_transparent_union(arr_ty)
+                && self.pod_flat_layout(self.table.peeled(arr_ty)).is_none()
+            {
+                let summary = self.ptr_summary_of_val(Some(v));
+                if !summary.world.is_world2_linear() && !summary.world.needs_w2_guard() {
+                    if self.is_proven_windowed_chunk_ptr(v, arr_ty, element, length) {
+                        let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
+                        return (setup, ptr::slot_buf(slot.clone()), ptr::slot_off(slot));
+                    }
+                    if self.is_provably_non_window_array_ptr(v, arr_ty) {
+                        let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
+                        let arr = jsast::index(ptr::slot_buf(slot.clone()), ptr::slot_off(slot));
+                        return (setup, arr, jsast::num(0));
+                    }
+                }
+            }
+        }
         let width = if self.opts.is_optimized() { length } else { 0 };
         let unwindowed = self
             .lower_unwindow_cx(WindowSlotExpr::from_expr(pointer), width)
             .into_expr();
         let (setup, slot) = self.reread(unwindowed, &[BUF, OFF]);
+        (setup, ptr::slot_buf(slot.clone()), ptr::slot_off(slot))
+    }
+
+    /// One element of a slot-pointed `[E; N]` (plain slot or window slot), normalized via
+    /// preheader unwindow cache (T8b), proven window/non-window fast paths (T8a), or
+    /// `lower_unwindow_cx` into a hoisted temporary so `buf` and `off` come from the same record
+    /// without double evaluation.
+    fn unwindow_element_place(
+        &mut self,
+        pointer: Expr,
+        arr_ty: TypeId,
+        element: TypeId,
+        length: u64,
+        index: Expr,
+        source_val: Option<ValueId>,
+    ) -> JsPlace {
+        let (setup, buf, off) =
+            self.resolve_unwindowed_array_buf_off(pointer, arr_ty, element, length, source_val);
         JsPlace::elem(
-            super::super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
-            offset(ptr::slot_off(slot), index),
+            super::super::ptr::sequenced(setup, buf),
+            slice_offset(off, index),
         )
     }
 

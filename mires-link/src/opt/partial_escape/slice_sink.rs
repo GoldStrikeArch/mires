@@ -4,10 +4,12 @@
 //!    `Subslice`, and small fixed `[u8; N]` (`1..=8`) `Deref` loads through locally constructed
 //!    immutable `SliceView` chains back to their underlying `&[T]` / `&[u8]` slice.
 //! 2. [`sink_pure_ops`]: sinks strictly pure, non-throwing, memory-independent ops (`SliceView`,
-//!    pure pointer/slice `BorrowView`/`RawView`, pure `Cast`/`Unary`/`Binary`, primitive `Const`)
+//!    pure pointer/slice `BorrowView`/`RawView`, pure `Cast`/`Unary`/`Binary`, `SoaVec::SliceGetUnchecked`)
+//!    and memory-write-free read-only ops (`NativeVec`/`SoaVec` views & queries, read-only `Field`)
 //!    down the dominator tree to the LCA of their uses (clamped outside any natural loop not
-//!    containing the defining block), so speculative `split_at` / `split_first` / chunk slices
-//!    move out of hot fast paths into cold branches.
+//!    containing the defining block and guarded against intervening memory writes/irreducible
+//!    re-entry), so speculative `split_at` / `split_first` / `Vec::as_slice` views move out of
+//!    hot fast paths into cold branches.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -18,8 +20,8 @@ use crate::analysis::graph::natural_loops;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{
-    Carrier, CellDef, CellId, Func, FuncBuilder, FuncMut, Op, OpKind, Proj, RBlockId, RCallee,
-    RTerm, Root, ValueId,
+    Carrier, CellDef, CellId, Func, FuncBuilder, FuncMut, NativeVecAction, Op, OpKind, Proj,
+    RBlockId, RCallee, RTerm, Root, SoaVecAction, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
@@ -3267,6 +3269,65 @@ fn is_pure_mut_slot_address_proj(
     }
 }
 
+/// Classification of a mutable `PointerForm::FatSlice` slice reborrow or subslice projection
+/// (`&mut *slice`, `&mut slice[from..to]`, `&raw mut *slice`, `&raw mut slice[from..to]`).
+///
+/// Returns `Some(SinkKind::Pure)` when the projection is purely address arithmetic with zero
+/// heap reads or byte-view initialization, `Some(SinkKind::MemRead)` when promoting a raw
+/// `*mut [u8]`/`*mut [i8]` pointer into `&mut [u8]`/`&mut [i8]` (which lowers through
+/// `__rt.byte_slice_ref` and must not cross intervening memory writes), or `None` otherwise.
+fn classify_mut_slice_address_proj(
+    table: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    res_ty: TypeId,
+) -> Option<SinkKind> {
+    if !matches!(path, [Proj::Deref] | [Proj::Deref, Proj::Subslice { .. }]) {
+        return None;
+    }
+    let res_desc = peeled_desc(table, res_ty)?;
+    if res_desc.js.pointer_form() != Some(PointerForm::FatSlice) {
+        return None;
+    }
+    let root_desc = peeled_desc(table, root_ty)?;
+    if root_desc.js.pointer_form() != Some(PointerForm::FatSlice) {
+        return None;
+    }
+    let (root_pt, res_pt) = (table.pointee(root_ty)?, table.pointee(res_ty)?);
+    let (Some(TypeKind::Slice(r_elem)), Some(TypeKind::Slice(res_elem))) = (
+        peeled_desc(table, root_pt).map(|d| &d.kind),
+        peeled_desc(table, res_pt).map(|d| &d.kind),
+    ) else {
+        return None;
+    };
+    if table.peeled(*r_elem) != table.peeled(*res_elem)
+        || table.crosses_transparent_union(*res_elem)
+        || matches!(
+            peeled_desc(table, *res_elem).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            })
+        )
+    {
+        return None;
+    }
+    let promotes_raw_byte_slice = matches!(root_desc.kind, TypeKind::RawPointer { .. })
+        && matches!(res_desc.kind, TypeKind::Reference { .. })
+        && matches!(
+            peeled_desc(table, *res_elem).map(|d| &d.kind),
+            Some(TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            })
+        );
+    Some(if promotes_raw_byte_slice {
+        SinkKind::MemRead
+    } else {
+        SinkKind::Pure
+    })
+}
+
 fn is_pure_local_array_view_path(func: &Func, path: &[Proj], moved: &BitSet<ValueId>) -> bool {
     match path {
         [] => true,
@@ -3760,9 +3821,11 @@ fn is_sinkable_pure_intrinsic(
                             || table.unsized_tail(pointee).is_some()
                     })
         }
-        "wrapping_sub" | "unchecked_sub" => {
+        "wrapping_add" | "unchecked_add" | "wrapping_sub" | "unchecked_sub" | "wrapping_mul"
+        | "unchecked_mul" => {
             args.len() == 2
                 && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
+                && arg_ty(1).is_some_and(|ty| table.int_info(ty).is_some())
                 && table.int_info(res_ty).is_some()
         }
         "likely" | "unlikely" => args.len() == 1,
@@ -3871,57 +3934,77 @@ fn is_ptr_or_fn_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-fn is_sinkable_pure_op(
+/// Sinking safety class of an SSA op.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SinkKind {
+    /// Zero-memory-read pure op (or local pure alloc): independent of intervening heap mutations.
+    Pure,
+    /// Non-throwing, non-mutating memory-reading op (`NativeVec`/`SoaVec` views & queries,
+    /// read-only `Field`, raw-to-mut byte-slice reborrow): MUST only sink when no path from
+    /// `(def_bb, def_oi)` to `target_bb` can mutate memory (`may_mutate_memory()` / `Invoke`)
+    /// and `target_bb` cannot re-enter itself without passing through `def_bb`.
+    MemRead,
+}
+
+/// Precomputed bitsets of cross-block sinkable values and the subset requiring memory-write
+/// freedom along every path from `def_bb` to `target_bb`.
+struct SinkCandidates {
+    sinkable: BitSet<ValueId>,
+    mem_read: BitSet<ValueId>,
+}
+
+fn classify_sinkable_op(
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
     facts: &SinkFacts,
     op: &Op,
-) -> bool {
-    let Some(res) = op.result else {
-        return false;
-    };
-    let Some(res_def) = func.values.get(res) else {
-        return false;
-    };
+) -> Option<SinkKind> {
+    let res = op.result?;
+    let res_def = func.values.get(res)?;
     if res_def.carrier != Carrier::Baseline {
-        return false;
+        return None;
     }
     if facts.local_pure_alloc.contains(res) {
-        return true;
+        return Some(SinkKind::Pure);
     }
     match &op.kind {
-        OpKind::SliceView { .. } => true,
+        OpKind::SliceView { .. } => Some(SinkKind::Pure),
         OpKind::Intrinsic { name, args, .. } => {
             is_sinkable_pure_intrinsic(func, table, interns, *name, args, res_def.ty)
+                .then_some(SinkKind::Pure)
         }
-        OpKind::Aggregate { .. } => {
-            facts.local_scalar_array.contains(res) || facts.local_pure_closure.contains(res)
-        }
+        OpKind::Aggregate { .. } => (facts.local_scalar_array.contains(res)
+            || facts.local_pure_closure.contains(res))
+        .then_some(SinkKind::Pure),
         OpKind::Cast {
             kind: CastKind::Transmute,
             from,
             to,
             ..
-        } => facts.local_scalar_array.contains(res) || is_pure_ptr_transmute(table, *from, *to),
-        OpKind::Copy(_) | OpKind::Move(_) => match table.get(res_def.ty) {
-            None => true,
-            Some(desc) => {
-                if !desc.js.needs_clone {
-                    true
-                } else {
-                    let peeled = if desc.js.peeled == res_def.ty {
-                        Some(desc)
+        } => (facts.local_scalar_array.contains(res) || is_pure_ptr_transmute(table, *from, *to))
+            .then_some(SinkKind::Pure),
+        OpKind::Copy(_) | OpKind::Move(_) => {
+            let ok = match table.get(res_def.ty) {
+                None => true,
+                Some(desc) => {
+                    if !desc.js.needs_clone {
+                        true
                     } else {
-                        table.get(desc.js.peeled)
-                    };
-                    matches!(
-                        peeled.map(|d| &d.kind),
-                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
-                    )
+                        let peeled = if desc.js.peeled == res_def.ty {
+                            Some(desc)
+                        } else {
+                            table.get(desc.js.peeled)
+                        };
+                        matches!(
+                            peeled.map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                        )
+                    }
                 }
-            }
-        },
+            };
+            ok.then_some(SinkKind::Pure)
+        }
         OpKind::BorrowView {
             root: Root::Value(v),
             path,
@@ -3934,16 +4017,20 @@ fn is_sinkable_pure_op(
         } => {
             let is_raw_view = matches!(op.kind, OpKind::RawView { .. });
             if *mutable {
-                func.values.get(*v).is_some_and(|d| {
-                    d.carrier == Carrier::Baseline
-                        && !facts.moved.contains(*v)
-                        && is_pure_mut_slot_address_proj(table, d.ty, path, res_def.ty)
-                        && (!is_raw_view
-                            || !is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
-                        && path
-                            .iter()
-                            .all(|p| !matches!(p, Proj::Index(idx) if facts.moved.contains(*idx)))
-                })
+                let d = func.values.get(*v)?;
+                if d.carrier != Carrier::Baseline
+                    || facts.moved.contains(*v)
+                    || (is_raw_view && is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
+                    || path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Index(idx) if facts.moved.contains(*idx)))
+                {
+                    return None;
+                }
+                if is_pure_mut_slot_address_proj(table, d.ty, path, res_def.ty) {
+                    return Some(SinkKind::Pure);
+                }
+                classify_mut_slice_address_proj(table, d.ty, path, res_def.ty)
             } else {
                 let is_ptr_deref = func.values.get(*v).is_some_and(|d| {
                     is_pure_address_proj(table, d.ty, path)
@@ -3960,76 +4047,145 @@ fn is_sinkable_pure_op(
                         && !facts.moved.contains(*v)
                         && is_pure_local_array_view_path(func, path, &facts.moved)
                 };
-                is_ptr_deref || is_immutable_local_arr_view
+                (is_ptr_deref || is_immutable_local_arr_view).then_some(SinkKind::Pure)
             }
         }
+        OpKind::NativeVec(nv) => match nv.action {
+            NativeVecAction::AsSlice { vec }
+            | NativeVecAction::AsMutSlice { vec }
+            | NativeVecAction::AsPtr { vec }
+            | NativeVecAction::AsMutPtr { vec }
+            | NativeVecAction::Len { vec }
+            | NativeVecAction::IsEmpty { vec }
+            | NativeVecAction::Capacity { vec }
+                if func
+                    .values
+                    .get(vec)
+                    .is_some_and(|d| d.carrier == Carrier::Baseline)
+                    && !facts.moved.contains(vec) =>
+            {
+                Some(SinkKind::MemRead)
+            }
+            _ => None,
+        },
+        OpKind::SoaVec(soa) => match soa.action {
+            SoaVecAction::SliceGetUnchecked { slice, index }
+                if func
+                    .values
+                    .get(slice)
+                    .is_some_and(|d| d.carrier == Carrier::Baseline)
+                    && func
+                        .values
+                        .get(index)
+                        .is_some_and(|d| d.carrier == Carrier::Baseline)
+                    && !facts.moved.contains(slice)
+                    && !facts.moved.contains(index) =>
+            {
+                Some(SinkKind::Pure)
+            }
+            SoaVecAction::AsSlice { vec }
+            | SoaVecAction::AsMutSlice { vec }
+            | SoaVecAction::AsPtr { vec }
+            | SoaVecAction::AsMutPtr { vec }
+            | SoaVecAction::Capacity { vec }
+                if func
+                    .values
+                    .get(vec)
+                    .is_some_and(|d| d.carrier == Carrier::Baseline)
+                    && !facts.moved.contains(vec) =>
+            {
+                Some(SinkKind::MemRead)
+            }
+            _ => None,
+        },
+        OpKind::Field { base, .. } => func
+            .values
+            .get(*base)
+            .is_some_and(|d| {
+                d.carrier == Carrier::Baseline
+                    && !facts.moved.contains(*base)
+                    && !table.crosses_transparent_union(d.ty)
+                    && !table.crosses_transparent_union(res_def.ty)
+                    && !matches!(
+                        peeled_desc(table, d.ty).map(|td| &td.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        })
+                    )
+            })
+            .then_some(SinkKind::MemRead),
         OpKind::Cast {
             kind: CastKind::Subtype | CastKind::IntToInt,
             ..
-        } => true,
+        } => Some(SinkKind::Pure),
         OpKind::Cast {
             kind: CastKind::PointerCoercion,
             from,
             to,
             ..
-        } => !is_thin_ref_to_raw_box_cast(table, *from, *to),
+        } => (!is_thin_ref_to_raw_box_cast(table, *from, *to)).then_some(SinkKind::Pure),
         OpKind::Cast {
             kind: CastKind::PtrToPtr,
             from,
             to,
             ..
-        } => is_sinkable_ptr_to_ptr_cast(table, *from, *to),
+        } => is_sinkable_ptr_to_ptr_cast(table, *from, *to).then_some(SinkKind::Pure),
         OpKind::Unary {
             op: UnaryOp::PtrMetadata | UnaryOp::Not | UnaryOp::Neg,
             ..
-        } => true,
+        } => Some(SinkKind::Pure),
         OpKind::Binary {
             op:
                 BinaryOp::Offset
                 | BinaryOp::Add
+                | BinaryOp::AddUnchecked
                 | BinaryOp::Sub
                 | BinaryOp::SubUnchecked
                 | BinaryOp::Mul
+                | BinaryOp::MulUnchecked
                 | BinaryOp::BitAnd
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
-                | BinaryOp::Shr,
+                | BinaryOp::ShlUnchecked
+                | BinaryOp::Shr
+                | BinaryOp::ShrUnchecked,
             ..
-        } => true,
+        } => Some(SinkKind::Pure),
         OpKind::Binary {
             op:
                 BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
             ty,
             ..
-        } => !is_ptr_or_fn_ptr_ty(table, *ty),
-        _ => false,
+        } => (!is_ptr_or_fn_ptr_ty(table, *ty)).then_some(SinkKind::Pure),
+        _ => None,
     }
 }
 
-/// Fast O(Ops) check for whether any sinkable pure op is used exclusively outside its defining
-/// block. The first op sunk by [`sink_pure_ops`] must satisfy this (any use inside `def_bb` pins
+/// Fast O(Ops) check for whether any sinkable op is used exclusively outside its defining block.
+/// The first op sunk by [`sink_pure_ops`] must satisfy this (any use inside `def_bb` pins
 /// `lca == def_bb`), so returning `None` avoids building [`Cfg`] and `natural_loops` completely.
-/// When `Some(is_sinkable)` is returned, `sink_pure_ops_checked` reuses the precomputed mask.
+/// When `Some(candidates)` is returned, `sink_pure_ops_checked` reuses the precomputed masks.
 fn find_cross_block_sinkable(
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
-) -> Option<BitSet<ValueId>> {
+) -> Option<SinkCandidates> {
     if func.blocks.len() <= 1 {
         return None;
     }
     let facts = collect_sink_facts(func, table);
     let n_values = func.values.len();
-    let mut sinkable_def_bb: IndexVec<ValueId, Option<RBlockId>> =
+    let mut sinkable_def: IndexVec<ValueId, Option<(RBlockId, SinkKind)>> =
         IndexVec::from_elem(None, n_values);
     let mut any_sinkable = false;
     for (bb, block) in func.blocks.iter_enumerated() {
         for op in &block.plain_ops {
-            if is_sinkable_pure_op(func, table, interns, &facts, op) {
+            if let Some(kind) = classify_sinkable_op(func, table, interns, &facts, op) {
                 if let Some(val) = op.result {
-                    if let Some(slot) = sinkable_def_bb.get_mut(val) {
-                        *slot = Some(bb);
+                    if let Some(slot) = sinkable_def.get_mut(val) {
+                        *slot = Some((bb, kind));
                         any_sinkable = true;
                     }
                 }
@@ -4044,7 +4200,7 @@ fn find_cross_block_sinkable(
     let mut use_flags: IndexVec<ValueId, u8> = IndexVec::from_elem(0, n_values);
     for (bb, block) in func.blocks.iter_enumerated() {
         let mut mark = |v: ValueId| {
-            if let Some(&Some(def_bb)) = sinkable_def_bb.get(v) {
+            if let Some(&Some((def_bb, _))) = sinkable_def.get(v) {
                 use_flags[v] |= if def_bb == bb {
                     USED_IN_DEF
                 } else {
@@ -4073,13 +4229,17 @@ fn find_cross_block_sinkable(
     if !use_flags.as_slice().contains(&USED_OUTSIDE) {
         return None;
     }
-    let mut is_sinkable: BitSet<ValueId> = BitSet::with_capacity(n_values);
-    for (v, def_bb) in sinkable_def_bb.iter_enumerated() {
-        if def_bb.is_some() {
-            is_sinkable.insert(v);
+    let mut sinkable: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    let mut mem_read: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    for (v, def_info) in sinkable_def.iter_enumerated() {
+        if let Some((_, kind)) = *def_info {
+            sinkable.insert(v);
+            if kind == SinkKind::MemRead {
+                mem_read.insert(v);
+            }
         }
     }
-    Some(is_sinkable)
+    Some(SinkCandidates { sinkable, mem_read })
 }
 
 /// Clamps `lca` outside every natural loop that does not contain `origin_bb`, and never sinks
@@ -12523,7 +12683,7 @@ fn rematerialize_non_escaping_slot_offsets(
 }
 
 struct SinkingTriggers {
-    pre_sinkable: Option<BitSet<ValueId>>,
+    pre_sinkable: Option<SinkCandidates>,
     flags: u8,
 }
 
@@ -12666,8 +12826,8 @@ fn run_sinking_suite(
     } else {
         triggers.pre_sinkable
     };
-    let sunk = if let Some(is_sinkable) = sinkable {
-        sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &is_sinkable)
+    let sunk = if let Some(candidates) = sinkable {
+        sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &candidates)
     } else {
         false
     };
@@ -12683,13 +12843,107 @@ fn run_sinking_suite(
         );
         if post_remat {
             changed = true;
-            if let Some(is_sinkable_post) = find_cross_block_sinkable(func, table, interns) {
+            if let Some(candidates_post) = find_cross_block_sinkable(func, table, interns) {
                 let _ =
-                    sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &is_sinkable_post);
+                    sink_pure_ops_checked(func, cfg, &loop_info, &loop_members, &candidates_post);
             }
         }
     }
     changed
+}
+
+/// Reusable scratch buffers for [`MemPathScratch::path_has_no_mem_write`].
+#[derive(Default)]
+struct MemPathScratch {
+    visited: Vec<RBlockId>,
+    work: VecDeque<RBlockId>,
+}
+
+impl MemPathScratch {
+    /// Fail-closed upper bound on intermediate blocks scanned between `def_bb` and `target_bb`.
+    const MAX_MID_BLOCKS: usize = 32;
+
+    /// Returns `true` iff every reachable CFG path from `(def_bb, def_oi)` to the entry of
+    /// `target_bb` (where `cfg.doms.dominates(def_bb, target_bb)` and `def_bb != target_bb`)
+    /// executes zero operations with `OpEffects::may_mutate_memory()` and zero `RTerm::Invoke`
+    /// terminators. Fails closed if more than [`Self::MAX_MID_BLOCKS`] intermediate blocks sit
+    /// between `def_bb` and `target_bb` or if `target_bb` can reach itself without `def_bb`.
+    fn path_has_no_mem_write(
+        &mut self,
+        func: &Func,
+        cfg: &Cfg,
+        def_bb: RBlockId,
+        def_oi: usize,
+        target_bb: RBlockId,
+    ) -> bool {
+        let def_block = &func.blocks[def_bb];
+        if def_block.invoke_op().is_some() {
+            return false;
+        }
+        if def_block
+            .plain_ops
+            .get(def_oi + 1..)
+            .is_none_or(|tail| tail.iter().any(|op| op.kind.effects().may_mutate_memory()))
+        {
+            return false;
+        }
+
+        // Fast path: when `def_bb` is the sole reachable predecessor of `target_bb`, no
+        // intermediate blocks exist between them.
+        if cfg.reachable_preds(target_bb).all(|pred| pred == def_bb) {
+            return true;
+        }
+
+        // Bounded backward BFS from `target_bb`'s reachable predecessors stopping at `def_bb`.
+        // Because `def_bb` strictly dominates `target_bb`, every reachable ancestor encountered
+        // before hitting `def_bb` lies strictly between `def_bb` and `target_bb`.
+        self.visited.clear();
+        self.work.clear();
+        for pred in cfg.reachable_preds(target_bb) {
+            if pred == def_bb {
+                continue;
+            }
+            if pred == target_bb {
+                return false;
+            }
+            if !self.visited.contains(&pred) {
+                if self.visited.len() >= Self::MAX_MID_BLOCKS {
+                    return false;
+                }
+                self.visited.push(pred);
+                self.work.push_back(pred);
+            }
+        }
+        while let Some(mid_bb) = self.work.pop_front() {
+            let block = &func.blocks[mid_bb];
+            if block.invoke_op().is_some() {
+                return false;
+            }
+            if block
+                .plain_ops
+                .iter()
+                .any(|op| op.kind.effects().may_mutate_memory())
+            {
+                return false;
+            }
+            for pred in cfg.reachable_preds(mid_bb) {
+                if pred == def_bb {
+                    continue;
+                }
+                if pred == target_bb {
+                    return false;
+                }
+                if !self.visited.contains(&pred) {
+                    if self.visited.len() >= Self::MAX_MID_BLOCKS {
+                        return false;
+                    }
+                    self.visited.push(pred);
+                    self.work.push_back(pred);
+                }
+            }
+        }
+        true
+    }
 }
 
 fn sink_pure_ops_checked(
@@ -12697,8 +12951,9 @@ fn sink_pure_ops_checked(
     cfg: &Cfg,
     loop_info: &crate::analysis::graph::LoopInfo,
     loop_members: &[BitSet<RBlockId>],
-    is_sinkable: &BitSet<ValueId>,
+    candidates: &SinkCandidates,
 ) -> bool {
+    let is_sinkable = &candidates.sinkable;
     // Map each sinkable ValueId -> all blocks where it has a real use (excluding empty-path
     // plain-op `DropGlue::None`, which is a pure no-op and stripped if the value sinks past it).
     let n_vals = func.values.len();
@@ -12744,6 +12999,7 @@ fn sink_pure_ops_checked(
 
     let mut moved_any = false;
     let mut operands: Vec<ValueId> = Vec::new();
+    let mut mem_scratch = MemPathScratch::default();
     // Traverse in reverse RPO and reverse op order so consumer chains sink before producers,
     // inserting sunk ops at index 0 of `target.plain_ops` to preserve SSA def-before-use order.
     for &def_bb in cfg.doms.rpo.iter().rev() {
@@ -12782,19 +13038,28 @@ fn sink_pure_ops_checked(
             if target == def_bb || !cfg.doms.dominates(def_bb, target) {
                 continue;
             }
-            // Allocating ops (`Aggregate`, `CastKind::PointerCoercion`/`DynUpcast`, `RcNew`/`NativeRcNew`,
-            // mutable slot views) must never sink into an irreducible subcycle relative to `def_bb`.
-            if matches!(
-                op.kind,
-                OpKind::Aggregate { .. }
-                    | OpKind::Cast {
-                        kind: CastKind::PointerCoercion | CastKind::DynUpcast { .. },
-                        ..
-                    }
-                    | OpKind::Call { .. }
-                    | OpKind::BorrowView { mutable: true, .. }
-                    | OpKind::RawView { mutable: true, .. }
-            ) && can_reenter_without(func, target, def_bb)
+            // Allocating and memory-reading ops must never sink into an irreducible subcycle
+            // relative to `def_bb`, and `MemRead` ops must never cross intervening memory writes.
+            let is_mem_read = candidates.mem_read.contains(val);
+            if (is_mem_read
+                || matches!(
+                    op.kind,
+                    OpKind::Aggregate { .. }
+                        | OpKind::Cast {
+                            kind: CastKind::PointerCoercion | CastKind::DynUpcast { .. },
+                            ..
+                        }
+                        | OpKind::Call { .. }
+                        | OpKind::BorrowView { mutable: true, .. }
+                        | OpKind::RawView { mutable: true, .. }
+                        | OpKind::NativeVec(_)
+                        | OpKind::SoaVec(_)
+                ))
+                && can_reenter_without(func, target, def_bb)
+            {
+                continue;
+            }
+            if is_mem_read && !mem_scratch.path_has_no_mem_write(func, cfg, def_bb, op_idx, target)
             {
                 continue;
             }
@@ -18442,24 +18707,33 @@ mod tests {
             );
         }
 
-        // 2-4. Negatives: `&mut` borrow, non-Freeze `UnsafeCell`, and `RawView` MUST fail closed!
+        // 2-4. Negatives: `&mut` borrow, non-Freeze `UnsafeCell`, and `RawView` MUST fail closed
+        //      on cold `CellStore` sinking and read-only `Deref` forwarding (even if a downstream
+        //      pure/read-only `Field(st, 0)` projection sinks into `hot_ok`).
         for (label, mode) in [
             ("mutable BorrowView", Mode::MutBorrow),
             ("non-Freeze UnsafeCell", Mode::NonFreezeCell),
             ("RawView", Mode::RawView),
         ] {
+            let expect_no_change = matches!(mode, Mode::NonFreezeCell);
             let (func, changed, entry, cold_err) = run_case(mode);
-            assert!(!changed, "{label} must fail closed");
+            if expect_no_change {
+                assert!(!changed, "{label} must fail closed");
+            }
             assert!(
                 func.blocks[entry]
                     .plain_ops
                     .iter()
                     .any(|op| matches!(op.kind, OpKind::CellStore { .. }))
+                    && func.blocks[entry]
+                        .plain_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, OpKind::Deref(_)))
                     && !func.blocks[cold_err]
                         .plain_ops
                         .iter()
                         .any(|op| matches!(op.kind, OpKind::CellStore { .. })),
-                "{label} must keep CellStore in entry"
+                "{label} must keep CellStore and Deref in entry"
             );
         }
     }
@@ -22683,6 +22957,889 @@ mod tests {
                 "hot StoreThrough in entry must pin mutable BorrowView in entry"
             );
             func.verify(&interns.types).expect("post verify");
+        }
+    }
+
+    struct VecSinkWorldIds {
+        ref_slice_u32: TypeId,
+        mut_ref_slice_u32: TypeId,
+        ptr_mut_u32: TypeId,
+        vec_u32: TypeId,
+        mut_ref_vec_u32: TypeId,
+        pair: TypeId,
+        ref_slice_pair: TypeId,
+        vec_pair: TypeId,
+        ref_vec_pair: TypeId,
+        s_consume: crate::jir::interns::StrId,
+        s_mutate: crate::jir::interns::StrId,
+    }
+
+    fn mk_vec_sink_world() -> (Interns, VecSinkWorldIds) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+        };
+
+        const SLICE_U32: TypeId = TypeId(150);
+        const SLICE_PAIR: TypeId = TypeId(158);
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = mk_world();
+        let s_consume = interns.intern_str("consume_cold");
+        let s_mutate = interns.intern_str("unknown_mutate");
+        let s_vec = interns.intern_str("Vec");
+        let s_pair = interns.intern_str("Pair");
+        let s_x = interns.intern_str("x");
+        let s_y = interns.intern_str("y");
+        let s_buf = interns.intern_str("buf");
+        let ids = VecSinkWorldIds {
+            ref_slice_u32: TypeId(151),
+            mut_ref_slice_u32: TypeId(152),
+            ptr_mut_u32: TypeId(153),
+            vec_u32: TypeId(154),
+            mut_ref_vec_u32: TypeId(156),
+            pair: TypeId(157),
+            ref_slice_pair: TypeId(159),
+            vec_pair: TypeId(160),
+            ref_vec_pair: TypeId(161),
+            s_consume,
+            s_mutate,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..js_facts(SLICE_U32)
+            },
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_slice_u32,
+            TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: false,
+            },
+            PointerForm::FatSlice,
+            8,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_ref_slice_u32,
+            TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: true,
+            },
+            PointerForm::FatSlice,
+            8,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.ptr_mut_u32,
+            TypeKind::RawPointer {
+                pointee: U32,
+                mutable: true,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.vec_u32,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 990,
+                },
+                args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: USIZE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..js_facts(ids.vec_u32)
+            },
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_ref_vec_u32,
+            TypeKind::Reference {
+                pointee: ids.vec_u32,
+                mutable: true,
+            },
+            PointerForm::Thin,
+            4,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.pair,
+            name: Some(s_pair),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 991,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_pair,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_y),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..js_facts(ids.pair)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_PAIR,
+            name: None,
+            kind: TypeKind::Slice(ids.pair),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..js_facts(SLICE_PAIR)
+            },
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_slice_pair,
+            TypeKind::Reference {
+                pointee: SLICE_PAIR,
+                mutable: false,
+            },
+            PointerForm::FatSlice,
+            8,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.vec_pair,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 992,
+                },
+                args: vec![ids.pair],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: USIZE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..js_facts(ids.vec_pair)
+            },
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_vec_pair,
+            TypeKind::Reference {
+                pointee: ids.vec_pair,
+                mutable: false,
+            },
+            PointerForm::Thin,
+            4,
+        );
+        (interns, ids)
+    }
+
+    #[test]
+    fn sinks_native_vec_and_soa_vec_as_slice_into_loop_cold_branch() {
+        use crate::jir::repr::{
+            Carrier, CarrierPolicy, NativeVecAction, NativeVecMeta, NativeVecOp, NativeVecStorage,
+            SoaVecAction, SoaVecMeta, SoaVecOp, TypedArrayKind,
+        };
+
+        let (interns, ids) = mk_vec_sink_world();
+
+        // 1. Positive: `NativeVec::AsSlice` in loop header before `if hot { push; continue; }
+        //    else { cold(slice); return; }` has zero writes on `loop_hdr -> cold_bb` and sinks.
+        {
+            let mut b = FuncBuilder::new(
+                item(990),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.mut_ref_vec_u32, U32, BOOL],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let loop_hdr = b.block();
+            let hot_bb = b.block();
+            let cold_bb = b.block();
+            let vec_ref = b.param(ids.mut_ref_vec_u32, O);
+            let elem = b.param(U32, O);
+            let hot_flag = b.param(BOOL, O);
+
+            let nv_meta = NativeVecMeta {
+                vec_ty: ids.vec_u32,
+                elem_ty: U32,
+                storage: NativeVecStorage::TypedArray(TypedArrayKind::U32),
+                drop_is_noop: true,
+            };
+
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+            let slice = b.op(
+                loop_hdr,
+                OpKind::NativeVec(Box::new(NativeVecOp {
+                    meta: nv_meta,
+                    action: NativeVecAction::AsSlice { vec: vec_ref },
+                })),
+                ids.ref_slice_u32,
+                O,
+            );
+            b.terminate(
+                loop_hdr,
+                RTerm::Switch {
+                    scrut: hot_flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, hot_bb)],
+                    default: BlockTarget::bare(cold_bb),
+                },
+            );
+            b.effect(
+                hot_bb,
+                OpKind::NativeVec(Box::new(NativeVecOp {
+                    meta: nv_meta,
+                    action: NativeVecAction::Push { vec: vec_ref, elem },
+                })),
+                O,
+            );
+            b.terminate(hot_bb, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+            let res = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(991),
+                        link_name: ids.s_consume,
+                    },
+                    args: vec![slice],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(res)));
+
+            let policy = CarrierPolicy::BASELINE.with(Carrier::NativeVec);
+            let mut func = b.finish();
+            func.verify_carriers(&interns.types, policy)
+                .expect("pre verify NativeVec::AsSlice");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "NativeVec::AsSlice must sink out of loop header into cold arm"
+            );
+            func.verify_carriers(&interns.types, policy)
+                .expect("post verify NativeVec::AsSlice");
+            assert!(
+                !func.blocks[loop_hdr]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slice)),
+                "NativeVec::AsSlice must not remain in loop header"
+            );
+            assert!(
+                func.blocks[cold_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slice)),
+                "NativeVec::AsSlice must sink into cold_bb"
+            );
+        }
+
+        // 2. Positive: `SoaVec::AsSlice` in loop header sinks into same-depth cold loop arm.
+        {
+            let mut b = FuncBuilder::new(
+                item(992),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.ref_vec_pair, BOOL, BOOL],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let loop_hdr = b.block();
+            let hot_bb = b.block();
+            let cold_bb = b.block();
+            let exit_bb = b.block();
+            let vec_ref = b.param(ids.ref_vec_pair, O);
+            let hot_flag = b.param(BOOL, O);
+            let done_flag = b.param(BOOL, O);
+
+            let soa_meta = SoaVecMeta {
+                vec_ty: Some(ids.vec_pair),
+                elem_ty: ids.pair,
+                has_js_ref_cols: false,
+            };
+
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+            let slice = b.op(
+                loop_hdr,
+                OpKind::SoaVec(Box::new(SoaVecOp {
+                    meta: soa_meta,
+                    action: SoaVecAction::AsSlice { vec: vec_ref },
+                })),
+                ids.ref_slice_pair,
+                O,
+            );
+            b.terminate(
+                loop_hdr,
+                RTerm::Switch {
+                    scrut: hot_flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, hot_bb)],
+                    default: BlockTarget::bare(cold_bb),
+                },
+            );
+            b.terminate(
+                hot_bb,
+                RTerm::Switch {
+                    scrut: done_flag,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, exit_bb)],
+                    default: BlockTarget::bare(loop_hdr),
+                },
+            );
+            let _ = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(993),
+                        link_name: ids.s_consume,
+                    },
+                    args: vec![slice],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+            let zero = b.op(
+                exit_bb,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(exit_bb, RTerm::Return(Some(zero)));
+
+            let policy = CarrierPolicy::BASELINE.with(Carrier::SoaVec);
+            let mut func = b.finish();
+            func.verify_carriers(&interns.types, policy)
+                .expect("pre verify SoaVec::AsSlice");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "SoaVec::AsSlice must sink out of loop header into cold arm"
+            );
+            func.verify_carriers(&interns.types, policy)
+                .expect("post verify SoaVec::AsSlice");
+            assert!(
+                !func.blocks[loop_hdr]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slice)),
+                "SoaVec::AsSlice must not remain in loop header"
+            );
+            assert!(
+                func.blocks[cold_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slice)),
+                "SoaVec::AsSlice must sink into cold_bb"
+            );
+        }
+    }
+
+    #[test]
+    fn fails_closed_for_native_vec_as_slice_across_intervening_mem_write_or_call() {
+        use crate::jir::repr::{
+            Carrier, CarrierPolicy, NativeVecAction, NativeVecMeta, NativeVecOp, NativeVecStorage,
+            TypedArrayKind,
+        };
+
+        let (interns, ids) = mk_vec_sink_world();
+        let policy = CarrierPolicy::BASELINE.with(Carrier::NativeVec);
+        let nv_meta = NativeVecMeta {
+            vec_ty: ids.vec_u32,
+            elem_ty: U32,
+            storage: NativeVecStorage::TypedArray(TypedArrayKind::U32),
+            drop_is_noop: true,
+        };
+
+        #[derive(Clone, Copy)]
+        enum Barrier {
+            PushInDef,
+            StoreThroughInDef,
+            UnknownCallInDef,
+            PushInMidDiamond,
+        }
+
+        for (label, barrier) in [
+            ("NativeVec::Push in def_bb", Barrier::PushInDef),
+            ("StoreThrough in def_bb", Barrier::StoreThroughInDef),
+            ("unknown Call in def_bb", Barrier::UnknownCallInDef),
+            ("NativeVec::Push in mid diamond", Barrier::PushInMidDiamond),
+        ] {
+            let mut b = FuncBuilder::new(
+                item(994),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 4,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.mut_ref_vec_u32, ids.ptr_mut_u32, U32, BOOL],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let vec_ref = b.param(ids.mut_ref_vec_u32, O);
+            let raw_ptr = b.param(ids.ptr_mut_u32, O);
+            let elem = b.param(U32, O);
+            let cond = b.param(BOOL, O);
+
+            let slice = b.op(
+                entry,
+                OpKind::NativeVec(Box::new(NativeVecOp {
+                    meta: nv_meta,
+                    action: NativeVecAction::AsSlice { vec: vec_ref },
+                })),
+                ids.ref_slice_u32,
+                O,
+            );
+
+            match barrier {
+                Barrier::PushInDef => {
+                    b.effect(
+                        entry,
+                        OpKind::NativeVec(Box::new(NativeVecOp {
+                            meta: nv_meta,
+                            action: NativeVecAction::Push { vec: vec_ref, elem },
+                        })),
+                        O,
+                    );
+                }
+                Barrier::StoreThroughInDef => {
+                    b.effect(
+                        entry,
+                        OpKind::StoreThrough {
+                            ptr: raw_ptr,
+                            v: elem,
+                        },
+                        O,
+                    );
+                }
+                Barrier::UnknownCallInDef => {
+                    let _ = b.op(
+                        entry,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(995),
+                                link_name: ids.s_mutate,
+                            },
+                            args: Vec::new(),
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        UNIT,
+                        O,
+                    );
+                }
+                Barrier::PushInMidDiamond => {}
+            }
+
+            let target_bb = b.block();
+            if matches!(barrier, Barrier::PushInMidDiamond) {
+                let mid_bb = b.block();
+                b.terminate(
+                    entry,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: BOOL,
+                        cases: vec![SwitchCase::bare(1, mid_bb)],
+                        default: BlockTarget::bare(target_bb),
+                    },
+                );
+                b.effect(
+                    mid_bb,
+                    OpKind::NativeVec(Box::new(NativeVecOp {
+                        meta: nv_meta,
+                        action: NativeVecAction::Push { vec: vec_ref, elem },
+                    })),
+                    O,
+                );
+                b.terminate(mid_bb, RTerm::Goto(BlockTarget::bare(target_bb)));
+            } else {
+                let hot_bb = b.block();
+                b.terminate(
+                    entry,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: BOOL,
+                        cases: vec![SwitchCase::bare(1, target_bb)],
+                        default: BlockTarget::bare(hot_bb),
+                    },
+                );
+                b.terminate(hot_bb, RTerm::Return(Some(elem)));
+            }
+
+            let res = b.op(
+                target_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(996),
+                        link_name: ids.s_consume,
+                    },
+                    args: vec![slice],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(target_bb, RTerm::Return(Some(res)));
+
+            let mut func = b.finish();
+            func.verify_carriers(&interns.types, policy)
+                .expect("pre verify barrier");
+            assert!(
+                !sink_pure_ops_standalone(&mut func, &interns.types),
+                "SOUNDNESS ({label}): NativeVec::AsSlice must NOT sink across intervening memory write/call"
+            );
+            func.verify_carriers(&interns.types, policy)
+                .expect("post verify barrier");
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slice)),
+                "SOUNDNESS ({label}): NativeVec::AsSlice must stay pinned in entry"
+            );
+        }
+    }
+
+    #[test]
+    fn sinks_subslice_borrow_views_into_cold_arm() {
+        let (interns, ids) = mk_vec_sink_world();
+
+        // 1. Positive: immutable `BorrowView([Deref, Subslice])` on `&[u8]` sinks into cold arm.
+        {
+            let mut b = FuncBuilder::new(
+                item(997),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![REF_SLICE_U8, BOOL],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let slice = b.param(REF_SLICE_U8, O);
+            let cond = b.param(BOOL, O);
+
+            let sub = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Subslice {
+                            from: 1,
+                            to: 1,
+                            from_end: true,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_SLICE_U8,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+            let cold_res = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(998),
+                        link_name: ids.s_consume,
+                    },
+                    args: vec![sub],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(cold_res)));
+            let zero = b.op(
+                hot_bb,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(hot_bb, RTerm::Return(Some(zero)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types)
+                .expect("pre verify imm subslice");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "immutable BorrowView([Deref, Subslice]) must sink into cold_bb"
+            );
+            func.verify(&interns.types)
+                .expect("post verify imm subslice");
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(sub))
+                    && func.blocks[cold_bb]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(sub)),
+                "immutable BorrowView([Deref, Subslice]) must move from entry to cold_bb"
+            );
+        }
+
+        // 2. Positive: mutable `BorrowView([Deref, Subslice])` on `&mut [u32]` sinks into cold arm.
+        {
+            let mut b = FuncBuilder::new(
+                item(999),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.mut_ref_slice_u32, BOOL],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let slice = b.param(ids.mut_ref_slice_u32, O);
+            let cond = b.param(BOOL, O);
+
+            let sub_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Subslice {
+                            from: 0,
+                            to: 2,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ids.mut_ref_slice_u32,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+            let cold_res = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(1000),
+                        link_name: ids.s_consume,
+                    },
+                    args: vec![sub_mut],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(cold_res)));
+            let zero = b.op(
+                hot_bb,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(hot_bb, RTerm::Return(Some(zero)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types)
+                .expect("pre verify mut subslice");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "mutable FatSlice BorrowView([Deref, Subslice]) must sink into cold_bb"
+            );
+            func.verify(&interns.types)
+                .expect("post verify mut subslice");
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(sub_mut))
+                    && func.blocks[cold_bb]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(sub_mut)),
+                "mutable FatSlice BorrowView([Deref, Subslice]) must move from entry to cold_bb"
+            );
+        }
+    }
+
+    #[test]
+    fn sinks_readonly_field_and_fails_closed_across_set_field() {
+        let (interns, ids) = mk_vec_sink_world();
+
+        for with_set_field in [false, true] {
+            let mut b = FuncBuilder::new(
+                item(1001),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.pair, U32, BOOL],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let pair = b.param(ids.pair, O);
+            let new_y = b.param(U32, O);
+            let cond = b.param(BOOL, O);
+
+            let field_y = b.op(
+                entry,
+                OpKind::Field {
+                    base: pair,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                O,
+            );
+            if with_set_field {
+                b.effect(
+                    entry,
+                    OpKind::SetField {
+                        base: pair,
+                        variant: None,
+                        field: 1,
+                        v: new_y,
+                    },
+                    O,
+                );
+            }
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(field_y)));
+            b.terminate(hot_bb, RTerm::Return(Some(new_y)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify Field");
+            let changed = sink_pure_ops_standalone(&mut func, &interns.types);
+            func.verify(&interns.types).expect("post verify Field");
+            if with_set_field {
+                assert!(
+                    !changed
+                        && func.blocks[entry]
+                            .plain_ops
+                            .iter()
+                            .any(|op| op.result == Some(field_y)),
+                    "SOUNDNESS: Field must NOT sink past intervening SetField"
+                );
+            } else {
+                assert!(
+                    changed
+                        && !func.blocks[entry]
+                            .plain_ops
+                            .iter()
+                            .any(|op| op.result == Some(field_y))
+                        && func.blocks[cold_bb]
+                            .plain_ops
+                            .iter()
+                            .any(|op| op.result == Some(field_y)),
+                    "read-only Field with zero intervening writes must sink into cold_bb"
+                );
+            }
         }
     }
 }

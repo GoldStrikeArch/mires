@@ -16,6 +16,21 @@ use super::super::{shim_call, value, ByteView, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
+    /// Returns a fat-slice expression reusing preheader-hoisted `(buf, off, len)` lanes when
+    /// available for `slice_v`, falling back to `self.expr_of(slice_v)` otherwise.
+    fn slice_expr_with_hoisted_lanes(&mut self, slice_v: ValueId) -> Res<Expr> {
+        if let Some(binding) = self.state.loop_hoist.slice_lanes.get(&slice_v).cloned() {
+            if let (Some(buf), Some(off)) = (binding.buf, binding.off) {
+                let len = match binding.len {
+                    Some(l) => l,
+                    None => ptr::slot_len(self.expr_of(slice_v)?),
+                };
+                return Ok(ptr::fat_slice(buf, off, len));
+            }
+        }
+        self.expr_of(slice_v)
+    }
+
     /// Lowers authenticated `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
     /// `core::ptr::swap_nonoverlapping`, and primitive `core::slice::cmp` using backend
     /// [`StandardOperation`] / [`crate::analysis::ascii::FuncAsciiFacts`] identities when element
@@ -171,7 +186,7 @@ impl JsCx<'_> {
         };
 
         // Evaluate arguments in exact Rust order: `self`, `a`, `b`.
-        let slice_expr = self.expr_of(*slice_v)?;
+        let slice_expr = self.slice_expr_with_hoisted_lanes(*slice_v)?;
         let a_expr = self.expr_of(*a_v)?;
         let b_expr = self.expr_of(*b_v)?;
         let mut setup = Vec::new();
@@ -345,7 +360,7 @@ impl JsCx<'_> {
         }
 
         // Evaluate arguments in exact Rust order: `slice`, then `value`.
-        let slice_expr = self.expr_of(*slice_v)?;
+        let slice_expr = self.slice_expr_with_hoisted_lanes(*slice_v)?;
         let raw_val_expr = self.expr_of(*val_v)?;
         let val_expr = if is_u32 {
             value::simplify_u32_wrap(raw_val_expr)
@@ -439,7 +454,7 @@ impl JsCx<'_> {
         let Some(is_zst) = self.slice_reverse_elem_is_zst(*elem_ty) else {
             return Ok(None);
         };
-        let slice_expr = self.expr_of(*slice_v)?;
+        let slice_expr = self.slice_expr_with_hoisted_lanes(*slice_v)?;
         if is_zst {
             let mut setup = Vec::new();
             if !jsast::is_droppable(&slice_expr) {
@@ -829,8 +844,8 @@ impl JsCx<'_> {
             return Ok(None);
         };
 
-        let a_expr = self.expr_of(*a_v)?;
-        let b_expr = self.expr_of(*b_v)?;
+        let a_expr = self.slice_expr_with_hoisted_lanes(*a_v)?;
+        let b_expr = self.slice_expr_with_hoisted_lanes(*b_v)?;
         let mut setup = Vec::new();
         let (ab_raw, ao_raw, al_raw) = self.unpack_slice_triple(a_expr, &mut setup);
         let ab = self.bind_atom(&mut setup, ab_raw).into_expr();

@@ -27,6 +27,7 @@ pub mod gvn;
 pub mod host_args;
 pub mod inline;
 pub mod licm;
+pub(crate) mod loop_scalar_promote;
 pub(crate) mod memo_slots;
 pub(crate) mod native_map_fold;
 pub(crate) mod native_rc_lower;

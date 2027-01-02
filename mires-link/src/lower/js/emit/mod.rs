@@ -5,6 +5,7 @@ mod byte_view;
 mod direct_rc;
 mod i128;
 mod i64;
+pub(in crate::lower::js) mod loop_preheader;
 pub(super) mod native_map;
 mod native_rc;
 mod native_vec;
@@ -477,7 +478,16 @@ impl Emitter<'_, '_> {
         body: Region<BlockPayload, RScrut>,
         out: &mut Vec<Stmt>,
     ) -> Res<()> {
-        let mut body = self.region(body)?;
+        let guard = if self.cx.opts.is_optimized() {
+            Some(loop_preheader::enter_loop(self.cx, &body, out)?)
+        } else {
+            None
+        };
+        let body_res = self.region(body);
+        if let Some(guard) = guard {
+            loop_preheader::exit_loop(self.cx, guard);
+        }
+        let mut body = body_res?;
         // A marker-only body belongs to the executable empty loop itself.
         if body.iter().all(|stmt| matches!(stmt, Stmt::Loc(_))) {
             out.append(&mut body);
@@ -688,6 +698,7 @@ impl<'a> JsCx<'a> {
                     }
                 }
             }
+            self.state.emitted_blocks.insert(id);
         }
         if let Some(edge) = payload.edge() {
             if let Some(ret_stmt) = self.try_emit_trivial_sentinel_return_edge(edge)? {
